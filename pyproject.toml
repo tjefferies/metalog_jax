@@ -90,6 +90,14 @@ test = [
     "scipy>=1.16.3",
     "xenon>=0.9.3",
 ]
+# The real-world benchmark (benchmarks/real_world): reading the zarr stores, and the
+# RocksDB database of fits. Pinned, since its image is rebuilt rarely. zarr 3.4 and
+# numcodecs 0.17 need Python 3.12 or later; the benchmark image has 3.13.
+real-world = [
+    "numcodecs==0.17.1; python_version >= '3.12'",
+    "rocksdict==0.3.29; python_version >= '3.12'",
+    "zarr==3.4.2; python_version >= '3.12'",
+]
 docs = [
     "sphinx>=8.0.0",
     "sphinx-material>=0.0.36",

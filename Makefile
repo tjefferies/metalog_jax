@@ -6,7 +6,7 @@
 # ╚══════════════════════════════════════════════════════════════════════════════╝
 
 .PHONY: help install format format-check lint typecheck interrogate pydoclint zizmor radon radon-mi radon-cc xenon \
-        test test-quick doctest lowest-deps coverage-html license-check semgrep bandit sbom security \
+        test test-quick test-real-world doctest lowest-deps coverage-html license-check semgrep bandit sbom security \
         build docs docs-html docs-clean docs-serve docs-live docs-rebuild notebooks \
         quality-gate ci clean
 
@@ -62,6 +62,7 @@ help:
 	@echo "TESTING"
 	@echo "  make test             Run pytest with coverage (CI: quality-gate.yml/pytest)"
 	@echo "  make test-quick       Run pytest without coverage (faster iteration)"
+	@echo "  make test-real-world  Run the real-world benchmark's tests (needs its dependency group)"
 	@echo "  make doctest          Run docstring examples (CI: quality-gate.yml/doctest)"
 	@echo "  make lowest-deps      Test lowest allowed versions on Python 3.11 (CI: quality-gate.yml/lowest-deps)"
 	@echo "  make coverage-html    Open coverage report in browser"
@@ -170,6 +171,10 @@ test:
 		--cov-report=term \
 		--cov-report=xml:coverage.xml \
 		--cov-report=html:coverage_html
+
+test-real-world:
+	@echo "Running the real-world benchmark's tests (the real-world dependency group)..."
+	uv run --group real-world --with matplotlib python -m pytest $(TESTS)/real_world/
 
 test-quick:
 	@echo "Running tests without coverage..."

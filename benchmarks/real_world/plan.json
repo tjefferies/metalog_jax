@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "term_counts": [3, 5, 7, 9, 12],
+  "seed": 20261129,
+  "batch_groups": 131072,
+  "ragged": {
+    "value_budget": 16777216
+  },
+  "min_distinct": 6,
+  "distinct_per_term": 2,
+  "unit_target_s": 300,
+  "estimates": {
+    "us_per_group": {"h200-sxm": 14.9, "h100-sxm": 17.5, "a100-sxm": 33.9},
+    "fallback_rate": 0.1,
+    "pod_overhead_s": 300,
+    "groups": {"epa": 596294, "gridmet": 818707068, "oisst": 364927200, "ghcn": 90000000, "isd": 2500000}
+  },
+  "datasets": {
+    "epa": {
+      "store": "zarr/epa.zarr",
+      "variables": {
+        "ozone": {"boundedness": "STRICTLY_LOWER_BOUND", "lower_bound": 0.0, "resolution": 1.0, "min_count": 100},
+        "pm25": {"boundedness": "STRICTLY_LOWER_BOUND", "lower_bound": 0.0, "resolution": 0.1, "min_count": 100}
+      }
+    },
+    "gridmet": {
+      "store": "zarr/gridmet.zarr",
+      "variables": {
+        "tmmx": {"boundedness": "UNBOUNDED", "resolution": 0.1, "min_count": 20},
+        "tmmn": {"boundedness": "UNBOUNDED", "resolution": 0.1, "min_count": 20},
+        "pr": {"boundedness": "STRICTLY_LOWER_BOUND", "lower_bound": 0.0, "resolution": 0.1, "min_count": 6}
+      }
+    },
+    "oisst": {
+      "store": "zarr/oisst.zarr",
+      "variables": {
+        "sst": {"boundedness": "UNBOUNDED", "resolution": 0.01, "min_count": 20, "floor": -1.8}
+      }
+    },
+    "ghcn": {
+      "store": "zarr/ghcn.zarr",
+      "variables": {
+        "TMAX": {"boundedness": "UNBOUNDED", "resolution": 0.1, "min_count": 20},
+        "TMIN": {"boundedness": "UNBOUNDED", "resolution": 0.1, "min_count": 20},
+        "PRCP": {"boundedness": "STRICTLY_LOWER_BOUND", "lower_bound": 0.0, "resolution": 0.1, "min_count": 6},
+        "SNOW": {"boundedness": "STRICTLY_LOWER_BOUND", "lower_bound": 0.0, "resolution": 1.0, "min_count": 6},
+        "SNWD": {"boundedness": "STRICTLY_LOWER_BOUND", "lower_bound": 0.0, "resolution": 1.0, "min_count": 6}
+      }
+    },
+    "isd": {
+      "store": "zarr/isd.zarr",
+      "variables": {
+        "air_temperature": {"boundedness": "UNBOUNDED", "resolution": 0.1, "min_count": 480}
+      }
+    }
+  },
+  "report": {
+    "sample": {
+      "epa": {"variable": "ozone", "latitude": 34.05, "longitude": -118.24, "month": "2024-07"},
+      "gridmet": {"variable": "tmmx", "latitude": 34.05, "longitude": -118.24, "month": "2024-07"},
+      "oisst": {"variable": "sst", "latitude": 33.5, "longitude": -119.5, "month": "2024-07"},
+      "ghcn": {"variable": "TMAX", "latitude": 34.05, "longitude": -118.24, "month": "2024-07"},
+      "isd": {"variable": "air_temperature", "latitude": 34.05, "longitude": -118.24, "month": "2023-07"}
+    }
+  }
+}

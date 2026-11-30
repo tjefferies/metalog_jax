@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "term_counts": [3, 5, 7, 9, 12],
+  "seed": 20261129,
+  "batch_groups": 64,
+  "ragged": {
+    "value_budget": 4096
+  },
+  "min_distinct": 6,
+  "distinct_per_term": 2,
+  "unit_target_s": 0.05,
+  "estimates": {
+    "us_per_group": {"cpu": 1000.0},
+    "fallback_rate": 0.1,
+    "pod_overhead_s": 0,
+    "groups": {"dense_sample": 479, "ragged_sample": 105}
+  },
+  "datasets": {
+    "dense_sample": {
+      "store": "zarr/dense_sample.zarr",
+      "variables": {
+        "temp": {"boundedness": "UNBOUNDED", "resolution": 0.1, "min_count": 20, "floor": -1.8},
+        "rain": {"boundedness": "STRICTLY_LOWER_BOUND", "lower_bound": 0.0, "resolution": 0.1, "min_count": 6}
+      }
+    },
+    "ragged_sample": {
+      "store": "zarr/ragged_sample.zarr",
+      "variables": {
+        "ozone": {"boundedness": "STRICTLY_LOWER_BOUND", "lower_bound": 0.0, "resolution": 1.0, "min_count": 20}
+      }
+    }
+  },
+  "report": {
+    "sample": {
+      "dense_sample": {"variable": "temp", "latitude": 6.67, "longitude": 13.33, "month": "2024-07"},
+      "ragged_sample": {"variable": "ozone", "latitude": 37.5, "longitude": -97.5, "month": "2024-07"}
+    }
+  }
+}
