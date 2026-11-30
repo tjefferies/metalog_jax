@@ -1,30 +1,27 @@
 """Grid search methods for the Metalog JAX library.
 
-This module provides generalized vmap-based grid search functions for fitting
-metalog distributions across multiple datasets, hyperparameters, and term counts.
-
-The functions are designed to work with JAX's vectorization primitives for
-efficient parallel computation on CPU, GPU, or TPU devices.
+This module fits metalog distributions across datasets, L1 penalties and term counts
+in one call, using JAX's vectorization primitives for efficient parallel computation
+on CPU, GPU, or TPU devices.
 
 Key functions:
-    - fit_grid: Unified grid search over any combination of axes
-    - fit_grid_datasets: 1D grid over datasets (shared params)
-    - fit_grid_hyperparams: 1D grid over hyperparameters for a single dataset
-    - fit_grid_num_terms: 1D grid over num_terms for a single dataset
-    - fit_grid_datasets_hyperparams: 2D grid over datasets x hyperparameters
-    - fit_grid_datasets_num_terms: 2D grid over datasets x num_terms
-    - fit_grid_full: 3D grid over datasets x hyperparameters x num_terms
+    - fit_grid: Grid search over any combination of datasets, L1 penalties and term
+      counts, with any fit method
     - find_best_config: Find best configuration in a grid
     - extract_best_from_grid: Extract best result from grid for a dataset
+    - extract_metalog: Extract one fit as a ready-to-use Metalog
 
 Every grid result says which fits are valid distributions: ``GridResult.feasible``
 is True where ``M'(y) >= 0`` on all of (0, 1), decided exactly by
 ``check_feasibility`` (Baucells et al. 2025, Proposition 5 with Algorithm 1). OLS and
 Lasso fits can be infeasible, and an infeasible fit's KS distance doesn't compare two
 distributions, so find_best_config and extract_best_from_grid skip infeasible fits.
-The grids that fit with fit() (fit_grid_datasets, fit_grid_hyperparams and
-fit_grid_datasets_hyperparams) raise for an infeasible fit by default; pass
-``on_infeasible="flag"`` to get every fit with the infeasible ones marked instead.
+fit_grid returns every fit, with the infeasible ones marked; pass
+``on_infeasible="raise"`` to raise for them instead.
+
+fit_grid reads x as quantiles at y unless ``precomputed_quantiles=False``, which
+computes each dataset's quantiles from raw samples first, as
+MetalogInputData.from_values does.
 """
 # Copyright: Travis Jefferies 2026
 
@@ -34,28 +31,31 @@ from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.experimental import checkify
 
 from metalog_jax.base import (
+    MetalogBase,
     MetalogBaseData,
     MetalogParameters,
 )
 from metalog_jax.base.enums import MetalogFitMethod
 from metalog_jax.feasibility import Engine, check_feasibility, get_engine
-from metalog_jax.metalog import GridResult, Metalog, SPTMetalog, _fit_coefficients
-from metalog_jax.regression import LassoParameters, RegularizedParameters
-from metalog_jax.regression.lasso import fit_lasso
+from metalog_jax.feasibility.a_star import NOT_CERTIFIED_MESSAGE, solve_batch
+from metalog_jax.feasibility.engine import DEFAULT_TERM_ORDER, TermOrder, term_basis
+from metalog_jax.metalog import GridResult, Metalog, SPTMetalog
+from metalog_jax.regression import LassoParameters
+from metalog_jax.regression.base import RANK_DEFICIENT_MESSAGE
+from metalog_jax.regression.lasso import DEFAULT_LASSO_PARAMETERS, fit_lasso
 from metalog_jax.regression.ols import fit_ordinary_least_squares
 from metalog_jax.utils import ks_distance
 
 # Maximum number of terms supported for dynamic num_terms in vectorized operations.
 # Pre-allocating to this size allows num_terms to be traced (non-static) for vmap.
+# It limits the OLS and Lasso grids; Feasible fits each term count separately.
 MAX_TERMS = 30
 
-# Fit methods that support a traced (vmapped) number of terms
-_GRID_METHODS = (MetalogFitMethod.OLS, MetalogFitMethod.Lasso)
-
-# What the grids that call fit() do when a fit is infeasible
+# What fit_grid does when a fit is infeasible
 OnInfeasible = Literal["raise", "flag"]
 _ON_INFEASIBLE = ("raise", "flag")
 
@@ -63,6 +63,11 @@ _INFEASIBLE_MESSAGE = (
     "Some grid fits are infeasible: M'(y) < 0 somewhere in (0, 1), so they aren't "
     "valid distributions. They're the False entries of feasible = {feasible}. Pass "
     "on_infeasible='flag' to get every fit, with GridResult.feasible marking these."
+)
+
+_GRID_RANK_MESSAGE = (
+    RANK_DEFICIENT_MESSAGE
+    + " The rank-deficient fits are the False entries of full_rank = {full_rank}."
 )
 
 
@@ -92,15 +97,39 @@ def _with_feasibility(result: GridResult) -> GridResult:
     n = rows.shape[0]
     padded = 1 << max(n - 1, 0).bit_length() if n <= 1024 else -(-n // 1024) * 1024
     rows = jnp.pad(rows, ((0, padded - n), (0, 0)), mode="edge")
-    feasible = _check_rows(get_engine(a.shape[-1]), rows)[:n]
+    engine = get_engine(a.shape[-1], result.metalog.term_order)
+    feasible = _check_rows(engine, rows)[:n]
     return result.replace(feasible=feasible.reshape(a.shape[:-1]))
+
+
+def _as_quantiles(
+    x: jnp.ndarray, y: jnp.ndarray, precomputed_quantiles: bool
+) -> jnp.ndarray:
+    """Return each dataset's quantiles at y, computing them from samples if needed.
+
+    Args:
+        x: Quantiles at y if ``precomputed_quantiles``, else raw samples. Shape (n,)
+            for one dataset or (n_datasets, n) for a batch.
+        y: Probability levels, shape (m,) or (n_datasets, m).
+        precomputed_quantiles: Whether x already holds the quantiles at y.
+
+    Returns:
+        x unchanged if ``precomputed_quantiles``, else each dataset's quantiles at y,
+        computed with ``jnp.quantile`` as MetalogInputData.from_values does. Shape
+        (m,) or (n_datasets, m).
+    """
+    if precomputed_quantiles:
+        return x
+    if x.ndim == 2:
+        return jax.vmap(jnp.quantile)(x, y)
+    return jnp.quantile(x, y)
 
 
 def _check_on_infeasible(on_infeasible: OnInfeasible) -> None:
     """Raise ValueError unless ``on_infeasible`` is "raise" or "flag".
 
     Args:
-        on_infeasible: The value passed to a grid function.
+        on_infeasible: The value passed to fit_grid.
 
     Raises:
         ValueError: For any other value.
@@ -115,7 +144,7 @@ def _score_fit(metalog: Metalog, x: jnp.ndarray, y: jnp.ndarray) -> GridResult:
     """Score a fit by its KS distance at y, without checking its density.
 
     ppf checks the density, and under vmap one infeasible fit would raise for the
-    whole batch. _with_feasibility marks infeasible fits instead.
+    whole batch. The grid marks infeasible fits instead.
 
     Args:
         metalog: A fitted metalog, possibly infeasible.
@@ -133,37 +162,6 @@ def _score_fit(metalog: Metalog, x: jnp.ndarray, y: jnp.ndarray) -> GridResult:
         metalog.upper_bound,
     )
     return GridResult(metalog=metalog, ks_dist=ks_distance(x, fitted))
-
-
-def _resolve_infeasible(
-    result: GridResult, method: MetalogFitMethod, on_infeasible: OnInfeasible
-) -> GridResult:
-    """Mark each fit's feasibility, and raise if any is infeasible unless flagging.
-
-    MetalogFitMethod.Feasible certifies each fit with the same check_feasibility
-    test, and raises if it can't, so its fits are marked feasible without checking
-    them again.
-
-    Args:
-        result: The vmapped fits from fit_grid_datasets or a hyperparameter grid.
-        method: The fit method.
-        on_infeasible: "raise" to raise if any fit is infeasible, "flag" to return.
-
-    Returns:
-        GridResult: The result, with ``feasible`` filled in.
-
-    Raises:
-        checkify.JaxRuntimeError: If ``on_infeasible`` is "raise" and any fit is
-            infeasible. The message shows the feasibility mask.
-    """  # noqa: DOC502
-    if method == MetalogFitMethod.Feasible:
-        return result.replace(feasible=jnp.ones(result.ks_dist.shape, dtype=bool))
-    result = _with_feasibility(result)
-    if on_infeasible == "raise":
-        checkify.check(
-            jnp.all(result.feasible), _INFEASIBLE_MESSAGE, feasible=result.feasible
-        )
-    return result
 
 
 def _require_a_feasible_fit(feasible: jnp.ndarray, where: str) -> None:
@@ -187,33 +185,33 @@ def _require_a_feasible_fit(feasible: jnp.ndarray, where: str) -> None:
         raise ValueError(
             f"No configuration {where} is feasible: every fit has M'(y) < 0 "
             "somewhere in (0, 1). Try fewer terms, larger L1 penalties, or "
-            "MetalogFitMethod.Feasible with fit_grid_datasets."
+            "MetalogFitMethod.Feasible."
         )
 
 
-def _check_grid_method(method: MetalogFitMethod) -> None:
-    """Raise if ``method`` cannot run inside the vmapped grid search.
+def _later_terms(term_order: TermOrder) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """The powers of (y - 0.5) of terms 5 to MAX_TERMS, and which multiply the logit.
 
-    Grid fits build the design matrix with a traced number of terms, which OLS and
-    Lasso support. The feasible solver needs the number of terms fixed at trace time.
+    A term's basis function depends only on its position, not on the number of
+    terms, so the first k of these are a k-term metalog's terms 5 to k.
 
     Args:
-        method: Fit method requested for the grid search.
+        term_order: The order of the basis terms.
 
-    Raises:
-        ValueError: If ``method`` is not OLS or Lasso.
+    Returns:
+        tuple[jnp.ndarray, jnp.ndarray]: The powers (int) and the logit mask
+            (bool), each of shape (MAX_TERMS - 4,).
     """
-    if method not in _GRID_METHODS:
-        name = getattr(method, "name", method)
-        raise ValueError(
-            f"Grid search supports MetalogFitMethod.OLS and MetalogFitMethod.Lasso, "
-            f"not {name}. For MetalogFitMethod.Feasible, use fit() for one dataset or "
-            "fit_grid_datasets() for a batch."
-        )
+    powers, has_logit = zip(*term_basis(MAX_TERMS, term_order)[4:], strict=True)
+    return jnp.asarray(powers), jnp.asarray(has_logit)
 
 
-@jax.jit
-def _get_target_vmap(y: jnp.ndarray, num_terms: jnp.ndarray) -> jnp.ndarray:
+@partial(jax.jit, static_argnames=("term_order",))
+def _get_target_vmap(
+    y: jnp.ndarray,
+    num_terms: jnp.ndarray,
+    term_order: TermOrder = DEFAULT_TERM_ORDER,
+) -> jnp.ndarray:
     """Construct the design matrix with dynamic num_terms for vmap compatibility.
 
     Unlike MetalogBase._get_target which uses static_argnames for efficient
@@ -225,6 +223,7 @@ def _get_target_vmap(y: jnp.ndarray, num_terms: jnp.ndarray) -> jnp.ndarray:
     Args:
         y: Probability values, shape (m,).
         num_terms: Number of metalog terms (traced for vmap).
+        term_order: The order of the basis terms (static).
 
     Returns:
         Design matrix of shape (m, MAX_TERMS) with columns beyond num_terms
@@ -234,25 +233,16 @@ def _get_target_vmap(y: jnp.ndarray, num_terms: jnp.ndarray) -> jnp.ndarray:
     delta = y - 0.5
     log_t = jnp.log(y / (1 - y))
 
-    # Build all MAX_TERMS columns
+    # The first four terms are the same in every order
     col0 = jnp.ones(m)
     col1 = log_t
     col2 = delta * log_t
     col3 = delta
 
     # Columns 4+ (terms 5 to MAX_TERMS)
-    terms = jnp.arange(5, MAX_TERMS + 1)
-    odd_mask = terms % 2 == 1
-    even_mask = terms % 2 == 0
-    odd_powers = terms // 2
-    even_powers = (terms - 1) // 2
-
-    delta_powers_odd = jnp.power(delta[:, None], odd_powers)
-    delta_powers_even = jnp.power(delta[:, None], even_powers)
-
-    odd_cols = jnp.where(odd_mask, delta_powers_odd, 0.0)
-    even_cols = jnp.where(even_mask, log_t[:, None] * delta_powers_even, 0.0)
-    additional_cols = odd_cols + even_cols
+    powers, has_logit = _later_terms(term_order)
+    delta_powers = jnp.power(delta[:, None], powers)
+    additional_cols = jnp.where(has_logit, log_t[:, None] * delta_powers, delta_powers)
 
     # Stack all columns
     result = jnp.column_stack([col0, col1, col2, col3, additional_cols])
@@ -264,7 +254,12 @@ def _get_target_vmap(y: jnp.ndarray, num_terms: jnp.ndarray) -> jnp.ndarray:
     return result * col_mask[None, :]
 
 
-def _masked_ppf(a: jnp.ndarray, y: jnp.ndarray, num_terms: jnp.ndarray) -> jnp.ndarray:
+def _masked_ppf(
+    a: jnp.ndarray,
+    y: jnp.ndarray,
+    num_terms: jnp.ndarray,
+    term_order: TermOrder = DEFAULT_TERM_ORDER,
+) -> jnp.ndarray:
     """Evaluate the unbounded metalog quantile function with a traced term count.
 
     Same basis as MetalogBase._ppf, but num_terms can be traced, so terms beyond it
@@ -274,6 +269,7 @@ def _masked_ppf(a: jnp.ndarray, y: jnp.ndarray, num_terms: jnp.ndarray) -> jnp.n
         a: Coefficients, shape (MAX_TERMS,), zero beyond num_terms.
         y: Probability levels in (0, 1).
         num_terms: Number of active terms (traced for vmap).
+        term_order: The order of the basis terms.
 
     Returns:
         Values of the unbounded quantile function at y.
@@ -290,20 +286,12 @@ def _masked_ppf(a: jnp.ndarray, y: jnp.ndarray, num_terms: jnp.ndarray) -> jnp.n
 
     terms = jnp.arange(5, MAX_TERMS + 1)
     active_mask = terms <= num_terms
-    odd_mask = terms % 2 == 1
-    even_mask = terms % 2 == 0
-    odd_powers = (terms - 1) // 2
-    even_powers = terms // 2 - 1
+    powers, has_logit = _later_terms(term_order)
     coeffs = a_padded[4:MAX_TERMS]
 
-    delta_powers_odd = jnp.power(delta_term[:, None], odd_powers)
-    delta_powers_even = jnp.power(delta_term[:, None], even_powers)
-
-    odd_contrib = jnp.where(active_mask & odd_mask, coeffs * delta_powers_odd, 0.0)
-    even_contrib = jnp.where(
-        active_mask & even_mask, coeffs * delta_powers_even * log_term[:, None], 0.0
-    )
-    return ppf + jnp.sum(odd_contrib + even_contrib, axis=1)
+    contrib = coeffs * jnp.power(delta_term[:, None], powers)
+    contrib = jnp.where(has_logit, contrib * log_term[:, None], contrib)
+    return ppf + jnp.sum(jnp.where(active_mask, contrib, 0.0), axis=1)
 
 
 def _grid_result(
@@ -334,7 +322,7 @@ def _grid_result(
     coeff_mask = (jnp.arange(MAX_TERMS) < num_terms).astype(weights.dtype)
     masked_weights = weights * coeff_mask
     fitted_quantiles = Metalog.inverse_quantile_transform(
-        _masked_ppf(masked_weights, y, num_terms),
+        _masked_ppf(masked_weights, y, num_terms, params.term_order),
         params.boundedness,
         params.lower_bound,
         params.upper_bound,
@@ -349,16 +337,21 @@ def _grid_result(
 def _build_fit_single_config(
     params: MetalogParameters,
     max_terms_output: int,
-    use_lasso: bool,
-    learning_rate: float,
-    num_iters: int,
-    tol: float,
-    momentum: float,
+    lasso_params: LassoParameters | None,
 ):
     """Build a fit function for a single configuration.
 
     Returns a function that fits a single (x, y, l1, n_terms) configuration.
     This is extracted to reduce cyclomatic complexity of fit_grid.
+
+    Args:
+        params: Metalog parameters for the grid, with the method the fits use.
+        max_terms_output: Number of coefficients to keep in each result.
+        lasso_params: Lasso settings, whose ``lam`` each fit replaces with its
+            penalty; None to fit by OLS.
+
+    Returns:
+        A function of (x, y, l1_penalty, n_terms) that returns a GridResult.
     """
     lower_bound = params.lower_bound
     upper_bound = params.upper_bound
@@ -374,19 +367,15 @@ def _build_fit_single_config(
         quantiles = Metalog.quantile_transform(
             x_i, boundedness, lower_bound, upper_bound
         )
-        target = _get_target_vmap(y=y_i, num_terms=n_terms)
+        target = _get_target_vmap(
+            y=y_i, num_terms=n_terms, term_order=params.term_order
+        )
 
-        if use_lasso:
-            lasso_p = LassoParameters(
-                lam=l1_penalty,
-                learning_rate=learning_rate,
-                num_iters=num_iters,
-                tol=tol,
-                momentum=momentum,
-            )
-            model = fit_lasso(target, quantiles, lasso_p)
-        else:
+        if lasso_params is None:
             model = fit_ordinary_least_squares(target, quantiles)
+        else:
+            lasso_p = lasso_params.replace(lam=l1_penalty)
+            model = fit_lasso(target, quantiles, lasso_p, intercept=True)
 
         return _grid_result(model.weights, x_i, y_i, n_terms, params, max_terms_output)
 
@@ -456,6 +445,352 @@ def _apply_grid_vmaps(
     return jax.vmap(fit_for_dataset)(x, y)
 
 
+def _grid_method(
+    params: MetalogParameters,
+    l1_penalties: jnp.ndarray | None,
+    lasso_params: LassoParameters | None,
+    on_infeasible: OnInfeasible,
+) -> MetalogFitMethod:
+    """Check fit_grid's arguments, and return the method its fits use.
+
+    Args:
+        params: The grid's parameters.
+        l1_penalties: The penalty axis, or None.
+        lasso_params: The Lasso settings, or None.
+        on_infeasible: What to do with infeasible fits.
+
+    Returns:
+        MetalogFitMethod: Lasso if ``params.method`` is Lasso or ``l1_penalties`` is
+        given, else ``params.method``.
+
+    Raises:
+        ValueError: If ``on_infeasible`` isn't "raise" or "flag".
+        TypeError: If ``l1_penalties`` is given with MetalogFitMethod.Feasible, or
+            ``lasso_params`` for a grid that doesn't fit with Lasso.
+    """  # noqa: DOC503
+    _check_on_infeasible(on_infeasible)
+    if l1_penalties is not None and params.method == MetalogFitMethod.Feasible:
+        raise TypeError(
+            "l1_penalties makes a Lasso grid, but params.method is "
+            "MetalogFitMethod.Feasible, which takes no penalty; pass params with "
+            "MetalogFitMethod.OLS or MetalogFitMethod.Lasso, or l1_penalties=None."
+        )
+    if l1_penalties is not None or params.method == MetalogFitMethod.Lasso:
+        return MetalogFitMethod.Lasso
+    if lasso_params is not None:
+        raise TypeError(
+            "lasso_params only affects Lasso fits; pass params with "
+            "MetalogFitMethod.Lasso or l1_penalties, or pass lasso_params=None."
+        )
+    return params.method
+
+
+def _check_max_terms(terms: list[int], method: MetalogFitMethod) -> None:
+    """Raise if an OLS or Lasso grid has more terms than its masked design holds.
+
+    Args:
+        terms: The term counts.
+        method: The method the fits use.
+
+    Raises:
+        ValueError: If ``method`` isn't Feasible and a term count is more than
+            MAX_TERMS.
+    """
+    if method != MetalogFitMethod.Feasible and max(terms) > MAX_TERMS:
+        raise ValueError(
+            f"OLS and Lasso grids fit at most {MAX_TERMS} terms, not {max(terms)}; "
+            "MetalogFitMethod.Feasible fits any number."
+        )
+
+
+@partial(jax.jit, static_argnames=("max_terms", "term_order"))
+def _full_rank(
+    rows: jnp.ndarray, terms: jnp.ndarray, max_terms: int, term_order: TermOrder
+) -> jnp.ndarray:
+    """Whether each row's design matrix has full column rank, for each term count.
+
+    A term's basis function depends only on its position, so a k-term design matrix
+    is the first k columns of the max_terms one. The rank uses numpy's default SVD
+    tolerance, as fit() does.
+
+    Args:
+        rows: Probability levels, shape (n_rows, m).
+        terms: Term counts, shape (n_terms,).
+        max_terms: The largest term count (static).
+        term_order: The order of the basis terms (static).
+
+    Returns:
+        jnp.ndarray: Boolean array of shape (n_rows, n_terms).
+    """
+
+    def row_full_rank(y_i: jnp.ndarray) -> jnp.ndarray:
+        design = MetalogBase._get_target(y_i, max_terms, term_order)
+        columns = jnp.arange(max_terms)
+
+        def has_rank(k: jnp.ndarray) -> jnp.ndarray:
+            return jnp.linalg.matrix_rank(design * (columns < k)) == k
+
+        return jax.vmap(has_rank)(terms)
+
+    return jax.vmap(row_full_rank)(rows)
+
+
+def _distinct_rows(y: jnp.ndarray) -> tuple[jnp.ndarray, np.ndarray]:
+    """The distinct rows of y, and each dataset's index into them.
+
+    The rank of a design matrix, and the design matrix itself, depend only on the
+    probability levels, so each distinct row of y needs them once. Datasets usually
+    share their levels, which is checked on the device without copying y. Otherwise
+    the rows are copied to the host and deduplicated. Under jit, y is traced and
+    every row is kept.
+
+    Args:
+        y: Probability levels, shape (m,) or (n_datasets, m).
+
+    Returns:
+        tuple: The distinct rows, shape (n_distinct, m), and each dataset's index
+        into them, shape (n_datasets,), or (1,) for one dataset.
+    """
+    rows = y.reshape(-1, y.shape[-1])
+    try:
+        if bool(jnp.all(rows == rows[0])):
+            return rows[:1], np.zeros(rows.shape[0], dtype=int)
+    except jax.errors.ConcretizationTypeError:  # traced
+        return rows, np.arange(rows.shape[0])
+    unique, index = np.unique(np.asarray(rows), axis=0, return_inverse=True)
+    return jnp.asarray(unique), index.reshape(-1)
+
+
+def _check_full_rank(
+    rows: jnp.ndarray,
+    index: np.ndarray,
+    batch_shape: tuple[int, ...],
+    terms: list[int],
+    term_order: TermOrder,
+    has_num_terms: bool,
+) -> None:
+    """Raise if any fit's least-squares problem has no unique solution.
+
+    fit() raises for a rank-deficient design matrix with OLS and Feasible, and so
+    does every fit of a grid. The rank depends only on the probability levels and
+    the term count, so each distinct row of y is checked once.
+
+    Args:
+        rows: The distinct rows of y, from :func:`_distinct_rows`.
+        index: Each dataset's index into ``rows``.
+        batch_shape: y's shape without its last axis: () or (n_datasets,).
+        terms: The term counts.
+        term_order: The order of the basis terms.
+        has_num_terms: Whether the grid has a term-count axis.
+
+    Raises:
+        checkify.JaxRuntimeError: If a design matrix is rank deficient. The message
+            shows which fits are, in the grid's shape.
+    """  # noqa: DOC502
+    full_rank = _full_rank(rows, jnp.asarray(terms), max(terms), term_order)
+    full_rank = full_rank[index].reshape(*batch_shape, len(terms))
+    if not has_num_terms:
+        full_rank = full_rank[..., 0]
+    checkify.check(jnp.all(full_rank), _GRID_RANK_MESSAGE, full_rank=full_rank)
+
+
+def _fit_masked(
+    x: jnp.ndarray,
+    y: jnp.ndarray,
+    params: MetalogParameters,
+    terms: list[int],
+    has_num_terms: bool,
+    l1_penalties: jnp.ndarray | None,
+    lasso_params: LassoParameters | None,
+) -> GridResult:
+    """Fit an OLS or Lasso grid in one vmapped call, with a traced term count.
+
+    Args:
+        x: Each dataset's quantiles at y, shape (n,) or (n_datasets, n).
+        y: Probability levels, shape (m,) or (n_datasets, m).
+        params: Parameters with the method the fits use, OLS or Lasso.
+        terms: The term counts.
+        has_num_terms: Whether the grid has a term-count axis.
+        l1_penalties: The penalty axis, or None.
+        lasso_params: The Lasso settings, or None for DEFAULT_LASSO_PARAMETERS.
+
+    Returns:
+        GridResult: The fits, with ``feasible`` from check_feasibility.
+    """
+    max_terms = max(terms)
+    if lasso_params is None:
+        lasso_params = DEFAULT_LASSO_PARAMETERS
+    has_l1 = l1_penalties is not None
+    l1_array = (
+        jnp.asarray(l1_penalties) if has_l1 else jnp.asarray(lasso_params.lam)[None]
+    )
+    use_lasso = params.method == MetalogFitMethod.Lasso
+    fit_fn = _build_fit_single_config(
+        params, max_terms, lasso_params if use_lasso else None
+    )
+    result = _apply_grid_vmaps(
+        fit_fn, x, y, l1_array, jnp.array(terms), x.ndim == 2, has_l1, has_num_terms
+    )
+    return _with_feasibility(result)
+
+
+def _stack_terms(
+    fits: dict[int, GridResult], terms: list[int], has_num_terms: bool, axis: int
+) -> GridResult:
+    """Put each term count's fits together, along a last axis if the grid has one.
+
+    Args:
+        fits: Each distinct term count's fits, zero-padded to the largest count.
+        terms: The term counts, in the grid's order.
+        has_num_terms: Whether the grid has a term-count axis.
+        axis: The term-count axis: 1 for a batch of datasets, else 0.
+
+    Returns:
+        GridResult: The grid's fits.
+    """
+    if not has_num_terms:
+        return fits[terms[0]]
+    return jax.tree.map(
+        lambda *leaves: jnp.stack(leaves, axis=axis), *(fits[k] for k in terms)
+    )
+
+
+@partial(jax.jit, static_argnames=("num_terms", "max_terms"))
+def _ols_batch(
+    x: jnp.ndarray,
+    y: jnp.ndarray,
+    params: MetalogParameters,
+    num_terms: int,
+    max_terms: int,
+) -> GridResult:
+    """OLS fits of a batch of datasets that share their probability levels.
+
+    The datasets share one design matrix, so it's factored once: ``lstsq`` with
+    every dataset's quantiles as a right-hand side, rather than one solve each.
+
+    Args:
+        x: Each dataset's quantiles at y, shape (n_datasets, m).
+        y: The shared probability levels, shape (m,).
+        params: Parameters with MetalogFitMethod.OLS.
+        num_terms: The number of terms (static).
+        max_terms: The grid's largest term count, which the fits are padded to
+            (static).
+
+    Returns:
+        GridResult: The fits, shape (n_datasets,), without ``feasible``.
+    """
+    z = Metalog.quantile_transform(
+        x, params.boundedness, params.lower_bound, params.upper_bound
+    )
+    design = MetalogBase._get_target(y, num_terms, params.term_order)
+    weights = jnp.linalg.lstsq(design, z.T)[0].T
+    weights = jnp.pad(weights, ((0, 0), (0, MAX_TERMS - num_terms)))
+    return jax.vmap(
+        lambda w, x_i: _grid_result(w, x_i, y, num_terms, params, max_terms)
+    )(weights, x)
+
+
+def _fit_ols_shared(
+    x: jnp.ndarray,
+    y: jnp.ndarray,
+    params: MetalogParameters,
+    terms: list[int],
+    has_num_terms: bool,
+) -> GridResult:
+    """Fit an OLS grid whose datasets share their probability levels.
+
+    Each term count's design matrix is factored once for every dataset, with
+    :func:`_ols_batch`, instead of one least-squares solve per dataset on the masked
+    MAX_TERMS design. The fits are zero-padded and stacked as in the other grids.
+
+    Args:
+        x: Each dataset's quantiles at y, shape (n,) or (n_datasets, n).
+        y: The shared probability levels, shape (m,).
+        params: Parameters with MetalogFitMethod.OLS.
+        terms: The term counts.
+        has_num_terms: Whether the grid has a term-count axis.
+
+    Returns:
+        GridResult: The fits, with ``feasible`` from check_feasibility.
+    """
+    batched = x.ndim == 2
+    xb = x if batched else x[None]
+    max_terms = max(terms)
+    fits = {}
+    for k in dict.fromkeys(terms):
+        result = _ols_batch(xb, y, params, k, max_terms)
+        fits[k] = result if batched else jax.tree.map(lambda v: v[0], result)
+    return _with_feasibility(_stack_terms(fits, terms, has_num_terms, x.ndim - 1))
+
+
+def _fit_feasible(
+    x: jnp.ndarray,
+    y: jnp.ndarray,
+    params: MetalogParameters,
+    terms: list[int],
+    has_num_terms: bool,
+    shared: bool,
+) -> GridResult:
+    """Fit a grid with MetalogFitMethod.Feasible, one term count at a time.
+
+    The feasible solver needs the number of terms fixed at trace time, so each
+    distinct term count is fitted in its own batch, with
+    :func:`~metalog_jax.feasibility.a_star.solve_batch`: the datasets whose OLS fit
+    is already feasible keep it, and the others run the exchange method in rounds.
+    The fits are zero-padded to the largest count, which doesn't change their
+    quantile functions, and stacked along the last axis, as in the OLS and Lasso
+    grids. The solver certifies every fit with check_feasibility, and the grid
+    raises if it can't, so every fit is marked feasible.
+
+    Args:
+        x: Each dataset's quantiles at y, shape (n,) or (n_datasets, n).
+        y: Probability levels, shape (m,) or (n_datasets, m).
+        params: Parameters with MetalogFitMethod.Feasible.
+        terms: The term counts.
+        has_num_terms: Whether the grid has a term-count axis.
+        shared: Whether every dataset has the same probability levels, so that
+            each term count's design matrix is built and factored once.
+
+    Returns:
+        GridResult: The fits, every one marked feasible, with each fit's number of
+        exchange iterations.
+
+    Raises:
+        checkify.JaxRuntimeError: If the solver can't certify a fit.
+    """  # noqa: DOC502
+    batched = x.ndim == 2
+    xb, yb = (x, y) if batched else (x[None], y[None])
+    z = Metalog.quantile_transform(
+        xb, params.boundedness, params.lower_bound, params.upper_bound
+    )
+    max_terms = max(terms)
+    padded_params = params.replace(num_terms=max_terms)
+
+    def fit_terms(k: int) -> GridResult:
+        k_params = params.replace(num_terms=k)
+
+        def design(y_i: jnp.ndarray) -> jnp.ndarray:
+            return MetalogBase._get_target(y_i, k, params.term_order)
+
+        Y = design(yb[0]) if shared else jax.vmap(design)(yb)
+        fits = solve_batch(get_engine(k, params.term_order), Y, z, shared)
+        checkify.check(jnp.all(fits.feasible), NOT_CERTIFIED_MESSAGE)
+
+        def score(a_i: jnp.ndarray, x_i: jnp.ndarray, y_i: jnp.ndarray) -> GridResult:
+            result = _score_fit(Metalog(metalog_params=k_params, a=a_i), x_i, y_i)
+            a = jnp.pad(a_i, (0, max_terms - k))
+            return result.replace(metalog=Metalog(metalog_params=padded_params, a=a))
+
+        result = jax.vmap(score)(fits.a_star, xb, yb).replace(
+            iterations=fits.iterations
+        )
+        return result if batched else jax.tree.map(lambda v: v[0], result)
+
+    fits = {k: fit_terms(k) for k in dict.fromkeys(terms)}
+    result = _stack_terms(fits, terms, has_num_terms, x.ndim - 1)
+    return result.replace(feasible=jnp.ones(result.ks_dist.shape, dtype=bool))
+
+
 def fit_grid(
     x: jnp.ndarray,
     y: jnp.ndarray,
@@ -463,81 +798,105 @@ def fit_grid(
     *,
     num_terms: Sequence[int] | None = None,
     l1_penalties: jnp.ndarray | None = None,
-    precomputed_quantiles: bool = False,
+    precomputed_quantiles: bool = True,
     lasso_params: LassoParameters | None = None,
-    learning_rate: float = 0.01,
-    num_iters: int = 500,
-    tol: float = 1e-6,
-    momentum: float = 0.9,
+    on_infeasible: OnInfeasible = "flag",
 ) -> GridResult:
-    """Unified grid search over any combination of axes.
+    """Fit a grid of metalogs over datasets, L1 penalties and term counts.
 
-    Automatically detects which axes to search based on inputs:
-    - If x.ndim == 2: grid over datasets (batch dimension)
-    - If num_terms provided: grid over num_terms values
-    - If l1_penalties provided: grid over L1 penalties (uses Lasso)
+    Detects which axes to search from its inputs:
 
-    Output shape depends on active axes (ordered: datasets, l1_penalties, num_terms):
-    - (): single dataset, no grids
-    - (n_datasets,): only datasets batched
-    - (n_penalties,): only l1_penalties grid
-    - (n_terms,): only num_terms grid
-    - (n_datasets, n_penalties): datasets x l1_penalties
-    - (n_datasets, n_terms): datasets x num_terms
-    - (n_penalties, n_terms): l1_penalties x num_terms
-    - (n_datasets, n_penalties, n_terms): all three axes
+    - **Datasets:** if x is 2-D, one fit per row.
+    - **Term counts:** if ``num_terms`` is given, one fit per count.
+    - **L1 penalties:** if ``l1_penalties`` is given, one Lasso fit per penalty.
+
+    Output shape depends on active axes, ordered datasets, l1_penalties, num_terms:
+    from () for one fit to (n_datasets, n_penalties, n_terms) for all three. For
+    example, (n_datasets, n_terms) for datasets x num_terms.
+
+    Every fit uses ``params.method``, and Lasso when ``l1_penalties`` is given; the
+    fits' ``method`` says which. OLS and Lasso grids fit every configuration in one
+    vmapped call, with up to MAX_TERMS terms. When every dataset has the same
+    probability levels, as usual, an OLS grid factors each term count's design matrix
+    once and solves every dataset with it. MetalogFitMethod.Feasible needs the
+    number of terms fixed when it compiles, so it fits each term count in its own
+    batch. Its datasets whose OLS fit is already feasible keep that fit, and the
+    others run the exchange method in rounds, so a fit costs about its own
+    iterations rather than the slowest fit's. A term-count grid zero-pads each fit's
+    coefficients to the largest count, which doesn't change its quantile function.
+
+    Each fit is checked as fit() checks it:
+
+    - **Rank:** for OLS and Feasible, the grid raises if any configuration's basis
+      matrix is rank deficient, so that its fit isn't unique. Lasso is regularized
+      and isn't checked.
+    - **Feasibility:** ``feasible`` says whether each fit is a valid distribution,
+      decided exactly by check_feasibility. Feasible's fits always are. An
+      infeasible fit is returned and marked, or raises with
+      ``on_infeasible="raise"``.
 
     Args:
-        x: Quantile values. Shape (n,) for single dataset or (batch, n) for batched.
-        y: Probability levels. Shape (n,) for single dataset or (batch, n) for batched.
+        x: Each dataset's quantiles at y, or raw samples if
+            ``precomputed_quantiles`` is False. Shape (n,) for a single dataset or
+            (batch, n) for batched.
+        y: Probability levels. Shape (m,) for single dataset or (batch, m) for
+            batched.
         params: MetalogParameters configuration. The num_terms field is ignored
             if num_terms argument is provided.
         num_terms: Optional sequence of term counts to search over.
         l1_penalties: Optional array of L1 penalties to search over (implies Lasso).
-        precomputed_quantiles: Whether x values are precomputed quantiles.
-        lasso_params: Optional fixed LassoParameters (used when l1_penalties is None
-            but params.method is Lasso).
-        learning_rate: Learning rate for Lasso. Default: 0.01.
-        num_iters: Max iterations for Lasso. Default: 500.
-        tol: Convergence tolerance for Lasso. Default: 1e-6.
-        momentum: Momentum for Lasso optimizer. Default: 0.9.
+        precomputed_quantiles: Whether x holds quantiles at y (the default). If
+            False, x holds raw samples, and each dataset's quantiles at y are
+            computed first, as MetalogInputData.from_values does.
+        lasso_params: Settings for the Lasso fits; DEFAULT_LASSO_PARAMETERS if None.
+            Its ``lam`` is the penalty when there's no ``l1_penalties`` axis, and its
+            ``num_iters`` and ``tol`` apply to every Lasso fit.
+        on_infeasible: What to do with infeasible fits. "flag", the default,
+            returns every fit, with ``feasible`` False for the infeasible ones;
+            "raise" raises for the grid, naming them.
 
     Returns:
         GridResult with metalog fits, KS distances and ``feasible``, whether each fit
         is a valid distribution. Shape depends on active axes. Pass ``feasible`` to
-        find_best_config so that it skips infeasible fits.
+        find_best_config so that it skips infeasible fits. A Feasible grid also
+        fills in ``iterations``, each fit's number of exchange iterations.
 
     Raises:
-        ValueError: If params.method is MetalogFitMethod.Feasible, which cannot run
-            inside the vmapped grid (use fit or fit_grid_datasets instead).
+        ValueError: If ``on_infeasible`` isn't "raise" or "flag", or an OLS or Lasso
+            grid has more than MAX_TERMS terms.
+        TypeError: If ``l1_penalties`` is given with MetalogFitMethod.Feasible, or
+            ``lasso_params`` for a grid that doesn't fit with Lasso.
+        checkify.JaxRuntimeError: For OLS and Feasible, if a configuration's basis
+            matrix is rank deficient, or if Feasible can't certify a fit; and if
+            ``on_infeasible`` is "raise" and a fit is infeasible. Each message shows
+            which fits, in the grid's shape.
     """  # noqa: DOC502
-    _check_grid_method(params.method)
-
-    # Detect which axes are active
-    has_datasets = x.ndim == 2
-    has_l1 = l1_penalties is not None
+    method = _grid_method(params, l1_penalties, lasso_params, on_infeasible)
+    params = params.replace(method=method)
     has_num_terms = num_terms is not None
-
-    # Prepare arrays
-    num_terms_array = (
-        jnp.array(num_terms) if has_num_terms else jnp.array([params.num_terms])
-    )
-    max_terms_output = int(num_terms_array.max()) if has_num_terms else params.num_terms
-    l1_array = l1_penalties if has_l1 else jnp.array([0.0])
-
-    # Determine if we should use Lasso
-    use_lasso = has_l1 or params.method == MetalogFitMethod.Lasso
-
-    # Build the fit function
-    fit_fn = _build_fit_single_config(
-        params, max_terms_output, use_lasso, learning_rate, num_iters, tol, momentum
-    )
-
-    # Apply the appropriate vmap structure
-    result = _apply_grid_vmaps(
-        fit_fn, x, y, l1_array, num_terms_array, has_datasets, has_l1, has_num_terms
-    )
-    return _with_feasibility(result)
+    terms = [int(k) for k in num_terms] if has_num_terms else [params.num_terms]
+    _check_max_terms(terms, method)
+    x = _as_quantiles(x, y, precomputed_quantiles)
+    shared = False
+    if method != MetalogFitMethod.Lasso:  # Lasso is regularized, as in fit()
+        rows, index = _distinct_rows(y)
+        shared = rows.shape[0] == 1
+        _check_full_rank(
+            rows, index, y.shape[:-1], terms, params.term_order, has_num_terms
+        )
+    if method == MetalogFitMethod.Feasible:
+        result = _fit_feasible(x, y, params, terms, has_num_terms, shared)
+    elif method == MetalogFitMethod.OLS and shared:
+        result = _fit_ols_shared(x, rows[0], params, terms, has_num_terms)
+    else:
+        result = _fit_masked(
+            x, y, params, terms, has_num_terms, l1_penalties, lasso_params
+        )
+    if on_infeasible == "raise":
+        checkify.check(
+            jnp.all(result.feasible), _INFEASIBLE_MESSAGE, feasible=result.feasible
+        )
+    return result
 
 
 def stack_leaves(*leaves: jnp.ndarray) -> jnp.ndarray:
@@ -633,489 +992,6 @@ def pad_metalog_coeffs(
     return metalog.replace(a=padded_a)
 
 
-def fit_grid_datasets(
-    batched_x: jnp.ndarray,
-    batched_y: jnp.ndarray,
-    params: MetalogParameters,
-    fit_params: RegularizedParameters | None = None,
-    precomputed_quantiles: bool = False,
-    *,
-    on_infeasible: OnInfeasible = "raise",
-) -> GridResult:
-    """Fit multiple datasets with shared parameters using vmap.
-
-    This function efficiently fits metalog distributions to multiple datasets
-    in parallel using JAX's vmap. All datasets share the same MetalogParameters
-    and optional regularization settings.
-
-    Args:
-        batched_x: Stacked quantile values, shape (n_datasets, n_samples).
-        batched_y: Stacked probability levels, shape (n_datasets, n_samples).
-        params: MetalogParameters shared across all fits.
-        fit_params: Optional regularization parameters (e.g., LassoParameters).
-        precomputed_quantiles: Whether x values are precomputed quantiles.
-        on_infeasible: What to do if an OLS or Lasso fit is infeasible. "raise"
-            raises for the batch, naming the infeasible fits; "flag" returns every
-            fit, with ``feasible`` False for the infeasible ones. Feasible fits are
-            always valid.
-
-    Returns:
-        GridResult with batched results:
-            - metalog.a: Coefficients of shape (n_datasets, num_terms)
-            - ks_dist: KS distances of shape (n_datasets,)
-            - feasible: Whether each fit is a valid distribution, shape (n_datasets,)
-
-    Raises:
-        ValueError: If ``on_infeasible`` isn't "raise" or "flag".
-        checkify.JaxRuntimeError: If ``on_infeasible`` is "raise" and a fit is
-            infeasible.
-    """  # noqa: DOC502
-    _check_on_infeasible(on_infeasible)
-
-    def fit_single_dataset(x: jnp.ndarray, y: jnp.ndarray) -> GridResult:
-        data = MetalogBaseData(x=x, y=y, precomputed_quantiles=precomputed_quantiles)
-        return _score_fit(_fit_coefficients(data, params, fit_params), x, y)
-
-    vmapped_fit = jax.vmap(fit_single_dataset, in_axes=(0, 0))
-    return _resolve_infeasible(
-        vmapped_fit(batched_x, batched_y), params.method, on_infeasible
-    )
-
-
-def fit_grid_hyperparams(
-    data: MetalogBaseData,
-    params: MetalogParameters,
-    l1_penalties: jnp.ndarray,
-    learning_rate: float = 0.01,
-    num_iters: int = 500,
-    tol: float = 1e-6,
-    momentum: float = 0.9,
-    *,
-    on_infeasible: OnInfeasible = "raise",
-) -> GridResult:
-    """Fit a single dataset with a grid of L1 penalty values (Lasso).
-
-    This function performs a 1D grid search over L1 regularization penalties
-    for a single dataset using JAX's vmap for efficient parallel computation.
-
-    Args:
-        data: MetalogBaseData instance containing the dataset to fit.
-        params: MetalogParameters configuration. The method should be Lasso.
-        l1_penalties: Array of L1 penalty values to test, shape (n_penalties,).
-        learning_rate: Learning rate for Lasso gradient descent. Default: 0.01.
-        num_iters: Maximum iterations for Lasso. Default: 500.
-        tol: Convergence tolerance for Lasso. Default: 1e-6.
-        momentum: Momentum for Lasso optimizer. Default: 0.9.
-        on_infeasible: What to do if a fit is infeasible. "raise" raises for the
-            grid, naming the infeasible fits; "flag" returns every fit, with
-            ``feasible`` False for the infeasible ones.
-
-    Returns:
-        GridResult with batched results:
-            - metalog.a: Coefficients of shape (n_penalties, num_terms)
-            - ks_dist: KS distances of shape (n_penalties,)
-            - feasible: Whether each fit is a valid distribution, shape (n_penalties,)
-
-    Raises:
-        ValueError: If ``on_infeasible`` isn't "raise" or "flag".
-        checkify.JaxRuntimeError: If ``on_infeasible`` is "raise" and a fit is
-            infeasible.
-    """  # noqa: DOC502
-    _check_on_infeasible(on_infeasible)
-
-    def fit_with_penalty(l1_penalty: jnp.ndarray) -> GridResult:
-        lasso_params = LassoParameters(
-            lam=l1_penalty,
-            learning_rate=learning_rate,
-            num_iters=num_iters,
-            tol=tol,
-            momentum=momentum,
-        )
-        metalog = _fit_coefficients(data, params, lasso_params)
-        return _score_fit(metalog, data.x, data.y)
-
-    vmapped_fit = jax.vmap(fit_with_penalty)
-    return _resolve_infeasible(vmapped_fit(l1_penalties), params.method, on_infeasible)
-
-
-def fit_grid_datasets_hyperparams(
-    batched_x: jnp.ndarray,
-    batched_y: jnp.ndarray,
-    params: MetalogParameters,
-    l1_penalties: jnp.ndarray,
-    precomputed_quantiles: bool = False,
-    learning_rate: float = 0.01,
-    num_iters: int = 500,
-    tol: float = 1e-6,
-    momentum: float = 0.9,
-    *,
-    on_infeasible: OnInfeasible = "raise",
-) -> GridResult:
-    """Fit multiple datasets with a grid of L1 penalty values (Lasso).
-
-    This function performs a 2D grid search over datasets x L1 regularization
-    penalties using nested vmap for efficient parallel computation.
-
-    Args:
-        batched_x: Stacked quantile values, shape (n_datasets, n_samples).
-        batched_y: Stacked probability levels, shape (n_datasets, n_samples).
-        params: MetalogParameters configuration. The method should be Lasso.
-        l1_penalties: Array of L1 penalty values to test, shape (n_penalties,).
-        precomputed_quantiles: Whether x values are precomputed quantiles.
-        learning_rate: Learning rate for Lasso gradient descent. Default: 0.01.
-        num_iters: Maximum iterations for Lasso. Default: 500.
-        tol: Convergence tolerance for Lasso. Default: 1e-6.
-        momentum: Momentum for Lasso optimizer. Default: 0.9.
-        on_infeasible: What to do if a fit is infeasible. "raise" raises for the
-            grid, naming the infeasible fits; "flag" returns every fit, with
-            ``feasible`` False for the infeasible ones.
-
-    Returns:
-        GridResult with batched results:
-            - metalog.a: Coefficients of shape (n_datasets, n_penalties, num_terms)
-            - ks_dist: KS distances of shape (n_datasets, n_penalties)
-            - feasible: Whether each fit is a valid distribution, shape
-              (n_datasets, n_penalties)
-
-    Raises:
-        ValueError: If ``on_infeasible`` isn't "raise" or "flag".
-        checkify.JaxRuntimeError: If ``on_infeasible`` is "raise" and a fit is
-            infeasible.
-    """  # noqa: DOC502
-    _check_on_infeasible(on_infeasible)
-
-    def fit_dataset_with_penalty(
-        x: jnp.ndarray, y: jnp.ndarray, l1_penalty: jnp.ndarray
-    ) -> GridResult:
-        lasso_params = LassoParameters(
-            lam=l1_penalty,
-            learning_rate=learning_rate,
-            num_iters=num_iters,
-            tol=tol,
-            momentum=momentum,
-        )
-        data = MetalogBaseData(x=x, y=y, precomputed_quantiles=precomputed_quantiles)
-        return _score_fit(_fit_coefficients(data, params, lasso_params), x, y)
-
-    # First vmap over penalties
-    vmapped_over_penalties = jax.vmap(fit_dataset_with_penalty, in_axes=(None, None, 0))
-
-    # Then vmap over datasets
-    vmapped_over_both = jax.vmap(
-        lambda x, y: vmapped_over_penalties(x, y, l1_penalties),
-        in_axes=(0, 0),
-    )
-
-    return _resolve_infeasible(
-        vmapped_over_both(batched_x, batched_y), params.method, on_infeasible
-    )
-
-
-def _pad_coeffs_for_stacking(
-    metalog: Metalog | SPTMetalog, max_terms: int, ndim: int
-) -> Metalog | SPTMetalog:
-    """Pad metalog coefficients for stacking across term counts.
-
-    Internal helper that handles padding for different batch dimensions.
-
-    Args:
-        metalog: Metalog with batched coefficients.
-        max_terms: Target length for coefficient arrays.
-        ndim: Number of batch dimensions (1 for single dataset, 2 for dataset x penalty).
-
-    Returns:
-        Metalog with padded coefficients.
-
-    Raises:
-        ValueError: If ``ndim`` is not 1 or 2.
-    """
-    current_terms = metalog.a.shape[-1]
-    if current_terms == max_terms:
-        return metalog
-    pad_width = max_terms - current_terms
-    if ndim == 1:
-        padded_a = jnp.pad(metalog.a, ((0, 0), (0, pad_width)), mode="constant")
-    elif ndim == 2:
-        padded_a = jnp.pad(metalog.a, ((0, 0), (0, 0), (0, pad_width)), mode="constant")
-    else:
-        raise ValueError(f"Unsupported ndim: {ndim}")
-    return metalog.replace(a=padded_a)
-
-
-def _get_fit_function_for_method(
-    method: MetalogFitMethod, regression_params: Any = None
-):
-    """Get the appropriate fit function for a regression method.
-
-    Args:
-        method: The MetalogFitMethod enum value.
-        regression_params: Optional regression parameters (for Lasso).
-
-    Returns:
-        A function that takes (target, quantiles) and returns a regression model.
-
-    Raises:
-        ValueError: If method is not OLS or Lasso.
-    """  # noqa: DOC502
-    _check_grid_method(method)
-    if method == MetalogFitMethod.Lasso:
-        from metalog_jax.regression.lasso import DEFAULT_LASSO_PARAMETERS
-
-        params = regression_params or DEFAULT_LASSO_PARAMETERS
-        return lambda target, quantiles: fit_lasso(target, quantiles, params)
-    return fit_ordinary_least_squares
-
-
-def fit_grid_num_terms(
-    data: MetalogBaseData,
-    params: MetalogParameters,
-    num_terms_list: list[int],
-    regression_params: Any = None,
-) -> GridResult:
-    """Fit a single dataset with different num_terms values.
-
-    This function performs a 1D grid search over term counts for a single dataset
-    using JAX's vmap for efficient parallel computation. Supports OLS and Lasso
-    regression methods based on the params.method setting.
-
-    Vectorization strategy:
-        - num_terms dimension: Fully vectorized via vmap
-        - Uses MAX_TERMS-sized arrays with masking for uniform shapes
-
-    Args:
-        data: MetalogBaseData instance containing the dataset to fit.
-        params: MetalogParameters configuration. The num_terms field is ignored
-            and replaced by values from num_terms_list.
-        num_terms_list: List of term counts to test.
-        regression_params: Optional regression hyperparameters (e.g., LassoParameters).
-            If None, uses defaults for the method.
-
-    Returns:
-        GridResult with batched results:
-            - metalog.a: Coefficients of shape (n_terms, max_terms)
-            - ks_dist: KS distances of shape (n_terms,)
-            - feasible: Whether each fit is a valid distribution, shape (n_terms,)
-
-        Where max_terms = max(num_terms_list) and coefficients for smaller term
-        counts are zero-padded.
-
-    Raises:
-        ValueError: If params.method is not OLS or Lasso.
-    """  # noqa: DOC502
-    max_terms_output = max(num_terms_list)
-    num_terms_array = jnp.array(num_terms_list)
-
-    # Extract static parameters
-    lower_bound = params.lower_bound
-    upper_bound = params.upper_bound
-    boundedness = params.boundedness
-
-    # Get fit function based on method
-    fit_fn = _get_fit_function_for_method(params.method, regression_params)
-
-    # Transform the quantiles to the metalog's unbounded scale
-    quantiles = Metalog.quantile_transform(
-        data.x, boundedness, lower_bound, upper_bound
-    )
-
-    def fit_single_num_terms(num_terms: jnp.ndarray) -> GridResult:
-        """Fit with a specific num_terms value (traceable)."""
-        # Build design matrix with dynamic num_terms using vmap-compatible function
-        target = _get_target_vmap(y=data.y, num_terms=num_terms)
-
-        # Fit regression
-        model = fit_fn(target, quantiles)
-
-        return _grid_result(
-            model.weights, data.x, data.y, num_terms, params, max_terms_output
-        )
-
-    # vmap over num_terms
-    vmapped_fit = jax.vmap(fit_single_num_terms)
-    return _with_feasibility(vmapped_fit(num_terms_array))
-
-
-def fit_grid_datasets_num_terms(
-    batched_x: jnp.ndarray,
-    batched_y: jnp.ndarray,
-    params: MetalogParameters,
-    num_terms_list: list[int],
-    precomputed_quantiles: bool = False,
-    regression_params: Any = None,
-) -> GridResult:
-    """Fit multiple datasets with different num_terms values.
-
-    This function performs a 2D grid search over datasets x term counts
-    using nested vmap for efficient parallel computation. Supports OLS and Lasso
-    regression methods based on the params.method setting.
-
-    Vectorization strategy:
-        - datasets dimension: Fully vectorized via vmap
-        - num_terms dimension: Fully vectorized via vmap
-        - Uses MAX_TERMS-sized arrays with masking for uniform shapes
-
-    Args:
-        batched_x: Stacked quantile values, shape (n_datasets, n_samples).
-        batched_y: Stacked probability levels, shape (n_datasets, n_samples).
-        params: MetalogParameters configuration. The num_terms field is ignored
-            and replaced by values from num_terms_list.
-        num_terms_list: List of term counts to test.
-        precomputed_quantiles: Whether x values are precomputed quantiles.
-        regression_params: Optional regression hyperparameters (e.g., LassoParameters).
-            If None, uses defaults for the method.
-
-    Returns:
-        GridResult with batched results:
-            - metalog.a: Coefficients of shape (n_datasets, n_terms, max_terms)
-            - ks_dist: KS distances of shape (n_datasets, n_terms)
-            - feasible: Whether each fit is a valid distribution, shape
-              (n_datasets, n_terms)
-
-        Where max_terms = max(num_terms_list) and coefficients for smaller term
-        counts are zero-padded.
-
-    Raises:
-        ValueError: If params.method is not OLS or Lasso.
-    """  # noqa: DOC502
-    max_terms_output = max(num_terms_list)
-    num_terms_array = jnp.array(num_terms_list)
-
-    # Extract static parameters
-    lower_bound = params.lower_bound
-    upper_bound = params.upper_bound
-    boundedness = params.boundedness
-
-    # Get fit function based on method
-    fit_fn = _get_fit_function_for_method(params.method, regression_params)
-
-    def fit_single_config(
-        x: jnp.ndarray, y: jnp.ndarray, num_terms: jnp.ndarray
-    ) -> GridResult:
-        """Fit a single dataset with a specific num_terms (traceable)."""
-        # Transform the quantiles to the metalog's unbounded scale
-        quantiles = Metalog.quantile_transform(x, boundedness, lower_bound, upper_bound)
-
-        # Build design matrix with dynamic num_terms using vmap-compatible function
-        target = _get_target_vmap(y=y, num_terms=num_terms)
-
-        # Fit regression
-        model = fit_fn(target, quantiles)
-
-        return _grid_result(model.weights, x, y, num_terms, params, max_terms_output)
-
-    # Build nested vmap: datasets x num_terms
-    # vmap over num_terms (innermost)
-    vmapped_over_terms = jax.vmap(fit_single_config, in_axes=(None, None, 0))
-    # vmap over datasets (outermost)
-    vmapped_over_all = jax.vmap(
-        lambda x, y: vmapped_over_terms(x, y, num_terms_array), in_axes=(0, 0)
-    )
-
-    return _with_feasibility(vmapped_over_all(batched_x, batched_y))
-
-
-def fit_grid_full(
-    batched_x: jnp.ndarray,
-    batched_y: jnp.ndarray,
-    params: MetalogParameters,
-    l1_penalties: jnp.ndarray,
-    num_terms_list: list[int],
-    precomputed_quantiles: bool = False,
-    learning_rate: float = 0.01,
-    num_iters: int = 500,
-    tol: float = 1e-6,
-    momentum: float = 0.9,
-) -> GridResult:
-    """Fit multiple datasets with grids of L1 penalties and term counts (Lasso).
-
-    This function performs a 3D grid search over datasets x L1 penalties x num_terms.
-
-    Vectorization strategy:
-        - All three dimensions (datasets, penalties, num_terms) are fully vectorized
-          using nested jax.vmap calls
-        - Uses MAX_TERMS-sized arrays with masking to enable vmap over num_terms
-        - No Python for loops in the computation path
-
-    The implementation uses masked arrays throughout to handle varying num_terms:
-        - Design matrix is always MAX_TERMS columns with unused columns masked to 0
-        - Coefficients are always MAX_TERMS with unused terms masked to 0
-        - PPF computation uses active_mask to only use valid terms
-
-    Args:
-        batched_x: Stacked quantile values, shape (n_datasets, n_samples).
-        batched_y: Stacked probability levels, shape (n_datasets, n_samples).
-        params: Base MetalogParameters configuration. The num_terms field is ignored
-            and replaced by values from num_terms_list.
-        l1_penalties: Array of L1 penalty values to test, shape (n_penalties,).
-        num_terms_list: List of term counts to test.
-        precomputed_quantiles: Whether x values are precomputed quantiles.
-        learning_rate: Learning rate for Lasso gradient descent. Default: 0.01.
-        num_iters: Maximum iterations for Lasso. Default: 500.
-        tol: Convergence tolerance for Lasso. Default: 1e-6.
-        momentum: Momentum for Lasso optimizer. Default: 0.9.
-
-    Returns:
-        GridResult with batched results:
-            - metalog.a: Coefficients of shape (n_datasets, n_penalties, n_terms, max_terms)
-            - ks_dist: KS distances of shape (n_datasets, n_penalties, n_terms)
-            - feasible: Whether each fit is a valid distribution, shape
-              (n_datasets, n_penalties, n_terms)
-
-        Where max_terms = max(num_terms_list) and coefficients for smaller term
-        counts are zero-padded.
-    """
-    max_terms_output = max(num_terms_list)
-    num_terms_array = jnp.array(num_terms_list)
-
-    # Extract static parameters from params for use in the vmapped function
-    lower_bound = params.lower_bound
-    upper_bound = params.upper_bound
-    boundedness = params.boundedness
-
-    def fit_single_config(
-        x: jnp.ndarray, y: jnp.ndarray, l1_penalty: jnp.ndarray, num_terms: jnp.ndarray
-    ) -> GridResult:
-        """Fit a single configuration with traced num_terms.
-
-        This function is designed to be vmapped over all dimensions.
-        Uses MAX_TERMS-sized arrays with masking for uniform shape.
-        """
-        # Transform the quantiles to the metalog's unbounded scale
-        quantiles = Metalog.quantile_transform(x, boundedness, lower_bound, upper_bound)
-
-        # Build design matrix with dynamic num_terms using vmap-compatible function
-        target = _get_target_vmap(y=y, num_terms=num_terms)
-
-        # Fit using Lasso regression with MAX_TERMS-sized design matrix
-        lasso_params = LassoParameters(
-            lam=l1_penalty,
-            learning_rate=learning_rate,
-            num_iters=num_iters,
-            tol=tol,
-            momentum=momentum,
-        )
-        model = fit_lasso(target, quantiles, lasso_params)
-
-        return _grid_result(model.weights, x, y, num_terms, params, max_terms_output)
-
-    # Build nested vmap: datasets x penalties x num_terms
-    # vmap over num_terms (innermost)
-    vmapped_over_terms = jax.vmap(fit_single_config, in_axes=(None, None, None, 0))
-    # vmap over penalties
-    vmapped_over_penalties = jax.vmap(
-        lambda x, y, l1: vmapped_over_terms(x, y, l1, num_terms_array),
-        in_axes=(None, None, 0),
-    )
-    # vmap over datasets (outermost)
-    vmapped_over_all = jax.vmap(
-        lambda x, y: vmapped_over_penalties(x, y, l1_penalties), in_axes=(0, 0)
-    )
-
-    # Execute the fully vmapped function
-    # Result shape: (n_datasets, n_penalties, n_terms, ...)
-    return _with_feasibility(vmapped_over_all(batched_x, batched_y))
-
-
 def find_best_config(
     ks_dists: jnp.ndarray, feasible: jnp.ndarray | None = None
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
@@ -1162,7 +1038,7 @@ def extract_best_from_grid(
     marked by ``grid_results.feasible``, can't be chosen.
 
     Args:
-        grid_results: GridResult from fit_grid_datasets_hyperparams or fit_grid_full.
+        grid_results: GridResult from fit_grid with a datasets axis.
             - For 2D grid: ks_dist shape (n_datasets, n_penalties)
             - For 3D grid: ks_dist shape (n_datasets, n_penalties, n_terms)
         dataset_idx: Index of the dataset to extract best result for.
@@ -1174,6 +1050,8 @@ def extract_best_from_grid(
               if none of the dataset's fits is feasible
             - feasible: Whether that fit is feasible, or None if the grid has no
               ``feasible`` mask
+            - iterations: That fit's exchange iterations, or None if the grid
+              has none (OLS and Lasso grids)
 
     Raises:
         ValueError: If none of the dataset's fits is feasible.
@@ -1198,7 +1076,14 @@ def extract_best_from_grid(
     )
     best_ks = dataset_ks[tuple(best_idx)]
     best_feasible = None if feasible is None else feasible[full_idx]
-    return GridResult(metalog=best_metalog, ks_dist=best_ks, feasible=best_feasible)
+    iterations = grid_results.iterations
+    best_iterations = None if iterations is None else iterations[full_idx]
+    return GridResult(
+        metalog=best_metalog,
+        ks_dist=best_ks,
+        feasible=best_feasible,
+        iterations=best_iterations,
+    )
 
 
 def extract_metalog(grid_result: GridResult, *indices: int) -> Metalog:
@@ -1210,7 +1095,7 @@ def extract_metalog(grid_result: GridResult, *indices: int) -> Metalog:
     JIT-compiled methods like ppf, pdf, cdf, etc.
 
     Args:
-        grid_result: GridResult from fit_grid or related functions.
+        grid_result: GridResult from fit_grid.
         *indices: Integer indices to extract. The number of indices should match
             the dimensionality of the grid:
             - 1D grid (e.g., L1 penalties): single index like `extract_metalog(result, 0)`
@@ -1240,7 +1125,8 @@ def extract_metalog(grid_result: GridResult, *indices: int) -> Metalog:
             ... )
             >>> l1_vals = jnp.array([0.0, 0.01, 0.1])
             >>> result = fit_grid(data.x, data.y, params, l1_penalties=l1_vals)
-            >>> best_idx, best_ks = find_best_config(result.ks_dist)
+            >>> # Pass feasible so that infeasible fits, such as OLS's at 0.0, are skipped
+            >>> best_idx, best_ks = find_best_config(result.ks_dist, result.feasible)
             >>> best_metalog = extract_metalog(result, int(best_idx))
             >>> median = best_metalog.ppf(jnp.array([0.5]))
 
@@ -1250,7 +1136,7 @@ def extract_metalog(grid_result: GridResult, *indices: int) -> Metalog:
             ...                   l1_penalties=l1_vals, num_terms=[5, 7, 9])
             >>> result.ks_dist.shape
             (3, 3)
-            >>> best_idx, best_ks = find_best_config(result.ks_dist)
+            >>> best_idx, best_ks = find_best_config(result.ks_dist, result.feasible)
             >>> best_l1_idx, best_terms_idx = int(best_idx[0]), int(best_idx[1])
             >>> best_metalog = extract_metalog(result, best_l1_idx, best_terms_idx)
 
@@ -1270,5 +1156,6 @@ def extract_metalog(grid_result: GridResult, *indices: int) -> Metalog:
         upper_bound=float(extracted.metalog_params.upper_bound),
         method=MetalogFitMethod(int(extracted.metalog_params.method)),
         num_terms=int(extracted.metalog_params.num_terms),
+        term_order=extracted.metalog_params.term_order,
     )
     return Metalog(metalog_params=params, a=extracted.a)

@@ -25,6 +25,23 @@ def _(mo):
     3. **Num Terms**: Number of terms in the metalog distribution
 
     This gives us 8 possible combinations (2³), all handled by a single function.
+
+    ## Fit Methods
+
+    `fit_grid` fits with `params.method`, or with Lasso when `l1_penalties` is given. OLS
+    and Lasso grids fit every configuration in one vmapped call.
+    `MetalogFitMethod.Feasible` fits each term count in its own call, vmapped over the
+    datasets; see the `feasible_fits` notebook.
+
+    ## Feasibility
+
+    OLS and Lasso fits can be infeasible: their quantile function decreases somewhere, so
+    they aren't valid distributions, and their KS distance doesn't compare two
+    distributions. Every result has a `feasible` mask, the same shape as `ks_dist`, from
+    the exact `check_feasibility` test. Pass it to `find_best_config` so that only valid
+    fits can be chosen.
+    `fit_grid` returns every fit with the infeasible ones marked; pass
+    `on_infeasible="raise"` to raise for them instead.
     """
     )
     return
@@ -612,17 +629,28 @@ def _(mo):
     mo.md(
         r"""
     ---
-    ## Using Precomputed Quantiles
+    ## Quantiles or Raw Samples
 
-    If you already have precomputed quantiles (e.g., from expert elicitation),
-    set `precomputed_quantiles=True`.
+    `fit_grid` takes quantiles at `y` by default (`precomputed_quantiles=True`), such
+    as the `x` of `MetalogInputData.from_values` or an expert's assessments. To fit
+    raw samples, pass `precomputed_quantiles=False`: each dataset's quantiles at `y`
+    are computed first, as `MetalogInputData.from_values` does.
     """
     )
     return
 
 
 @app.cell
-def _(MetalogBoundedness, MetalogFitMethod, MetalogParameters, fit_grid, jnp):
+def _(
+    DEFAULT_Y,
+    MetalogBoundedness,
+    MetalogFitMethod,
+    MetalogParameters,
+    fit_grid,
+    jnp,
+    normal_samples,
+    params_unbounded,
+):
     # Expert-elicited quantiles for a 0-100 bounded variable
     quantiles = jnp.array([10.0, 25.0, 40.0, 50.0, 60.0, 75.0, 90.0])
     probabilities = jnp.array([0.05, 0.20, 0.40, 0.50, 0.60, 0.80, 0.95])
@@ -635,15 +663,19 @@ def _(MetalogBoundedness, MetalogFitMethod, MetalogParameters, fit_grid, jnp):
         num_terms=5,
     )
 
-    result_quantiles = fit_grid(
-        quantiles, probabilities, params_quantiles, precomputed_quantiles=True
-    )
+    result_quantiles = fit_grid(quantiles, probabilities, params_quantiles)
 
     print(
         f"Precomputed quantiles fit KS distance: {float(result_quantiles.ks_dist):.4f}"
     )
     print(f"Coefficients: {result_quantiles.metalog.a}")
-    return params_quantiles, probabilities, quantiles, result_quantiles
+
+    # The 200 raw normal samples from above, fitted by their quantiles at DEFAULT_Y
+    result_raw = fit_grid(
+        normal_samples, DEFAULT_Y, params_unbounded, precomputed_quantiles=False
+    )
+    print(f"Raw samples fit KS distance: {float(result_raw.ks_dist):.4f}")
+    return params_quantiles, probabilities, quantiles, result_quantiles, result_raw
 
 
 @app.cell(hide_code=True)
@@ -666,7 +698,8 @@ def _(mo):
     | x.ndim=2, l1_penalties | (n_datasets, n_penalties) | 2D batch + L1 |
     | x.ndim=2, both | (n_datasets, n_penalties, n_terms) | Full 3D search |
 
-    Use `find_best_config(ks_dist)` to find the best configuration in any grid.
+    Use `find_best_config(result.ks_dist, result.feasible)` to find the best valid
+    configuration in any grid.
     """
     )
     return

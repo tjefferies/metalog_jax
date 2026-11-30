@@ -1,6 +1,6 @@
 [project]
 name = "metalog-jax"
-version = "2.2.0"
+version = "3.0.0"
 description = "A JAX implementation of the Metalog distribution for flexible probability modeling."
 readme = "README.md"
 license = "MIT"
@@ -57,6 +57,12 @@ package = true
 dev = [
     "marimo>=0.23.0",
 ]
+# The uv that CI runs: every setup-uv step reads this version from uv.lock, so
+# Dependabot's uv updates, with their cooldown, move CI's uv too. 0.13.4 is the first
+# release with the fix for GHSA-hq85-5cpj-mr62.
+ci = [
+    "uv==0.13.4",
+]
 lint = [
     "interrogate>=1.7.0",
     "pydoclint>=0.11.1",
@@ -75,7 +81,7 @@ test = [
     "absl-py>=2.3.1",
     "anybadge>=1.16.0",
     "coverage>=7.11.0",
-    "hypothesis==6.168.2",
+    "hypothesis==6.169.2",
     "pytest>=8.4.2",
     "pytest-cov>=7.0.0",
     "pytest-sugar>=1.1.1",

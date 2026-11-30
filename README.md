@@ -284,7 +284,7 @@ Start with `MetalogFitMethod.Feasible`. Set `MetalogParameters.method` to one of
 | Method | Use when | Hyperparameters |
 |--------|----------|-----------------|
 | `MetalogFitMethod.Feasible` | **Recommended default.** Always returns a valid distribution: the OLS fit when it is valid, otherwise the closest valid metalog | None |
-| `MetalogFitMethod.OLS` | You need `fit_grid`, which supports only OLS and LASSO. Closed-form least squares; `fit` raises if the density is negative on its check grid | None |
+| `MetalogFitMethod.OLS` | You need speed: in a large grid, about 6 times faster than `Feasible` at 10 terms, with the invalid fits marked. Closed-form least squares; `fit` raises if the density is negative on its check grid | None |
 | `MetalogFitMethod.Lasso` | Noisy data or many terms; L1 regularization shrinks unneeded coefficients | `LassoParameters` |
 
 ### Always-Feasible Fitting
@@ -295,14 +295,11 @@ Chrisman, Keelin and Xu (2025),
 ["On the Properties of the Metalog Distribution"](https://doi.org/10.2139/ssrn.5279416),
 solved as a semi-infinite QP by the exchange method. It works with every boundedness option.
 
-metalog-jax keeps the term assignment of Keelin (2016). The paper's Metalog 2.0
-assignment differs from the 7th term on: for 7, 11, 15, ... terms the two span
-different functions, and for other term counts the same functions with the
-coefficients in a different order. The feasibility algorithms apply to both, and
-`best_feasible_fit(x, y, k, order=TermOrder.METALOG_2)` fits the paper's
-parameterization. For bounded and semi-bounded metalogs the fit, like OLS, is least
-squares on the log- or logit-transformed quantiles (the paper's Section 4.10); the
-back-transform keeps it valid.
+`Feasible` works in either term order: the paper's Metalog 2.0 order, the default, or
+Keelin's (2016) (see [Metalog 2.0 Term Order](#metalog-20-term-order)). For bounded
+and semi-bounded metalogs the fit, like OLS, is least squares on the log- or
+logit-transformed quantiles (the paper's Section 4.10); the back-transform keeps it
+valid.
 
 Plain least squares (`OLS`) can return coefficients whose "density" goes negative
 somewhere, which is more likely as you add terms. `fit` checks OLS results on a grid of
@@ -341,14 +338,15 @@ It takes no `regression_hyperparams` (passing them raises a `TypeError`).
 
 #### Fitting Many Datasets with `Feasible`
 
-`fit_grid` raises a `ValueError` for `Feasible`, because it varies the number of terms
-inside `vmap` and the feasible solver needs it fixed at compile time. Use
-`fit_grid_datasets` instead: it fits a whole batch in one call, and you loop over term
-counts in Python.
+`fit_grid` fits a whole batch with `Feasible` in one call. Datasets whose OLS fit is
+already valid keep it, and the rest run the feasible solver in rounds, so each fit costs
+about its own iterations rather than the slowest fit's. `GridResult.iterations` counts
+them. The solver needs the number of terms fixed when it compiles, so a grid over
+`num_terms` fits each term count in its own call.
 
 ```python
 import jax.numpy as jnp
-from metalog_jax.grid_search import extract_metalog, fit_grid_datasets
+from metalog_jax.grid_search import extract_metalog, fit_grid
 
 # batched_x, batched_y: shape (n_datasets, n_quantiles)
 params = MetalogParameters(
@@ -359,20 +357,17 @@ params = MetalogParameters(
     num_terms=10,
 )
 
-# Fixed number of terms: one vmapped call over all datasets
-result = fit_grid_datasets(batched_x, batched_y, params)  # a: (n_datasets, 10)
+# Fixed number of terms: one call over all datasets
+result = fit_grid(batched_x, batched_y, params)  # a: (n_datasets, 10)
 
-# Different numbers of terms: one call per term count (each compiles once)
+# Different numbers of terms: one call per term count
 num_terms_list = [4, 6, 8, 10, 12]
-results = {
-    k: fit_grid_datasets(batched_x, batched_y, params.replace(num_terms=k))
-    for k in num_terms_list
-}
-ks = jnp.stack([results[k].ks_dist for k in num_terms_list], axis=1)  # (n_datasets, n_terms)
+grid = fit_grid(batched_x, batched_y, params, num_terms=num_terms_list)
+# ks_dist: (n_datasets, 5); a: (n_datasets, 5, 12), zero-padded to 12 terms
 
-# Best term count per dataset, as ready-to-use Metalog objects
-best = jnp.argmin(ks, axis=1)
-metalogs = [extract_metalog(results[num_terms_list[int(j)]], i) for i, j in enumerate(best)]
+# Best term count per dataset, as ready-to-use Metalog objects (with 12 coefficients)
+best = jnp.argmin(grid.ks_dist, axis=1)
+metalogs = [extract_metalog(grid, i, int(j)) for i, j in enumerate(best)]
 ```
 
 See [`examples/feasible_fits.py`](examples/feasible_fits.py) for a full walkthrough that
@@ -382,66 +377,129 @@ also audits the OLS fits with `check_feasibility`. On its five test datasets, 3 
 #### Scaling to Many Datasets
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tjefferies/metalog_jax/main/docs/source/_static/feasible_scaling_dark.svg">
-  <img alt="Two charts. Left: time to fit 10-term Feasible metalogs grows linearly, about 1.9 ms per dataset, projecting to about 32 minutes for one million datasets; OLS through fit_grid, measured before it checked validity, is about 20 times faster. Right: peak memory for a single batch grows about 88 KB per dataset and would reach 8 GB near 86,000 datasets, while fitting 50,000 datasets in chunks of 5,000 peaked at 1.4 GB." src="https://raw.githubusercontent.com/tjefferies/metalog_jax/main/docs/source/_static/feasible_scaling_light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tjefferies/metalog_jax/development/docs/source/_static/feasible_scaling_dark.svg">
+  <img alt="Two charts. Left: time to fit 10-term Feasible metalogs grows linearly, about 0.56 ms per dataset, projecting to about 9 minutes for one million datasets; OLS through fit_grid, its validity check included, is about 6 times faster. Right: peak memory for a single batch grows about 72 KB per dataset and would reach 8 GB near 109,000 datasets, while fitting 160,000 datasets in chunks of 10,000 peaked at 1.7 GB." src="https://raw.githubusercontent.com/tjefferies/metalog_jax/development/docs/source/_static/feasible_scaling_light.svg">
 </picture>
 
-Measured with `fit_grid_datasets` on a **MacBook Pro (Apple M3, 8 cores: 4 performance
-and 4 efficiency, 8 GB unified memory), macOS 26.3.1, Python 3.13.7, JAX 0.8.0 on the
-CPU backend** (no GPU). Each dataset is 200 samples from one of the five distribution
-families in [`examples/feasible_fits.py`](examples/feasible_fits.py), summarized at the
-105 `DEFAULT_Y` quantiles and fitted with a lower bound of 0. Times exclude the one-time
-compilation, which takes 2-6 s per term count and batch shape.
+Measured with `fit_grid` on a **MacBook Pro (Apple M3, 8 cores: 4 performance and 4
+efficiency, 8 GB unified memory), macOS 26.3.1, Python 3.13.7, JAX 0.11.2 on the CPU
+backend** (no GPU), by [`benchmarks/cpu/run.sh`](benchmarks/cpu/run.sh). The run's
+results, with its full setup, are in
+[`benchmarks/cpu/results/20261126T035035Z`](benchmarks/cpu/results/20261126T035035Z).
+Each dataset is 200 samples from one of the five distribution families in
+[`examples/feasible_fits.py`](examples/feasible_fits.py), summarized at the 105
+`DEFAULT_Y` quantiles and fitted with a lower bound of 0. Times exclude the one-time
+compilation, which takes 2-16 s per term count and batch shape.
 
 | Datasets (10 terms) | Time | Per dataset | Peak memory |
 |---|---|---|---|
-| 5 | 0.08 s | 16.6 ms | 0.61 GB |
-| 50 | 0.22 s | 4.3 ms | 0.62 GB |
-| 500 | 1.24 s | 2.5 ms | 0.73 GB |
-| 2,000 | 4.51 s | 2.3 ms | 0.92 GB |
-| 5,000 | 9.41 s | 1.9 ms | 1.28 GB |
-| 10,000 | 17.8 s | 1.8 ms | 1.60 GB |
-| 20,000 | 39.7 s | 2.0 ms | 2.42 GB |
-| 50,000 (10 chunks of 5,000) | 96.3 s | 1.9 ms | 1.43 GB |
+| 5 | 0.16 s | 32.1 ms | 0.49 GB |
+| 50 | 0.16 s | 3.1 ms | 0.48 GB |
+| 500 | 0.52 s | 1.05 ms | 0.68 GB |
+| 2,000 | 2.07 s | 1.04 ms | 0.91 GB |
+| 5,000 | 3.57 s | 0.71 ms | 0.73 GB |
+| 10,000 | 5.50 s | 0.55 ms | 1.31 GB |
+| 20,000 | 11.2 s | 0.56 ms | 1.81 GB |
+| 160,000 (16 chunks of 10,000) | 89.9 s | 0.56 ms | 1.67 GB |
 
 The number of terms matters more than the number of datasets. At 5,000 datasets the time
 per dataset is:
 
 | Terms | 4 | 6 | 8 | 10 | 12 |
 |---|---|---|---|---|---|
-| Per dataset | 0.19 ms | 0.69 ms | 1.22 ms | 1.88 ms | 3.10 ms |
+| Per dataset | 0.03 ms | 0.10 ms | 0.39 ms | 0.69 ms | 1.26 ms |
 
-**Extrapolating** (dashed lines in the chart; linear fits to batches of 500 or more):
+**Extrapolating** (dashed lines in the chart; linear fits to the largest batches):
 
-- **Throughput:** about 1.9 ms per dataset at 10 terms, or roughly 1.9 million datasets
-  per hour on this laptop; one million datasets take about 32 minutes. Comparing all five
-  term counts, as in the example's second case, costs about 7 ms per dataset (about
-  2 hours per million).
-- **Memory:** one batch needs about 0.76 GB plus 88 KB per dataset, so it would reach this
-  machine's 8 GB near 86,000 datasets. Split larger jobs into fixed-size chunks instead:
-  5,000-10,000 datasets per chunk was the fastest per dataset here, memory stays flat
-  (50,000 datasets in chunks of 5,000 peaked at 1.4 GB), and every chunk reuses one
+- **Throughput:** about 0.56 ms per dataset at 10 terms, or roughly 6.4 million datasets
+  per hour on this laptop; one million datasets take about 9 minutes. Comparing all five
+  term counts in one grid, as in the example's second case, costs about 2.5 ms per
+  dataset (about 42 minutes per million).
+- **Memory:** one batch needs about 0.49 GB plus 72 KB per dataset, so it would reach this
+  machine's 8 GB near 109,000 datasets. Split larger jobs into fixed-size chunks instead:
+  10,000-20,000 datasets per chunk was the fastest per dataset here, memory stays flat
+  (160,000 datasets in chunks of 10,000 peaked at 1.7 GB), and every chunk reuses one
   compiled shape. Pad the last chunk to the same size to avoid a recompile.
-- **OLS for comparison:** `fit_grid` with OLS fits in about 0.09 ms per dataset, 20
-  times faster, and checking each fit's validity for its `feasible` mask brings that to
-  about 0.19 ms (at 5,000 datasets, with JAX 0.11.2; the chart's OLS line was measured
-  before `fit_grid` checked validity). At 10 terms, 65% of these datasets' OLS fits are
-  invalid distributions. `fit_grid_datasets` with OLS raises if any fit is invalid,
-  showing which; pass `on_infeasible="flag"` to get every fit with the invalid ones
-  marked.
+- **OLS for comparison:** `fit_grid` with OLS fits in about 0.09 ms per dataset at
+  10,000-20,000 datasets, about 6 times faster, including the validity check behind its
+  `feasible` mask. At 10 terms, 64% of these datasets' OLS fits are invalid
+  distributions. `fit_grid` returns them, marked in `feasible`; pass
+  `on_infeasible="raise"` to raise instead, showing which.
 
-GPU performance was not measured. To reproduce, or to rerun on your own hardware:
+[On GPUs](#on-gpus), below, has the same fits on NVIDIA A100, H100 and H200 GPUs, and
+[`benchmarks/README.md`](benchmarks/README.md) lists every benchmark. To rerun this one
+on your own machine:
 
 ```bash
-uv run python benchmarks/feasible_scaling/bench.py feasible 5000 10 3       # one batch
-uv run python benchmarks/feasible_scaling/bench_chunked.py 50000 5000 10    # chunked
-uv run --with matplotlib python benchmarks/feasible_scaling/plot.py \
-    benchmarks/feasible_scaling/results.json docs/source/_static           # redraw the chart
+benchmarks/cpu/run.sh                                     # up to an hour; 11 minutes here
+benchmarks/report/collect.sh --dir benchmarks/cpu/results/<the run's time>
 ```
+
+`collect.sh` prints the tables above and draws the chart into the run's `charts/`
+folder; this README's copies are `docs/source/_static/feasible_scaling_*.svg`.
+
+#### On GPUs
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tjefferies/metalog_jax/development/docs/source/_static/gpu_scaling_comparison_dark.svg">
+  <img alt="A chart of the time per dataset for 10-term Feasible fits against the number of datasets in one batch, on log scales. The Apple M3 CPU levels off near 0.55 ms per dataset from 10,000 datasets. The A100, H100 and H200 GPUs are slower than the CPU at 1,024 datasets, pass it between about 4,000 and 8,000, and keep getting faster as batches grow: at 524,288 datasets, 35 µs per dataset on the A100, 20 µs on the H100 and 15.5 µs on the H200." src="https://raw.githubusercontent.com/tjefferies/metalog_jax/development/docs/source/_static/gpu_scaling_comparison_light.svg">
+</picture>
+
+Measured on [Runpod](https://www.runpod.io)'s Secure Cloud on 2026-11-27 by the
+[GPU benchmark](benchmarks/gpu/README.md): the same datasets, fits and timing as on the
+M3 above, one pod per GPU, with JAX 0.11.2, CUDA 13.2 and driver 595.112.07 in
+the image `gpu-bench@sha256:122b7deff2…`. The A100 and H100 come from run
+[`20261127T043342Z-6680`](benchmarks/gpu/results/20261127T043342Z-6680) and the H200
+from run [`20261127T034221Z-7b1a`](benchmarks/gpu/results/20261127T034221Z-7b1a).
+
+| 10 terms | Apple M3 (CPU) | A100 SXM | H100 SXM | H200 SXM |
+|---|---|---|---|---|
+| Feasible, per dataset, at the best batch size | 0.55 ms (10,000) | 35.0 µs (524,288) | 20.1 µs (524,288) | 15.5 µs (524,288) |
+| Feasible fits per hour, in chunks | 6.4 million | 99 million | 177 million | 230 million |
+| OLS fits per hour, in chunks, validity checked | 38.5 million | 568 million | 1.14 billion | 1.29 billion |
+| Price per hour | — | $2.19 | $4.39 | $5.29 |
+| Cost per million Feasible fits | — | 2.2¢ | 2.5¢ | 2.3¢ |
+
+At 32,768 datasets, the time per dataset by term count:
+
+| Terms | 4 | 6 | 8 | 10 | 12 | All five in one grid |
+|---|---|---|---|---|---|---|
+| A100 SXM | 4.5 µs | 27.9 µs | 84.9 µs | 0.14 ms | 0.24 ms | 0.49 ms |
+| H100 SXM | 3.6 µs | 18.3 µs | 61.7 µs | 0.11 ms | 0.19 ms | 0.38 ms |
+| H200 SXM | 3.3 µs | 17.9 µs | 48.2 µs | 81.9 µs | 0.13 ms | 0.27 ms |
+
+Sampling one fitted 10-term metalog, in points per second (10⁹ points for `ppf`, or 10⁸
+on the M3; 10⁷ for the rest):
+
+| | Apple M3 (CPU) | A100 SXM | H100 SXM | H200 SXM |
+|---|---|---|---|---|
+| Jitted `ppf(u)` | 541 million | 44.5 billion | 99.8 billion | 102 billion |
+| `rvs`, `jax.random` | 230 million | 1.14 billion | 1.91 billion | 2.58 billion |
+| `rvs`, HDR | 28 million | 1.46 billion | 1.77 billion | 2.44 billion |
+| `cdf` | 2.3 million | 57 million | 97 million | 121 million |
+| `pdf(cdf(x))` | 2.3 million | 57 million | 96 million | 121 million |
+
+- **Batch big:** a GPU call has a fixed cost of 2-4 s, so below a few thousand datasets
+  the laptop is faster. The time per dataset keeps falling to 524,288 datasets, the largest
+  batch measured: 16 times the M3's speed on the A100, and 35 times on the H200.
+- **Memory:** one batch takes about 65 KB per dataset, so a 2,097,152-dataset batch ran
+  out of the A100's and H100's 80 GB. Chunks of 524,288 held 33 GB and ran as fast as
+  one batch: the H200 fitted 2.6 million datasets in 41 s.
+- **Compilation:** each new batch size or term count compiles for 5-70 s on a GPU,
+  which the times above exclude. Repeated work at one size, such as chunks, compiles once.
+- **Correctness:** each GPU fitted 1,024 datasets that the CPU fitted too. OLS
+  coefficients agreed to within 2e-12 of each fit's largest, and Feasible ones within
+  3e-8 on the A100 and 2e-5 on the H100 and H200. KS distances and validity agreed
+  exactly.
+
+To rerun the GPUs, see the [GPU benchmark](benchmarks/gpu/README.md): a run of all three
+costs under $5.
 
 ### Regularized Fitting
 
-For noisy data or when using many terms, LASSO regularization improves stability:
+For noisy data or when using many terms, LASSO regularization improves stability.
+`fit` solves the Lasso exactly by an active-set method and leaves the intercept a1
+unpenalized; at `lam=0` the fit is the least-squares fit:
 
 ```python
 from metalog_jax.base import MetalogInputData, MetalogParameters
@@ -452,10 +510,8 @@ from metalog_jax.regression import LassoParameters
 # LASSO (L1 regularization for sparse coefficients)
 lasso_params = LassoParameters(
     lam=0.01,              # L1 regularization strength
-    learning_rate=1e-3,
-    num_iters=1000,
-    tol=1e-6,
-    momentum=0.9,
+    num_iters=500,         # maximum active-set steps (a fit takes a handful)
+    tol=1e-6,              # optimality tolerance
 )
 params = MetalogParameters(
     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
@@ -509,6 +565,76 @@ assessed = jnp.array([60.0, 110.0, 450.0])  # 10th, 50th and 90th percentiles
 spt_metalog = fit_spt_metalog(assessed, spt_params, precomputed_quantiles=True)
 ```
 
+### Metalog 2.0 Term Order
+
+metalog-jax writes a metalog's terms in the Metalog 2.0 order of Baucells, Chrisman,
+Keelin and Xu (2025): 1, L, xL, x, x², x²L, x³L, x³, x⁴, ..., with x = y − 0.5 and
+L = ln(y/(1−y)). Earlier releases used Keelin's (2016) order, which differs from the 7th
+term on: 1, L, xL, x, x², x²L, x³, x³L, ... Set `term_order=TermOrder.KEELIN_2016` in
+`MetalogParameters` to use it, for example to reproduce earlier results or Keelin's
+published tables.
+
+The difference matters when you fit exactly as many quantiles as terms, at
+probabilities symmetric about 0.5, as with an expert's percentiles. The Metalog 2.0
+order always has a unique fit there (the paper's Proposition 2); for 7, 11, 15, ...
+terms, the 2016 order has none, so `fit` raises:
+
+```python
+import jax.numpy as jnp
+from metalog_jax.base import (
+    MetalogBoundedness,
+    MetalogFitMethod,
+    MetalogInputData,
+    MetalogParameters,
+)
+from metalog_jax.metalog import fit
+
+# An expert's 5th, 10th, 25th, 50th, 75th, 90th and 95th percentiles
+probabilities = jnp.array([0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95])
+percentiles = jnp.array([1.0, 1.6, 2.4, 3.2, 4.3, 6.0, 7.5])
+data = MetalogInputData.from_values(percentiles, probabilities, precomputed_quantiles=True)
+
+params = MetalogParameters(
+    boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
+    method=MetalogFitMethod.Feasible,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    num_terms=7,  # with term_order=TermOrder.KEELIN_2016, fit raises here
+)
+metalog = fit(data, params)
+print(metalog.ppf(probabilities))  # [1.  1.6 2.4 3.2 4.3 6.  7.5]
+```
+
+```pycon
+>>> metalog.print()
+Metalog: 7 terms, Feasible, lower bound 0
+  Q(y) = 0 + exp(M(y))
+  M(y) = 1.16315
+         + 0.953201 ln(y/(1-y))
+         - 1.55769 (y - 0.5) ln(y/(1-y))
+         - 2.76737 (y - 0.5)
+         + 6.24954 (y - 0.5)^2
+         - 0.928934 (y - 0.5)^2 ln(y/(1-y))
+         + 2.39534 (y - 0.5)^3 ln(y/(1-y))
+```
+
+- **Everything follows the order:** every fit method, the distribution methods,
+  `fit_grid`, `print` and `save` read the coefficients in the model's order. So do
+  the feasibility tools in `metalog_jax.feasibility`, such as `get_engine` and
+  `best_feasible_fit`, which default to the same order (`DEFAULT_TERM_ORDER`).
+- **Saved files:** `save` and `dumps` write `term_order`, except for the 2016 order. JSON
+  without it, including every file saved by an earlier release, loads in the 2016 order,
+  as before. An earlier release refuses a file in the Metalog 2.0 order rather than
+  misreading it.
+- **Converting:** for any term count outside 7, 11, 15, ..., the two orders hold the
+  same terms in a different order. `metalog.with_term_order(TermOrder.KEELIN_2016)`
+  rewrites a model in the other order without changing its distribution, and
+  `convert_term_order(a, source, target)` does the same for a coefficient vector.
+- **Upgrading:** fits now come out in the Metalog 2.0 order. With 7 or more terms, a
+  model you build from coefficients in the 2016 order, such as ones saved as plain
+  arrays by an earlier release, needs `term_order=TermOrder.KEELIN_2016`, or
+  `convert_term_order(a, TermOrder.KEELIN_2016, TermOrder.METALOG_2)` first.
+
 ## Features
 
 ### Full Probability Distribution API
@@ -551,9 +677,18 @@ metalog.print(verbose=True)   # one term per line, with options (see Quick Start
 
 Mean, variance, standard deviation, skewness and kurtosis are exact (closed form)
 for unbounded metalogs, using the moment formulas of Baucells, Chrisman, Keelin and
-Xu (2025) (Lemma 1, Proposition 3), and estimated from 20,000 draws for bounded ones.
+Xu (2025) (Lemma 1, Proposition 3). For bounded and semi-bounded ones they're
+integrals of the quantile function, by quadrature on the logit scale. A semi-bounded
+metalog's open end has a power-law tail, so some of its moments can be infinite; as
+in `scipy.stats`, a mean or variance that doesn't exist is `inf` (`-inf` for the
+mean of an upper-bounded metalog), and a skewness or kurtosis `nan`.
 For unbounded metalogs `mode` is exact too: the highest-density root of M'' (their
-Algorithm 1), which also finds modes too close to a tail for a grid search.
+Algorithm 1), which also finds modes too close to a tail for a grid search. Other
+modes maximize the density on the logit scale, refined to rounding.
+
+`cdf` inverts the quantile function exactly, so `cdf(ppf(y))` returns `y` to rounding
+anywhere in (0, 1), and `sf` stays accurate far into the upper tail. `rvs` returns
+`ppf(u)` for continuous uniform draws `u`.
 
 ### Random Sampling
 
@@ -634,19 +769,45 @@ assert spt_metalog == loaded_spt == SPTMetalog.loads(spt_metalog.dumps())
 
 ### Unified Grid Search with `fit_grid`
 
-The `fit_grid` function provides a unified interface for hyperparameter optimization,
-automatically detecting which axes to search based on inputs. It supports the OLS and
-LASSO fit methods and raises a `ValueError` for `MetalogFitMethod.Feasible`; use `fit`
-for one dataset or `fit_grid_datasets` to fit a batch of datasets with `Feasible`.
+`fit_grid` is the one grid function. It searches any combination of datasets, L1
+penalties and term counts, detecting the axes from its inputs, and fits with any fit
+method. OLS and LASSO grids fit every configuration in one vmapped call, with up to 30
+terms. When the datasets share their probability levels, an OLS grid factors each term
+count's design matrix once and solves every dataset with it. `Feasible` fits each term
+count in its own call (see
+[Fitting Many Datasets with `Feasible`](#fitting-many-datasets-with-feasible)).
+Everything after `params` is keyword-only.
 
-OLS and LASSO fits can be infeasible: their quantile function decreases somewhere, so
-they aren't valid distributions, and their KS distance doesn't compare two
-distributions. Every grid result has a `feasible` mask, the same shape as `ks_dist`,
-from the exact `check_feasibility` test. Pass it to `find_best_config` so that only
-valid fits can be chosen; `extract_best_from_grid` uses it automatically. The grids
-that call `fit()` (`fit_grid_datasets`, `fit_grid_hyperparams` and
-`fit_grid_datasets_hyperparams`) raise if any fit is infeasible, showing which;
-`on_infeasible="flag"` returns every fit with the infeasible ones marked instead.
+`fit_grid` checks every fit as `fit` does:
+
+- **Rank:** for OLS and `Feasible`, it raises if a configuration's basis matrix is rank
+  deficient, so that its fit isn't unique, and the message shows which configurations
+  are. LASSO is regularized, so it isn't checked.
+- **Feasibility:** OLS and LASSO fits can be infeasible: their quantile function
+  decreases somewhere, so they aren't valid distributions, and their KS distance doesn't
+  compare two distributions. Every grid result has a `feasible` mask, the same shape as
+  `ks_dist`, from the exact `check_feasibility` test. Pass it to `find_best_config` so
+  that only valid fits can be chosen; `extract_best_from_grid` uses it automatically.
+  `fit_grid` returns every fit with the infeasible ones marked; `on_infeasible="raise"`
+  raises instead, showing which.
+
+**Upgrading:** 3.0 removes the six specialized grid functions. Each is a `fit_grid` call,
+with Lasso settings in `lasso_params` (`num_iters` and `tol` go in
+`DEFAULT_LASSO_PARAMETERS.replace(num_iters=..., tol=...)`):
+
+| Removed | Use |
+|---|---|
+| `fit_grid_datasets(bx, by, params, fit_params)` | `fit_grid(bx, by, params, lasso_params=fit_params)` |
+| `fit_grid_hyperparams(data, params, l1)` | `fit_grid(data.x, data.y, params, l1_penalties=l1)` |
+| `fit_grid_datasets_hyperparams(bx, by, params, l1)` | `fit_grid(bx, by, params, l1_penalties=l1)` |
+| `fit_grid_num_terms(data, params, terms, regression_params)` | `fit_grid(data.x, data.y, params, num_terms=terms, lasso_params=regression_params)` |
+| `fit_grid_datasets_num_terms(bx, by, params, terms)` | `fit_grid(bx, by, params, num_terms=terms)` |
+| `fit_grid_full(bx, by, params, l1, terms)` | `fit_grid(bx, by, params, l1_penalties=l1, num_terms=terms)` |
+
+`fit_grid_datasets`, `fit_grid_hyperparams` and `fit_grid_datasets_hyperparams` raised
+for an infeasible fit by default; pass `on_infeasible="raise"` to keep that. The others
+fitted rank-deficient configurations, such as more terms than quantiles, without
+raising.
 
 #### Grid Search over L1 Penalties
 
@@ -800,6 +961,18 @@ The function handles all 8 combinations of axes automatically:
 - With/without L1 penalty grid
 - With/without num_terms grid
 
+Its inputs and settings:
+- **Quantiles or samples:** `x` holds quantiles at `y` by default. Pass
+  `precomputed_quantiles=False` to fit raw samples: each dataset's quantiles at `y` are
+  computed first, as `MetalogInputData.from_values` does.
+- **Lasso settings:** `lasso_params` (a `LassoParameters`, `DEFAULT_LASSO_PARAMETERS` if
+  omitted) sets the penalty when there's no `l1_penalties` axis, and `num_iters` and
+  `tol` for every Lasso fit.
+- **The fit method:** a grid over `l1_penalties` fits with Lasso, so its fits are
+  labelled `MetalogFitMethod.Lasso`, even with OLS parameters.
+- **Ties:** equal KS distances are exactly equal, so `find_best_config` picks the first,
+  such as the fewest terms when `num_terms` is ascending.
+
 ### JAX Transformations
 
 Models, parameters and data can all be passed through `jax.jit`, `jax.vmap` and `jax.grad`:
@@ -843,9 +1016,10 @@ makes it the safer choice as you add terms.
 
 **As many quantiles as terms:** with symmetric probabilities (for example the 1st, 10th,
 25th, 50th, 75th, 90th and 99th percentiles) and exactly as many terms as quantiles,
-metalog-jax's term assignment (Keelin 2016) has no unique fit for 7, 11, 15, ... terms
-(Baucells, Chrisman, Keelin and Xu 2025, Proposition 2), so `fit` raises for OLS and
-Feasible. Use a different number of terms, or more quantiles than terms.
+the default [Metalog 2.0 term order](#metalog-20-term-order) always has a unique fit.
+The 2016 order (`term_order=TermOrder.KEELIN_2016`) has none for 7, 11, 15, ... terms
+(Baucells, Chrisman, Keelin and Xu 2025, Proposition 2), so `fit` raises there for OLS
+and Feasible.
 
 ## Architecture
 
@@ -968,6 +1142,7 @@ And, if you use `MetalogFitMethod.Feasible`, `metalog_jax.feasibility` or the ex
 
 ### Optimization Algorithms
 
+- Lee, H., Battle, A., Raina, R., & Ng, A. Y. (2007). Efficient sparse coding algorithms. *Advances in Neural Information Processing Systems 19*, 801-808. The feature-sign search that `fit_lasso` uses.
 - Beck, A., & Teboulle, M. (2009). [A Fast Iterative Shrinkage-Thresholding Algorithm for Linear Inverse Problems](https://doi.org/10.1137/080716542). *SIAM Journal on Imaging Sciences*, 2(1), 183-202.
 - Parikh, N., & Boyd, S. (2014). [Proximal Algorithms](https://doi.org/10.1561/2400000003). *Foundations and Trends in Optimization*, 1(3), 127-239.
 

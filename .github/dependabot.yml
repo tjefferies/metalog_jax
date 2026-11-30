@@ -63,10 +63,10 @@ updates:
     commit-message:
       prefix: "ci"
 
-  # The uv, Syft and Grype images the Dockerfile copies its tools from. The python base
-  # image's tag comes from the PYTHON_VERSION build argument, so it isn't pinned here.
+  # The GPU benchmark's image: its pinned uv and Python base images. The
+  # cooldown can't apply to the uv image: GHCR doesn't report publication dates.
   - package-ecosystem: "docker"
-    directory: "/"
+    directory: "/benchmarks/gpu"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -77,4 +77,4 @@ updates:
         patterns:
           - "*"
     commit-message:
-      prefix: "ci"
+      prefix: "deps"

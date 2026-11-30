@@ -2,21 +2,21 @@
 # Equivalent to GitLab stages: lint, typing, test, docs, license, sast, sbom
 #
 # Runs for every pull request, and as the first stage of the release in publish.yml,
-# which calls it on the commit pushed to main. Actions are pinned to commit hashes;
-# Dependabot updates them.
+# which calls it on the commit pushed to main. Start it by hand on any branch with
+# `gh workflow run quality-gate.yml --ref <branch>`. Actions are pinned to commit
+# hashes; Dependabot updates them. Every setup-uv step installs the uv version that
+# uv.lock records for the ci dependency group, which Dependabot's uv entry updates.
 name: Quality Gate
 
 on:
   pull_request:
     branches: [main, development]
+  # By hand, for a branch that has no pull request
+  workflow_dispatch:
   workflow_call:
     secrets:
       CODECOV_TOKEN:
         required: false
-    outputs:
-      python-versions:
-        description: The Python versions CI tests, as a JSON list, oldest first
-        value: ${{ jobs.python-versions.outputs.versions }}
 
 permissions:
   contents: read
@@ -29,8 +29,8 @@ jobs:
 
   python-versions:
     # The Python versions to test are the ones the classifiers in pyproject.toml
-    # declare. The pytest matrix reads them here, and Release passes them on to the
-    # Docker stage, so adding a classifier adds a test run and an image.
+    # declare. The pytest matrix reads them here, so adding a classifier adds a test
+    # run.
     runs-on: ubuntu-latest
     outputs:
       versions: ${{ steps.classifiers.outputs.versions }}
@@ -71,6 +71,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Check formatting
@@ -87,6 +89,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Maintainability Index
@@ -121,6 +125,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Check complexity thresholds
@@ -134,6 +140,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Check docstring coverage
@@ -147,6 +155,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Check docstrings
@@ -160,6 +170,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Audit workflows
@@ -175,6 +187,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Type check
@@ -184,32 +198,59 @@ jobs:
 
   pytest:
     # Equivalent to: stages/test.yml → pytest job
-    # Every supported Python; coverage settings live in [tool.coverage] in pyproject.toml
+    # Every supported Python. Coverage is measured on one version, the one that
+    # uploads to Codecov (settings in [tool.coverage] in pyproject.toml); on 3.11
+    # it traces with sys.settrace, which made that job the slowest.
     needs: python-versions
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ${{ fromJSON(needs.python-versions.outputs.versions) }}
+    env:
+      COVERAGE_PYTHON: "3.12"
+      # JAX's persistent compilation cache, kept between runs by actions/cache.
+      # Cache every compilation, not only those over a second; the suite writes
+      # about 50 MB. (Capping it with JAX_COMPILATION_CACHE_MAX_SIZE needs the
+      # filelock package, which isn't installed; without it nothing is cached.)
+      JAX_COMPILATION_CACHE_DIR: .jax-cache
+      JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
+          version-file: uv.lock
           python-version: ${{ matrix.python-version }}
       - run: uv sync --locked --all-groups
 
+      - name: Restore JAX compilations
+        # Saves a new entry every run, restored from the latest one for the same
+        # lock file and Python, so a new uv.lock starts an empty cache. A run reads
+        # only its own branch's or pull request's caches and the default branch's,
+        # so a pull request's first run starts cold.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .jax-cache
+          key: jax-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-${{ github.run_id }}
+          restore-keys: jax-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-
+
       - name: Run tests with coverage
+        if: matrix.python-version == env.COVERAGE_PYTHON
         run: |
-          uv run pytest tests/ \
+          uv run pytest tests/ --durations=30 \
             --cov=metalog_jax \
             --cov-report=term \
             --cov-report=xml:coverage.xml \
             --cov-report=html:coverage_html
 
+      - name: Run tests
+        if: matrix.python-version != env.COVERAGE_PYTHON
+        run: uv run pytest tests/ --durations=30
+
       - name: Upload coverage to Codecov
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == env.COVERAGE_PYTHON
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: coverage.xml
@@ -217,7 +258,7 @@ jobs:
           fail_ci_if_error: false
 
       - name: Upload coverage HTML artifact
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == env.COVERAGE_PYTHON
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-html
@@ -231,6 +272,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Run docstring examples
@@ -245,9 +288,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
 
       - name: Test with the lowest allowed dependency versions
-        run: uv run --isolated --resolution lowest-direct --python 3.11 --group test pytest tests/
+        run: uv run --isolated --resolution lowest-direct --python 3.11 --group test pytest tests/ --durations=30
 
   # === DOCS STAGE ===
 
@@ -265,6 +310,8 @@ jobs:
           sudo apt-get install -y pandoc
 
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Build documentation
@@ -281,6 +328,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Execute notebooks
@@ -302,6 +351,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Check licenses
@@ -331,6 +382,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Run Semgrep scan
@@ -372,6 +425,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
       - name: Run Bandit scan
@@ -403,23 +458,38 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: uv.lock
       - run: uv sync --locked --all-groups
 
-      - name: Install Syft and Grype
-        run: |
-          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
-          curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin
+      # Each action installs the tool release it pins (Syft v1.54.0 and Grype v0.118.0
+      # at these commits) with the install script from that release's tag, which
+      # checks the archive against the release's checksums. Dependabot's
+      # github-actions entry updates them, so its cooldown covers the tools too.
+      - name: Install Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+
+      - name: Install Grype
+        id: grype
+        uses: anchore/scan-action/download-grype@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
 
       - name: Generate SBOM (CycloneDX)
-        run: syft scan dir:.venv -o cyclonedx-json=sbom-cyclonedx.json
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: '"$SYFT" scan dir:.venv -o cyclonedx-json=sbom-cyclonedx.json'
 
       - name: Generate SBOM (SPDX)
-        run: syft scan dir:.venv -o spdx-json=sbom-spdx.json
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: '"$SYFT" scan dir:.venv -o spdx-json=sbom-spdx.json'
 
       - name: Scan for vulnerabilities
+        env:
+          GRYPE: ${{ steps.grype.outputs.cmd }}
         run: |
-          grype sbom:sbom-cyclonedx.json -o json > grype-vulnerabilities.json || true
-          grype sbom:sbom-cyclonedx.json -o table || true
+          "$GRYPE" sbom:sbom-cyclonedx.json -o json > grype-vulnerabilities.json || true
+          "$GRYPE" sbom:sbom-cyclonedx.json -o table || true
 
       - name: Check for critical vulnerabilities
         run: |
@@ -444,9 +514,29 @@ jobs:
 
   quality-gate:
     # This job only passes if ALL parallel jobs succeed. Pull requests require it as
-    # the quality-gate status check; in a release, Build waits for it.
+    # the quality-gate status check; in a release, Build waits for it. The ruleset on
+    # main requires it by this job id, so don't rename it or give it a name.
+    #
+    # Without an if:, a failed check would skip this job rather than fail it, and
+    # GitHub counts a skipped required check as passing. always() rather than
+    # !cancelled(), so a cancelled run fails the check too instead of skipping it.
+    # A skipped job counts as a failure, since none of the jobs above should skip.
     needs: [python-versions, ruff, radon, xenon, interrogate, pydoclint, zizmor, ty, pytest, doctest, lowest-deps, docs, notebooks, license-check, semgrep, bandit, sbom]
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: All quality checks passed
-        run: echo "All quality checks passed successfully!"
+        shell: python
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          import json
+          import os
+
+          needs = json.loads(os.environ["NEEDS"])
+          failed = {job: need["result"] for job, need in needs.items() if need["result"] != "success"}
+          for job, result in failed.items():
+              print(f"::error::{job} ended with: {result}")
+          if failed:
+              raise SystemExit(f"{len(failed)} of {len(needs)} quality checks didn't succeed")
+          print("All quality checks passed successfully!")

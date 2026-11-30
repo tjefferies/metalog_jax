@@ -33,14 +33,16 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
+from metalog_jax.feasibility import TermOrder
 from metalog_jax.metalog import fit
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
 
 SEED: int = 0
 SIZE: int = 90_000
-# Keelin's tables report KS distances to 4 decimals and several fits reproduce them
-# exactly; floating-point evaluation can then land a few ulps above the tabulated value.
-KS_ROUNDING_TOL = 1e-6
+# The acceptable KS distances were calibrated with a cdf that returned the nearest
+# of 9,990 probabilities 0.0001 apart, which moved each distance by up to half a step.
+# cdf is now exact, so a distance can land up to 5e-5 above them.
+KS_ROUNDING_TOL = 5e-5
 
 METALOG_RV_PARAMS = MetalogRandomVariableParameters(
     JaxUniformDistributionParameters(SEED), size=SIZE
@@ -123,7 +125,9 @@ def calculate_ks_distance(
         precomputed_quantiles=True,
     )
 
-    # Fit metalog distribution
+    # Fit metalog distribution, in the term order Keelin (2016) used for his tables;
+    # at 7 terms the Metalog 2.0 order is a different function space
+    metalog_params = metalog_params.replace(term_order=TermOrder.KEELIN_2016)
     metalog = fit(data=data, metalog_params=metalog_params)
 
     # Compute KS distance

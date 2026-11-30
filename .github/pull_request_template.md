@@ -82,8 +82,10 @@ Environment: <!-- OS, Python, jax/jaxlib versions, CPU or GPU -->
 
 <!--
 For changes to fitting, feasibility, grid search, or sampling: before and after
-numbers, the hardware, and the command, e.g.
-uv run python benchmarks/feasible_scaling/bench.py MODE N K REPS
+numbers, the hardware, and the commands. For example, run the CPU benchmark on
+development and on this branch, and compare their tables:
+benchmarks/cpu/run.sh --minutes 10 --out benchmarks/cpu/results/before
+benchmarks/report/collect.sh --dir benchmarks/cpu/results/before --no-charts
 -->
 
 ## Documentation
@@ -114,7 +116,7 @@ checked the numerical results.
 <details>
 <summary>Release PRs only (<code>development</code> → <code>main</code>)</summary>
 
-Merging runs the Release workflow on `main` (Quality Gate → Build → Publish to PyPI and the docs, plus the Docker image), then resets `development` to `main`.
+Merging runs the Release workflow on `main` (Quality Gate → Build → Publish to PyPI and the docs), then resets `development` to `main`.
 
 - [ ] Version in `pyproject.toml` is bumped (PyPI rejects a version that already exists): patch for fixes, minor for features, major for breaking changes
 - [ ] `uv.lock` is refreshed (`uv lock`)

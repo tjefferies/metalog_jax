@@ -63,6 +63,7 @@ make test-quick     # about 3 minutes on a laptop CPU
 | `security` | bandit, semgrep |
 | `license` | pip-licenses |
 | `docs` | sphinx, nbsphinx, ipykernel, kaleido and friends |
+| `ci` | uv, pinned to the version CI's `setup-uv` steps install (they read it from `uv.lock`) |
 
 Runtime dependencies are kept to four: `chex`, `flax`, `jax` and `plotly`. The optional `gpu` extra installs `jax[cuda12]`. The test suite and CI run on CPU.
 
@@ -125,7 +126,7 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
   - Decorate with `@jax.jit`, and pass arguments that determine shapes through `partial(jax.jit, static_argnames=...)`.
   - Don't branch in Python on traced values or call `float()`, `bool()` or `.item()` on them.
   - Keep shapes static so code stays `vmap`-able. Grid search vmaps over datasets, L1 penalties and term counts, and every function in `metalog_jax.feasibility` must work under `jit` and `vmap`.
-- **Term ordering:** the feasibility routines support `TermOrder.KEELIN_2016` (the library's ordering) and `TermOrder.METALOG_2`. Changes there must handle both.
+- **Term ordering:** a model's coefficients are in its `MetalogParameters.term_order`: `TermOrder.METALOG_2` (the default, `DEFAULT_TERM_ORDER`) or `TermOrder.KEELIN_2016`. Code that builds or reads the basis must handle both: build it from `term_basis(num_terms, order)`, the one definition, rather than writing an order out. A default argument for an order is `DEFAULT_TERM_ORDER`, never a member.
 - **Public API:** export new public names through the subpackage `__init__.py` and its `__all__`. A new module needs an `automodule` entry in `docs/source/api/modules.rst`.
 - **Correctness:** check new numerical results against an independent reference: the papers above and the reference implementation credited in `NOTICE`, a closed form, or scipy.
 
@@ -139,7 +140,7 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
 - **Style:** test classes subclass `parameterized.TestCase` or `absltest.TestCase`. Use `@parameterized.named_parameters` for cases and `numpy.testing` for comparisons.
 - **Fixtures:** keep shared fixtures such as parameters and coefficients as class attributes, not module globals.
 - **Docstrings:** keep them to one concise line.
-- **Issue references:** refer to issue numbers in docstrings only, never in test or variable names, for example `"""Regression tests for issue #9: ..."""`.
+- **Issue references:** leave issue numbers out of code, docstrings, comments and documentation, and describe the behavior instead. Link issues from the pull request.
 - **Coverage of cases:** test all four boundedness types and every fit method the change affects. Explain any tolerance in a comment.
 - **Bug fixes:** add a test that fails on `development` and passes with the fix.
 
@@ -151,7 +152,7 @@ make doctest                                                       # docstring e
 make lowest-deps                                                   # lowest allowed versions, Python 3.11
 ```
 
-Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` and CI measure the same thing. CI runs the suite on every Python version the `pyproject.toml` classifiers list (3.11 to 3.14), and again with the lowest versions `pyproject.toml` allows for direct dependencies. To support a new Python version, add its classifier: the test matrix and the release's Docker images both read the list from there.
+Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` and CI measure the same thing. CI runs the suite on every Python version the `pyproject.toml` classifiers list (3.11 to 3.14), and again with the lowest versions `pyproject.toml` allows for direct dependencies. To support a new Python version, add its classifier: the test matrix reads the list from there.
 
 #### Property-based tests
 
@@ -203,11 +204,20 @@ Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` 
 
 ### Performance changes
 
-If you change fitting, feasibility, grid search or sampling performance, include before-and-after numbers and your hardware in the pull request. The benchmarks in `benchmarks/feasible_scaling/` document their own usage, for example:
+If you change fitting, feasibility, grid search or sampling performance, include before-and-after numbers and your hardware in the pull request. Run the CPU benchmark on `development` and on your branch, and compare their tables. Ten minutes each is enough for a comparison:
 
 ```bash
-uv run python benchmarks/feasible_scaling/bench.py MODE N K REPS
+git switch development
+benchmarks/cpu/run.sh --minutes 10 --out benchmarks/cpu/results/before
+git switch your-branch
+benchmarks/cpu/run.sh --minutes 10 --out benchmarks/cpu/results/after
+benchmarks/report/collect.sh --dir benchmarks/cpu/results/before --no-charts
+benchmarks/report/collect.sh --dir benchmarks/cpu/results/after --no-charts
 ```
+
+Close other programs while it runs, so that the timings are steady. Leave these results out of your commits.
+
+The benchmark is a time-boxed plan of batch fits and sampling, each measurement in its own process, with the setup recorded for every run. It runs on the CPU from a checkout (`benchmarks/cpu/run.sh`), on your own GPU from its image (`benchmarks/gpu/run_docker.sh`), or on Runpod's A100, H100 and H200 GPUs (`benchmarks/gpu/run_runpod.sh`). Each script's `--help` documents it. [`benchmarks/README.md`](benchmarks/README.md) maps the folder, and the [GPU benchmark's README](benchmarks/gpu/README.md) has the details.
 
 ### Dependencies and licensing
 
@@ -243,7 +253,7 @@ uv run python benchmarks/feasible_scaling/bench.py MODE N K REPS
    | `interrogate` | docstring coverage at or above the `pyproject.toml` threshold |
    | `pydoclint` | Google-style docstring sections match signatures and bodies |
    | `ty` | type check |
-   | `pytest` | full suite on every Python version in the `pyproject.toml` classifiers (3.11 to 3.14), with branch coverage of at least 95% (3.12 uploads to Codecov) |
+   | `pytest` | full suite on every Python version in the `pyproject.toml` classifiers (3.11 to 3.14); branch coverage of at least 95% is measured on 3.12, which uploads to Codecov |
    | `doctest` | every docstring example runs |
    | `lowest-deps` | full suite on Python 3.11 with the lowest allowed dependency versions |
    | `docs` | Sphinx build with warnings as errors |
@@ -274,10 +284,10 @@ A release is a pull request from `development` into `main`. Before merging it, c
 Merging starts the **Release** workflow (`publish.yml`) on `main`. It runs each stage as a job on the merged commit:
 
 1. **Quality Gate** runs every check.
-2. **Build** packages the wheel and source distribution, and **Docker** builds the CI image once for each tested Python version and pushes each to GHCR, tagged `py<version>` (for example `:py3.14`). `:latest` is the oldest version's image.
+2. **Build** packages the wheel and source distribution.
 3. **Publish** uploads the build to PyPI (trusted publishing, in the `pypi` environment), and **Documentation** deploys the docs to GitHub Pages.
 
-The release runs only when the merge changes `Dockerfile`, `pyproject.toml` or `uv.lock`, so the version bump is what starts it. To re-run a release, for example after a stage failed, start it by hand on `main`: `gh workflow run publish.yml --ref main`. Publishing a version that's already on PyPI fails, so bump the version first if the earlier run got that far.
+The release runs only when the merge changes `pyproject.toml` or `uv.lock`, so the version bump is what starts it. To re-run a release, for example after a stage failed, start it by hand on `main`: `gh workflow run publish.yml --ref main`. Publishing a version that's already on PyPI fails, so bump the version first if the earlier run got that far.
 
 After the merge, the **Sync development** workflow resets `development` to `main`. It refuses if `development` has commits that aren't in `main`; in that case, merge `main` into `development` instead.
 

@@ -28,8 +28,9 @@ RANK_DEFICIENT_MESSAGE = (
     "The metalog basis matrix is rank deficient (numerically singular), so the "
     "least-squares fit is not unique. Use fewer terms or more quantiles. A common "
     "cause: with as many probabilities as terms, symmetric probabilities make the "
-    "Keelin (2016) term assignment used by metalog_jax singular for 7, 11, 15, ... "
-    "terms (Baucells et al. 2025, Proposition 2)."
+    "Keelin (2016) term order, term_order=TermOrder.KEELIN_2016, singular for 7, "
+    "11, 15, ... terms; the default Metalog 2.0 order isn't (Baucells et al. 2025, "
+    "Proposition 2)."
 )
 
 
@@ -73,13 +74,7 @@ class RegularizedParameters:
             ...     if isinstance(params, LassoParameters):
             ...         print(f"Lasso with L1={params.lam}")
             >>>
-            >>> lasso_params = LassoParameters(
-            ...     lam=1.0,
-            ...     learning_rate=0.01,
-            ...     num_iters=500,
-            ...     tol=1e-6,
-            ...     momentum=0.9
-            ... )
+            >>> lasso_params = LassoParameters(lam=1.0, num_iters=500, tol=1e-6)
             >>> validate_regularization(lasso_params)  # Valid
             Lasso with L1=1.0
 
@@ -87,13 +82,7 @@ class RegularizedParameters:
 
             >>> # Lasso regression (L1 only)
             >>> from metalog_jax.regression.lasso import LassoParameters
-            >>> lasso = LassoParameters(
-            ...     lam=0.5,
-            ...     learning_rate=0.01,
-            ...     num_iters=500,
-            ...     tol=1e-6,
-            ...     momentum=0.9
-            ... )
+            >>> lasso = LassoParameters(lam=0.5, num_iters=500, tol=1e-6)
             >>> isinstance(lasso, RegularizedParameters)
             True
 
@@ -142,7 +131,7 @@ def has_full_column_rank(X: chex.Array) -> chex.Array:
 def assert_full_column_rank(X: chex.Array) -> None:
     """Raise when ``X`` is rank deficient, so least squares has no unique solution.
 
-    Uses ``checkify`` so it also works under ``vmap`` (e.g. ``fit_grid_datasets``).
+    Uses ``checkify`` so it also works under ``vmap``.
 
     Args:
         X: Design matrix of shape (n_samples, n_features).

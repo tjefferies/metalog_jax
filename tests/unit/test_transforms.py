@@ -6,12 +6,15 @@ inside transforms use checkify, so jitted calls are wrapped in checkify.checkify
 """
 # Copyright: Travis Jefferies 2026
 
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
 from jax.experimental import checkify
 
+from metalog_jax import feasibility
 from metalog_jax.base import (
     MetalogBoundedness,
     MetalogFitMethod,
@@ -20,13 +23,37 @@ from metalog_jax.base import (
     MetalogRandomVariableParameters,
     SPTMetalogParameters,
 )
-from metalog_jax.feasibility import get_engine
+from metalog_jax.feasibility import TermOrder, get_engine
 from metalog_jax.metalog import Metalog, fit, fit_spt_metalog
 from metalog_jax.utils import (
     DEFAULT_Y,
     HDRPRNGParameters,
     JaxUniformDistributionParameters,
 )
+
+
+class _CompileCounter:
+    """Count XLA compilations, from the event jax.monitoring records for each.
+
+    jax 0.8.0, the oldest supported version, can't unregister a listener, so one
+    counter is registered for the whole test session.
+    """
+
+    EVENT = "/jax/core/compile/backend_compile_duration"
+
+    def __init__(self):
+        """Register the listener."""
+        self.count = 0
+        jax.monitoring.register_event_duration_secs_listener(self._record)
+
+    def _record(self, event, duration, **kwargs):
+        """Count a compilation event."""
+        del duration, kwargs
+        if event == self.EVENT:
+            self.count += 1
+
+
+_COMPILES = _CompileCounter()
 
 
 class TransformTestBase(parameterized.TestCase):
@@ -54,9 +81,6 @@ class TransformTestBase(parameterized.TestCase):
     # Compiled and eager code can round differently, including in the iterative
     # Lasso and feasible solvers, so allow more than float64 epsilon
     RTOL = 1e-9
-    # Bounded and semi-bounded moments average 20,000 fixed-seed draws; compiled
-    # code sums the same draws in a different order
-    MOMENT_RTOL = 1e-7
 
     def _data(self, scale=1.0):
         """Return MetalogInputData for the class samples, optionally scaled."""
@@ -104,7 +128,7 @@ class TransformTestBase(parameterized.TestCase):
 
 
 class JitTest(TransformTestBase):
-    """Regression tests for issue #25: jax.jit over models and parameters."""
+    """Regression tests: jax.jit over models and parameters."""
 
     @parameterized.named_parameters(*TransformTestBase.BOUNDEDNESS_CASES)
     def test_jit_over_probabilities_matches_eager(self, boundedness, lower, upper):
@@ -128,9 +152,7 @@ class JitTest(TransformTestBase):
         for name in ("mean", "var", "std"):
             with self.subTest(method=name):
                 jitted = self._checked_jit(lambda mm, name=name: getattr(mm, name))
-                np.testing.assert_allclose(
-                    jitted(m), getattr(m, name), rtol=self.MOMENT_RTOL
-                )
+                np.testing.assert_allclose(jitted(m), getattr(m, name), rtol=self.RTOL)
 
     @parameterized.named_parameters(*TransformTestBase.FIT_CASES)
     def test_jit_fit_with_parameters_argument_matches_eager(
@@ -198,7 +220,7 @@ class JitTest(TransformTestBase):
 
 
 class VmapTest(TransformTestBase):
-    """Regression tests for issue #25: jax.vmap over stacked models and bounds."""
+    """Regression tests: jax.vmap over stacked models and bounds."""
 
     @parameterized.named_parameters(*TransformTestBase.BOUNDEDNESS_CASES)
     def test_vmap_over_stacked_models_matches_loop(self, boundedness, lower, upper):
@@ -258,7 +280,7 @@ class VmapTest(TransformTestBase):
 
 
 class RvsTest(TransformTestBase):
-    """Regression tests for issue #25: rvs under jax.jit and jax.vmap."""
+    """Regression tests: rvs under jax.jit and jax.vmap."""
 
     SIZE = 50
 
@@ -310,7 +332,7 @@ class RvsTest(TransformTestBase):
 
 
 class FromValuesTest(TransformTestBase):
-    """Regression tests for issue #25: MetalogInputData.from_values in transforms."""
+    """Regression tests: MetalogInputData.from_values in transforms."""
 
     def _batch(self):
         """Return three sample arrays of the same length."""
@@ -438,19 +460,78 @@ class StaticFieldsTest(TransformTestBase):
 
     @parameterized.named_parameters(*SAVED_JSON)
     def test_saved_json_is_unchanged(self, boundedness, lower, upper, saved):
-        """Earlier JSON loads to the same model, and dumps() writes it unchanged."""
+        """Earlier JSON loads to the same model, and dumps() writes it unchanged.
+
+        Earlier versions had only the 2016 term order, so their models have it.
+        """
         params = MetalogParameters(
             boundedness=boundedness,
             method=MetalogFitMethod.OLS,
             lower_bound=lower,
             upper_bound=upper,
             num_terms=3,
+            term_order=TermOrder.KEELIN_2016,
         )
         m = Metalog(params, jnp.array([0.5, 1.0, 0.25]))
         loaded = Metalog.loads(saved)
         self.assertEqual(loaded, m)
         self.assertIs(loaded.boundedness, boundedness)
         self.assertEqual(m.dumps(), saved)
+
+
+class CompileOnceTest(TransformTestBase):
+    """Regression tests: calling a method again doesn't recompile.
+
+    pdf, rvs and Lasso fits used to define their jitted functions on every call, so
+    every call recompiled them. pdf took about 15 ms a call, and ppf, cdf and fit
+    paid it too, through assert_fitted.
+    """
+
+    def _assert_no_recompile(self, call):
+        """After a first call, which may compile, two more calls compile nothing."""
+        jax.block_until_ready(call())
+        before = _COMPILES.count
+        for _ in range(2):
+            jax.block_until_ready(call())
+        self.assertEqual(_COMPILES.count - before, 0)
+
+    @parameterized.named_parameters(*TransformTestBase.FIT_CASES)
+    def test_fit_and_methods_compile_once(self, boundedness, lower, upper, method):
+        """Fitting and each method compile once for a model, not on every call."""
+        data = self._data()
+        params = self._params(boundedness, lower, upper, method)
+        m = fit(data, params)
+        calls = {
+            "fit": lambda: fit(data, params).a,
+            **{name: partial(f, m, v) for name, f, v in self._methods()},
+            "cdf of a float": lambda: m.cdf(5.0),
+            "mode": lambda: m.mode,
+            "mean": lambda: m.mean,
+            "rvs with jax.random": lambda: m.rvs(
+                MetalogRandomVariableParameters(
+                    prng_params=JaxUniformDistributionParameters(seed=0), size=10
+                )
+            ),
+            "rvs with HDR": lambda: m.rvs(
+                MetalogRandomVariableParameters(
+                    prng_params=HDRPRNGParameters(), size=10
+                )
+            ),
+        }
+        for name, call in calls.items():
+            with self.subTest(name):
+                self._assert_no_recompile(call)
+
+    @parameterized.parameters("check_feasibility", "is_feasible", "highest_mode")
+    def test_feasibility_functions_are_jitted(self, name):
+        """They're jitted with the engine static; eagerly they took about 2 s a call."""
+        fn = getattr(feasibility, name)
+        engine = get_engine(5)
+        a = jnp.array([1.0, 1.0, 0.1, 0.1, 0.1])
+
+        fn.lower(engine, a)  # only jitted functions have lower
+
+        self._assert_no_recompile(lambda: fn(engine, a))
 
 
 if __name__ == "__main__":

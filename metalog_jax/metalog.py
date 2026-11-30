@@ -32,6 +32,7 @@ import chex
 import jax
 import jax.numpy as jnp
 from flax import struct
+from jax.experimental import checkify
 
 from metalog_jax.base import (
     MetalogBase,
@@ -42,7 +43,14 @@ from metalog_jax.base import (
     SPTMetalogParameters,
 )
 from metalog_jax.feasibility.a_star import fit_feasible
+from metalog_jax.feasibility.engine import (
+    DEFAULT_TERM_ORDER,
+    TermOrder,
+    convert_term_order,
+)
 from metalog_jax.regression import (
+    LassoModel,
+    RegressionModel,
     RegularizedParameters,
     fit_lasso,
     fit_ordinary_least_squares,
@@ -58,10 +66,12 @@ from metalog_jax.utils import (
 # Keelin 2016 rounds it to 1.66711).
 THETA_3 = 1.6671131192019295
 
-# Dispatch table mapping fit methods to their implementation functions
+# Dispatch table mapping fit methods to their implementation functions. The first
+# basis column is the intercept, a1, which Lasso leaves unpenalized, so that the
+# penalty doesn't depend on the data's location.
 _FIT_METHOD_DISPATCH = {
     MetalogFitMethod.OLS: fit_ordinary_least_squares,
-    MetalogFitMethod.Lasso: fit_lasso,
+    MetalogFitMethod.Lasso: partial(fit_lasso, intercept=True),
     MetalogFitMethod.Feasible: fit_feasible,
 }
 
@@ -72,6 +82,7 @@ _METHODS_WITH_HYPERPARAMS = frozenset({MetalogFitMethod.Lasso})
 def _get_fit_function(
     method: MetalogFitMethod,
     hyperparams: RegularizedParameters = None,
+    term_order: TermOrder = DEFAULT_TERM_ORDER,
 ) -> Callable:
     """Get the appropriate fit function for the given method.
 
@@ -90,6 +101,8 @@ def _get_fit_function(
             hyperparameters are bound to the fit function using functools.partial.
             Should be an instance of metalog_jax.regression.lasso.LassoParameters
             for Lasso method. Must be None for OLS and Feasible, which take none.
+        term_order: The design matrix's term order, which Feasible's solver needs
+            to read the coefficients as location and scale polynomials.
 
     Returns:
         Callable fit function, optionally with hyperparams bound via partial.
@@ -105,6 +118,8 @@ def _get_fit_function(
             f"method type {type(method)} not type MetalogFitMethod!"
         ) from None
 
+    if method == MetalogFitMethod.Feasible:
+        fit_func = partial(fit_func, order=term_order)
     if hyperparams is None:
         return fit_func
     if method not in _METHODS_WITH_HYPERPARAMS:
@@ -447,6 +462,39 @@ class Metalog(MetalogBase):
         """
         return self.metalog_params.method
 
+    def with_term_order(self, term_order: TermOrder) -> "Metalog":
+        """Return the same distribution with its coefficients in another term order.
+
+        The orders agree for up to 6 terms. For other k outside {7, 11, 15, ...},
+        they hold the same basis functions in a different order, so reordering the
+        coefficients gives the same quantile function, density and moments. For k
+        in {7, 11, 15, ...}, the k-th term differs (x^p in one order and x^p L in
+        the other, with x = y - 0.5 and L = ln(y/(1-y))), so no reordering gives the
+        same distribution: refit with the other order instead.
+
+        Args:
+            term_order: The order to write the coefficients in.
+
+        Returns:
+            Metalog: A model with ``term_order`` and reordered coefficients, or this
+                one if it already has that order. A batch of models (``a`` of shape
+                (..., k)) is reordered along its last axis.
+
+        Raises:
+            ValueError: If ``term_order`` isn't a TermOrder, or the two orders span
+                different functions at this number of terms.
+
+        See Also:
+            metalog_jax.feasibility.convert_term_order: The same for a raw
+                coefficient vector, such as one from another metalog tool.
+        """  # noqa: DOC502
+        if term_order == self.term_order and isinstance(term_order, TermOrder):
+            return self
+        return self.replace(
+            metalog_params=self.metalog_params.replace(term_order=term_order),
+            a=convert_term_order(self.a, self.term_order, term_order),
+        )
+
 
 def fit(
     data: MetalogInputData,
@@ -499,8 +547,13 @@ def fit(
             by ``assert_fitted()`` before returning.
         checkify.JaxRuntimeError: For OLS and Feasible, if the basis matrix is rank
             deficient so the fit is not unique (e.g. n = k symmetric probabilities
-            with 7, 11, 15, ... terms; Baucells et al. 2025, Proposition 2), or if
-            Feasible cannot certify its result.
+            with 7, 11, 15, ... terms in the 2016 order,
+            ``term_order=TermOrder.KEELIN_2016``; the default Metalog 2.0 order has
+            full rank there, Baucells et al. 2025, Proposition 2), or if Feasible
+            cannot certify its result.
+        checkify.JaxRuntimeError: For Lasso, if the coefficients aren't finite, or
+            the solver stopped at LassoParameters.num_iters steps without
+            converging. Both are checked before the density.
 
     Example:
         Basic usage with OLS (no regularization):
@@ -551,9 +604,37 @@ def fit(
         Properties of the Metalog Distribution. Darden Business School Working
         Paper No. 5279416. https://doi.org/10.2139/ssrn.5279416
     """  # noqa: DOC502
-    metalog = _fit_coefficients(data, metalog_params, regression_hyperparams)
+    metalog, model = _fit_regression(data, metalog_params, regression_hyperparams)
+    _assert_lasso_solved(model)
     metalog.assert_fitted()
     return metalog
+
+
+def _assert_lasso_solved(model: RegressionModel) -> None:
+    """Raise if a Lasso fit isn't finite or stopped before converging.
+
+    Other fit methods return models without a convergence flag, and pass.
+
+    Args:
+        model: The regression model that fitted the coefficients.
+
+    Raises:
+        checkify.JaxRuntimeError: If the Lasso coefficients aren't finite, or the
+            solver stopped at LassoParameters.num_iters steps.
+    """  # noqa: DOC502
+    if not isinstance(model, LassoModel):
+        return
+    checkify.check(
+        jnp.all(jnp.isfinite(model.weights)),
+        "The Lasso coefficients aren't finite; check that the data are finite "
+        "and lie inside the bounds.",
+    )
+    checkify.check(
+        model.converged,
+        "Lasso stopped after {} steps without meeting its optimality "
+        "conditions; raise LassoParameters.num_iters.",
+        model.iterations,
+    )
 
 
 def _fit_coefficients(
@@ -579,14 +660,40 @@ def _fit_coefficients(
         checkify.JaxRuntimeError: For OLS and Feasible, if the basis matrix is rank
             deficient, or if Feasible cannot certify its result.
     """  # noqa: DOC502
+    return _fit_regression(data, metalog_params, regression_hyperparams)[0]
+
+
+def _fit_regression(
+    data: MetalogInputData,
+    metalog_params: MetalogParameters,
+    regression_hyperparams: RegularizedParameters = None,
+) -> tuple[Metalog, RegressionModel]:
+    """Fit the coefficients, and return the regression model with the metalog.
+
+    Args:
+        data: Input data, as for fit().
+        metalog_params: Parameters, as for fit().
+        regression_hyperparams: Lasso hyperparameters, as for fit().
+
+    Returns:
+        tuple[Metalog, RegressionModel]: The fitted metalog, which may be
+        infeasible, and the model, which for Lasso says whether it converged.
+
+    Raises:
+        TypeError: As fit() does, for an invalid method or hyperparameters.
+        checkify.JaxRuntimeError: For OLS and Feasible, if the basis matrix is rank
+            deficient, or if Feasible cannot certify its result.
+    """  # noqa: DOC502
     quantiles = Metalog.get_quantiles(data=data, metalog_params=metalog_params)
     target = Metalog.get_target(data=data, metalog_params=metalog_params)
 
-    fit_method = _get_fit_function(metalog_params.method, regression_hyperparams)
+    fit_method = _get_fit_function(
+        metalog_params.method, regression_hyperparams, metalog_params.term_order
+    )
     if metalog_params.method != MetalogFitMethod.Lasso:  # Lasso is regularized
         assert_full_column_rank(target)
     model = fit_method(target, quantiles)
-    return Metalog(metalog_params=metalog_params, a=model.weights)
+    return Metalog(metalog_params=metalog_params, a=model.weights), model
 
 
 @jax.jit
@@ -1302,8 +1409,12 @@ class GridResult:
             (Baucells et al. 2025, Proposition 5 with Algorithm 1). An infeasible
             fit's quantile function isn't increasing, so its ``ks_dist`` isn't a
             distance between two distributions, and ``find_best_config`` and
-            ``extract_best_from_grid`` skip it. Every grid function fills this in;
+            ``extract_best_from_grid`` skip it. fit_grid fills this in;
             it's None for a GridResult built without it.
+        iterations: For a MetalogFitMethod.Feasible grid, each fit's number of
+            exchange iterations (QP solves), with the same shape as ``ks_dist``: 0
+            when the OLS fit was already feasible, and so needed none. It shows
+            what a grid's fits cost. None for OLS and Lasso grids.
 
     Note:
         - This class is immutable due to the `struct.dataclass` decorator
@@ -1334,3 +1445,4 @@ class GridResult:
     metalog: Metalog | SPTMetalog
     ks_dist: chex.Scalar
     feasible: chex.Array | None = None
+    iterations: chex.Array | None = None

@@ -1,4 +1,4 @@
-"""Property-based tests for issue #29: invariants checked on generated inputs.
+"""Property-based tests: invariants checked on generated inputs.
 
 Each test states an invariant that holds for every feasible metalog, whatever its
 boundedness, fit method or number of terms, and Hypothesis checks it on generated
@@ -30,16 +30,8 @@ from metalog_jax.base import (
     MetalogRandomVariableParameters,
     SPTMetalogParameters,
 )
-from metalog_jax.grid_search import (
-    find_best_config,
-    fit_grid,
-    fit_grid_datasets,
-    fit_grid_datasets_hyperparams,
-    fit_grid_datasets_num_terms,
-    fit_grid_full,
-    fit_grid_hyperparams,
-    fit_grid_num_terms,
-)
+from metalog_jax.feasibility import TermOrder
+from metalog_jax.grid_search import find_best_config, fit_grid
 from metalog_jax.metalog import THETA_3, Metalog, SPTMetalog, fit, fit_spt_metalog
 from metalog_jax.regression import fit_ordinary_least_squares
 from metalog_jax.utils import (
@@ -96,7 +88,7 @@ class MetalogPropertiesTest(parameterized.TestCase):
     @FEW
     @given(m=strategies.metalogs(), y=strategies.probabilities())
     def test_r_aliases_match(self, m, y):
-        """Regression test for issue #14: q, p and d match ppf, cdf and pdf(cdf)."""
+        """Regression test: q, p and d match ppf, cdf and pdf(cdf)."""
         x = m.ppf(y)
         c = m.cdf(x)
         np.testing.assert_array_equal(m.q(y), x)
@@ -105,14 +97,19 @@ class MetalogPropertiesTest(parameterized.TestCase):
 
     @given(m=strategies.metalogs(), y=strategies.probabilities())
     def test_cdf_inverts_ppf(self, m, y):
-        """cdf(ppf(y)) is within one DEFAULT_Y_FULL step of y."""
-        # cdf returns the DEFAULT_Y_FULL probability whose quantile is nearest, and
-        # ppf is increasing, so that is one of the two grid points either side of y
-        np.testing.assert_allclose(m.cdf(m.ppf(y)), y, rtol=0, atol=1e-4 + 1e-12)
+        """Regression test: cdf(ppf(y)) is y, to rounding.
+
+        cdf used to return the nearest of 9,990 probabilities 0.0001 apart. The
+        drawn probabilities are multiples of 0.001, which that grid contains, so
+        shift them off it.
+        """
+        y = y + 3.7e-5
+        np.testing.assert_allclose(m.cdf(m.ppf(y)), y, rtol=1e-9)
+        np.testing.assert_allclose(m.sf(m.ppf(y)), 1 - y, rtol=1e-9)
 
     @given(m=strategies.metalogs(), y=strategies.probabilities())
     def test_ppf_is_the_back_transform_of_the_unbounded_ppf(self, m, y):
-        """Regression test for issue #14: ppf back-transforms the unbounded ppf."""
+        """Regression test: ppf back-transforms the unbounded ppf."""
         unbounded = m.metalog_params.replace(boundedness=MetalogBoundedness.UNBOUNDED)
         z = m.replace(metalog_params=unbounded).ppf(y)
         expected = strategies.from_unbounded_scale(
@@ -184,7 +181,7 @@ class MetalogPropertiesTest(parameterized.TestCase):
     @FEW
     @given(m=strategies.metalogs(), y=strategies.probabilities())
     def test_results_do_not_depend_on_the_coefficient_container(self, m, y):
-        """Regression test for issue #9: list, tuple and NumPy coefficients match JAX."""
+        """Regression test: list, tuple and NumPy coefficients match JAX."""
         a = np.asarray(m.a)
         expected = (m.ppf(y), m.pdf(y))
         for container in (a.tolist(), tuple(a.tolist()), a):
@@ -205,11 +202,34 @@ class MetalogPropertiesTest(parameterized.TestCase):
     @FEW
     @given(m=strategies.metalogs(), y=strategies.probabilities())
     def test_float32_probabilities_match_float64(self, m, y):
-        """Regression test for issue #26: float32 probabilities lose no precision."""
+        """Regression test: float32 probabilities lose no precision."""
         y32 = y.astype(jnp.float32)
         y64 = y32.astype(jnp.float64)
         np.testing.assert_array_equal(m.ppf(y32), m.ppf(y64))
         np.testing.assert_array_equal(m.pdf(y32), m.pdf(y64))
+
+
+class TermOrderPropertiesTest(parameterized.TestCase):
+    """Rewriting a metalog in the other term order keeps its distribution."""
+
+    @FEW
+    @given(m=strategies.metalogs(term_counts=(3, 5, 9)), y=strategies.probabilities())
+    def test_conversion_keeps_the_distribution(self, m, y):
+        """The quantiles and density don't change, and converting back is exact."""
+        other = (
+            TermOrder.KEELIN_2016
+            if m.term_order == TermOrder.METALOG_2
+            else TermOrder.METALOG_2
+        )
+        converted = m.with_term_order(other)
+        x = np.asarray(m.ppf(y))
+        # Reordering the sum changes only its rounding
+        np.testing.assert_allclose(
+            converted.ppf(y), x, rtol=1e-12, atol=1e-12 * np.max(np.abs(x))
+        )
+        np.testing.assert_allclose(converted.pdf(y), m.pdf(y), rtol=1e-10)
+        back = converted.with_term_order(m.term_order)
+        np.testing.assert_array_equal(back.a, m.a)
 
 
 class UnboundedMetalogPropertiesTest(parameterized.TestCase):
@@ -463,9 +483,9 @@ class FitPropertiesTest(parameterized.TestCase):
         refits = {
             "OLS": fit(data, ols).a,
             "Feasible": fit(data, ols.replace(method=MetalogFitMethod.Feasible)).a,
-            "fit_grid": fit_grid(
-                x, DEFAULT_Y, ols, num_terms=[m.num_terms], precomputed_quantiles=True
-            ).metalog.a[0],
+            "fit_grid": fit_grid(x, DEFAULT_Y, ols, num_terms=[m.num_terms]).metalog.a[
+                0
+            ],
         }
         # The quantiles reach y = 0.001 and 0.999, where the log and logit transforms
         # of values near a bound lose up to about 1e-7 of relative precision
@@ -515,7 +535,7 @@ class FitPropertiesTest(parameterized.TestCase):
 
 
 class TransformPropertiesTest(parameterized.TestCase):
-    """Regression tests for issue #25: jax.jit and jax.vmap match eager calls."""
+    """Regression tests: jax.jit and jax.vmap match eager calls."""
 
     RV_SIZE = 25
     # Each combination of static fields compiles once, so draw fewer term counts
@@ -614,7 +634,7 @@ class TransformPropertiesTest(parameterized.TestCase):
 
 
 class SPTPropertiesTest(parameterized.TestCase):
-    """Regression tests for issues #20, #23 and #24: SPT fits match Keelin (2016)."""
+    """Regression tests: SPT fits match Keelin (2016)."""
 
     @staticmethod
     def _three_term_ratio(q, params):
@@ -663,7 +683,7 @@ class SPTPropertiesTest(parameterized.TestCase):
 
     @given(triplet=strategies.spt_triplets(feasible=True))
     def test_serialization_round_trip(self, triplet):
-        """Regression test for issue #31: SPTMetalog.loads(dumps(m)) equals m."""
+        """Regression test: SPTMetalog.loads(dumps(m)) equals m."""
         q, params = triplet
         m = fit_spt_metalog(jnp.asarray(q), params, precomputed_quantiles=True)
         loaded = SPTMetalog.loads(m.dumps())
@@ -738,7 +758,7 @@ class SPTPropertiesTest(parameterized.TestCase):
 
 
 class GridSearchPropertiesTest(parameterized.TestCase):
-    """Regression tests for issues #26 and #40: grid fits' scores and feasibility."""
+    """Regression tests: grid fits' scores and feasibility."""
 
     L1 = (0.0, 0.01)
     NUM_TERMS = (3, 9)
@@ -756,7 +776,7 @@ class GridSearchPropertiesTest(parameterized.TestCase):
             self.assertAlmostEqual(float(ks_i), float(ks_distance(x, fitted)))
 
     def _grids(self, dataset, boundedness, data):
-        """Run all seven grid functions on a generated dataset, flagging infeasible fits.
+        """Fit a generated dataset in each grid configuration, flagging infeasible fits.
 
         Returns:
             The OLS parameters, and (result, number of terms of each fit) pairs.
@@ -764,7 +784,7 @@ class GridSearchPropertiesTest(parameterized.TestCase):
         x, y = dataset
         x = jnp.asarray(x)
         lower, upper = data.draw(strategies.bounds_around(boundedness, x))
-        ols, lasso = (
+        ols, lasso, feasible = (
             MetalogParameters(
                 boundedness=boundedness,
                 method=method,
@@ -772,34 +792,23 @@ class GridSearchPropertiesTest(parameterized.TestCase):
                 upper_bound=upper,
                 num_terms=3,
             )
-            for method in (MetalogFitMethod.OLS, MetalogFitMethod.Lasso)
+            for method in (
+                MetalogFitMethod.OLS,
+                MetalogFitMethod.Lasso,
+                MetalogFitMethod.Feasible,
+            )
         )
-        input_data = MetalogInputData.from_values(x, y, precomputed_quantiles=True)
         bx, by = jnp.stack([x, x]), jnp.stack([y, y])
         l1 = jnp.asarray(self.L1)
         terms = list(self.NUM_TERMS)
-        flag = {"on_infeasible": "flag"}
         grids = (
-            (fit_grid(x, y, ols, num_terms=terms, precomputed_quantiles=True), terms),
-            (fit_grid_num_terms(input_data, ols, terms), terms),
-            (
-                fit_grid_datasets_num_terms(
-                    bx, by, ols, terms, precomputed_quantiles=True
-                ),
-                terms,
-            ),
-            (
-                fit_grid_full(bx, by, lasso, l1, terms, precomputed_quantiles=True),
-                terms,
-            ),
-            (fit_grid_datasets(bx, by, ols, precomputed_quantiles=True, **flag), 3),
-            (fit_grid_hyperparams(input_data, lasso, l1, **flag), 3),
-            (
-                fit_grid_datasets_hyperparams(
-                    bx, by, lasso, l1, precomputed_quantiles=True, **flag
-                ),
-                3,
-            ),
+            (fit_grid(x, y, ols, num_terms=terms), terms),
+            (fit_grid(bx, by, ols, num_terms=terms), terms),
+            (fit_grid(bx, by, lasso, l1_penalties=l1, num_terms=terms), terms),
+            (fit_grid(bx, by, ols), 3),
+            (fit_grid(x, y, lasso, l1_penalties=l1), 3),
+            (fit_grid(bx, by, lasso, l1_penalties=l1), 3),
+            (fit_grid(bx, by, feasible, num_terms=terms), terms),
         )
         return x, y, ols, grids
 
@@ -809,10 +818,8 @@ class GridSearchPropertiesTest(parameterized.TestCase):
         boundedness=st.sampled_from(strategies.BOUNDEDNESS),
         data=st.data(),
     )
-    def test_grid_functions_score_at_the_data_probabilities(
-        self, dataset, boundedness, data
-    ):
-        """Every grid function's KS distance uses its fit's quantiles at the data's y."""
+    def test_grids_score_at_the_data_probabilities(self, dataset, boundedness, data):
+        """Every grid's KS distance uses its fit's quantiles at the data's y."""
         x, y, ols, grids = self._grids(dataset, boundedness, data)
         for result, _ in grids:
             self._assert_scored_at_y(result, x, y, ols)
@@ -850,7 +857,7 @@ class GridSearchPropertiesTest(parameterized.TestCase):
 
 
 class RvsPropertiesTest(parameterized.TestCase):
-    """Regression tests for issue #26: rvs uses every HDR parameter."""
+    """Regression tests: rvs uses every HDR parameter."""
 
     @FEW
     @given(m=strategies.metalogs(), stream=strategies.hdr_streams())
@@ -888,7 +895,7 @@ def _as_python(equation):
 
 
 class DisplayPropertiesTest(parameterized.TestCase):
-    """Regression tests for issue #41: the printed equation is the model."""
+    """Regression tests: the printed equation is the model."""
 
     def assert_printed_equation_is_the_model(self, m, y):
         """Evaluate Q(y), printed at 17 digits with M(y) substituted, against ppf."""

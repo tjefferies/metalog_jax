@@ -35,6 +35,7 @@ from metalog_jax.feasibility import (
     raw_moment,
     summary_stats,
 )
+from metalog_jax.feasibility.a_star import _MIN_ROUND, _round_size, solve_batch
 from metalog_jax.metalog import THETA_3, Metalog, fit
 from metalog_jax.utils import DEFAULT_Y, DEFAULT_Y_FULL
 
@@ -273,7 +274,9 @@ class TestAStar:
 
     def test_full_rank_flag_proposition_2(self):
         """With n = k = 7 symmetric probabilities the Keelin basis is singular."""
-        keelin = best_feasible_fit(SYMMETRIC_7_X, SYMMETRIC_7_Y, 7)
+        keelin = best_feasible_fit(
+            SYMMETRIC_7_X, SYMMETRIC_7_Y, 7, order=TermOrder.KEELIN_2016
+        )
         metalog2 = best_feasible_fit(SYMMETRIC_7_X, SYMMETRIC_7_Y, 7, order=M2)
         assert not bool(keelin.full_rank)
         assert bool(metalog2.full_rank)
@@ -315,7 +318,10 @@ class TestFitIntegration:
         "method", [MetalogFitMethod.OLS, MetalogFitMethod.Feasible]
     )
     def test_rank_deficient_basis_raises(self, method):
-        """Proposition 2: 7 symmetric percentiles and 7 terms have no unique fit."""
+        """Proposition 2: 7 symmetric percentiles and 7 terms in the 2016 order.
+
+        The basis has no unique fit there; the default Metalog 2.0 order's does.
+        """
         data = MetalogInputData.from_values(
             SYMMETRIC_7_X, SYMMETRIC_7_Y, precomputed_quantiles=True
         )
@@ -325,6 +331,7 @@ class TestFitIntegration:
             lower_bound=0.0,
             upper_bound=0.0,
             num_terms=7,
+            term_order=TermOrder.KEELIN_2016,
         )
         with pytest.raises(Exception, match="rank deficient"):
             fit(data, params)
@@ -479,7 +486,7 @@ class TestModes:
 
 
 class TestMetalogMomentProperties:
-    """Metalog moment properties: exact when unbounded, Monte Carlo when bounded."""
+    """Metalog moment properties: closed form when unbounded, quadrature when bounded."""
 
     X = jnp.array([2.1, 3.5, 4.2, 5.8, 6.1, 7.3, 8.9, 12.4, 15.2, 18.7])
 
@@ -542,40 +549,128 @@ class TestMetalogMomentProperties:
         m = fit_spt_metalog(self.X, params)
         self._assert_moments(m, self._by_quadrature(m))
 
-    def test_bounded_moments_still_use_monte_carlo(self):
-        """Semi-bounded metalogs keep the seeded 20,000-draw estimate."""
-        from metalog_jax.base.parameters import MetalogRandomVariableParameters
-        from metalog_jax.utils import JaxUniformDistributionParameters
+    @pytest.mark.parametrize(
+        "boundedness,upper,method",
+        [
+            (MetalogBoundedness.STRICTLY_LOWER_BOUND, 0.0, MetalogFitMethod.OLS),
+            (MetalogBoundedness.STRICTLY_UPPER_BOUND, 30.0, MetalogFitMethod.Feasible),
+            (MetalogBoundedness.BOUNDED, 30.0, MetalogFitMethod.Feasible),
+        ],
+    )
+    def test_bounded_moments_match_quadrature(self, boundedness, upper, method):
+        """Regression test: bounded moments are integrals, not draws.
 
+        They averaged 20,000 draws from a 9,990-point table, which biased them
+        (0.31% for a lognormal fit). The tails of these fits are light, s = 0.04
+        to 0.12 at their open ends, so the trapezoid reference truncated at
+        |logit(y)| = 30 is accurate to about 1e-10.
+        """
         data = MetalogInputData.from_values(
             self.X, DEFAULT_Y, precomputed_quantiles=False
         )
         m = fit(
             data,
             MetalogParameters(
-                boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
-                method=MetalogFitMethod.OLS,
+                boundedness=boundedness,
+                method=method,
                 lower_bound=0.0,
-                upper_bound=0.0,
+                upper_bound=upper,
                 num_terms=4,
             ),
         )
-        rv = m.rvs(
-            MetalogRandomVariableParameters(
-                prng_params=JaxUniformDistributionParameters(seed=0), size=20_000
-            )
+        self._assert_moments(m, self._by_quadrature(m))
+
+
+def _quantile_batch(n, num_samples=200):
+    """Quantiles at DEFAULT_Y of lognormal samples: 9-term fits need 0 to 7 iterations."""
+    return jnp.asarray(
+        np.stack(
+            [
+                np.quantile(
+                    np.random.default_rng(j).lognormal(1, 0.9, num_samples),
+                    np.asarray(DEFAULT_Y),
+                )
+                for j in range(n)
+            ]
         )
-        assert float(m.mean) == float(jnp.mean(rv))
-        assert float(m.var) == float(jnp.var(rv))
-        assert float(m.std) == float(jnp.std(rv))
-        c = rv - jnp.mean(rv)
-        m2 = jnp.mean(c**2)
-        np.testing.assert_allclose(
-            float(m.skewness), float(jnp.mean(c**3) / m2**1.5), rtol=1e-12
+    )
+
+
+class TestSolveBatch:
+    """solve_batch gives vmap(best_feasible_fit)'s fits, after triage and in rounds."""
+
+    K = 9
+    ENGINE = get_engine(K)
+    X = _quantile_batch(32)
+    Y = design_matrix(ENGINE, DEFAULT_Y)
+    REFERENCE = jax.vmap(lambda x: best_feasible_fit(x, DEFAULT_Y, num_terms=9))(X)
+    BATCH = solve_batch(ENGINE, Y, X, shared=True)
+
+    def assert_close(self, actual, expected):
+        """Each fit agrees to 1e-7 of its largest coefficient.
+
+        The exchange method's interior-point projection amplifies rounding about
+        ten-million-fold: perturbing these quantiles by 1e-15 moves the coefficients
+        by up to 9e-9 of each fit's largest. A different batch, compilation or CPU
+        rounds differently, so the fits agree to that precision, not bit for bit.
+        Iteration counts and certificates don't change, and are compared exactly.
+        """
+        actual, expected = np.asarray(actual), np.asarray(expected)
+        scale = np.max(np.abs(expected), axis=-1)
+        error = np.max(np.abs(actual - expected), axis=-1) / scale
+        assert error.max() < 1e-7, error.max()
+
+    def test_batch_mixes_triaged_and_solved_fits(self):
+        """Some OLS fits are feasible, and some fits need more than one round."""
+        iterations = np.asarray(self.REFERENCE.iterations)
+        assert (iterations == 0).any() and (iterations > 2).any()
+
+    def test_matches_best_feasible_fit(self):
+        """Coefficients, iteration counts and certificates match the one-by-one fits."""
+        self.assert_close(self.BATCH.a_star, self.REFERENCE.a_star)
+        np.testing.assert_array_equal(self.BATCH.iterations, self.REFERENCE.iterations)
+        assert bool(jnp.all(self.BATCH.feasible)) and bool(
+            jnp.all(self.REFERENCE.feasible)
         )
-        np.testing.assert_allclose(
-            float(m.kurtosis), float(jnp.mean(c**4) / m2**2), rtol=1e-12
+
+    def test_triaged_fits_are_their_ols_fits(self):
+        """A fit that needs no iteration is its OLS fit."""
+        triaged = np.asarray(self.REFERENCE.iterations) == 0
+        self.assert_close(self.BATCH.a_star[triaged], self.REFERENCE.a_ols[triaged])
+
+    def test_per_dataset_design_matches_shared(self):
+        """One design matrix per dataset gives the shared design's fits."""
+        per_dataset = jnp.broadcast_to(self.Y, (self.X.shape[0], *self.Y.shape))
+        result = solve_batch(self.ENGINE, per_dataset, self.X, shared=False)
+        self.assert_close(result.a_star, self.BATCH.a_star)
+        np.testing.assert_array_equal(result.iterations, self.BATCH.iterations)
+
+    def test_jit_runs_one_round(self):
+        """Under jit there's no compaction: one round gives vmap's fits."""
+        result = jax.jit(lambda x: solve_batch(self.ENGINE, self.Y, x, shared=True))(
+            self.X
         )
+        self.assert_close(result.a_star, self.REFERENCE.a_star)
+        np.testing.assert_array_equal(result.iterations, self.REFERENCE.iterations)
+        assert bool(jnp.all(result.feasible))
+
+    def test_round_sizes(self):
+        """Small rounds share one size; larger ones pad under a quarter, four per octave."""
+        sizes = [_round_size(n) for n in range(1, 4097)]
+        for n, size in enumerate(sizes, start=1):
+            if n <= _MIN_ROUND:
+                assert size == _MIN_ROUND
+            else:
+                assert n <= size < n + n / 4
+        for octave in range(_MIN_ROUND.bit_length(), 12):
+            assert len(set(sizes[2 ** (octave - 1) : 2**octave])) <= 4
+
+    def test_batch_smaller_than_a_round(self):
+        """Fewer fits than _MIN_ROUND are padded, and the padding changes no fit."""
+        assert self.X.shape[0] < _MIN_ROUND
+        few = solve_batch(self.ENGINE, self.Y, self.X[:3], shared=True)
+        self.assert_close(few.a_star, self.BATCH.a_star[:3])
+        np.testing.assert_array_equal(few.iterations, self.BATCH.iterations[:3])
 
 
 def test_standalone_import_uses_float64():
