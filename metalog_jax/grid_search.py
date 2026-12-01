@@ -102,6 +102,46 @@ def _with_feasibility(result: GridResult) -> GridResult:
     return result.replace(feasible=feasible.reshape(a.shape[:-1]))
 
 
+def _check_shapes(x: jnp.ndarray, y: jnp.ndarray, precomputed_quantiles: bool) -> None:
+    """Raise if x and y don't describe one dataset, or a batch of them.
+
+    A batch's probability levels are either shared, one 1-D y for every dataset, or
+    each dataset's own, a 2-D y with a row per dataset.
+
+    Args:
+        x: Quantiles at y, or raw samples, shape (n,) or (n_datasets, n).
+        y: Probability levels, shape (m,) or (n_datasets, m).
+        precomputed_quantiles: Whether x holds quantiles at y, so that its last axis
+            must match y's.
+
+    Raises:
+        ValueError: If x or y isn't 1-D or 2-D, y is 2-D but x isn't, their numbers
+            of datasets differ, or x holds quantiles but not one per level in y.
+    """
+    if x.ndim not in (1, 2) or y.ndim not in (1, 2):
+        raise ValueError(
+            "x and y must be 1-D (one dataset) or 2-D (one row per dataset), not "
+            f"x of shape {x.shape} and y of shape {y.shape}"
+        )
+    if y.ndim == 2 and (x.ndim != 2 or x.shape[0] != y.shape[0]):
+        raise ValueError(
+            f"y of shape {y.shape} gives each of {y.shape[0]} datasets its own "
+            f"probability levels, but x has shape {x.shape}; pass x with one row per "
+            "dataset, or a 1-D y shared by every dataset"
+        )
+    if precomputed_quantiles and x.shape[-1] != y.shape[-1]:
+        raise ValueError(
+            f"x of shape {x.shape} should hold each dataset's quantiles at the "
+            f"{y.shape[-1]} probability levels in y; pass precomputed_quantiles=False "
+            "if x holds raw samples"
+        )
+
+
+def _y_axis(y: jnp.ndarray) -> int | None:
+    """The axis to map y over with a batch of datasets: None when they share it."""
+    return 0 if y.ndim == 2 else None
+
+
 def _as_quantiles(
     x: jnp.ndarray, y: jnp.ndarray, precomputed_quantiles: bool
 ) -> jnp.ndarray:
@@ -110,7 +150,8 @@ def _as_quantiles(
     Args:
         x: Quantiles at y if ``precomputed_quantiles``, else raw samples. Shape (n,)
             for one dataset or (n_datasets, n) for a batch.
-        y: Probability levels, shape (m,) or (n_datasets, m).
+        y: Probability levels, shape (m,), shared by every dataset, or
+            (n_datasets, m).
         precomputed_quantiles: Whether x already holds the quantiles at y.
 
     Returns:
@@ -121,7 +162,7 @@ def _as_quantiles(
     if precomputed_quantiles:
         return x
     if x.ndim == 2:
-        return jax.vmap(jnp.quantile)(x, y)
+        return jax.vmap(jnp.quantile, in_axes=(0, _y_axis(y)))(x, y)
     return jnp.quantile(x, y)
 
 
@@ -395,10 +436,12 @@ def _apply_grid_vmaps(
     """Apply the appropriate vmap structure based on active grid axes.
 
     This helper dispatches to the correct vmap nesting pattern based on
-    which axes are active (datasets, l1, num_terms).
+    which axes are active (datasets, l1, num_terms). Over datasets, y is mapped
+    when each dataset has its own row of it, and shared when it's 1-D.
     """
     # Encode the 8 cases as a 3-bit pattern for dispatch
     case = (int(has_datasets) << 2) | (int(has_l1) << 1) | int(has_num_terms)
+    over_datasets = partial(jax.vmap, in_axes=(0, _y_axis(y)))
 
     if case == 0b000:  # No grids, single dataset
         return fit_fn(x, y, l1_array[0], num_terms_array[0])
@@ -417,23 +460,23 @@ def _apply_grid_vmaps(
         return jax.vmap(fit_for_l1)(l1_array)
 
     if case == 0b100:  # datasets only
-        return jax.vmap(lambda xi, yi: fit_fn(xi, yi, l1_array[0], num_terms_array[0]))(
-            x, y
-        )
+        return over_datasets(
+            lambda xi, yi: fit_fn(xi, yi, l1_array[0], num_terms_array[0])
+        )(x, y)
 
     if case == 0b101:  # datasets x num_terms
 
         def fit_for_dataset(xi, yi):
             return jax.vmap(lambda nt: fit_fn(xi, yi, l1_array[0], nt))(num_terms_array)
 
-        return jax.vmap(fit_for_dataset)(x, y)
+        return over_datasets(fit_for_dataset)(x, y)
 
     if case == 0b110:  # datasets x l1
 
         def fit_for_dataset(xi, yi):
             return jax.vmap(lambda l1: fit_fn(xi, yi, l1, num_terms_array[0]))(l1_array)
 
-        return jax.vmap(fit_for_dataset)(x, y)
+        return over_datasets(fit_for_dataset)(x, y)
 
     # case == 0b111: datasets x l1 x num_terms
     def fit_for_dataset(xi, yi):
@@ -442,7 +485,7 @@ def _apply_grid_vmaps(
 
         return jax.vmap(fit_for_l1)(l1_array)
 
-    return jax.vmap(fit_for_dataset)(x, y)
+    return over_datasets(fit_for_dataset)(x, y)
 
 
 def _grid_method(
@@ -577,8 +620,8 @@ def _check_full_rank(
 
     Args:
         rows: The distinct rows of y, from :func:`_distinct_rows`.
-        index: Each dataset's index into ``rows``.
-        batch_shape: y's shape without its last axis: () or (n_datasets,).
+        index: Each dataset's index into ``rows``, one per dataset in ``batch_shape``.
+        batch_shape: The grid's datasets: () for one, or (n_datasets,).
         terms: The term counts.
         term_order: The order of the basis terms.
         has_num_terms: Whether the grid has a term-count axis.
@@ -607,7 +650,8 @@ def _fit_masked(
 
     Args:
         x: Each dataset's quantiles at y, shape (n,) or (n_datasets, n).
-        y: Probability levels, shape (m,) or (n_datasets, m).
+        y: Probability levels, shape (m,), shared by every dataset, or
+            (n_datasets, m).
         params: Parameters with the method the fits use, OLS or Lasso.
         terms: The term counts.
         has_num_terms: Whether the grid has a term-count axis.
@@ -744,7 +788,8 @@ def _fit_feasible(
 
     Args:
         x: Each dataset's quantiles at y, shape (n,) or (n_datasets, n).
-        y: Probability levels, shape (m,) or (n_datasets, m).
+        y: Probability levels, shape (m,), shared by every dataset, or
+            (n_datasets, m).
         params: Parameters with MetalogFitMethod.Feasible.
         terms: The term counts.
         has_num_terms: Whether the grid has a term-count axis.
@@ -759,7 +804,9 @@ def _fit_feasible(
         checkify.JaxRuntimeError: If the solver can't certify a fit.
     """  # noqa: DOC502
     batched = x.ndim == 2
-    xb, yb = (x, y) if batched else (x[None], y[None])
+    xb = x if batched else x[None]
+    # y's rows: one per dataset, or the single row every dataset shares
+    yb = y if y.ndim == 2 else y[None]
     z = Metalog.quantile_transform(
         xb, params.boundedness, params.lower_bound, params.upper_bound
     )
@@ -781,9 +828,9 @@ def _fit_feasible(
             a = jnp.pad(a_i, (0, max_terms - k))
             return result.replace(metalog=Metalog(metalog_params=padded_params, a=a))
 
-        result = jax.vmap(score)(fits.a_star, xb, yb).replace(
-            iterations=fits.iterations
-        )
+        result = jax.vmap(score, in_axes=(0, 0, _y_axis(y)))(
+            fits.a_star, xb, y
+        ).replace(iterations=fits.iterations)
         return result if batched else jax.tree.map(lambda v: v[0], result)
 
     fits = {k: fit_terms(k) for k in dict.fromkeys(terms)}
@@ -839,8 +886,9 @@ def fit_grid(
         x: Each dataset's quantiles at y, or raw samples if
             ``precomputed_quantiles`` is False. Shape (n,) for a single dataset or
             (batch, n) for batched.
-        y: Probability levels. Shape (m,) for single dataset or (batch, m) for
-            batched.
+        y: Probability levels. Shape (m,) for one dataset, or for a batch whose
+            datasets all share these levels, as with DEFAULT_Y; or (batch, m) for a
+            batch whose datasets each have their own.
         params: MetalogParameters configuration. The num_terms field is ignored
             if num_terms argument is provided.
         num_terms: Optional sequence of term counts to search over.
@@ -862,8 +910,9 @@ def fit_grid(
         fills in ``iterations``, each fit's number of exchange iterations.
 
     Raises:
-        ValueError: If ``on_infeasible`` isn't "raise" or "flag", or an OLS or Lasso
-            grid has more than MAX_TERMS terms.
+        ValueError: If ``on_infeasible`` isn't "raise" or "flag", an OLS or Lasso
+            grid has more than MAX_TERMS terms, or x and y's shapes don't match: a
+            2-D y needs a 2-D x with as many rows, and quantiles need one per level.
         TypeError: If ``l1_penalties`` is given with MetalogFitMethod.Feasible, or
             ``lasso_params`` for a grid that doesn't fit with Lasso.
         checkify.JaxRuntimeError: For OLS and Feasible, if a configuration's basis
@@ -876,13 +925,17 @@ def fit_grid(
     has_num_terms = num_terms is not None
     terms = [int(k) for k in num_terms] if has_num_terms else [params.num_terms]
     _check_max_terms(terms, method)
+    x, y = jnp.asarray(x), jnp.asarray(y)
+    _check_shapes(x, y, precomputed_quantiles)
     x = _as_quantiles(x, y, precomputed_quantiles)
     shared = False
     if method != MetalogFitMethod.Lasso:  # Lasso is regularized, as in fit()
         rows, index = _distinct_rows(y)
         shared = rows.shape[0] == 1
+        if y.ndim == 1 and x.ndim == 2:  # every dataset shares y's one row
+            index = np.zeros(x.shape[0], dtype=int)
         _check_full_rank(
-            rows, index, y.shape[:-1], terms, params.term_order, has_num_terms
+            rows, index, x.shape[:-1], terms, params.term_order, has_num_terms
         )
     if method == MetalogFitMethod.Feasible:
         result = _fit_feasible(x, y, params, terms, has_num_terms, shared)

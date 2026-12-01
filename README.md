@@ -348,7 +348,8 @@ them. The solver needs the number of terms fixed when it compiles, so a grid ove
 import jax.numpy as jnp
 from metalog_jax.grid_search import extract_metalog, fit_grid
 
-# batched_x, batched_y: shape (n_datasets, n_quantiles)
+# batched_x: shape (n_datasets, n_quantiles). batched_y: the same shape, or shape
+# (n_quantiles,) when every dataset shares its probability levels, such as DEFAULT_Y
 params = MetalogParameters(
     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
     lower_bound=0.0,
@@ -776,7 +777,9 @@ terms. When the datasets share their probability levels, an OLS grid factors eac
 count's design matrix once and solves every dataset with it. `Feasible` fits each term
 count in its own call (see
 [Fitting Many Datasets with `Feasible`](#fitting-many-datasets-with-feasible)).
-Everything after `params` is keyword-only.
+Everything after `params` is keyword-only. With a batch of datasets, `y` is either
+one row per dataset, or a single 1-D `y` that every dataset shares, such as `DEFAULT_Y`,
+for every fit method. A shared `y` is never copied per dataset.
 
 `fit_grid` checks every fit as `fit` does:
 
