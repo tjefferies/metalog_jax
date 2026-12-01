@@ -1635,6 +1635,87 @@ class TestOlsSharedLevels(absltest.TestCase):
         np.testing.assert_array_equal(mixed.feasible[:4], shared.feasible)
 
 
+class TestSharedLevels(parameterized.TestCase):
+    """A 1-D y with a batch of datasets is shared by every dataset, for every method."""
+
+    X = TestOlsSharedLevels.X
+    Y = TestOlsSharedLevels.Y
+    PENALTIES = jnp.array([0.0, 0.01])
+
+    def assert_same_grid(self, shared, broadcast):
+        """Check two grid results agree: coefficients, KS, feasibility, iterations."""
+        self.assertEqual(shared.ks_dist.shape, broadcast.ks_dist.shape)
+        _assert_coefficients_close(shared.metalog.a, broadcast.metalog.a)
+        np.testing.assert_allclose(shared.ks_dist, broadcast.ks_dist, rtol=1e-9)
+        np.testing.assert_array_equal(shared.feasible, broadcast.feasible)
+        if broadcast.iterations is not None:
+            np.testing.assert_array_equal(shared.iterations, broadcast.iterations)
+
+    @parameterized.named_parameters(
+        ("ols", MetalogFitMethod.OLS, {}),
+        ("ols_terms", MetalogFitMethod.OLS, {"num_terms": [3, 5]}),
+        ("lasso", MetalogFitMethod.Lasso, {}),
+        ("lasso_terms", MetalogFitMethod.Lasso, {"num_terms": [3, 5]}),
+        ("lasso_penalties", MetalogFitMethod.Lasso, {"l1_penalties": PENALTIES}),
+        (
+            "lasso_penalties_terms",
+            MetalogFitMethod.Lasso,
+            {"l1_penalties": PENALTIES, "num_terms": [3, 5]},
+        ),
+        ("feasible", MetalogFitMethod.Feasible, {}),
+        ("feasible_terms", MetalogFitMethod.Feasible, {"num_terms": [3, 5]}),
+    )
+    def test_shared_y_fits_as_broadcast_y(self, method, axes):
+        """The fits equal those with y broadcast to one row per dataset."""
+        params = _unbounded(method, num_terms=5)
+        shared = fit_grid(self.X, DEFAULT_Y, params, **axes)
+        broadcast = fit_grid(self.X, self.Y, params, **axes)
+        self.assertEqual(shared.ks_dist.shape[0], self.X.shape[0])
+        self.assert_same_grid(shared, broadcast)
+
+    @parameterized.parameters(
+        MetalogFitMethod.OLS, MetalogFitMethod.Lasso, MetalogFitMethod.Feasible
+    )
+    def test_raw_samples_share_y(self, method):
+        """Each dataset's raw samples are summarized at the one shared y."""
+        samples = jnp.asarray(np.random.default_rng(0).gamma(2.0, size=(3, 200)))
+        params = _unbounded(method, num_terms=5)
+        shared = fit_grid(samples, DEFAULT_Y, params, precomputed_quantiles=False)
+        broadcast = fit_grid(
+            samples,
+            jnp.broadcast_to(DEFAULT_Y, (3, DEFAULT_Y.shape[0])),
+            params,
+            precomputed_quantiles=False,
+        )
+        self.assert_same_grid(shared, broadcast)
+
+    @parameterized.parameters(MetalogFitMethod.OLS, MetalogFitMethod.Feasible)
+    def test_rank_mask_has_a_row_per_dataset(self, method):
+        """A rank-deficient shared y is reported for every dataset in the grid."""
+        y = TestGridRank.SYMMETRIC_Y
+        x = jnp.stack([TestGridRank.X] * 3)
+        params = _unbounded(method, term_order=TermOrder.KEELIN_2016)
+        with self.assertRaisesRegex(
+            checkify.JaxRuntimeError,
+            r"rank deficient.*full_rank = \[\[ True False\]\s+\[ True False\]\s+"
+            r"\[ True False\]\]",
+        ):
+            fit_grid(x, y, params, num_terms=[6, 7])
+
+    def test_mismatched_shapes_raise(self):
+        """Shapes that aren't one dataset or a batch are named in a ValueError."""
+        params = _unbounded(MetalogFitMethod.OLS, num_terms=5)
+        cases = [
+            ("each of 3 datasets", self.X, self.Y[:3]),
+            ("each of 4 datasets", self.X[0], self.Y),
+            ("1-D .* or 2-D", self.X[None], DEFAULT_Y),
+            ("at the 104 probability levels", self.X, DEFAULT_Y[:-1]),
+        ]
+        for message, x, y in cases:
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                fit_grid(x, y, params)
+
+
 class TestFitGridArguments(absltest.TestCase):
     """fit_grid is the one grid function, with keyword-only arguments."""
 
