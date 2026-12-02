@@ -1762,5 +1762,46 @@ class TestFitGridArguments(absltest.TestCase):
                     )
 
 
+class TestChunkSize(parameterized.TestCase):
+    """fit_grid passes chunk_size to the Feasible solver."""
+
+    X = jnp.asarray(
+        np.quantile(
+            np.random.default_rng(0).lognormal(1, 0.9, (12, 200)),
+            np.asarray(DEFAULT_Y),
+            axis=1,
+        ).T
+    )
+    PARAMS = MetalogParameters(
+        boundedness=MetalogBoundedness.UNBOUNDED,
+        lower_bound=0.0,
+        upper_bound=0.0,
+        method=MetalogFitMethod.Feasible,
+        num_terms=9,
+    )
+
+    def test_small_chunks_give_the_same_fits(self):
+        """Chunks of 4 give the default's fits, with some fits run in rounds."""
+        default = fit_grid(self.X, DEFAULT_Y, self.PARAMS, num_terms=[5, 9])
+        chunked = fit_grid(
+            self.X, DEFAULT_Y, self.PARAMS, num_terms=[5, 9], chunk_size=4
+        )
+        self.assertTrue(bool(jnp.any(default.iterations > 0)))
+        np.testing.assert_array_equal(chunked.iterations, default.iterations)
+        np.testing.assert_array_equal(chunked.feasible, default.feasible)
+        # Another batch size rounds differently, and the exchange method amplifies
+        # rounding: the fits agree to the solver's precision (see solve_batch)
+        a = np.asarray(default.metalog.a)
+        np.testing.assert_allclose(
+            chunked.metalog.a, a, rtol=0, atol=1e-7 * np.max(np.abs(a))
+        )
+        np.testing.assert_allclose(chunked.ks_dist, default.ks_dist, rtol=1e-9)
+
+    def test_chunk_size_must_be_a_power_of_two(self):
+        """A Feasible grid rejects a chunk_size that isn't a power of two."""
+        with self.assertRaisesRegex(ValueError, "chunk_size"):
+            fit_grid(self.X, DEFAULT_Y, self.PARAMS, chunk_size=3)
+
+
 if __name__ == "__main__":
     absltest.main()
