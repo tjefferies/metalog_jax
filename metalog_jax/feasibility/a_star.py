@@ -35,7 +35,8 @@ References:
     to JAX, see NOTICE. https://github.com/Stephenxuu/metalog_algorithm
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from enum import Enum, unique
 from functools import partial
 
 import chex
@@ -75,15 +76,34 @@ _N_NEW = 8
 _MAX_ITER = 60
 _N_GRID = 2049
 
-# A batched solve runs the exchange loop in rounds of this many passes, and drops the
-# fits that have converged between rounds, so a fit costs about its own passes rather
-# than the slowest fit's. Most fits that need cuts converge in one iteration, which
-# takes two passes: one to cut and one to confirm.
-_ROUND_PASSES = 2
-# Rounds are never compacted below this many fits. Each new round size compiles the
-# exchange loop again, which costs far more than a few padded fits, and the last
-# rounds' sizes would otherwise vary from batch to batch.
-_MIN_ROUND = 64
+
+@unique
+class _Rounds(Enum):
+    """Settings for :func:`solve_batch`'s rounds.
+
+    A batched solve runs the exchange loop in rounds, and drops the fits that have
+    converged between rounds, so a fit costs about its own passes rather than the
+    slowest fit's. Every size of round compiles the exchange loop and the
+    certificate again, which can take seconds per size on a GPU. So rounds run in
+    chunks whose sizes come from a fixed set (see :func:`_chunks`): how many fits
+    the data leaves active never brings a size outside that set.
+
+    Attributes:
+        PASSES: Exchange passes per round. Most fits that need cuts converge in one
+            iteration, which takes two passes: one to cut and one to confirm.
+        MIN: The smallest chunk. The active fits are padded up to a multiple of it,
+            so a round pads fewer than this many fits.
+        CHUNK: The default ``chunk_size``, the largest chunk. A batch compiles at
+            most log2(CHUNK / MIN) + 1 = 7 chunk sizes per term count by default.
+    """
+
+    PASSES = 2
+    MIN = 64
+    CHUNK = 4096
+
+
+# The default chunk_size of solve_batch and fit_grid
+DEFAULT_CHUNK_SIZE: int = _Rounds.CHUNK.value
 
 
 @struct.dataclass
@@ -576,24 +596,45 @@ class BatchFitResult:
     iterations: chex.Array
 
 
-def _round_size(n: int) -> int:
-    """Round a batch size up to _MIN_ROUND, or to one of four sizes per power of two.
+def _check_chunk_size(chunk_size: int) -> None:
+    """Raise a ValueError unless ``chunk_size`` is a power of two."""
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int):
+        raise ValueError(f"chunk_size must be an int, got {chunk_size!r}")
+    if chunk_size < 1 or chunk_size & (chunk_size - 1):
+        raise ValueError(f"chunk_size must be a power of two, got {chunk_size}")
 
-    Rounds compact the unconverged fits into a smaller batch, and each new size
-    compiles once. Four sizes per power of two waste at most a quarter of a round on
-    padding while keeping the number of compilations small, and the floor keeps the
-    last, smallest rounds to one size.
+
+def _chunks(index: np.ndarray, chunk_size: int) -> Iterator[tuple[np.ndarray, int]]:
+    """Split ``index`` into parts, each with the size its batch is padded to.
+
+    The parts' sizes come from a fixed set, the powers of two from
+    ``min(_Rounds.MIN, chunk_size)`` to ``chunk_size``, so each size compiles once
+    however many fits are active:
+
+    * **Full chunks:** as many parts of ``chunk_size`` entries as fit.
+    * **The rest:** rounded up to a multiple of the smallest size, then split by its
+      binary digits, largest first. Only the last part is padded, by fewer entries
+      than the smallest size.
 
     Args:
-        n: The number of fits, at least 1.
+        index: The entries to split, in order.
+        chunk_size: The largest part, a power of two.
 
-    Returns:
-        int: The padded size, at least n.
+    Yields:
+        tuple[np.ndarray, int]: Each part of ``index``, in order, and its padded
+            size.
     """
-    if n <= _MIN_ROUND:
-        return _MIN_ROUND
-    quarter = 1 << ((n - 1).bit_length() - 3)
-    return -(-n // quarter) * quarter
+    smallest = min(_Rounds.MIN.value, chunk_size)
+    full = index.size - index.size % chunk_size
+    sizes = [chunk_size] * (full // chunk_size)
+    units = -(-(index.size - full) // smallest)
+    sizes += [
+        smallest << b for b in reversed(range(units.bit_length())) if units >> b & 1
+    ]
+    start = 0
+    for size in sizes:
+        yield index[start : start + size], size
+        start += size
 
 
 def _pad_index(index: np.ndarray, size: int, fill: int | None = None) -> np.ndarray:
@@ -635,11 +676,16 @@ def _certify_rows(engine: Engine, a: chex.Array, tol: float) -> chex.Array:
 
 
 def _certify(
-    engine: Engine, a: chex.Array, index: np.ndarray, tol: float
+    engine: Engine, a: chex.Array, index: np.ndarray, tol: float, chunk_size: int
 ) -> np.ndarray:
-    """Certify the rows of ``a`` at ``index``, in a batch padded to a round size."""
-    padded = _pad_index(index, _round_size(index.size))
-    return np.asarray(_certify_rows(engine, _gather(a, padded), tol))[: index.size]
+    """Certify the rows of ``a`` at ``index``, in chunks (see :func:`_chunks`)."""
+    parts = [
+        (part, _certify_rows(engine, _gather(a, _pad_index(part, size)), tol))
+        for part, size in _chunks(index, chunk_size)
+    ]
+    return np.concatenate(
+        [np.zeros(0, dtype=bool)] + [np.asarray(c)[: p.size] for p, c in parts]
+    )
 
 
 @partial(
@@ -713,6 +759,7 @@ def solve_batch(
     n_new: int = _N_NEW,
     max_iter: int = _MAX_ITER,
     n_grid: int = _N_GRID,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
 ) -> BatchFitResult:
     """Best feasible fits of a batch of datasets, with triage and rounds.
 
@@ -725,6 +772,12 @@ def solve_batch(
     * **Rounds:** the other fits run the exchange loop a few passes at a time. The
       fits that have converged drop out between rounds, so the rest run in a
       smaller batch.
+
+    Both steps run in chunks of at most ``chunk_size`` fits, padded to sizes from a
+    fixed set: the powers of two from 64 (or ``chunk_size``, if smaller) up to
+    ``chunk_size``. Each size compiles once per term count, so batches of one shape
+    stop compiling once those sizes have run, whatever their data. Larger chunks
+    run fewer, bigger batches, which suits GPUs, and compile more sizes.
 
     The fits are those of :func:`best_feasible_fit`, with the same iteration counts
     and certificates. Their coefficients agree to the solver's precision, not bit for
@@ -746,10 +799,15 @@ def solve_batch(
             best_feasible_fit.
         max_iter: Maximum number of exchange passes, as for best_feasible_fit.
         n_grid: Number of logit grid points, as for best_feasible_fit.
+        chunk_size: The most fits solved in one call, a power of two.
 
     Returns:
         BatchFitResult: Each dataset's coefficients, certificate and iterations.
-    """
+
+    Raises:
+        ValueError: If ``chunk_size`` isn't a power of two.
+    """  # noqa: DOC502
+    _check_chunk_size(chunk_size)
     X = jnp.asarray(X, jnp.float64)
     R, z0, x_mid, x_scale, state = _start_batch(Y, X, shared, max_cuts)
     options = dict(
@@ -766,7 +824,7 @@ def solve_batch(
         a, _, _, it, done = state
         feasible = _certify_rows(engine, a, tol)
     else:
-        state, feasible = _triage_and_rounds(engine, R, z0, state, options)
+        state, feasible = _triage_and_rounds(engine, R, z0, state, options, chunk_size)
         a, _, _, it, done = state
     iterations = jnp.where(done, it - 1, it)
     a_star = jax.vmap(lambda c, m, s: _unnormalize(engine, c, m, s))(a, x_mid, x_scale)
@@ -774,7 +832,12 @@ def solve_batch(
 
 
 def _triage_and_rounds(
-    engine: Engine, R: chex.Array, z0: chex.Array, state: tuple, options: dict
+    engine: Engine,
+    R: chex.Array,
+    z0: chex.Array,
+    state: tuple,
+    options: dict,
+    chunk_size: int,
 ) -> tuple[tuple, chex.Array]:
     """Mark the feasible OLS fits done, then solve the rest in shrinking rounds.
 
@@ -784,28 +847,35 @@ def _triage_and_rounds(
         z0: Whitened normalized quantiles, shape (n, k).
         state: Batched exchange state, starting at the OLS fits.
         options: The keyword arguments of :func:`_run_round` after ``passes``.
+        chunk_size: The largest chunk (see :func:`_chunks`).
 
     Returns:
         tuple: The final batched state, and each fit's certificate.
     """
     tol, shared, max_iter = options["tol"], options["shared"], options["max_iter"]
     n = z0.shape[0]
-    triaged = _certify(engine, state[0], np.arange(n), tol)
+    triaged = _certify(engine, state[0], np.arange(n), tol, chunk_size)
     # A triaged fit ends as the exchange loop would: one pass that found no violation
     a, U, M, it, _ = state
     state = (a, U, M, jnp.where(triaged, 1, it), jnp.asarray(triaged))
     feasible = triaged.copy()
     active = solved = np.flatnonzero(~triaged)
     while active.size:
-        # Pad the round by repeating its last fit, and drop the padding's update
-        size = _round_size(active.size)
-        take, put = _pad_index(active, size), _pad_index(active, size, fill=n)
-        r = R if shared else _gather(R, take)
-        z, st = _gather((z0, state), take)
-        update = _run_round(engine, r, z, st, _ROUND_PASSES, **options)
-        state = _scatter(state, put, update)
-        it, done = (np.asarray(v)[: active.size] for v in update[3:])
-        active = active[~done & (it < max_iter)]
+        parts = []
+        for part, size in _chunks(active, chunk_size):
+            # Pad the chunk by repeating its last fit, and drop the padding's update
+            take, put = _pad_index(part, size), _pad_index(part, size, fill=n)
+            r = R if shared else _gather(R, take)
+            z, st = _gather((z0, state), take)
+            update = _run_round(engine, r, z, st, _Rounds.PASSES.value, **options)
+            state = _scatter(state, put, update)
+            parts.append((part, update[3], update[4]))
+        # Read the chunks' progress only after dispatching them all
+        still = []
+        for part, it, done in parts:
+            it, done = np.asarray(it)[: part.size], np.asarray(done)[: part.size]
+            still.append(part[~done & (it < max_iter)])
+        active = np.concatenate(still)
     if solved.size:
-        feasible[solved] = _certify(engine, state[0], solved, tol)
+        feasible[solved] = _certify(engine, state[0], solved, tol, chunk_size)
     return state, jnp.asarray(feasible)
