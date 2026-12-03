@@ -35,7 +35,13 @@ from metalog_jax.feasibility import (
     raw_moment,
     summary_stats,
 )
-from metalog_jax.feasibility.a_star import _MIN_ROUND, _round_size, solve_batch
+from metalog_jax.feasibility.a_star import (
+    _certify_rows,
+    _chunks,
+    _Rounds,
+    _run_round,
+    solve_batch,
+)
 from metalog_jax.metalog import THETA_3, Metalog, fit
 from metalog_jax.utils import DEFAULT_Y, DEFAULT_Y_FULL
 
@@ -654,20 +660,58 @@ class TestSolveBatch:
         np.testing.assert_array_equal(result.iterations, self.REFERENCE.iterations)
         assert bool(jnp.all(result.feasible))
 
-    def test_round_sizes(self):
-        """Small rounds share one size; larger ones pad under a quarter, four per octave."""
-        sizes = [_round_size(n) for n in range(1, 4097)]
-        for n, size in enumerate(sizes, start=1):
-            if n <= _MIN_ROUND:
-                assert size == _MIN_ROUND
-            else:
-                assert n <= size < n + n / 4
-        for octave in range(_MIN_ROUND.bit_length(), 12):
-            assert len(set(sizes[2 ** (octave - 1) : 2**octave])) <= 4
+    @pytest.mark.parametrize("chunk_size", [1, 8, 64, 256, 4096])
+    def test_chunk_sizes(self, chunk_size):
+        """Chunks cover the fits in order, in a fixed set of sizes, padding the last."""
+        smallest = min(_Rounds.MIN.value, chunk_size)
+        ladder = {smallest << b for b in range((chunk_size // smallest).bit_length())}
+        for n in {
+            *range(1, 3 * _Rounds.MIN.value),
+            *range(chunk_size - 2, chunk_size + 3),
+            3 * chunk_size + 100,
+            5 * chunk_size - 1,
+        }:
+            if n < 1:
+                continue
+            index = np.arange(n)
+            parts = list(_chunks(index, chunk_size))
+            np.testing.assert_array_equal(np.concatenate([p for p, _ in parts]), index)
+            assert {size for _, size in parts} <= ladder
+            assert all(part.size == size for part, size in parts[:-1])
+            assert 0 <= parts[-1][1] - parts[-1][0].size < smallest
+            assert sum(size == chunk_size for _, size in parts) >= n // chunk_size
+
+    def test_small_chunks_match_one_chunk(self):
+        """Solving in many padded chunks changes no fit."""
+        result = solve_batch(self.ENGINE, self.Y, self.X, shared=True, chunk_size=8)
+        self.assert_close(result.a_star, self.BATCH.a_star)
+        np.testing.assert_array_equal(result.iterations, self.BATCH.iterations)
+        np.testing.assert_array_equal(result.feasible, self.BATCH.feasible)
+
+    @pytest.mark.parametrize("chunk_size", [0, -4, 3, 100, 2.0, True])
+    def test_chunk_size_must_be_a_power_of_two(self, chunk_size):
+        """A chunk_size that isn't a power of two raises before any work."""
+        with pytest.raises(ValueError, match="chunk_size"):
+            solve_batch(self.ENGINE, self.Y, self.X, shared=True, chunk_size=chunk_size)
+
+    def test_new_data_compiles_nothing(self):
+        """Batches of one shape compile the solver once, whatever their data.
+
+        Each batch sends a different number of fits, more than one chunk, to the
+        rounds, and their numbers shrink differently from round to round.
+        """
+        X = _quantile_batch(450)
+        batches = [X[150 * b : 150 * (b + 1)] for b in range(3)]
+        solve_batch(self.ENGINE, self.Y, batches[0], shared=True, chunk_size=64)
+        compiled = _run_round._cache_size(), _certify_rows._cache_size()
+        for batch in batches[1:]:
+            result = solve_batch(self.ENGINE, self.Y, batch, shared=True, chunk_size=64)
+            assert int(jnp.sum(result.iterations > 0)) > 64
+        assert (_run_round._cache_size(), _certify_rows._cache_size()) == compiled
 
     def test_batch_smaller_than_a_round(self):
-        """Fewer fits than _MIN_ROUND are padded, and the padding changes no fit."""
-        assert self.X.shape[0] < _MIN_ROUND
+        """Fewer fits than the smallest chunk are padded, which changes no fit."""
+        assert self.X.shape[0] < _Rounds.MIN.value
         few = solve_batch(self.ENGINE, self.Y, self.X[:3], shared=True)
         self.assert_close(few.a_star, self.BATCH.a_star[:3])
         np.testing.assert_array_equal(few.iterations, self.BATCH.iterations[:3])

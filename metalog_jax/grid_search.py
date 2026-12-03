@@ -41,7 +41,11 @@ from metalog_jax.base import (
 )
 from metalog_jax.base.enums import MetalogFitMethod
 from metalog_jax.feasibility import Engine, check_feasibility, get_engine
-from metalog_jax.feasibility.a_star import NOT_CERTIFIED_MESSAGE, solve_batch
+from metalog_jax.feasibility.a_star import (
+    DEFAULT_CHUNK_SIZE,
+    NOT_CERTIFIED_MESSAGE,
+    solve_batch,
+)
 from metalog_jax.feasibility.engine import DEFAULT_TERM_ORDER, TermOrder, term_basis
 from metalog_jax.metalog import GridResult, Metalog, SPTMetalog
 from metalog_jax.regression import LassoParameters
@@ -774,6 +778,7 @@ def _fit_feasible(
     terms: list[int],
     has_num_terms: bool,
     shared: bool,
+    chunk_size: int,
 ) -> GridResult:
     """Fit a grid with MetalogFitMethod.Feasible, one term count at a time.
 
@@ -795,6 +800,7 @@ def _fit_feasible(
         has_num_terms: Whether the grid has a term-count axis.
         shared: Whether every dataset has the same probability levels, so that
             each term count's design matrix is built and factored once.
+        chunk_size: The most fits the solver runs in one call.
 
     Returns:
         GridResult: The fits, every one marked feasible, with each fit's number of
@@ -820,7 +826,9 @@ def _fit_feasible(
             return MetalogBase._get_target(y_i, k, params.term_order)
 
         Y = design(yb[0]) if shared else jax.vmap(design)(yb)
-        fits = solve_batch(get_engine(k, params.term_order), Y, z, shared)
+        fits = solve_batch(
+            get_engine(k, params.term_order), Y, z, shared, chunk_size=chunk_size
+        )
         checkify.check(jnp.all(fits.feasible), NOT_CERTIFIED_MESSAGE)
 
         def score(a_i: jnp.ndarray, x_i: jnp.ndarray, y_i: jnp.ndarray) -> GridResult:
@@ -848,6 +856,7 @@ def fit_grid(
     precomputed_quantiles: bool = True,
     lasso_params: LassoParameters | None = None,
     on_infeasible: OnInfeasible = "flag",
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
 ) -> GridResult:
     """Fit a grid of metalogs over datasets, L1 penalties and term counts.
 
@@ -902,6 +911,11 @@ def fit_grid(
         on_infeasible: What to do with infeasible fits. "flag", the default,
             returns every fit, with ``feasible`` False for the infeasible ones;
             "raise" raises for the grid, naming them.
+        chunk_size: For Feasible grids, the most fits the solver runs in one call,
+            a power of two (default 4096). Calls come in a few fixed sizes, the
+            powers of two from 64 (or ``chunk_size``, if smaller) up to
+            ``chunk_size``, so batches of one shape stop compiling once those have
+            run. Larger chunks suit GPUs. Other methods ignore it.
 
     Returns:
         GridResult with metalog fits, KS distances and ``feasible``, whether each fit
@@ -912,7 +926,8 @@ def fit_grid(
     Raises:
         ValueError: If ``on_infeasible`` isn't "raise" or "flag", an OLS or Lasso
             grid has more than MAX_TERMS terms, or x and y's shapes don't match: a
-            2-D y needs a 2-D x with as many rows, and quantiles need one per level.
+            2-D y needs a 2-D x with as many rows, and quantiles need one per level;
+            or a Feasible grid's ``chunk_size`` isn't a power of two.
         TypeError: If ``l1_penalties`` is given with MetalogFitMethod.Feasible, or
             ``lasso_params`` for a grid that doesn't fit with Lasso.
         checkify.JaxRuntimeError: For OLS and Feasible, if a configuration's basis
@@ -938,7 +953,7 @@ def fit_grid(
             rows, index, x.shape[:-1], terms, params.term_order, has_num_terms
         )
     if method == MetalogFitMethod.Feasible:
-        result = _fit_feasible(x, y, params, terms, has_num_terms, shared)
+        result = _fit_feasible(x, y, params, terms, has_num_terms, shared, chunk_size)
     elif method == MetalogFitMethod.OLS and shared:
         result = _fit_ols_shared(x, rows[0], params, terms, has_num_terms)
     else:

@@ -342,7 +342,10 @@ It takes no `regression_hyperparams` (passing them raises a `TypeError`).
 already valid keep it, and the rest run the feasible solver in rounds, so each fit costs
 about its own iterations rather than the slowest fit's. `GridResult.iterations` counts
 them. The solver needs the number of terms fixed when it compiles, so a grid over
-`num_terms` fits each term count in its own call.
+`num_terms` fits each term count in its own call. The rounds run in chunks of at most
+`chunk_size` fits (4,096 by default), padded to the powers of two from 64 up to
+`chunk_size`. So each term count compiles at most those seven sizes, however large the
+batch and whatever its data. Larger chunks may suit a GPU better.
 
 ```python
 import jax.numpy as jnp
