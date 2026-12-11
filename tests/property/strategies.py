@@ -8,9 +8,11 @@ a compilation.
 # Copyright: Travis Jefferies 2026
 
 from itertools import pairwise
+from typing import NamedTuple
 
 import jax.numpy as jnp
 import numpy as np
+from hypothesis import assume
 from hypothesis import strategies as st
 from jax.experimental import checkify
 from scipy import stats
@@ -37,6 +39,15 @@ FIT_METHODS = (MetalogFitMethod.Feasible, MetalogFitMethod.OLS, MetalogFitMethod
 NUM_TERMS = (3, 5, 7, 9)
 SAMPLE_SIZE = 200
 GRID_SIZE = 16
+
+COPULA_DIMS = (2, 4)
+# Two sizes in neighbouring power-of-two padding bands (256 and 512 rows)
+COPULA_SAMPLE_SIZES = (200, 500)
+TERM_ORDERS = tuple(TermOrder)
+# Gaussian copula correlations: independence, strong positive, negative dependence
+DEPENDENCE = (0.0, 0.8, -0.6)
+# Small and large stream IDs, up to the largest int32, so ID handling is exercised
+COPULA_VARIABLE_IDS = (0, 1, 2, 7, 1_000, 65_536, 2**31 - 2, 2**31 - 1)
 
 
 MIRROR_BOUNDEDNESS = {
@@ -486,3 +497,140 @@ def hdr_streams(draw):
     k = draw(st.integers(1, n - 1))
     fields = ("variable", "entity", "time", "agent")
     return n, k, {name: draw(st.integers(0, 1_000_000)) for name in fields}
+
+
+class CopulaDataset(NamedTuple):
+    """One draw of copula_datasets(): data, its marginal settings and its IDs.
+
+    Attributes:
+        data: Shape (n, d) float64 sample, tie-free in every column.
+        boundedness: Each column's MetalogBoundedness, length d.
+        lower_bounds: Each column's lower bound; 0 where the type doesn't use it.
+        upper_bounds: Each column's upper bound; 0 where the type doesn't use it.
+        term_order: The TermOrder shared by every marginal.
+        variable_ids: d distinct non-negative stream IDs, in column order.
+        correlation: The (d, d) Gaussian copula correlation the data was drawn from.
+    """
+
+    data: np.ndarray
+    boundedness: tuple[MetalogBoundedness, ...]
+    lower_bounds: tuple[float, ...]
+    upper_bounds: tuple[float, ...]
+    term_order: TermOrder
+    variable_ids: tuple[int, ...]
+    correlation: np.ndarray
+
+
+# Fixed supports: exp onto (0, inf), -exp onto (-inf, 0), the logistic onto (0, 1)
+SUPPORT_BOUNDS = {
+    MetalogBoundedness.UNBOUNDED: (0.0, 0.0),
+    MetalogBoundedness.STRICTLY_LOWER_BOUND: (0.0, 0.0),
+    MetalogBoundedness.STRICTLY_UPPER_BOUND: (0.0, 0.0),
+    MetalogBoundedness.BOUNDED: (0.0, 1.0),
+}
+
+
+def dependence_correlation(dim, rho):
+    """The (dim, dim) Gaussian copula correlation for one DEPENDENCE level.
+
+    A non-negative rho goes on every off-diagonal entry. A negative rho goes only
+    on the pairs (0, 1), (2, 3), ..., with 0 elsewhere: equicorrelation is positive
+    definite only for rho > -1 / (dim - 1), which -0.6 breaks at dim = 4, while the
+    block-diagonal matrix has eigenvalues 1 +- rho.
+
+    Args:
+        dim: Number of variables.
+        rho: Correlation, one of DEPENDENCE.
+
+    Returns:
+        The positive definite correlation matrix, float64.
+    """
+    if rho >= 0:
+        return (1 - rho) * np.eye(dim) + rho * np.ones((dim, dim))
+    correlation = np.eye(dim)
+    for j in range(0, dim - 1, 2):
+        correlation[j, j + 1] = correlation[j + 1, j] = rho
+    return correlation
+
+
+def gaussian_kendall_tau(correlation):
+    """Kendall's tau of a Gaussian copula, (2 / pi) arcsin(rho), elementwise.
+
+    Args:
+        correlation: Correlation matrix or entries.
+
+    Returns:
+        The population Kendall's tau for each entry.
+    """
+    return 2 / np.pi * np.arcsin(correlation)
+
+
+def to_support(z, boundedness):
+    """Map standard normal draws onto the support SUPPORT_BOUNDS gives the type.
+
+    Args:
+        z: Standard normal draws.
+        boundedness: The column's MetalogBoundedness.
+
+    Returns:
+        A strictly increasing transform of z inside the support.
+    """
+    if boundedness == MetalogBoundedness.STRICTLY_LOWER_BOUND:
+        return np.exp(z)
+    if boundedness == MetalogBoundedness.STRICTLY_UPPER_BOUND:
+        return -np.exp(-z)
+    if boundedness == MetalogBoundedness.BOUNDED:
+        return 1 / (1 + np.exp(-z))
+    return z
+
+
+def is_tie_free(data):
+    """Whether no column of the (n, d) data repeats a value."""
+    return all(np.unique(column).size == column.size for column in data.T)
+
+
+@st.composite
+def copula_variable_ids(draw, dim):
+    """Distinct IDs from COPULA_VARIABLE_IDS, dim of them, in a drawn order."""
+    return tuple(draw(st.permutations(COPULA_VARIABLE_IDS))[:dim])
+
+
+@st.composite
+def copula_datasets(draw, dim=None, num_rows=None, dependence=None):
+    """Seeded Gaussian copula data with per-column metalog settings and stream IDs.
+
+    Draws n rows from a Gaussian copula with dependence_correlation(), then maps
+    each column onto the support of its own boundedness by a strictly increasing
+    transform, so the copula (and Kendall's tau) is the Gaussian one. Continuous
+    draws are tie-free with probability 1, and a draw with a tie is rejected, so
+    the uniform-margin check scoped to tie-free data always applies.
+
+    Args:
+        draw: Hypothesis's draw function.
+        dim: Number of variables, or None to draw from COPULA_DIMS.
+        num_rows: Number of rows, or None to draw from COPULA_SAMPLE_SIZES.
+        dependence: Correlation, or None to draw from DEPENDENCE.
+
+    Returns:
+        A CopulaDataset.
+    """
+    dim = draw(st.sampled_from(COPULA_DIMS)) if dim is None else dim
+    if num_rows is None:
+        num_rows = draw(st.sampled_from(COPULA_SAMPLE_SIZES))
+    if dependence is None:
+        dependence = draw(st.sampled_from(DEPENDENCE))
+    boundedness = tuple(draw(st.sampled_from(BOUNDEDNESS)) for _ in range(dim))
+    correlation = dependence_correlation(dim, dependence)
+    rng = np.random.default_rng(draw(st.integers(0, 2**32 - 1)))
+    z = rng.multivariate_normal(np.zeros(dim), correlation, size=num_rows)
+    data = np.column_stack([to_support(z[:, j], b) for j, b in enumerate(boundedness)])
+    assume(is_tie_free(data))
+    return CopulaDataset(
+        data=data,
+        boundedness=boundedness,
+        lower_bounds=tuple(SUPPORT_BOUNDS[b][0] for b in boundedness),
+        upper_bounds=tuple(SUPPORT_BOUNDS[b][1] for b in boundedness),
+        term_order=draw(st.sampled_from(TERM_ORDERS)),
+        variable_ids=draw(copula_variable_ids(dim)),
+        correlation=correlation,
+    )
