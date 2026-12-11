@@ -47,6 +47,7 @@ from metalog_jax.base import (
 from metalog_jax.copula.base import (
     MetalogCopula,
     _map_query_tiles,
+    _stream_uniforms,
     _validate_stream_ids,
 )
 from metalog_jax.copula.enums import (
@@ -718,6 +719,40 @@ class AbstractKernelTest(parameterized.TestCase):
         argument = _params() if method == "copula_rvs" else _uniforms()
         with self.assertRaises(NotImplementedError):
             getattr(model, method)(argument)
+
+
+class StreamUniformsChecksTest(parameterized.TestCase):
+    """The uniform provider checks the draw count, and its seed is a leaf."""
+
+    @parameterized.named_parameters(
+        ("zero_size", 0, 10),
+        ("size_above_max_draws", 11, 10),
+    )
+    def test_bad_size_raises(self, size, max_draws):
+        """A size that isn't positive, or exceeds max_draws, is rejected."""
+        params = JaxUniformDistributionParameters(seed=_SEED)
+        with self.assertRaises(AssertionError):
+            _stream_uniforms(params, jnp.asarray(_IDS), size, max_draws=max_draws)
+
+    def test_size_equal_to_max_draws_is_allowed(self):
+        """max_draws itself is an allowed size."""
+        params = JaxUniformDistributionParameters(seed=_SEED)
+        uniforms = _stream_uniforms(params, jnp.asarray(_IDS), 10, max_draws=10)
+        self.assertEqual(uniforms.shape, (10, len(_IDS)))
+
+    def test_a_new_seed_reuses_the_jitted_trace(self):
+        """Under jax.jit the seed is traced, so a new seed doesn't retrace."""
+        traces = []
+
+        @jax.jit
+        def draw(params):
+            traces.append(None)
+            return _stream_uniforms(params, jnp.asarray(_IDS), _NUM_DRAWS)
+
+        first = draw(JaxUniformDistributionParameters(seed=1))
+        second = draw(JaxUniformDistributionParameters(seed=2))
+        self.assertLen(traces, 1)
+        self.assertFalse(np.array_equal(first, second))
 
 
 if __name__ == "__main__":

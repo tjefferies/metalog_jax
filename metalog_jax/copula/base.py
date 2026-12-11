@@ -26,6 +26,7 @@ Classes:
 Functions:
     _validate_stream_ids: Check the variable IDs and the row stream ID (private).
     _check_sizes: Check a copula's static sizes against its dimension (private).
+    _stream_uniforms: Clamped uniforms from the stream of each ID (private).
     _map_query_tiles: Run a kernel over fixed-size tiles of the queries (private).
     _uniform_logits: Logits of uniforms, -inf at or below 0, +inf at or above 1.
     _mask_log_density: -inf outside the support, NaN where a logit is NaN.
@@ -36,6 +37,10 @@ Functions:
     _sample_logits: A family's sample logits, clamped by FR-019 (private).
     _sample_values: Clamped sample logits through each marginal (private).
     _sample_uniforms: Clamped sample logits as uniforms (private).
+
+Every family's sampler draws its uniforms from ``_stream_uniforms``: variable j
+from the stream of its ID, never of its column, so reordering or adding
+variables leaves the other variables' draws unchanged (research.md R14).
 
 Example:
     >>> from metalog_jax.copula.base import _validate_stream_ids
@@ -66,7 +71,7 @@ from flax import struct
 from jax import lax
 from jax.typing import ArrayLike
 
-from metalog_jax.base.core import MetalogBase, _LogitScale
+from metalog_jax.base.core import MetalogBase, _jax_uniforms, _LogitScale
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula.enums import (
     CopulaFamily,
@@ -74,7 +79,12 @@ from metalog_jax.copula.enums import (
     _Blocks,
     _UniformClamp,
 )
-from metalog_jax.utils import assert_condition
+from metalog_jax.utils import (
+    DEFAULT_MAX_NUMBER_RV_DRAWS,
+    HDRPRNGParameters,
+    JaxUniformDistributionParameters,
+    assert_condition,
+)
 
 # The fewest variables a copula joins
 _MIN_DIM = 2
@@ -141,6 +151,58 @@ def _validate_stream_ids(
         ids,
         error=ValueError,
     )
+
+
+def _stream_uniforms(
+    prng_params: JaxUniformDistributionParameters | HDRPRNGParameters,
+    stream_ids: chex.Array,
+    size: int,
+    *,
+    max_draws: int = DEFAULT_MAX_NUMBER_RV_DRAWS,
+) -> jax.Array:
+    """Draw clamped uniforms from the random stream of each ID.
+
+    Column k is the stream of ``stream_ids[k]``: the uniforms ``MetalogBase.rvs``
+    draws, from the key ``fold_in(PRNGKey(seed), stream_ids[k])``, clamped to
+    [``_UniformClamp.EPS``, 1 - EPS] (research.md R14, FR-019). A column depends
+    only on its own ID, not on its position or on the other IDs. The seed is a
+    leaf, so a new seed doesn't compile anew. Each family's sampling kernel calls
+    this with ``variable_ids`` (and, for the empirical beta family, the row
+    stream ID appended) and passes ``rv_params.max_draws``.
+
+    Args:
+        prng_params: The PRNG parameters. HDR sampling isn't built yet.
+        stream_ids: The (k,) integer stream IDs, each in [0, 2**31 - 1].
+        size: The number of draws per stream. Static.
+        max_draws: The most draws allowed, ``rv_params.max_draws``. Static.
+
+    Returns:
+        jax.Array: The (size, k) float64 uniforms in [EPS, 1 - EPS].
+
+    Raises:
+        NotImplementedError: If ``prng_params`` is ``HDRPRNGParameters``.
+        chex.AssertionError: If ``size`` isn't positive or exceeds ``max_draws``.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.utils import JaxUniformDistributionParameters
+        >>> params = JaxUniformDistributionParameters(seed=7)
+        >>> u = _stream_uniforms(params, jnp.asarray([101, 205]), 4)
+        >>> u.shape, str(u.dtype)
+        ((4, 2), 'float64')
+        >>> swapped = _stream_uniforms(params, jnp.asarray([205, 101]), 4)
+        >>> bool(jnp.all(swapped[:, ::-1] == u))
+        True
+    """  # noqa: DOC503 -- chex raises the AssertionError
+    if isinstance(prng_params, HDRPRNGParameters):
+        raise NotImplementedError("HDR sampling isn't built yet for copulas")
+    chex.assert_scalar_positive(size)
+    chex.assert_scalar_non_negative(max_draws - size)
+    key = jax.random.PRNGKey(prng_params.seed)
+    keys = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(key, stream_ids)
+    draws = jax.vmap(functools.partial(_jax_uniforms, size=size))(keys)
+    eps = _UniformClamp.EPS.value
+    return jnp.clip(draws.T, eps, 1.0 - eps)
 
 
 def _check_sizes(dim: int, num_marginals: int | None, ids_shape: tuple) -> None:
