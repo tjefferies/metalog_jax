@@ -447,13 +447,6 @@ class FitCopulaRaisesTest(parameterized.TestCase):
             fit_copula(self.data, entries, _IDS)
 
     @parameterized.named_parameters(("eager", False), ("jit", True))
-    def test_student_t_is_not_implemented_yet(self, jit):
-        """Until the Student-t fit lands, its family raises when traced."""
-        call = _JIT_FIT if jit else fit_copula
-        with self.assertRaises(NotImplementedError):
-            call(self.data, _UNBOUNDED, _IDS, family=CopulaFamily.STUDENT_T)
-
-    @parameterized.named_parameters(("eager", False), ("jit", True))
     def test_batched_data_is_not_implemented_yet(self, jit):
         """Until the batched fit lands, 3-D data raises when traced."""
         call = _JIT_FIT if jit else fit_copula

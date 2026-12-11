@@ -1,0 +1,1034 @@
+# Copyright: Travis Jefferies 2026
+"""Tests for the Student-t metalog copula's fit, densities and sampler.
+
+``fit_copula(..., family=CopulaFamily.STUDENT_T, df=...)`` (contracts/python-api.md
+§ Fitting) returns a ``StudentTMetalogCopula`` (data-model.md
+§ StudentTMetalogCopula) with:
+
+- ``correlation``: rho = sin(pi tau_b / 2) from exact Kendall's tau-b, repaired
+  by Higham's (2002) projection when it isn't positive definite against
+  ``_Floors.EIGENVALUE`` (research.md R8), with ``projected`` saying so;
+- ``cholesky``: its lower Cholesky factor;
+- ``df``: a fixed nu (``df_method`` ``FIXED``), or the argmax of the profile
+  likelihood over ``_DfGrid.VALUES`` on the pseudo-observations R / (n + 1)
+  (``PROFILE_LIKELIHOOD``, research.md R9).
+
+The densities are compared with ``scipy.stats.multivariate_t`` divided by its
+t marginals, the copula density of Demarta & McNeil (2005), and the joint
+density adds each metalog marginal's log density. Samples are checked by KS
+against their marginals, by Kendall's tau against (2/pi) arcsin rho, and by the
+upper and lower tail dependence against its closed form. The CDFs aren't built
+yet and raise ``NotImplementedError``.
+
+Most models are fitted on data drawn from a t copula and mapped through four
+supplied marginals, one per boundedness type, so the data lie inside every
+support and no test pays for fitting marginals. Messages that the contract says
+name the column are matched against ``column <j>``, with j the zero-based
+column index.
+
+"Identical" means bit-for-bit, asserted with ``numpy.testing.assert_array_equal``
+(research.md R22). Jitted and batched fits are held to the Feasible solver's
+tolerance on fitted marginal coefficients, as contracts/python-api.md
+§ Tolerances states for batched fits, and the copula parameters are identical.
+"""
+
+import functools
+import itertools
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from absl.testing import absltest, parameterized
+from jax.experimental import checkify
+from scipy import stats
+
+from metalog_jax.base import (
+    MetalogBoundedness,
+    MetalogFitMethod,
+    MetalogInputData,
+    MetalogParameters,
+    MetalogRandomVariableParameters,
+)
+from metalog_jax.copula.enums import (
+    CopulaFamily,
+    DegreesOfFreedomMethod,
+    DependenceEstimator,
+    _DfGrid,
+    _Floors,
+    _Higham,
+)
+from metalog_jax.copula.fit import fit_copula
+from metalog_jax.copula.student_t import StudentTMetalogCopula
+from metalog_jax.metalog import fit
+from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
+from tests.unit.copula import reference
+
+_DATA_SEED = 20261211
+_MARGINAL_SEED = 20261212
+_POINTS_SEED = 11
+_SAMPLE_SEED = 7
+
+_IDS = (101, 205, 330, 412)
+_STUDENT_T = CopulaFamily.STUDENT_T
+
+# Reference comparisons fit n = 300 rows and evaluate 30 query points on the
+# copula scale in [0.001, 0.999], with a fixed nu of 4 or a profiled one.
+_NUM_ROWS = 300
+_NUM_POINTS = 30
+_POINT_LOW = 0.001
+_POINT_HIGH = 0.999
+_FIXED_DF = 4.0
+
+# The t copula the data are drawn from: every pair at +0.8, or neighbouring
+# columns at -0.6 with columns two apart at +0.6, as in the empirical beta tests.
+_DEPENDENCE = (("positive", 0.8), ("negative", -0.6))
+_DIMS = (2, 4)
+_TRUE_DF = 5.0
+
+_COPULA_DENSITIES = ("copula_logpdf", "copula_pdf")
+_JOINT_DENSITIES = ("logpdf", "pdf")
+_DENSITIES = _COPULA_DENSITIES + _JOINT_DENSITIES
+_LOG_DENSITIES = ("copula_logpdf", "logpdf")
+_SAMPLERS = ("rvs", "copula_rvs")
+_CDFS = ("cdf", "copula_cdf", "cdf_with_error", "copula_cdf_with_error")
+
+# contracts/python-api.md § Tolerances: the Student-t copula_logpdf and logpdf
+# within an absolute 1e-8 of scipy.stats.multivariate_t with t marginals; the
+# densities to a relative 1e-8, what an absolute 1e-8 on the log means. The
+# joint log density adds each marginal's log density, which the library takes
+# from the logit scale and the reference from logpdf, held to the same 1e-8 by
+# the marginal's own tests.
+_TOLERANCES = {
+    "copula_logpdf": {"atol": 1e-8, "rtol": 0.0},
+    "logpdf": {"atol": 1e-8, "rtol": 0.0},
+    "copula_pdf": {"atol": 0.0, "rtol": 1e-8},
+    "pdf": {"atol": 0.0, "rtol": 1e-8},
+}
+
+# rho = sin(pi tau_b / 2): tau_b is a ratio of exact pair counts, so the
+# library's and scipy's agree to the last bit or two, and one sine of an
+# argument below pi / 2 adds an ulp: 1e-14 allows that and nothing more.
+_RHO_ATOL = 1e-14
+
+# The Higham projection runs the same fixed 100 iterations as the NumPy
+# reference. Each step is a projection, so it doesn't amplify the differences
+# of eigh rounding (about 1e-15 a step); 1e-10 leaves room for them and for the
+# floor's rescaling, and is far below any change a wrong step would make.
+_HIGHAM_ATOL = 1e-10
+
+# The Cholesky factor is cached from the correlation: LAPACK and the library's
+# factorization of the same matrix agree to rounding.
+_CHOLESKY_ATOL = 1e-12
+
+# Data of d = 4 whose tau_b-implied matrix has an eigenvalue of -0.33: five rows
+# of permutations, found by a search over small integer samples.
+_NOT_POSITIVE_DEFINITE = np.array(
+    [[0, 4, 0, 0], [1, 2, 3, 4], [4, 1, 1, 1], [3, 3, 4, 2], [2, 0, 2, 3]],
+    dtype=np.float64,
+)
+
+# Recovering nu: 5,000 rows of a d = 3 t copula with nu = 5 (research.md R9).
+# Over six seeds the reference profile's argmax was 5 each time, with the
+# neighbours 4 and 6 at least 1.7 log units lower. The test accepts the
+# neighbouring grid values, the sampling error of the argmax.
+_RECOVERY_ROWS = 5_000
+_RECOVERY_CORRELATION = np.array([[1.0, 0.5, -0.3], [0.5, 1.0, 0.2], [-0.3, 0.2, 1.0]])
+_RECOVERY_DF_RANGE = (4.0, 6.0)
+
+# Interior points for strictly positive densities, and copula coordinates deep
+# in the tails where the log density must stay finite (FR-014).
+_INTERIOR_LOW = 0.01
+_INTERIOR_HIGH = 0.99
+_COPULA_TAILS = (1e-12, 1.0 - 1e-12)
+
+# Working memory (FR-015), measured at d = 2 on compiled code only: nothing at
+# these sizes is allocated or run.
+_FEW_QUERIES = 2**10
+_MANY_QUERIES = 2**14
+
+# Sampling. The support check draws enough to reach into the tails. The tau
+# check uses the sizes of the tolerances table: tau within 0.03 at 10,000 draws.
+# KS of each margin is rejected below a p-value of 1e-3, at fixed seeds.
+_SUPPORT_DRAWS = 10_000
+_TAU_DRAWS = 10_000
+_TAU_ATOL = 0.03
+_KS_DRAWS = 10_000
+_KS_MIN_PVALUE = 1e-3
+
+# Tail dependence of a d = 2 t copula with nu = 2 and rho = 0.5: the closed
+# form lambda = 2 t_{nu+1}(-sqrt((nu + 1)(1 - rho) / (1 + rho))) = 0.391 is the
+# limit as q -> 1 of P(U_2 > q | U_1 > q). At q = 0.99 the Dunnett-Sobel
+# reference gives 0.395, a bias of 0.004. Pooling both tails of 100,000 draws
+# leaves a standard error of sqrt(0.39 * 0.61 / 2,000) = 0.011, so 0.05 is
+# four standard errors plus the bias.
+_TAIL_DF = 2.0
+_TAIL_RHO = 0.5
+_TAIL_DRAWS = 100_000
+_TAIL_QUANTILE = 0.99
+_TAIL_ATOL = 0.05
+
+# Marginal coefficients of a jitted or batched fit agree with the eager single
+# fit to within 1e-7 of the largest coefficient (contracts/python-api.md
+# § Tolerances, "Batched fit against single fits").
+_COEFFICIENT_RELATIVE_TOLERANCE = 1e-7
+
+_COPULA_PARAMETERS = ("correlation", "cholesky", "df", "projected", "variable_ids")
+_STATIC_FIELDS = ("dim", "family", "estimator", "df_method")
+
+_FLOAT64 = jnp.float64
+
+_UNBOUNDED = MetalogParameters(
+    boundedness=MetalogBoundedness.UNBOUNDED,
+    method=MetalogFitMethod.Feasible,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    num_terms=5,
+)
+
+_JIT_FIT = checkify.checkify(jax.jit(fit_copula, static_argnames=("family",)))
+
+
+def _marginal_parameters(boundedness, upper_bound=0.0):
+    """Five-term Feasible metalog parameters with bounds at 0 (and upper_bound).
+
+    Args:
+        boundedness: The marginal's boundedness type.
+        upper_bound: The upper bound, used by BOUNDED only.
+
+    Returns:
+        MetalogParameters: The parameters.
+    """
+    return MetalogParameters(
+        boundedness=boundedness,
+        method=MetalogFitMethod.Feasible,
+        lower_bound=0.0,
+        upper_bound=upper_bound,
+        num_terms=5,
+    )
+
+
+# One marginal per boundedness type, with the support each one has. Column j of
+# a model uses entry j, so d = 2 has a lower-bounded and an unbounded marginal,
+# and d = 4 all four types.
+_SUPPORTS = (
+    (0.0, np.inf),
+    (-np.inf, np.inf),
+    (0.0, 1.0),
+    (-np.inf, 0.0),
+)
+
+
+@functools.cache
+def _marginals():
+    """Four fitted marginals, one per boundedness type, fitted once.
+
+    Returns:
+        tuple[Metalog, ...]: Lower-bounded at 0 (lognormal data), unbounded
+        (normal), bounded on [0, 1] (beta(2, 3)) and upper-bounded at 0
+        (negated lognormal), each fitted on 500 values.
+    """
+    rng = np.random.default_rng(_MARGINAL_SEED)
+    size = 500
+    entries = (
+        (
+            _marginal_parameters(MetalogBoundedness.STRICTLY_LOWER_BOUND),
+            np.exp(rng.standard_normal(size)),
+        ),
+        (
+            _marginal_parameters(MetalogBoundedness.UNBOUNDED),
+            rng.standard_normal(size),
+        ),
+        (
+            _marginal_parameters(MetalogBoundedness.BOUNDED, upper_bound=1.0),
+            rng.beta(2.0, 3.0, size),
+        ),
+        (
+            _marginal_parameters(MetalogBoundedness.STRICTLY_UPPER_BOUND),
+            -np.exp(rng.standard_normal(size)),
+        ),
+    )
+    return tuple(
+        fit(MetalogInputData.from_values(jnp.asarray(values), DEFAULT_Y, False), p)
+        for p, values in entries
+    )
+
+
+def _dependence_matrix(dim, dependence):
+    """A correlation matrix with one pairwise strength and alternating signs.
+
+    For rho >= 0 every pair has correlation rho. For rho < 0 the signs
+    alternate, so neighbouring columns have correlation rho and columns two
+    apart |rho|: an equicorrelation of -0.6 isn't positive definite at d = 4.
+
+    Args:
+        dim: The number of columns d.
+        dependence: The correlation rho of columns 0 and 1.
+
+    Returns:
+        np.ndarray: The (d, d) correlation matrix.
+    """
+    signs = np.where(np.arange(dim) % 2 == 0, 1.0, np.sign(dependence) or 1.0)
+    matrix = abs(dependence) * np.outer(signs, signs)
+    np.fill_diagonal(matrix, 1.0)
+    return matrix
+
+
+def _t_copula_uniforms(correlation, df, num_rows, seed=_DATA_SEED):
+    """Draws of the t copula with the given correlation and nu, by scipy.
+
+    Args:
+        correlation: The (d, d) correlation matrix.
+        df: The degrees of freedom nu.
+        num_rows: The number of draws n.
+        seed: The NumPy seed.
+
+    Returns:
+        np.ndarray: The (n, d) uniforms t_nu(X_j) of X ~ multivariate t.
+    """
+    draws = stats.multivariate_t(shape=correlation, df=df).rvs(
+        num_rows, random_state=np.random.default_rng(seed)
+    )
+    return stats.t.cdf(draws, df)
+
+
+def _values(marginals, u):
+    """Each column's marginal quantile at the copula points.
+
+    Args:
+        marginals: The marginals, one per column.
+        u: The (m, d) copula points.
+
+    Returns:
+        np.ndarray: The (m, d) values.
+    """
+    return np.column_stack(
+        [
+            np.asarray(marginal.ppf(jnp.asarray(u[:, column])))
+            for column, marginal in enumerate(marginals)
+        ]
+    )
+
+
+def _data(dim, dependence, num_rows=_NUM_ROWS):
+    """Draw t copula data and map it onto the shared marginals' scales.
+
+    Args:
+        dim: The number of columns d.
+        dependence: The dependence passed to ``_dependence_matrix``.
+        num_rows: The number of rows n.
+
+    Returns:
+        np.ndarray: The (n, d) data, inside every marginal's support.
+    """
+    u = _t_copula_uniforms(_dependence_matrix(dim, dependence), _TRUE_DF, num_rows)
+    return _values(_marginals()[:dim], u)
+
+
+@functools.cache
+def _model(dim, dependence, df):
+    """The Student-t model of ``_data`` with the shared marginals supplied.
+
+    Args:
+        dim: The number of columns d.
+        dependence: The dependence of the data.
+        df: A fixed nu, or None to profile it.
+
+    Returns:
+        StudentTMetalogCopula: The fitted model.
+    """
+    return fit_copula(
+        _data(dim, dependence),
+        list(_marginals()[:dim]),
+        _IDS[:dim],
+        family=_STUDENT_T,
+        df=df,
+    )
+
+
+def _implied_correlation(data):
+    """Compute rho = sin(pi tau_b / 2) of every pair, with scipy's tau-b.
+
+    Args:
+        data: The (n, d) data.
+
+    Returns:
+        np.ndarray: The (d, d) matrix, with a unit diagonal.
+    """
+    dim = data.shape[1]
+    rho = np.eye(dim)
+    for j, k in itertools.combinations(range(dim), 2):
+        tau = stats.kendalltau(data[:, j], data[:, k], variant="b").statistic
+        rho[j, k] = rho[k, j] = np.sin(np.pi * tau / 2.0)
+    return rho
+
+
+def _copula_log_density(u, correlation, df):
+    """The t copula log density: multivariate t over its t marginals.
+
+    Args:
+        u: The (m, d) copula points.
+        correlation: The (d, d) correlation matrix.
+        df: The degrees of freedom nu.
+
+    Returns:
+        np.ndarray: The (m,) log densities.
+    """
+    q = stats.t.ppf(u, df)
+    joint = stats.multivariate_t(shape=correlation, df=df).logpdf(q)
+    return np.atleast_1d(joint) - stats.t.logpdf(q, df).sum(axis=-1)
+
+
+def _profile_log_likelihood(data, correlation):
+    """The profile log likelihood of every grid nu, evaluated cell by cell.
+
+    The pseudo-observations are R / (n + 1) with average ranks R, and each
+    cell's t quantile is computed on its own (research.md R9).
+
+    Args:
+        data: The (n, d) data.
+        correlation: The (d, d) correlation matrix held fixed.
+
+    Returns:
+        np.ndarray: The log likelihood at each value of ``_DfGrid.VALUES``.
+    """
+    u = stats.rankdata(data, axis=0) / (data.shape[0] + 1)
+    return np.array(
+        [_copula_log_density(u, correlation, df).sum() for df in _DfGrid.VALUES.value]
+    )
+
+
+def _copula_points(num_points, dim, low=_POINT_LOW, high=_POINT_HIGH):
+    """Fixed uniform query points on the copula scale.
+
+    Args:
+        num_points: The number of points m.
+        dim: The number of columns d.
+        low: The smallest coordinate.
+        high: The largest coordinate.
+
+    Returns:
+        np.ndarray: The (m, d) points.
+    """
+    rng = np.random.default_rng(_POINTS_SEED)
+    return rng.uniform(low, high, size=(num_points, dim))
+
+
+def _inputs(model, method, u):
+    """The points an evaluator takes: u itself, or its values for x methods.
+
+    Args:
+        model: The model.
+        method: The evaluator's name.
+        u: The (m, d) copula points.
+
+    Returns:
+        np.ndarray: The (m, d) inputs.
+    """
+    return u if method.startswith("copula_") else _values(model.marginals, u)
+
+
+def _expected(model, method, points):
+    """The scipy reference of a density at its own inputs.
+
+    The joint methods compose the reference copula at u_j = F_j(x_j), each
+    marginal's CDF, and add the marginal log densities. A metalog's ``logpdf``
+    takes the probability, so log f_j(x_j) is ``logpdf(u_j)``.
+
+    Args:
+        model: The model, for its marginals, correlation and nu.
+        method: The evaluator's name.
+        points: The (m, d) inputs the evaluator takes.
+
+    Returns:
+        np.ndarray: The (m,) reference values.
+    """
+    if method.startswith("copula_"):
+        u = points
+        marginal_log_density = 0.0
+    else:
+        u = np.column_stack(
+            [
+                np.asarray(marginal.cdf(jnp.asarray(points[:, column])))
+                for column, marginal in enumerate(model.marginals)
+            ]
+        )
+        marginal_log_density = sum(
+            np.asarray(marginal.logpdf(jnp.asarray(u[:, column])))
+            for column, marginal in enumerate(model.marginals)
+        )
+    log_density = (
+        _copula_log_density(u, np.asarray(model.correlation), float(model.df))
+        + marginal_log_density
+    )
+    return log_density if method.endswith("logpdf") else np.exp(log_density)
+
+
+def _evaluate(model, method, points):
+    """Call an evaluator by name.
+
+    Args:
+        model: The model.
+        method: The evaluator's name.
+        points: The (m, d) inputs.
+
+    Returns:
+        np.ndarray: The (m,) results.
+    """
+    return np.asarray(getattr(model, method)(jnp.asarray(points)))
+
+
+def _jax_params(size, seed=_SAMPLE_SEED):
+    """jax.random sampling parameters.
+
+    Args:
+        size: The number of draws.
+        seed: The seed.
+
+    Returns:
+        MetalogRandomVariableParameters: The parameters.
+    """
+    return MetalogRandomVariableParameters(
+        prng_params=JaxUniformDistributionParameters(seed=seed), size=size
+    )
+
+
+def _assert_copula_parameters_identical(actual, expected):
+    """Assert the Student-t parameters and static fields are identical.
+
+    Args:
+        actual: The model under test.
+        expected: The reference model.
+    """
+    for name in _COPULA_PARAMETERS:
+        np.testing.assert_array_equal(
+            getattr(actual, name), getattr(expected, name), err_msg=name
+        )
+    for name in _STATIC_FIELDS:
+        np.testing.assert_equal(getattr(actual, name), getattr(expected, name))
+
+
+def _assert_coefficients_match(actual_marginals, expected_marginals):
+    """Assert each marginal's coefficients within the Feasible solver tolerance.
+
+    Args:
+        actual_marginals: The marginals under test.
+        expected_marginals: The reference marginals, in the same order.
+    """
+    for actual, expected in zip(actual_marginals, expected_marginals, strict=True):
+        scale = float(jnp.max(jnp.abs(expected.a)))
+        np.testing.assert_allclose(
+            actual.a, expected.a, rtol=0, atol=_COEFFICIENT_RELATIVE_TOLERANCE * scale
+        )
+
+
+def _reference_cases():
+    """Every d, dependence and nu setting, each with every density.
+
+    Returns:
+        list[tuple]: (name, dim, dependence, df, method) named parameters.
+    """
+    return [
+        (
+            f"d{dim}_{dependence_name}_{'profiled' if df is None else 'fixed'}_"
+            f"{method}",
+            dim,
+            dependence,
+            df,
+            method,
+        )
+        for dim, (dependence_name, dependence), df, method in itertools.product(
+            _DIMS, _DEPENDENCE, (_FIXED_DF, None), _DENSITIES
+        )
+    ]
+
+
+class StudentTModelTest(parameterized.TestCase):
+    """The fitted model's class, family, estimator and nu settings."""
+
+    @parameterized.named_parameters(
+        ("fixed", _FIXED_DF, DegreesOfFreedomMethod.FIXED),
+        ("profiled", None, DegreesOfFreedomMethod.PROFILE_LIKELIHOOD),
+    )
+    def test_model_records_its_family_estimator_and_df_method(self, df, df_method):
+        """A Student-t fit stores its family, KENDALL_TAU_B and how nu was set."""
+        model = _model(2, 0.8, df)
+        self.assertIsInstance(model, StudentTMetalogCopula)
+        self.assertEqual(model.family, _STUDENT_T)
+        self.assertEqual(model.estimator, DependenceEstimator.KENDALL_TAU_B)
+        self.assertEqual(model.df_method, df_method)
+        self.assertEqual(model.dim, 2)
+        np.testing.assert_array_equal(model.variable_ids, _IDS[:2])
+
+    def test_fixed_df_is_stored_as_given(self):
+        """A given df is used unchanged: nu = 4 and df_method FIXED."""
+        model = _model(4, -0.6, _FIXED_DF)
+        self.assertEqual(model.df.shape, ())
+        self.assertEqual(model.df.dtype, _FLOAT64)
+        self.assertEqual(float(model.df), _FIXED_DF)
+
+    def test_profiled_df_is_a_grid_value(self):
+        """Without df, nu is one of the documented candidates."""
+        self.assertIn(float(_model(4, -0.6, None).df), _DfGrid.VALUES.value)
+
+    def test_cholesky_is_the_lower_factor_of_the_correlation(self):
+        """The cached factor is lower triangular and reproduces the correlation."""
+        model = _model(4, -0.6, _FIXED_DF)
+        cholesky = np.asarray(model.cholesky)
+        np.testing.assert_array_equal(cholesky, np.tril(cholesky))
+        np.testing.assert_allclose(
+            cholesky, np.linalg.cholesky(model.correlation), atol=_CHOLESKY_ATOL
+        )
+
+
+class CorrelationTest(parameterized.TestCase):
+    """rho = sin(pi tau_b / 2), and Higham's repair when it isn't PD (R8)."""
+
+    @parameterized.named_parameters(("tie_free", False), ("tied", True))
+    def test_correlation_is_the_sine_of_tau_b(self, ties):
+        """A positive-definite estimate is stored unchanged, not projected."""
+        u = _t_copula_uniforms(_dependence_matrix(4, -0.6), _TRUE_DF, _NUM_ROWS)
+        data = stats.norm.ppf(u)
+        if ties:
+            # Rounding to the nearest 1/2 leaves about a dozen values a column
+            data = np.round(data * 2.0) / 2.0
+        supplied = _marginals()[1]
+        model = fit_copula(data, supplied, _IDS, family=_STUDENT_T, df=_FIXED_DF)
+        expected = _implied_correlation(data)
+        self.assertGreater(np.linalg.eigvalsh(expected).min(), _Floors.EIGENVALUE.value)
+        self.assertFalse(bool(model.projected))
+        np.testing.assert_allclose(model.correlation, expected, atol=_RHO_ATOL)
+
+    def test_non_positive_definite_estimate_is_repaired_as_higham(self):
+        """An indefinite estimate is projected and floored, as the reference does."""
+        data = _NOT_POSITIVE_DEFINITE
+        implied = _implied_correlation(data)
+        self.assertLess(np.linalg.eigvalsh(implied).min(), 0.0)
+        supplied = _marginals()[1]
+        model = fit_copula(data, supplied, _IDS, family=_STUDENT_T, df=_FIXED_DF)
+        projected = reference.higham_nearest_correlation(
+            implied, iterations=_Higham.ITERATIONS.value
+        )
+        expected = reference.floor_eigenvalues(projected, _Floors.EIGENVALUE.value)
+        self.assertTrue(bool(model.projected))
+        np.testing.assert_allclose(model.correlation, expected, atol=_HIGHAM_ATOL)
+        correlation = np.asarray(model.correlation)
+        np.testing.assert_array_equal(correlation, correlation.T)
+        np.testing.assert_array_equal(np.diag(correlation), 1.0)
+        # The repaired matrix's smallest eigenvalue is near the 1e-10 floor, so
+        # its last Cholesky pivot is ill-conditioned: the factor is checked by
+        # the product it must reproduce, which Cholesky gives to rounding.
+        cholesky = np.asarray(model.cholesky)
+        np.testing.assert_array_equal(cholesky, np.tril(cholesky))
+        np.testing.assert_allclose(
+            cholesky @ cholesky.T, correlation, atol=_CHOLESKY_ATOL
+        )
+
+
+class ProfileLikelihoodTest(parameterized.TestCase):
+    """nu by profile likelihood over the grid recovers a known nu (R9)."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit 5,000 rows of a nu = 5 t copula with nu profiled."""
+        super().setUpClass()
+        u = _t_copula_uniforms(_RECOVERY_CORRELATION, _TRUE_DF, _RECOVERY_ROWS)
+        cls.data = stats.norm.ppf(u)
+        supplied = _marginals()[1]
+        cls.model = fit_copula(cls.data, supplied, _IDS[:3], family=_STUDENT_T)
+
+    def test_profile_likelihood_recovers_nu(self):
+        """nu-hat lies on the grid next to the true nu = 5."""
+        self.assertEqual(
+            self.model.df_method, DegreesOfFreedomMethod.PROFILE_LIKELIHOOD
+        )
+        low, high = _RECOVERY_DF_RANGE
+        self.assertBetween(float(self.model.df), low, high)
+
+    def test_chosen_nu_is_the_per_cell_argmax(self):
+        """A per-cell evaluation of the same grid chooses the same nu."""
+        likelihood = _profile_log_likelihood(
+            self.data, np.asarray(self.model.correlation)
+        )
+        expected = _DfGrid.VALUES.value[int(np.argmax(likelihood))]
+        self.assertEqual(float(self.model.df), expected)
+
+
+class ReferenceTest(parameterized.TestCase):
+    """Densities against scipy.stats.multivariate_t with t marginals."""
+
+    @parameterized.named_parameters(*_reference_cases())
+    def test_matches_reference(self, dim, dependence, df, method):
+        """The evaluator matches the reference within its tolerance."""
+        model = _model(dim, dependence, df)
+        points = _inputs(model, method, _copula_points(_NUM_POINTS, dim))
+        np.testing.assert_allclose(
+            _evaluate(model, method, points),
+            _expected(model, method, points),
+            **_TOLERANCES[method],
+        )
+
+
+class SupportTest(parameterized.TestCase):
+    """Densities are positive inside the support (FR-014), zero outside."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit the d = 4 model, with all four boundedness types."""
+        super().setUpClass()
+        cls.model = _model(4, -0.6, _FIXED_DF)
+
+    def test_density_is_positive_inside_the_support(self):
+        """Interior points have positive densities and finite log densities."""
+        u = _copula_points(_NUM_POINTS, 4, _INTERIOR_LOW, _INTERIOR_HIGH)
+        for density, log_density in (
+            ("copula_pdf", "copula_logpdf"),
+            ("pdf", "logpdf"),
+        ):
+            points = _inputs(self.model, density, u)
+            with self.subTest(density=density):
+                self.assertTrue(np.all(_evaluate(self.model, density, points) > 0))
+                log_values = _evaluate(self.model, log_density, points)
+                self.assertTrue(np.all(np.isfinite(log_values)))
+
+    def test_copula_log_density_is_finite_in_the_tails(self):
+        """Coordinates at 1e-12 and 1 - 1e-12 still give a finite log density."""
+        u = _copula_points(_NUM_POINTS, 4)
+        rng = np.random.default_rng(_POINTS_SEED)
+        in_tail = rng.random(u.shape) < 0.5
+        u = np.where(in_tail, rng.choice(_COPULA_TAILS, size=u.shape), u)
+        self.assertTrue(np.all(np.isfinite(_evaluate(self.model, "copula_logpdf", u))))
+
+    @parameterized.named_parameters(
+        ("below_lower_bound", 0, -1.0),
+        ("below_bounded_lower_bound", 2, -0.5),
+        ("above_bounded_upper_bound", 2, 1.5),
+        ("above_upper_bound", 3, 0.5),
+    )
+    def test_density_is_zero_outside_the_support(self, column, value):
+        """A value outside one marginal's support gives -inf and 0."""
+        x = _values(self.model.marginals, _copula_points(_NUM_POINTS, 4))
+        x[::2, column] = value
+        log_density = _evaluate(self.model, "logpdf", x)
+        density = _evaluate(self.model, "pdf", x)
+        np.testing.assert_array_equal(log_density[::2], -np.inf)
+        np.testing.assert_array_equal(density[::2], 0.0)
+        self.assertTrue(np.all(np.isfinite(log_density[1::2])))
+
+
+class WorkingMemoryTest(parameterized.TestCase):
+    """The densities' working memory doesn't grow with the queries (FR-015).
+
+    As for the empirical beta (tasks.md T021): the evaluation is compiled on
+    ``jax.ShapeDtypeStruct`` queries and ``memory_analysis().temp_size_in_bytes``
+    is read; nothing is allocated or run. The Student-t model holds no rows, so
+    a fitted model serves at every size.
+    """
+
+    def _temp_bytes(self, method, num_queries):
+        """The compiled evaluation's temporary memory, in bytes.
+
+        Args:
+            method: The evaluator's name.
+            num_queries: The number of query points.
+
+        Returns:
+            int: ``temp_size_in_bytes`` of the compiled evaluation.
+        """
+
+        def evaluate(model, points):
+            return getattr(model, method)(points)
+
+        model = _model(2, 0.8, _FIXED_DF)
+        points = jax.ShapeDtypeStruct((num_queries, 2), _FLOAT64)
+        compiled = jax.jit(checkify.checkify(evaluate)).lower(model, points).compile()
+        temp_bytes = getattr(compiled.memory_analysis(), "temp_size_in_bytes", None)
+        if temp_bytes is None:
+            self.skipTest(
+                f"the {jax.default_backend()} backend doesn't report the compiled "
+                "code's temporary memory"
+            )
+        return temp_bytes
+
+    @parameterized.named_parameters(*((method, method) for method in _LOG_DENSITIES))
+    def test_density_memory_is_the_same_at_more_queries(self, method):
+        """2**10 and 2**14 query points need the same memory."""
+        self.assertEqual(
+            self._temp_bytes(method, _MANY_QUERIES),
+            self._temp_bytes(method, _FEW_QUERIES),
+        )
+
+
+class SamplingTest(parameterized.TestCase):
+    """Samples stay in every support, follow their marginals, and keep tau."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit the d = 4 model, with all four boundedness types."""
+        super().setUpClass()
+        cls.model = _model(4, -0.6, _FIXED_DF)
+
+    def test_rvs_are_finite_and_inside_every_support(self):
+        """10,000 draws of d = 4: shape (size, 4), finite, inside each support.
+
+        The supports are checked closed: near a nonzero bound such as 1 a value
+        can round onto the bound (research.md R20), and the clamp of FR-019
+        keeps every value finite.
+        """
+        samples = np.asarray(self.model.rvs(_jax_params(_SUPPORT_DRAWS)))
+        self.assertEqual(samples.shape, (_SUPPORT_DRAWS, 4))
+        self.assertTrue(np.all(np.isfinite(samples)))
+        for column, (lower, upper) in enumerate(_SUPPORTS):
+            with self.subTest(column=column):
+                self.assertTrue(np.all(samples[:, column] >= lower))
+                self.assertTrue(np.all(samples[:, column] <= upper))
+
+    def test_copula_rvs_are_uniforms_inside_the_unit_cube(self):
+        """copula_rvs returns (size, d) values strictly inside (0, 1)."""
+        samples = np.asarray(self.model.copula_rvs(_jax_params(_SUPPORT_DRAWS)))
+        self.assertEqual(samples.shape, (_SUPPORT_DRAWS, 4))
+        self.assertTrue(np.all((samples > 0.0) & (samples < 1.0)))
+
+    def test_rvs_margins_follow_their_marginals(self):
+        """KS of each column of 10,000 draws against its marginal's CDF."""
+        samples = np.asarray(self.model.rvs(_jax_params(_KS_DRAWS)))
+        for column, marginal in enumerate(self.model.marginals):
+            with self.subTest(column=column):
+                result = stats.kstest(
+                    samples[:, column],
+                    lambda x, marginal=marginal: np.asarray(
+                        marginal.cdf(jnp.asarray(x))
+                    ),
+                )
+                self.assertGreater(result.pvalue, _KS_MIN_PVALUE)
+
+    def test_copula_rvs_tau_is_the_arcsine_of_rho(self):
+        """Kendall's tau of each pair is within 0.03 of (2/pi) arcsin rho."""
+        samples = np.asarray(self.model.copula_rvs(_jax_params(_TAU_DRAWS)))
+        correlation = np.asarray(self.model.correlation)
+        for j, k in itertools.combinations(range(4), 2):
+            with self.subTest(pair=(j, k)):
+                tau = stats.kendalltau(samples[:, j], samples[:, k]).statistic
+                expected = 2.0 / np.pi * np.arcsin(correlation[j, k])
+                np.testing.assert_allclose(tau, expected, atol=_TAU_ATOL)
+
+    def test_tail_dependence_is_the_closed_form(self):
+        """Joint exceedances of q = 0.99 in both tails give lambda."""
+        correlation = np.array([[1.0, _TAIL_RHO], [_TAIL_RHO, 1.0]])
+        u = _t_copula_uniforms(correlation, _TAIL_DF, _NUM_ROWS)
+        model = fit_copula(
+            stats.norm.ppf(u), _marginals()[1], _IDS[:2], family=_STUDENT_T, df=_TAIL_DF
+        )
+        rho = float(model.correlation[0, 1])
+        expected = 2.0 * stats.t.cdf(
+            -np.sqrt((_TAIL_DF + 1.0) * (1.0 - rho) / (1.0 + rho)), _TAIL_DF + 1.0
+        )
+        samples = np.asarray(model.copula_rvs(_jax_params(_TAIL_DRAWS)))
+        upper = np.all(samples > _TAIL_QUANTILE, axis=1).sum()
+        lower = np.all(samples < 1.0 - _TAIL_QUANTILE, axis=1).sum()
+        estimate = (upper + lower) / (2.0 * _TAIL_DRAWS * (1.0 - _TAIL_QUANTILE))
+        np.testing.assert_allclose(estimate, expected, atol=_TAIL_ATOL)
+
+
+class StudentTRaisesTest(parameterized.TestCase):
+    """The Student-t rows of the Raises table, and the constant-column rule."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Draw d = 3 data and an unbounded marginal to supply."""
+        super().setUpClass()
+        cls.data = stats.norm.ppf(
+            _t_copula_uniforms(_dependence_matrix(3, 0.8), _TRUE_DF, _NUM_ROWS)
+        )
+        cls.supplied = _marginals()[1]
+
+    @parameterized.named_parameters(("eager", False), ("jit", True))
+    def test_row_stream_id_for_student_t_raises_value_error(self, jit):
+        """row_stream_id is for the empirical beta only: ValueError when traced."""
+        call = _JIT_FIT if jit else fit_copula
+        with self.assertRaises(ValueError):
+            call(
+                jnp.asarray(self.data),
+                self.supplied,
+                jnp.asarray(_IDS[:3]),
+                family=_STUDENT_T,
+                row_stream_id=999,
+            )
+
+    @parameterized.named_parameters(("zero", 0.0), ("negative", -2.0))
+    def test_non_positive_df_raises_value_error(self, df):
+        """A df of zero or below raises ValueError."""
+        with self.assertRaises(ValueError):
+            fit_copula(self.data, self.supplied, _IDS[:3], family=_STUDENT_T, df=df)
+
+    @parameterized.named_parameters(
+        ("fitted_marginal", False),
+        ("supplied_marginal", True),
+    )
+    def test_constant_column_is_rejected_naming_the_column(self, supplied):
+        """A constant column raises ValueError naming it, never a NaN rho."""
+        data = self.data.copy()
+        data[:, 1] = 0.25
+        entry = self.supplied if supplied else _UNBOUNDED
+        with self.assertRaisesRegex(ValueError, r"column 1\b"):
+            fit_copula(
+                data, [_UNBOUNDED, entry, _UNBOUNDED], _IDS[:3], family=_STUDENT_T
+            )
+
+    @parameterized.named_parameters(
+        ("fitted_marginal", False),
+        ("supplied_marginal", True),
+    )
+    def test_constant_column_under_jit_is_a_checkify_error_naming_it(self, supplied):
+        """Under a checkified jit a constant column is an error naming it."""
+        data = self.data.copy()
+        data[:, 1] = 0.25
+        entry = self.supplied if supplied else _UNBOUNDED
+        error, _ = _JIT_FIT(
+            jnp.asarray(data),
+            [_UNBOUNDED, entry, _UNBOUNDED],
+            jnp.asarray(_IDS[:3]),
+            family=_STUDENT_T,
+        )
+        self.assertRegex(error.get(), r"column 1\b")
+
+
+class CdfNotImplementedTest(parameterized.TestCase):
+    """The Student-t CDFs aren't built yet."""
+
+    @parameterized.named_parameters(*((method, method) for method in _CDFS))
+    def test_cdf_raises_not_implemented_error(self, method):
+        """Each CDF method raises NotImplementedError."""
+        model = _model(2, 0.8, _FIXED_DF)
+        points = _inputs(model, method, _copula_points(_NUM_POINTS, 2))
+        with self.assertRaises(NotImplementedError):
+            getattr(model, method)(jnp.asarray(points))
+
+
+class TransformTest(parameterized.TestCase):
+    """Densities, samplers and the fit under jax.jit, jax.vmap and eval_shape.
+
+    The model is a jit argument, so its marginals' feasibility checks are
+    traced, and the jitted call is functionalized with ``checkify.checkify``,
+    as for the marginal library's own methods (research.md R16).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit the d = 2 model the tests share."""
+        super().setUpClass()
+        cls.model = _model(2, 0.8, _FIXED_DF)
+
+    def _points(self, method):
+        """The evaluator's inputs at 30 fixed points.
+
+        Args:
+            method: The evaluator's name.
+
+        Returns:
+            jax.Array: The (30, 2) inputs.
+        """
+        return jnp.asarray(_inputs(self.model, method, _copula_points(_NUM_POINTS, 2)))
+
+    @parameterized.named_parameters(*((method, method) for method in _DENSITIES))
+    def test_jit_evaluation_is_identical_to_eager(self, method):
+        """The jitted evaluator gives bit-for-bit the eager results."""
+        points = self._points(method)
+        error, jitted = checkify.checkify(
+            jax.jit(lambda model, x: getattr(model, method)(x))
+        )(self.model, points)
+        error.throw()
+        np.testing.assert_array_equal(jitted, getattr(self.model, method)(points))
+
+    @parameterized.named_parameters(*((method, method) for method in _DENSITIES))
+    def test_vmap_over_points_matches_the_batch(self, method):
+        """Mapping the evaluator over single (d,) points matches one batch call."""
+        points = self._points(method)
+        mapped = jax.vmap(getattr(self.model, method))(points)
+        self.assertEqual(mapped.shape, (_NUM_POINTS,))
+        np.testing.assert_allclose(
+            np.asarray(mapped),
+            _evaluate(self.model, method, points),
+            **_TOLERANCES[method],
+        )
+
+    @parameterized.named_parameters(*((method, method) for method in _SAMPLERS))
+    def test_jit_sampling_is_identical_to_eager(self, method):
+        """The jitted sampler gives bit-for-bit the eager samples."""
+        params = _jax_params(_NUM_POINTS)
+        error, jitted = checkify.checkify(
+            jax.jit(lambda model, rv_params: getattr(model, method)(rv_params))
+        )(self.model, params)
+        error.throw()
+        np.testing.assert_array_equal(jitted, getattr(self.model, method)(params))
+
+    @parameterized.named_parameters(*((method, method) for method in _SAMPLERS))
+    def test_vmap_over_seeds_is_identical_to_each_seed(self, method):
+        """Sampling mapped over seeds gives each seed's own samples."""
+        seeds = jnp.arange(3)
+
+        def sample(seed):
+            return getattr(self.model, method)(_jax_params(_NUM_POINTS, seed))
+
+        mapped = jax.vmap(sample)(seeds)
+        self.assertEqual(mapped.shape, (3, _NUM_POINTS, 2))
+        for index, seed in enumerate(seeds):
+            np.testing.assert_array_equal(mapped[index], sample(seed))
+
+    @parameterized.named_parameters(("fixed", _FIXED_DF), ("profiled", None))
+    def test_checkified_jit_fit_matches_the_eager_fit(self, df):
+        """A jitted Student-t fit reports no error and gives the eager model."""
+        data = _data(2, 0.8)
+        ids = jnp.asarray(_IDS[:2])
+        eager = fit_copula(data, _UNBOUNDED, ids, family=_STUDENT_T, df=df)
+        error, jitted = _JIT_FIT(
+            jnp.asarray(data), _UNBOUNDED, ids, family=_STUDENT_T, df=df
+        )
+        error.throw()
+        _assert_copula_parameters_identical(jitted, eager)
+        _assert_coefficients_match(jitted.marginals, eager.marginals)
+
+    @parameterized.named_parameters(("fixed", _FIXED_DF), ("profiled", None))
+    def test_vmap_fit_over_data_matches_the_per_dataset_fits(self, df):
+        """jax.vmap of the Student-t fit over datasets gives each one's fit."""
+        datasets = np.stack(
+            [
+                stats.norm.ppf(
+                    _t_copula_uniforms(
+                        _dependence_matrix(3, 0.8), _TRUE_DF, _NUM_ROWS, seed
+                    )
+                )
+                for seed in range(_DATA_SEED, _DATA_SEED + 3)
+            ]
+        )
+        ids = jnp.asarray(_IDS[:3])
+        batched = jax.vmap(
+            lambda data: fit_copula(data, _UNBOUNDED, ids, family=_STUDENT_T, df=df)
+        )(jnp.asarray(datasets))
+        for b, data in enumerate(datasets):
+            single = fit_copula(data, _UNBOUNDED, ids, family=_STUDENT_T, df=df)
+            sliced = jax.tree_util.tree_map(lambda leaf, b=b: leaf[b], batched)
+            _assert_copula_parameters_identical(sliced, single)
+            _assert_coefficients_match(sliced.marginals, single.marginals)
+
+    def test_eval_shape_builds_the_model(self):
+        """jax.eval_shape on a Student-t fit gives the model's shapes."""
+        marginals = list(_marginals()[:2])
+        ids = jnp.asarray(_IDS[:2])
+
+        def build(data):
+            return fit_copula(data, marginals, ids, family=_STUDENT_T, df=_FIXED_DF)
+
+        data = jax.ShapeDtypeStruct((_NUM_ROWS, 2), _FLOAT64)
+        _, model = jax.eval_shape(checkify.checkify(build), data)
+        self.assertEqual(model.dim, 2)
+        self.assertEqual(model.family, _STUDENT_T)
+        self.assertEqual(model.df_method, DegreesOfFreedomMethod.FIXED)
+        self.assertEqual(model.correlation.shape, (2, 2))
+        self.assertEqual(model.cholesky.shape, (2, 2))
+        self.assertEqual(model.df.shape, ())
+        self.assertEqual(model.projected.shape, ())
+        self.assertEqual(model.variable_ids.shape, (2,))
+
+
+if __name__ == "__main__":
+    absltest.main()
