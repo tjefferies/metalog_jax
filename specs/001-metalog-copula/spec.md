@@ -36,6 +36,10 @@
 - Q: When a data column is constant (every row has the same value), what should fitting a joint model do? → A: Reject it for both families, with a clear error naming the column. In a batch, the whole batched fit fails, as for the other data checks.
 - Q: Must a negative row stream ID be rejected, in the same way as a negative variable ID? → A: Yes. The row stream ID must be a non-negative integer, distinct from every variable ID. A negative one is rejected with the same clear error, when fitting and when loading.
 
+### Session 2026-12-11
+
+- Q: Must the empirical beta copula's margins be exactly uniform when the data has ties? → A: No. They are exactly uniform for data without ties only. With ties the model is the average-rank empirical beta copula: its margins are close to uniform but not exactly (errors of 0.05 to 0.07 were measured on heavily tied data with n = 30), while its density still integrates to 1 and its CDF is still a valid CDF. The identity behind uniform margins holds for the integer ranks 1 to n only, and Segers, Sibuya & Tsukahara (2017) assume no ties.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Fit a joint distribution from data, then sample and evaluate it (Priority: P1)
@@ -58,7 +62,7 @@ They then draw correlated joint scenarios and evaluate the joint density, log de
 4. **Given** a fitted joint model, **When** the analyst draws N joint samples, **Then** they get N rows of d values, every value lies inside its marginal's support, and the samples' rank correlations match the data's within sampling error.
 5. **Given** a fitted joint model and a point inside the joint support, **When** the analyst evaluates the joint density and log density, **Then** the density is strictly positive and the log density is finite.
 6. **Given** a fitted joint model, **When** the analyst evaluates the joint cumulative probability at a point, **Then** the result is between 0 and 1 and doesn't decrease as any coordinate grows.
-7. **Given** a fitted joint model, **When** a researcher evaluates the copula alone on uniform-scale inputs, **Then** each one-dimensional margin of the copula is uniform, and the copula density integrates to 1.
+7. **Given** a fitted joint model, **When** a researcher evaluates the copula alone on uniform-scale inputs, **Then** the copula density integrates to 1, and for data without ties each one-dimensional margin of the copula is uniform. With ties the model is the average-rank empirical beta copula, whose margins are close to uniform but not exactly uniform.
 8. **Given** the same sample with one column's values tied, **When** the analyst fits twice, **Then** both fits are identical: fitting is deterministic and needs no random seed.
 
 ---
@@ -245,7 +249,7 @@ A Monte Carlo researcher has B datasets of the same shape, for example bootstrap
 
 - **SC-001**: An analyst can go from a data table to correlated joint scenarios in a single fitting step, plus a single sampling step.
 - **SC-002**: Every density, probability, conditional quantile and estimated parameter agrees with an independent reference computation within documented tolerances, across every combination of the two families, four marginal bounds types, and the three conditioning modes where they're supported.
-- **SC-003**: Copula margins are uniform and the copula density integrates to 1, within documented tolerances.
+- **SC-003**: The copula density integrates to 1, and for data without ties the copula margins are uniform, within documented tolerances. With ties the empirical beta model uses average ranks, so its margins are not exactly uniform; its density still integrates to 1 and its CDF is still a valid CDF.
 - **SC-004**: 100% of conditional samples satisfy their conditions, and 100% of samples lie inside their marginals' supports.
 - **SC-005**: Saving and reloading reproduces 100% of outputs exactly (bit-for-bit on the same backend, platform and library versions, as FR-007 defines), and no saved file contains raw data values.
 - **SC-006**: Batched fitting of B datasets gives copula parameters identical to fitting each alone, and marginal coefficients within 1e-7 of the largest coefficient.

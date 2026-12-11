@@ -11,6 +11,7 @@ The Technical Context has no NEEDS CLARIFICATION items. The spec's clarification
 - **Changed after the second consistency analysis (2026-12-10):** R15, R16, R18, R19 and R22. They now state the load-time checks of saved ranks and mode values, the rest of the caller choices that may compile anew, query tiles for every evaluator, the benchmark harness files the copula phase touches, SC-008 as a comparison of measurements, and that padded against unpadded evaluation is held to a tolerance.
 - **Changed after the marginal logit-scale tests (2026-12-10):** R20. It now states where the round trip `_cdf_logit(_ppf_logit(t))` = t holds near a finite bound, and why it can't hold closer.
 - **Changed after the special-function implementation (2026-12-10):** R3 and R17. R3 now states the range of a that `gammaincinv` meets 1e-12 over, and R17 lists every tuning Enum member with its current value.
+- **Changed after the empirical beta reference (2026-12-11):** R6 and R19. They now state that the copula's margins are exactly uniform for data without ties only.
 - **Why R20 and R21 exist:** the spec now requires conditional accuracy deep in a tail (FR-023), and limits the time of the empirical beta joint CDF and of conditional quantiles (SC-011). The earlier design met neither. The measurements behind that are in "Measured costs" below.
 
 ## Codebase facts the design relies on
@@ -109,6 +110,7 @@ R21 and the change to R9 are the response.
   - **Joint density:** log f(x) = log c(t) + Σ_j log m_j(t_j), where t_j = logit F_j(x_j) and m_j is the marginal's density, both evaluated on the logit scale (R20).
   - **Joint CDF and copula CDF:** the mean over rows of Π_j I_{u_j}(R_ij, n+1−R_ij). The factors come from the rank-lattice evaluation (R21), not from `betainc` per row: one chain per query point and variable, then a gather and a product per row, tiled over queries (`_Blocks.CDF_QUERY`) and rows.
   - **Sampling:** the row is i = min(⌊u_row·n⌋, n − 1), with u_row from the row stream (R14). Real rows come first in the padded arrays, so no search is needed. Variable j's value is the marginal quantile at logit(v_j), where v_j = I⁻¹(u_j; R_ij, n+1−R_ij) from R1 and u_j comes from variable j's stream. Nothing in variable j's sample depends on another column, which is what makes the samples invariant to variable order (R14).
+  - **Uniform margins need data without ties.** Without ties each column's ranks are 1 to n, and (1/n)·Σ_{r=1..n} I_u(r, n+1−r) = u, so every margin of the copula is uniform. With ties the average ranks can be halves, the identity no longer holds, and the margins are close to uniform but not exactly: the NumPy reference measured errors of 0.05 to 0.07 on heavily tied data with n = 30. The density still integrates to 1, because each row's product of beta densities does, and the CDF is still a valid CDF. Segers, Sibuya & Tsukahara (2017) assume no ties. The model with ties is the average-rank empirical beta copula.
 - **Rationale:** at the design scale, 10,000 densities take about 1.5 s on the reference laptop (measured, above). The joint CDF at 1,000 points is 20,000 chains (about 1.7 s) plus 1,000 gather-products (about 1 s). 10,000 samples are 200,000 beta inversions, about 3.5 s at 13 `betainc` calls each. Tiling meets FR-015.
 - **Reference:** a NumPy implementation of Segers, Sibuya & Tsukahara (2017), eqs. (2.2)–(2.4), in `tests/unit/copula/reference.py`.
 
@@ -325,7 +327,7 @@ R21 and the change to R9 are the response.
 
 - **Unit tests:** the NumPy reference (R6, R7); the scipy special functions (R1–R3); `kendalltau` (R4); `multivariate_t` (R8, R10–R12); Dunnett–Sobel (R12).
 - **Property tests:**
-  - copula samples have uniform margins;
+  - copula samples have uniform margins on data without ties (with ties the empirical beta margins are only close to uniform, R6);
   - joint sample margins pass KS against their marginals;
   - τ is invariant under strictly increasing transforms;
   - self-fit recovers parameters;
