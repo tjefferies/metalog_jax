@@ -21,14 +21,35 @@ float64 (x below about 1e-300, for example p = 1e-300 with a = 0.5, where x is
 about p squared) are left out, because no float64 result can match them. So are
 tail probabilities where scipy itself fails: ``scipy.special.betaincinv(2.5, 7,
 p)`` returns NaN for p at or below 1e-200, so that case stops at 1e-100.
+
+The Student-t CDF and quantile (research.md R2) are checked against
+``scipy.stats.t`` for degrees of freedom from 0.5 to 1e6 in both tails, with
+their logit-scale forms, through round trips, and for identical results
+eagerly, under ``jax.jit`` and under ``jax.vmap``. Each takes the degrees of
+freedom first, as ``scipy.special.stdtr`` does: ``t_cdf(df, x)`` returns F(x),
+``t_ppf(df, p)`` returns the quantile at p, ``t_cdf_logit(df, x)`` returns
+logit F(x), and ``t_ppf_logit(df, logit)`` returns the quantile at
+sigmoid(logit). The references are read on the small side, F(-|x|) and
+sigmoid(-|logit|), where scipy keeps full relative precision; every one was
+checked against 60-digit mpmath to within 2e-13. Points where scipy itself
+fails are left out: ``scipy.stats.t.ppf`` caps its result near 4.7e153 at
+df = 0.5, so that case stops at a logit of 100, and returns infinity at
+df = 2.5 for a probability of sigmoid(-600), so that case stops at 300.
 """
 
 import jax
 import numpy as np
 from absl.testing import absltest, parameterized
-from scipy import special
+from scipy import special, stats
 
-from metalog_jax.copula._special import betaincinv, gammaincinv
+from metalog_jax.copula._special import (
+    betaincinv,
+    gammaincinv,
+    t_cdf,
+    t_cdf_logit,
+    t_ppf,
+    t_ppf_logit,
+)
 
 # research.md R1 sets the solver's target at a relative error of about 1e-12
 # over a, b in [0.5, 1e5] and p from 1e-300 to 1 - 1e-16. R3 names the same
@@ -436,6 +457,392 @@ class GammaincinvTest(parameterized.TestCase):
             with self.subTest(index=index):
                 np.testing.assert_array_equal(
                     gammaincinv(a[index], p[index]), batched[index]
+                )
+
+
+# R2 names scipy.stats.t as the reference without a number of its own, and the
+# t functions are built on R1's betaincinv and the beta relation, so they take
+# R1's target. scipy's own relative error on these grids is at most 8e-14 (its
+# CDF at df = 1e6 in the deep tail, against mpmath), and its quantiles at most
+# 1e-15, which leaves more than an order of magnitude for the implementation.
+_T_SCIPY_RTOL = 1e-12
+
+# The logit is log(1 - p) - log(p) for the small-side probability p <= 1/2, so a
+# relative error e in p moves it by e / (1 - p) <= 2e in absolute terms, however
+# large it is. 2e-12 is R1's relative 1e-12 carried through that. scipy's
+# logcdf - logsf is within 1.3e-13 of mpmath on these grids.
+_T_LOGIT_ATOL = 2e-12
+
+# A round trip x -> F(x) -> x goes through both of the implementation's
+# functions. The quantile's sensitivity to p, p / (|x| * pdf(x)) for the
+# small-side p, is at most 3.8 on the points with |x| >= 0.5 (at df = 0.5,
+# x = -0.5), so a forward error of 2e-12 (the logit tolerance, as a relative
+# error in p) moves x by under 7.6e-12, and the inverse adds R1's 1e-12.
+_T_ROUND_TRIP_RTOL = 1e-11
+
+# Round trips run only where |x| >= 0.5. Nearer 0 the sensitivity
+# p / (|x| * pdf(x)) grows without bound (about 1,800 at x = -1e-3 with
+# df = 0.5), so the forward function's tolerance alone moves x by more than the
+# round trip's.
+_T_ROUND_TRIP_MIN_ABS_X = 0.5
+
+# Points x <= 0, on the small side; each test also runs their mirror images -x.
+# The deepest point in each case has F(x) between 1e-260 and 1e-50: logits down
+# to about -580 where df is at least 2.5, and as far as a finite x reaches
+# below that (x = 1e100 at df = 0.5 is a logit of -116). Larger |x| at df <= 1
+# make x * x overflow inside scipy.
+_T_POINT_CASES = (
+    {
+        "testcase_name": "half_degree",
+        "df": 0.5,
+        "x": (-1e100, -1e20, -1e6, -30.0, -2.0, -0.5, -1e-3),
+    },
+    {
+        "testcase_name": "cauchy",
+        "df": 1.0,
+        "x": (-1e100, -1e8, -30.0, -2.0, -0.5, -1e-3),
+    },
+    {
+        "testcase_name": "infinite_variance",
+        "df": 2.5,
+        "x": (-1e100, -1e20, -1e5, -30.0, -2.0, -0.5, -1e-3),
+    },
+    {
+        "testcase_name": "thirty_degrees",
+        "df": 30.0,
+        "x": (-1e9, -1e8, -100.0, -10.0, -2.0, -0.5, -1e-3),
+    },
+    {
+        "testcase_name": "thousand_degrees",
+        "df": 1e3,
+        "x": (-45.0, -40.0, -10.0, -2.0, -0.5, -1e-3),
+    },
+    {
+        "testcase_name": "near_normal",
+        "df": 1e6,
+        "x": (-34.5, -30.0, -10.0, -5.0, -2.0, -0.5, -1e-3),
+    },
+)
+
+# Tail probabilities for the probability-scale quantile. The deepest is 1e-16,
+# where 1 - p still differs from 1 in float64; deeper tails are covered by the
+# logit-scale quantile.
+_T_TAIL_PROBABILITY = (1e-16, 1e-8, 1e-3, 0.3, 0.45)
+
+_T_TAIL_CASES = tuple(
+    {
+        "testcase_name": case["testcase_name"],
+        "df": case["df"],
+        "tail_probability": _T_TAIL_PROBABILITY,
+    }
+    for case in _T_POINT_CASES
+)
+
+# Logit magnitudes for the logit-scale quantile; each test runs both signs.
+# sigmoid(-600) is about 2.7e-261. At df = 0.5 the quantile at a logit of 600
+# overflows float64 (about 1e520), and scipy caps it near 4.7e153 from a logit
+# of about 300, so that case stops at 100. At df = 2.5 scipy returns infinity
+# at a logit of 600, so that case stops at 300.
+_T_LOGIT_CASES = (
+    {"testcase_name": "half_degree", "df": 0.5, "logit": (100.0, 30.0, 3.0, 0.5)},
+    {
+        "testcase_name": "cauchy",
+        "df": 1.0,
+        "logit": (600.0, 300.0, 100.0, 30.0, 3.0, 0.5),
+    },
+    {
+        "testcase_name": "infinite_variance",
+        "df": 2.5,
+        "logit": (300.0, 100.0, 30.0, 3.0, 0.5),
+    },
+    {
+        "testcase_name": "thirty_degrees",
+        "df": 30.0,
+        "logit": (600.0, 300.0, 100.0, 30.0, 3.0, 0.5),
+    },
+    {
+        "testcase_name": "thousand_degrees",
+        "df": 1e3,
+        "logit": (600.0, 300.0, 100.0, 30.0, 3.0, 0.5),
+    },
+    {
+        "testcase_name": "near_normal",
+        "df": 1e6,
+        "logit": (600.0, 300.0, 100.0, 30.0, 3.0, 0.5),
+    },
+)
+
+
+def _mirrored(values):
+    """Returns the values followed by their negations.
+
+    Args:
+        values: Points on one side of 0.
+
+    Returns:
+        A float64 array holding the values and then -values.
+    """
+    side = np.asarray(values, dtype=np.float64)
+    return np.concatenate([side, -side])
+
+
+def _t_cdf_logit_reference(df, x):
+    """Computes scipy's logit F(x), read from the small side F(-|x|).
+
+    Args:
+        df: Degrees of freedom.
+        x: Points on both sides of 0.
+
+    Returns:
+        sign(x) * (log(1 - F(-|x|)) - log F(-|x|)).
+    """
+    small_side = -np.abs(x)
+    logit_small = stats.t.logcdf(small_side, df) - stats.t.logsf(small_side, df)
+    return -np.sign(x) * logit_small
+
+
+def _t_ppf_logit_reference(df, logit):
+    """Computes scipy's quantile at sigmoid(logit), from the small side.
+
+    Args:
+        df: Degrees of freedom.
+        logit: Logits on both sides of 0.
+
+    Returns:
+        ppf(sigmoid(logit)) where the logit is negative, and
+        isf(sigmoid(-logit)) where it is positive.
+    """
+    tail = special.expit(-np.abs(logit))
+    return np.where(logit < 0, stats.t.ppf(tail, df), stats.t.isf(tail, df))
+
+
+def _all_t_points():
+    """Concatenates every point case, both signs, into one batch.
+
+    Returns:
+        The arrays (df, x).
+    """
+    x = [_mirrored(c["x"]) for c in _T_POINT_CASES]
+    df = [np.full_like(xc, c["df"]) for xc, c in zip(x, _T_POINT_CASES, strict=True)]
+    return np.concatenate(df), np.concatenate(x)
+
+
+def _all_t_probabilities():
+    """Concatenates every tail case, both tails, into one batch.
+
+    Returns:
+        The arrays (df, p), with p = tail and p = 1 - tail rounded to float64.
+    """
+    tail = np.asarray(_T_TAIL_PROBABILITY, dtype=np.float64)
+    p = np.concatenate([tail, 1.0 - tail])
+    df = [np.full_like(p, c["df"]) for c in _T_TAIL_CASES]
+    return np.concatenate(df), np.tile(p, len(_T_TAIL_CASES))
+
+
+def _all_t_logits():
+    """Concatenates every logit case, both signs, into one batch.
+
+    Returns:
+        The arrays (df, logit).
+    """
+    logit = [_mirrored(c["logit"]) for c in _T_LOGIT_CASES]
+    df = [
+        np.full_like(lc, c["df"]) for lc, c in zip(logit, _T_LOGIT_CASES, strict=True)
+    ]
+    return np.concatenate(df), np.concatenate(logit)
+
+
+_T_FUNCTIONS = (
+    {"testcase_name": "t_cdf", "function": t_cdf, "arguments": _all_t_points},
+    {
+        "testcase_name": "t_cdf_logit",
+        "function": t_cdf_logit,
+        "arguments": _all_t_points,
+    },
+    {"testcase_name": "t_ppf", "function": t_ppf, "arguments": _all_t_probabilities},
+    {
+        "testcase_name": "t_ppf_logit",
+        "function": t_ppf_logit,
+        "arguments": _all_t_logits,
+    },
+)
+
+
+class StudentTTest(parameterized.TestCase):
+    """Tests the Student-t CDF and quantile against scipy.stats.t."""
+
+    @parameterized.named_parameters(*_T_POINT_CASES)
+    def test_cdf_matches_scipy(self, df, x):
+        """F(x) matches scipy.stats.t.cdf in both tails.
+
+        Args:
+            df: Degrees of freedom.
+            x: Points x <= 0; their mirror images are checked too.
+        """
+        points = _mirrored(x)
+        expected = stats.t.cdf(points, df)
+
+        probability = t_cdf(np.full_like(points, df), points)
+
+        # R1 target relative error; see _T_SCIPY_RTOL.
+        np.testing.assert_allclose(probability, expected, rtol=_T_SCIPY_RTOL, atol=0)
+
+    @parameterized.named_parameters(*_T_POINT_CASES)
+    def test_cdf_logit_matches_scipy_logcdf_minus_logsf(self, df, x):
+        """The logit of F(x) matches scipy's logcdf - logsf, read on the small side.
+
+        Args:
+            df: Degrees of freedom.
+            x: Points x <= 0; their mirror images are checked too.
+        """
+        points = _mirrored(x)
+        expected = _t_cdf_logit_reference(df, points)
+
+        logit = t_cdf_logit(np.full_like(points, df), points)
+
+        # R1's relative error in the small-side probability; see _T_LOGIT_ATOL.
+        np.testing.assert_allclose(logit, expected, rtol=0, atol=_T_LOGIT_ATOL)
+
+    @parameterized.named_parameters(*_T_TAIL_CASES)
+    def test_ppf_matches_scipy_in_the_lower_tail(self, df, tail_probability):
+        """The quantile at p matches scipy.stats.t.ppf when p is the tail.
+
+        Args:
+            df: Degrees of freedom.
+            tail_probability: Exact values of p, each below 1/2.
+        """
+        p = np.asarray(tail_probability, dtype=np.float64)
+        expected = stats.t.ppf(p, df)
+
+        x = t_ppf(np.full_like(p, df), p)
+
+        # R1 target relative error; see _T_SCIPY_RTOL.
+        np.testing.assert_allclose(x, expected, rtol=_T_SCIPY_RTOL, atol=0)
+
+    @parameterized.named_parameters(*_T_TAIL_CASES)
+    def test_ppf_matches_scipy_isf_in_the_upper_tail(self, df, tail_probability):
+        """The quantile at p = 1 - tail matches scipy.stats.t.isf(1 - p).
+
+        p is 1 - tail rounded to float64, as a caller would pass it, and
+        1 - p is exact in float64 for p >= 1/2, so isf(1 - p) is the quantile
+        at the p the function is given.
+
+        Args:
+            df: Degrees of freedom.
+            tail_probability: Tail probabilities 1 - p, each below 1/2.
+        """
+        p = 1.0 - np.asarray(tail_probability, dtype=np.float64)
+        expected = stats.t.isf(1.0 - p, df)
+
+        x = t_ppf(np.full_like(p, df), p)
+
+        # R1 target relative error; see _T_SCIPY_RTOL.
+        np.testing.assert_allclose(x, expected, rtol=_T_SCIPY_RTOL, atol=0)
+
+    @parameterized.named_parameters(*_T_LOGIT_CASES)
+    def test_ppf_logit_matches_scipy_on_the_small_side(self, df, logit):
+        """The quantile at sigmoid(logit) matches scipy's ppf or isf of the tail.
+
+        Args:
+            df: Degrees of freedom.
+            logit: Logit magnitudes up to 600; both signs are checked.
+        """
+        logits = _mirrored(logit)
+        expected = _t_ppf_logit_reference(df, logits)
+
+        x = t_ppf_logit(np.full_like(logits, df), logits)
+
+        # R1 target relative error; see _T_SCIPY_RTOL.
+        np.testing.assert_allclose(x, expected, rtol=_T_SCIPY_RTOL, atol=0)
+
+    @parameterized.named_parameters(*_T_POINT_CASES)
+    def test_ppf_of_cdf_recovers_x_in_the_lower_tail(self, df, x):
+        """t_ppf(t_cdf(x)) recovers x where x <= -0.5.
+
+        Only the lower tail is checked: above 0, F(x) rounds toward 1 and
+        loses the precision the quantile would need.
+
+        Args:
+            df: Degrees of freedom.
+            x: Points x <= 0; those with |x| < 0.5 are skipped.
+        """
+        points = np.asarray(x, dtype=np.float64)
+        points = points[np.abs(points) >= _T_ROUND_TRIP_MIN_ABS_X]
+        dfs = np.full_like(points, df)
+
+        recovered = t_ppf(dfs, t_cdf(dfs, points))
+
+        # Forward and inverse errors through the sensitivity; see
+        # _T_ROUND_TRIP_RTOL.
+        np.testing.assert_allclose(recovered, points, rtol=_T_ROUND_TRIP_RTOL, atol=0)
+
+    @parameterized.named_parameters(*_T_POINT_CASES)
+    def test_ppf_logit_of_cdf_logit_recovers_x_in_both_tails(self, df, x):
+        """t_ppf_logit(t_cdf_logit(x)) recovers x on both sides of 0.
+
+        Args:
+            df: Degrees of freedom.
+            x: Points x <= 0, checked with their mirror images; those with
+                |x| < 0.5 are skipped.
+        """
+        points = _mirrored(x)
+        points = points[np.abs(points) >= _T_ROUND_TRIP_MIN_ABS_X]
+        dfs = np.full_like(points, df)
+
+        recovered = t_ppf_logit(dfs, t_cdf_logit(dfs, points))
+
+        # Forward and inverse errors through the sensitivity; see
+        # _T_ROUND_TRIP_RTOL.
+        np.testing.assert_allclose(recovered, points, rtol=_T_ROUND_TRIP_RTOL, atol=0)
+
+    @parameterized.named_parameters(*_T_FUNCTIONS)
+    def test_jit_result_is_identical_to_eager(self, function, arguments):
+        """The whole grid gives bit-for-bit the same result under jax.jit.
+
+        Args:
+            function: The t function under test.
+            arguments: Builds the function's (df, value) batch.
+        """
+        df, value = arguments()
+
+        eager = function(df, value)
+        jitted = jax.jit(function)(df, value)
+
+        np.testing.assert_array_equal(jitted, eager)
+
+    @parameterized.named_parameters(*_T_FUNCTIONS)
+    def test_vmap_result_is_identical_to_eager(self, function, arguments):
+        """Mapping over single points gives bit-for-bit the batched result.
+
+        Args:
+            function: The t function under test.
+            arguments: Builds the function's (df, value) batch.
+        """
+        df, value = arguments()
+
+        eager = function(df, value)
+        mapped = jax.vmap(function)(df, value)
+
+        np.testing.assert_array_equal(mapped, eager)
+
+    @parameterized.named_parameters(*_T_FUNCTIONS)
+    def test_single_point_is_identical_to_the_same_point_in_a_batch(
+        self, function, arguments
+    ):
+        """Each point evaluated alone is bit-for-bit its entry in the batch.
+
+        Args:
+            function: The t function under test.
+            arguments: Builds the function's (df, value) batch.
+        """
+        df, value = arguments()
+
+        batched = function(df, value)
+
+        for index in range(df.size):
+            with self.subTest(index=index):
+                np.testing.assert_array_equal(
+                    function(df[index], value[index]), batched[index]
                 )
 
 
