@@ -20,20 +20,20 @@
     },
     {
       "name": "correctness",
-      "share": 0.09,
+      "share": 0.08,
       "min_s": 180,
       "datasets": 1024,
       "methods": ["ols", "feasible"]
     },
     {
       "name": "batches",
-      "share": 0.43,
+      "share": 0.38,
       "methods": {"feasible": 0.75, "ols": 0.25},
       "sizes": [1024, 4096, 32768, 131072, 524288, 2097152]
     },
     {
       "name": "chunked",
-      "share": 0.15,
+      "share": 0.13,
       "methods": {"ols": 0.2, "feasible": 0.8},
       "seconds": 75,
       "min_chunks": 2,
@@ -41,7 +41,7 @@
     },
     {
       "name": "terms",
-      "share": 0.20,
+      "share": 0.18,
       "num_terms": [4, 6, 8, 10, 12],
       "datasets": 32768
     },
@@ -55,6 +55,17 @@
         "cdf": [1000000, 10000000],
         "pdf_cdf": [1000000, 10000000]
       }
+    },
+    {
+      "name": "copula",
+      "share": 0.10,
+      "methods": {"empirical_beta": 1.0},
+      "operations": {"fit": 0.55, "rvs": 0.15, "logpdf": 0.15, "cdf": 0.15},
+      "points": {"rvs": 10000, "logpdf": 10000, "cdf": 1000},
+      "rows": [1000, 10000, 100000],
+      "dims": [2, 5, 20],
+      "num_terms": 5,
+      "correlation": 0.5
     }
   ]
 }

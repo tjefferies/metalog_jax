@@ -13,12 +13,13 @@ import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest
 
-from benchmarks.gpu import environment, run
+from benchmarks.gpu import environment, measure, run
 from benchmarks.gpu.common import home_as_tilde, knee, sha256_file
-from benchmarks.gpu.data import quantiles
+from benchmarks.gpu.data import correlated, quantiles
 from benchmarks.gpu.serve import ResultsServer
 
 PLAN = json.loads(run.PACKAGE_DIR.joinpath("plan.json").read_text())
+CPU_PLAN = json.loads((run.REPO_DIR / "benchmarks/cpu/plan.json").read_text())
 
 
 class ConfigTest(absltest.TestCase):
@@ -191,7 +192,8 @@ class SchedulingTest(absltest.TestCase):
         """The phases' shares divide the time until the deadline, less the reserve."""
         self.assertAlmostEqual(sum(p["share"] for p in PLAN["phases"]), 1.0)
         runner = self.runner()
-        self.assertAlmostEqual(runner.phase_end["sampling"], runner.end, delta=1e-6)
+        last = PLAN["phases"][-1]["name"]
+        self.assertAlmostEqual(runner.phase_end[last], runner.end, delta=1e-6)
 
     def test_min_s(self):
         """A phase gets at least its min_s, within the overall end."""
@@ -210,7 +212,7 @@ class SchedulingTest(absltest.TestCase):
 
     def test_cpu_plan(self):
         """The CPU plan's phases share all the time, and the runner knows each one."""
-        plan = json.loads((run.REPO_DIR / "benchmarks/cpu/plan.json").read_text())
+        plan = CPU_PLAN
         self.assertAlmostEqual(sum(p["share"] for p in plan["phases"]), 1.0)
         phases = {p["name"]: p for p in plan["phases"]}
         self.assertNotIn("correctness", phases)  # it compares a GPU with the CPU
@@ -319,6 +321,163 @@ class SchedulingTest(absltest.TestCase):
         self.assertAlmostEqual(specs[0]["time_s"], 20)
 
 
+class CopulaPhaseTest(absltest.TestCase):
+    """The copula phase times each operation over the rows-by-variables grid."""
+
+    def runner(self, seconds=1000.0):
+        """A runner whose measurements are recorded, not run."""
+        directory = Path(self.enter_context(tempfile.TemporaryDirectory()))
+        config = run.Config.from_environment(
+            {
+                "BENCH_LOCAL": "1",
+                "BENCH_RESULTS": str(directory),
+                "BENCH_TIME_BUDGET_S": str(seconds),
+            }
+        )
+        return run.Runner(config, PLAN)
+
+    def test_both_plans_hold_the_same_copula_phase(self):
+        """The grid and lines of SC-011, the same on a CPU and a GPU but for the share."""
+        gpu, cpu = (
+            next(p for p in plan["phases"] if p["name"] == "copula")
+            for plan in (PLAN, CPU_PLAN)
+        )
+        self.assertEqual(
+            {k: v for k, v in gpu.items() if k != "share"},
+            {k: v for k, v in cpu.items() if k != "share"},
+        )
+        self.assertEqual(gpu["rows"], [1000, 10000, 100000])
+        self.assertEqual(gpu["dims"], [2, 5, 20])
+        self.assertEqual(list(gpu["methods"]), ["empirical_beta"])
+        self.assertEqual(list(gpu["operations"]), ["fit", "rvs", "logpdf", "cdf"])
+        self.assertEqual(gpu["points"], {"rvs": 10000, "logpdf": 10000, "cdf": 1000})
+
+    def test_the_runner_dispatches_the_copula_phase(self):
+        """run() hands the copula phase to run_copula."""
+        runner = self.runner()
+        runner.plan = {**PLAN, "phases": [{"name": "copula", "share": 1.0}]}
+        handler = self.enter_context(mock.patch.object(runner, "run_copula"))
+        self.assertEqual(runner.run(), "done")
+        handler.assert_called_once_with(runner.plan["phases"][0])
+
+    def test_each_operation_grows_by_rows_then_variables(self):
+        """Every line runs once, with its points, for one dataset (B = 1)."""
+        runner = self.runner()
+        specs = []
+
+        def measure_line(spec, until):
+            specs.append(spec)
+            return {**spec, "status": "ok", "wall_s": 20.0, "steady_s": 0.1} | {
+                "repetitions": 3
+            }
+
+        runner.measure = measure_line
+        phase = next(p for p in PLAN["phases"] if p["name"] == "copula")
+        runner.run_copula(phase)
+        grid = [(n, d) for n in phase["rows"] for d in phase["dims"]]
+        expected = [
+            (family, operation, n, d)
+            for family in phase["methods"]
+            for operation in phase["operations"]
+            for n, d in grid
+        ]
+        self.assertEqual(
+            [(s["method"], s["operation"], s["N"], s["D"]) for s in specs], expected
+        )
+        for spec in specs:
+            self.assertEqual(
+                (spec["phase"], spec["kind"], spec["B"]), ("copula", "copula", 1)
+            )
+            self.assertEqual(spec["K"], phase["num_terms"])
+            self.assertEqual(spec.get("points"), phase["points"].get(spec["operation"]))
+
+    def test_a_line_that_does_not_fit_is_skipped(self):
+        """A size whose predicted time doesn't fit is skipped, with the rest of its line."""
+        runner = self.runner()
+        now = [1000.0]
+        self.enter_context(mock.patch.object(run.time, "time", lambda: now[0]))
+        specs = []
+
+        def measure_line(spec, until):
+            specs.append(spec)
+            steady = spec["N"] * spec["D"] / 1000
+            wall = 20 + 4 * steady
+            now[0] += wall
+            return runner.record(
+                {**spec, "status": "ok", "wall_s": wall, "steady_s": steady}
+                | {"repetitions": 3}
+            )
+
+        runner.measure = measure_line
+        phase = {
+            "name": "copula",
+            "methods": {"empirical_beta": 1.0},
+            "operations": {"fit": 1.0},
+            "points": {},
+            "rows": [1000, 100000],
+            "dims": [2, 5],
+            "num_terms": 5,
+            "correlation": 0.5,
+        }
+        runner.phase_end["copula"] = now[0] + 300
+        runner.run_copula(phase)
+        # (100,000, 2) would take 1.5 * (20 + 2 * 200) s, and only 232 s are left
+        self.assertEqual([(s["N"], s["D"]) for s in specs], [(1000, 2), (1000, 5)])
+        skipped = runner.records[-1]
+        self.assertEqual(
+            (skipped["N"], skipped["D"], skipped["operation"], skipped["status"]),
+            (100000, 2, "fit", "skipped"),
+        )
+        self.assertEqual(len(runner.records), 3)
+
+    def test_a_skipped_record_keeps_the_line(self):
+        """Out of time, the record still names the operation and the variables."""
+        runner = self.runner(seconds=0)
+        spec = {"phase": "copula", "kind": "copula", "method": "empirical_beta"}
+        spec |= {"operation": "cdf", "N": 1000, "D": 2, "K": 5, "B": 1}
+        record = runner.measure(spec, time.time())
+        self.assertEqual(record, {**spec, "status": "skipped", "reason": "time budget"})
+
+    def test_describe_a_copula_line(self):
+        """The progress line names the operation and the variables."""
+        record = {"kind": "copula", "method": "empirical_beta", "operation": "rvs"}
+        record |= {"N": 1000, "D": 5, "K": 5, "status": "ok", "wall_s": 12.3}
+        self.assertEqual(
+            run.describe(record), "copula empirical_beta rvs N=1000 D=5 K=5: ok in 12 s"
+        )
+
+
+class CopulaMeasurementTest(absltest.TestCase):
+    """measure.py times each copula operation by the harness's protocol."""
+
+    def test_each_operation_is_timed(self):
+        """Every operation gives a first time and the fastest steady time."""
+        plan = {**PLAN, "repetitions": 2, "repetition_budget_s": 30}
+        for operation, points in (
+            ("fit", None),
+            ("rvs", 64),
+            ("logpdf", 64),
+            ("cdf", 8),
+        ):
+            with self.subTest(operation=operation):
+                spec = {"phase": "copula", "kind": "copula", "method": "empirical_beta"}
+                spec |= {"operation": operation, "N": 200, "D": 2, "K": 5, "B": 1}
+                spec |= {"points": points, "correlation": 0.5}
+                clock = measure.CompileClock()
+                record = measure.MEASUREMENTS["copula"](spec, plan, clock)
+                self.assertEqual(
+                    (record["mode"], record["operation"], record["method"]),
+                    (operation, operation, "empirical_beta"),
+                )
+                self.assertEqual(
+                    (record["N"], record["D"], record["K"], record["B"]), (200, 2, 5, 1)
+                )
+                self.assertEqual(record["points"], points)
+                self.assertEqual(record["repetitions"], 2)
+                self.assertGreater(record["steady_s"], 0)
+                self.assertGreater(record["first_s"], 0)
+
+
 class DataTest(absltest.TestCase):
     """Datasets don't depend on the chunk they're drawn in, and stay above 0."""
 
@@ -337,6 +496,18 @@ class DataTest(absltest.TestCase):
     def test_seed_matters(self):
         """A different seed draws different datasets."""
         self.assertFalse(jnp.allclose(quantiles(59, 0, 2), quantiles(60, 0, 2)))
+
+    def test_correlated_data(self):
+        """The copula's data: fixed by seed and stream, dependent, with lognormal columns."""
+        x = np.asarray(correlated(59, 0, 2000, 3, 0.5))
+        self.assertEqual(x.shape, (2000, 3))
+        np.testing.assert_array_equal(x, np.asarray(correlated(59, 0, 2000, 3, 0.5)))
+        self.assertFalse(np.allclose(x, np.asarray(correlated(59, 1, 2000, 3, 0.5))))
+        self.assertTrue((x[:, 1] > 0).all())
+        z = np.column_stack([x[:, 0], np.log(x[:, 1]), x[:, 2]])
+        np.testing.assert_allclose(
+            np.corrcoef(z.T)[np.triu_indices(3, 1)], 0.5, atol=0.06
+        )
 
 
 class FinishTest(absltest.TestCase):

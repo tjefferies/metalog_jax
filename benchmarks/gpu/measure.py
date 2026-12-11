@@ -21,7 +21,7 @@ import numpy as np
 from jax.experimental import checkify
 
 from benchmarks.gpu.common import RESULT_PREFIX, to_json, utc_now
-from benchmarks.gpu.data import quantiles
+from benchmarks.gpu.data import correlated, quantiles
 from metalog_jax.base import (
     MetalogBoundedness,
     MetalogFitMethod,
@@ -29,6 +29,8 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
+from metalog_jax.copula.enums import CopulaFamily
+from metalog_jax.copula.fit import fit_copula
 from metalog_jax.grid_search import fit_grid
 from metalog_jax.metalog import fit
 from metalog_jax.utils import (
@@ -39,6 +41,9 @@ from metalog_jax.utils import (
 
 # Uniforms for sampling stay this far inside (0, 1), where ppf is finite
 _UNIFORM_MARGIN = 1e-12
+# The copula phase's streams of benchmarks.gpu.data.correlated: the data a model is
+# fitted to, and the points it's evaluated at
+_FIT_STREAM, _QUERY_STREAM = 0, 1
 
 
 class CompileClock:
@@ -330,12 +335,100 @@ def measure_sampling(spec: dict, plan: dict, clock: CompileClock) -> dict:
     }
 
 
+def _copula_marginal(num_terms: int) -> MetalogParameters:
+    """The marginal entry of every copula column: unbounded, Feasible, num_terms."""
+    return MetalogParameters(
+        boundedness=MetalogBoundedness.UNBOUNDED,
+        lower_bound=0.0,
+        upper_bound=0.0,
+        method=MetalogFitMethod.Feasible,
+        num_terms=num_terms,
+    )
+
+
+def _copula_operation(spec: dict, plan: dict, data: jax.Array, variable_ids):
+    """The call a copula line times, and the seconds spent preparing it.
+
+    The fit line times ``fit_copula`` jitted inside checkify, so that it compiles once.
+    The other lines fit the model eagerly first, untimed, and time its public method
+    as a user calls it.
+
+    Args:
+        spec: The measurement.
+        plan: The plan.
+        data: The (n, d) sample.
+        variable_ids: The d variable IDs.
+
+    Returns:
+        tuple: A function that runs the operation and blocks until it's done, and
+        the seconds spent fitting the model and drawing the points.
+    """
+    family = CopulaFamily[spec["method"].upper()]
+    marginal = _copula_marginal(spec["K"])
+    if spec["operation"] == "fit":
+        jitted = jax.jit(checkify.checkify(fit_copula), static_argnames=("family",))
+
+        def fit_once():
+            err, model = jitted(data, marginal, variable_ids, family=family)
+            err.throw()
+            return jax.block_until_ready(model)
+
+        return fit_once, 0.0
+    began = time.perf_counter()
+    model = fit_copula(data, marginal, variable_ids, family=family)
+    if spec["operation"] == "rvs":
+        prng = JaxUniformDistributionParameters(seed=plan["seed"])
+        rv = MetalogRandomVariableParameters(prng_params=prng, size=spec["points"])
+        argument, method = rv, model.rvs
+    else:
+        argument = correlated(
+            plan["seed"], _QUERY_STREAM, spec["points"], spec["D"], spec["correlation"]
+        )
+        method = model.logpdf if spec["operation"] == "logpdf" else model.cdf
+    jax.block_until_ready((model, argument))
+    return lambda: jax.block_until_ready(method(argument)), time.perf_counter() - began
+
+
+def measure_copula(spec: dict, plan: dict, clock: CompileClock) -> dict:
+    """Time one copula operation on one (n, d) dataset (B = 1).
+
+    The operations: ``fit``, ``rvs`` of ``points`` draws, ``logpdf`` at ``points``
+    values and ``cdf`` at ``points`` values. The values are a second sample from the
+    data's distribution, so they lie inside every marginal's support.
+    """
+    n, d = spec["N"], spec["D"]
+    began = time.perf_counter()
+    data = correlated(plan["seed"], _FIT_STREAM, n, d, spec["correlation"])
+    jax.block_until_ready(data)
+    generate_s = time.perf_counter() - began
+    run, prepare_s = _copula_operation(spec, plan, data, jnp.arange(d))
+    _, timing = timed(run, plan["repetitions"], plan["repetition_budget_s"], clock)
+    points = spec.get("points")
+    record = {
+        "mode": spec["operation"],
+        "operation": spec["operation"],
+        "method": spec["method"],
+        "N": n,
+        "D": d,
+        "K": spec["K"],
+        "B": 1,
+        "points": points,
+        **timing,
+        "generate_s": generate_s,
+        "prepare_s": prepare_s,
+    }
+    if points:
+        record["ns_per_point"] = 1e9 * timing["steady_s"] / points
+    return record
+
+
 MEASUREMENTS = {
     "check": measure_check,
     "correctness": measure_correctness,
     "fit": measure_fit,
     "chunked": measure_chunked,
     "sampling": measure_sampling,
+    "copula": measure_copula,
 }
 
 

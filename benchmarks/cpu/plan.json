@@ -20,13 +20,13 @@
     },
     {
       "name": "batches",
-      "share": 0.45,
+      "share": 0.35,
       "methods": {"feasible": 0.75, "ols": 0.25},
       "sizes": [5, 50, 500, 2000, 5000, 10000, 20000]
     },
     {
       "name": "chunked",
-      "share": 0.15,
+      "share": 0.11,
       "methods": {"ols": 0.2, "feasible": 0.8},
       "seconds": 120,
       "min_chunks": 2,
@@ -34,13 +34,13 @@
     },
     {
       "name": "terms",
-      "share": 0.23,
+      "share": 0.18,
       "num_terms": [4, 6, 8, 10, 12],
       "datasets": 5000
     },
     {
       "name": "sampling",
-      "share": 0.15,
+      "share": 0.12,
       "kinds": {
         "ppf_jit": [1000000, 10000000, 100000000],
         "rvs_jax": [1000000, 10000000],
@@ -48,6 +48,17 @@
         "cdf": [1000000, 10000000],
         "pdf_cdf": [1000000, 10000000]
       }
+    },
+    {
+      "name": "copula",
+      "share": 0.22,
+      "methods": {"empirical_beta": 1.0},
+      "operations": {"fit": 0.55, "rvs": 0.15, "logpdf": 0.15, "cdf": 0.15},
+      "points": {"rvs": 10000, "logpdf": 10000, "cdf": 1000},
+      "rows": [1000, 10000, 100000],
+      "dims": [2, 5, 20],
+      "num_terms": 5,
+      "correlation": 0.5
     }
   ]
 }

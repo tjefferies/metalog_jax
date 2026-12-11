@@ -27,6 +27,11 @@ ends only that measurement:
    five in one grid.
 6. **Sampling:** a jitted `ppf(u)`, `rvs` with both PRNGs, `cdf` and `pdf(cdf(x))`,
    from 10⁶ to 10⁹ points.
+7. **Copula:** one empirical beta copula with 5-term Feasible marginals, fitted to one
+   dataset of n rows and d variables, at n = 1,000, 10,000 and 100,000 and d = 2, 5
+   and 20: the jitted fit, `rvs` of 10,000 draws, `logpdf` at 10,000 points and `cdf`
+   at 1,000 points. Each operation goes up the sizes until one doesn't fit in its share
+   of the phase.
 
 The same program runs on a CPU, with [`benchmarks/cpu/plan.json`](../cpu/plan.json) and
 [`benchmarks/cpu/run.sh`](../cpu/run.sh).
@@ -38,13 +43,15 @@ run and the term counts share with the single batches compile once.
 Data are drawn on the device (`data.py`): the five families of
 `examples/feasible_fits.py`, 200 samples each, summarized at the 105 `DEFAULT_Y`
 quantiles. Dataset `j` is drawn from `fold_in(key(seed), j)`, so every GPU fits the same
-datasets. Timings exclude drawing the data and compiling.
+datasets. The copula's data are a Gaussian copula with correlation 0.5 between every
+pair of variables, half of them lognormal. Timings exclude drawing the data and
+compiling.
 
 Each pod's results:
 
 | File | Contents |
 |---|---|
-| `results.jsonl` | One record per measurement: `mode`, `N`, `K`, `first_s`, `steady_s`, `per_dataset_ms`, `chunk`, `peak_gpu_bytes` (on a CPU, `host_peak_bytes`), `bytes_limit`, `status`, compile time and solver iterations |
+| `results.jsonl` | One record per measurement: `mode`, `N`, `K`, the copula's `operation` and `D` (variables), `first_s`, `steady_s`, `per_dataset_ms`, `chunk`, `peak_gpu_bytes` (on a CPU, `host_peak_bytes`), `bytes_limit`, `status`, compile time and solver iterations |
 | `manifest.json` | The image, the software (every package's version), the GPU, the host, the environment (without secrets), the plan and its SHA-256, and timestamps |
 | `nvidia-smi.xml` | `nvidia-smi -q -x` |
 | `telemetry.csv` | GPU utilization, memory, power and clocks every 0.5 s |
