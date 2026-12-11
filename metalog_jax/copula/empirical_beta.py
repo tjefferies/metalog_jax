@@ -1,0 +1,279 @@
+# Copyright: Travis Jefferies 2026
+"""The empirical beta copula joined to metalog marginals.
+
+The empirical beta copula (Segers, Sibuya & Tsukahara 2017) smooths the
+empirical copula of n rows of data: row i contributes the product, over the d
+variables, of Beta(R_ij, n + 1 - R_ij) distributions, where R_ij is the row's
+rank in column j. The model keeps the data's average ranks, padded to a
+power-of-two row count so every n in one band shares a compiled shape, and two
+per-model constants that the kernels read: each row's sum of log beta functions
+and the rank lattice's constants (research.md R6, R21).
+
+Every model is built through ``EmpiricalBetaMetalogCopula.from_ranks``, which
+``fit_copula`` and ``loads`` both call, so the ranks of a fit and of a
+hand-edited file go through the same checks (FR-026).
+
+Classes:
+    EmpiricalBetaMetalogCopula: Metalog marginals joined by the empirical beta copula.
+
+Functions:
+    _validate_ranks: Check that unpadded ranks are average ranks (private).
+    _log_beta_norm: Each row's sum of betaln(R, n + 1 - R) over its columns (private).
+
+See Also:
+    metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
+    metalog_jax.copula._ranks: The average ranks and the row padding.
+    metalog_jax.copula._lattice: The rank-lattice constants and beta CDF chains.
+
+References:
+    Segers, J., Sibuya, M., & Tsukahara, H. (2017). The empirical beta copula.
+    Journal of Multivariate Analysis, 155, 35-51.
+    https://doi.org/10.1016/j.jmva.2016.11.010
+"""
+
+from collections.abc import Sequence
+
+import chex
+import jax
+import jax.numpy as jnp
+from flax import struct
+from jax.typing import ArrayLike
+
+from metalog_jax.base.core import MetalogBase
+from metalog_jax.copula._lattice import _log_beta, lattice_log_norm
+from metalog_jax.copula._ranks import pad_rows, padded_row_count
+from metalog_jax.copula.base import MetalogCopula, _validate_stream_ids
+from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator
+from metalog_jax.utils import assert_condition
+
+# The number of dimensions of the (n, d) ranks matrix
+_RANKS_NDIM = 2
+
+
+def _validate_ranks(ranks: jax.Array) -> None:
+    """Check that unpadded ranks are the average ranks of n rows of data.
+
+    Each rank must be finite and a multiple of 1/2 from 1 to n, and each column
+    must sum to n(n + 1)/2, as average ranks do. Ranks that are multiples of 1/2
+    sum exactly in float64, so the column sums are compared exactly. The checks
+    go through ``assert_condition``, so they raise ``ValueError`` on a direct
+    call and surface as checkify errors under ``jax.jit`` or ``jax.vmap``.
+
+    Args:
+        ranks: The (n, d) float64 ranks, unpadded.
+
+    Raises:
+        ValueError: If a rank isn't finite, isn't a multiple of 1/2 from 1 to n,
+            or a column doesn't sum to n(n + 1)/2, on a direct call.
+        checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> _validate_ranks(jnp.array([[1.0, 1.5], [2.0, 1.5]]))  # No error
+        >>> _validate_ranks(jnp.array([[1.0, 1.0], [2.0, 1.0]]))
+        Traceback (most recent call last):
+            ...
+        ValueError: Each column of ranks must sum to n(n + 1)/2 = 3.0, got [3. 2.]
+    """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
+    num_rows = ranks.shape[0]
+    doubled = 2.0 * ranks
+    assert_condition(
+        jnp.all(jnp.isfinite(ranks)),
+        "ranks must be finite",
+        error=ValueError,
+    )
+    on_lattice = (doubled == jnp.round(doubled)) & (ranks >= 1) & (ranks <= num_rows)
+    assert_condition(
+        jnp.all(on_lattice),
+        "ranks must be multiples of 1/2 from 1 to n = {}",
+        num_rows,
+        error=ValueError,
+    )
+    expected = num_rows * (num_rows + 1) / 2
+    sums = jnp.sum(ranks, axis=0)
+    assert_condition(
+        jnp.all(sums == expected),
+        "Each column of ranks must sum to n(n + 1)/2 = {}, got {}",
+        expected,
+        sums,
+        error=ValueError,
+    )
+
+
+def _log_beta_norm(
+    ranks: jax.Array, mask: jax.Array, num_rows: chex.Numeric
+) -> jax.Array:
+    """Return each row's c_i = sum_j betaln(R_ij, n + 1 - R_ij), 0 on padded rows.
+
+    The log beta functions come from the Stirling-corrected ``_log_beta``, never
+    from a difference of ``lgamma`` values, so they keep their accuracy at ranks
+    near 1e5 (research.md R21).
+
+    Args:
+        ranks: The (n_pad, d) padded ranks.
+        mask: The (n_pad,) row mask, True on real rows.
+        num_rows: The true row count n.
+
+    Returns:
+        jax.Array: The (n_pad,) float64 normalizers.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> ranks = jnp.array([[1.0, 2.0], [2.0, 1.0], [0.0, 0.0]])
+        >>> norms = _log_beta_norm(ranks, jnp.array([True, True, False]), 2)
+        >>> [round(float(c), 12) for c in norms]
+        [-1.38629436112, -1.38629436112, 0.0]
+    """
+    n = jnp.asarray(num_rows, dtype=jnp.float64)
+    real = mask[:, None]
+    a = jnp.where(real, ranks, 1.0)
+    b = jnp.where(real, n + 1.0 - ranks, 1.0)
+    return jnp.where(mask, jnp.sum(_log_beta(a, b), axis=-1), 0.0)
+
+
+@struct.dataclass
+class EmpiricalBetaMetalogCopula(MetalogCopula):
+    """Metalog marginals joined by the empirical beta copula.
+
+    The copula is the mixture, with weight 1/n per row, of products of beta
+    distributions: row i puts Beta(R_ij, n + 1 - R_ij) on variable j, where R_ij
+    is the row's average rank in column j (Segers, Sibuya & Tsukahara 2017).
+    Build a model with ``fit_copula`` or ``loads``, which both call
+    ``from_ranks``; that constructor pads the ranks, builds the mask and the
+    per-model constants, and checks the ranks (FR-026).
+
+    With tied data the ranks are averages and can be halves, and the model is
+    the average-rank empirical beta copula. Its density still integrates to 1
+    and its CDF is still a valid CDF, but its margins are close to uniform, not
+    exactly uniform. Exact uniform margins hold only for data without ties
+    (research.md R6).
+
+    The padded row count is static, so a new n in the same power-of-two band
+    doesn't compile anew; the true row count is a traced leaf. Real rows come
+    first and padded rows last, so a sampled row index below n is a real row.
+
+    Attributes:
+        num_padded_rows: The padded row count n_pad, a power of two at or above
+            ``_RankPadding.MIN_ROWS``. Static.
+        ranks: The (n_pad, d) float64 average ranks in [1, n]; padded rows are 0.
+        mask: The (n_pad,) boolean row mask, True on the n real rows.
+        num_rows: The true row count n, an int64 scalar.
+        log_beta_norm: The (n_pad,) float64 c_i = sum_j betaln(R_ij,
+            n + 1 - R_ij), which the density kernel subtracts; padded rows are 0.
+        lattice_log_norm: The (2 n_pad,) float64 constants log a +
+            betaln(a, n + 1 - a) at the lattice points a = 1 + j/2, for the CDF
+            and sampling chains (research.md R21); entries past a = n are 0.
+            Rebuilt at load, never saved.
+        row_stream_id: The int64 stream ID of the sampling row choice,
+            non-negative and equal to no variable ID.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> model = EmpiricalBetaMetalogCopula.from_ranks(
+        ...     ranks=jnp.array([[1.0, 2.0], [2.0, 1.0], [3.0, 3.0]]),
+        ...     marginals=(logistic, logistic),
+        ...     variable_ids=[101, 205],
+        ...     row_stream_id=206,
+        ... )
+        >>> model.num_padded_rows, model.ranks.shape, int(model.mask.sum())
+        (64, (64, 2), 3)
+
+    See Also:
+        metalog_jax.copula.base.MetalogCopula: The evaluators and samplers.
+
+    References:
+        Segers, J., Sibuya, M., & Tsukahara, H. (2017). The empirical beta
+        copula. Journal of Multivariate Analysis, 155, 35-51.
+        https://doi.org/10.1016/j.jmva.2016.11.010
+    """
+
+    num_padded_rows: int = struct.field(pytree_node=False)
+    ranks: chex.Array
+    mask: chex.Array
+    num_rows: chex.Array
+    log_beta_norm: chex.Array
+    lattice_log_norm: chex.Array
+    row_stream_id: chex.Array
+
+    def __post_init__(self) -> None:
+        """Check the static invariants, the family and the estimator.
+
+        Raises:
+            ValueError: If ``family`` isn't ``EMPIRICAL_BETA`` or ``estimator``
+                isn't ``EMPIRICAL_RANKS``, or the base class's checks fail.
+        """
+        super().__post_init__()
+        if self.family is not CopulaFamily.EMPIRICAL_BETA:
+            raise ValueError(f"family must be EMPIRICAL_BETA, got {self.family!r}")
+        if self.estimator is not DependenceEstimator.EMPIRICAL_RANKS:
+            raise ValueError(
+                f"estimator must be EMPIRICAL_RANKS, got {self.estimator!r}"
+            )
+
+    @classmethod
+    def from_ranks(
+        cls,
+        *,
+        ranks: ArrayLike,
+        marginals: Sequence[MetalogBase],
+        variable_ids: chex.Array | Sequence[int],
+        row_stream_id: chex.Numeric,
+    ) -> "EmpiricalBetaMetalogCopula":
+        """Build a model from unpadded average ranks, after checking them.
+
+        The ranks are padded to ``padded_row_count(n)`` rows, real rows first,
+        and the mask, ``log_beta_norm`` and ``lattice_log_norm`` are computed
+        from them. n, d and the padded row count come from the static shape of
+        ``ranks``, so the constructor works under ``jax.jit``, ``jax.vmap`` and
+        ``jax.eval_shape``. The value checks go through ``assert_condition``:
+        the ranks must be finite multiples of 1/2 from 1 to n with each column
+        summing to n(n + 1)/2, and the stream IDs must pass
+        ``_validate_stream_ids``.
+
+        Args:
+            ranks: The (n, d) average ranks of the data, unpadded.
+            marginals: The d fitted metalog marginals, in column order.
+            variable_ids: The d distinct non-negative stream IDs.
+            row_stream_id: The non-negative stream ID of the row choice, equal
+                to no variable ID.
+
+        Returns:
+            EmpiricalBetaMetalogCopula: The model.
+
+        Raises:
+            ValueError: If ``ranks`` isn't two-dimensional, the static sizes
+                disagree, or (on a direct call) a rank or stream ID check fails.
+            checkify.JaxRuntimeError: Under ``jax.vmap``, if a value check fails.
+        """  # noqa: DOC503 -- assert_condition raises the checkify error
+        ranks = jnp.asarray(ranks, dtype=jnp.float64)
+        if ranks.ndim != _RANKS_NDIM:
+            raise ValueError(f"ranks must be an (n, d) matrix, got shape {ranks.shape}")
+        num_rows, dim = ranks.shape
+        _validate_ranks(ranks)
+        _validate_stream_ids(variable_ids, row_stream_id)
+        num_padded_rows = padded_row_count(num_rows)
+        padded, mask = pad_rows(ranks, num_padded_rows)
+        n = jnp.asarray(num_rows, dtype=jnp.int64)
+        return cls(
+            marginals=tuple(marginals),
+            dim=dim,
+            family=CopulaFamily.EMPIRICAL_BETA,
+            estimator=DependenceEstimator.EMPIRICAL_RANKS,
+            variable_ids=jnp.asarray(variable_ids, dtype=jnp.int64),
+            num_padded_rows=num_padded_rows,
+            ranks=padded,
+            mask=mask,
+            num_rows=n,
+            log_beta_norm=_log_beta_norm(padded, mask, n),
+            lattice_log_norm=lattice_log_norm(n, num_padded_rows),
+            row_stream_id=jnp.asarray(row_stream_id, dtype=jnp.int64),
+        )
