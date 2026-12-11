@@ -1,9 +1,9 @@
 # Copyright: Travis Jefferies 2026
 """Integration tests for the empirical beta metalog copula, end to end.
 
-These tests turn quickstart.md's manual scenarios 1, 2 (the empirical beta part)
-and 3 into automated checks of ``fit_copula`` (contracts/python-api.md
-§ Fitting) and the fitted ``MetalogCopula``:
+These tests turn quickstart.md's manual scenarios 1, 2 (the empirical beta part),
+3 and 4 (the model part) into automated checks of ``fit_copula``
+(contracts/python-api.md § Fitting) and the fitted ``MetalogCopula``:
 
 1. **Fit and sample.** 5,000 rows of a 3-variable ``scipy.stats.multivariate_t``
    (shape correlation 0.6, 5 degrees of freedom), mapped through exp, logistic
@@ -16,6 +16,11 @@ and 3 into automated checks of ``fit_copula`` (contracts/python-api.md
 3. **Pre-fitted marginal.** Column 0's metalog fitted on 50,000 extra history
    rows and passed as its entry is kept identical, and a data value below its
    lower bound fails naming column 0.
+4. **Save and reload.** Scenario 1's model reloaded by ``MetalogCopula.loads``
+   from ``dumps``, and by ``MetalogCopula.load`` from a file ``save`` wrote,
+   gives identical ``logpdf``, ``cdf`` and ``rvs`` (same seed). The JSON holds
+   the ranks but no data value, and each marginal in the existing metalog JSON
+   format (contracts/json-format.md § Joint model).
 
 A cross-product covers the four boundedness types, the three fit methods and
 both term orders (Principle VI) at d = 2: each sampled column lies inside its
@@ -30,6 +35,8 @@ its marginal exactly and the KS null hypothesis holds. Every seed is fixed.
 
 import functools
 import itertools
+import json
+import pathlib
 
 import jax
 import jax.numpy as jnp
@@ -44,6 +51,7 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
+from metalog_jax.copula.base import MetalogCopula
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import TermOrder, get_engine, is_feasible
 from metalog_jax.metalog import fit
@@ -444,6 +452,90 @@ class PrefittedMarginalScenarioTest(parameterized.TestCase):
         data[5, 0] = -0.5
         with self.assertRaisesRegex(ValueError, r"column 0\b"):
             fit_copula(data, self.entries, list(_IDS))
+
+
+def _json_numbers(node):
+    """Yield every number in a parsed JSON value, at any depth.
+
+    Args:
+        node: A value json.loads returned.
+
+    Yields:
+        float: Each number, as a float.
+    """
+    if isinstance(node, dict):
+        for value in node.values():
+            yield from _json_numbers(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _json_numbers(value)
+    elif isinstance(node, (int, float)) and not isinstance(node, bool):
+        yield float(node)
+
+
+class SaveAndReloadScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 4, model part: dumps then loads, save then load."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit scenario 1's model once and serialize it."""
+        super().setUpClass()
+        cls.data, cls.model = _scenario_fit()
+        cls.saved = cls.model.dumps()
+        cls.points = cls.data[:_NUM_POINTS]
+
+    def _reloaded(self, route):
+        """Reload the model by one of the two routes.
+
+        Args:
+            route: "string" for dumps and loads, "file" for save and load.
+
+        Returns:
+            MetalogCopula: The reloaded model.
+        """
+        if route == "string":
+            return MetalogCopula.loads(self.saved)
+        path = pathlib.Path(self.create_tempdir().full_path) / "model.json"
+        self.model.save(path)
+        return MetalogCopula.load(path)
+
+    @parameterized.named_parameters(("dumps_loads", "string"), ("save_load", "file"))
+    def test_reloaded_model_gives_identical_outputs(self, route):
+        """logpdf, cdf and rvs (same seed) are bit-for-bit those of the original."""
+        reloaded = self._reloaded(route)
+        for method in ("logpdf", "cdf"):
+            with self.subTest(method=method):
+                np.testing.assert_array_equal(
+                    getattr(reloaded, method)(self.points),
+                    getattr(self.model, method)(self.points),
+                )
+        np.testing.assert_array_equal(
+            reloaded.rvs(_rv_params(_NUM_DRAWS)),
+            self.model.rvs(_rv_params(_NUM_DRAWS)),
+        )
+
+    def test_json_holds_the_ranks_but_no_data_value(self):
+        """The parameters carry the ranks, and no number in the JSON is a datum."""
+        saved = json.loads(self.saved)
+        self.assertIn("ranks", saved["parameters"])
+        data_values = set(self.data.ravel().tolist())
+        self.assertEmpty(data_values.intersection(_json_numbers(saved)))
+
+    def test_each_marginal_is_in_the_metalog_json_format(self):
+        """Each marginal is its class name and json.loads(marginal.dumps())."""
+        saved = json.loads(self.saved)
+        self.assertLen(saved["marginals"], len(_IDS))
+        for column, (stored, marginal) in enumerate(
+            zip(saved["marginals"], self.model.marginals, strict=True)
+        ):
+            with self.subTest(column=column):
+                self.assertEqual(
+                    stored,
+                    {
+                        "type": type(marginal).__name__,
+                        "model": json.loads(marginal.dumps()),
+                    },
+                )
 
 
 class BoundednessMethodTermOrderTest(parameterized.TestCase):
