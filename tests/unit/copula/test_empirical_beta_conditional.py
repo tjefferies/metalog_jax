@@ -890,7 +890,10 @@ def _expected_logits_from_streams(scenario, size=_STREAM_SIZE):
     u_row, the row stream's uniform; variable k's logit is then its chosen
     row's beta quantile at u_k, its own stream's uniform, truncated to its
     interval for INTERVAL (research.md R7, R14). The weights come from the
-    NumPy reference, and the logits are clamped to +-logit(EPS) (FR-019).
+    NumPy reference. The logits are clamped to the safe range of FR-019:
+    +-L for FREE, with L = logit(1 - EPS), and for INTERVAL that range widened
+    to take in the interval, [min(-L, lower), max(L, upper)] capped at
+    +-_LogitScale.BOUND, so a tail interval past L keeps its samples inside.
 
     Args:
         scenario: The conditioned scenario.
@@ -919,18 +922,22 @@ def _expected_logits_from_streams(scenario, size=_STREAM_SIZE):
     )
     eps = _UniformClamp.EPS.value
     clamp = np.log(1.0 - eps) - np.log(eps)
+    bound = _LogitScale.BOUND.value
     logits = {}
     for position, column in enumerate(non_equal):
         a = ranks[rows, column]
         b = num_rows + 1.0 - a
         u = uniforms[:, position]
+        low, high = -clamp, clamp
         if modes[column] == _INTERVAL:
-            logit = _truncated_beta_quantile_logit(
-                a, b, copula.lower_logit[column], copula.upper_logit[column], u
-            )
+            lower_logit = copula.lower_logit[column]
+            upper_logit = copula.upper_logit[column]
+            logit = _truncated_beta_quantile_logit(a, b, lower_logit, upper_logit, u)
+            low = max(min(-clamp, lower_logit), -bound)
+            high = min(max(clamp, upper_logit), bound)
         else:
             logit = _beta_quantile_logit(a, b, u)
-        logits[int(column)] = np.clip(logit, -clamp, clamp)
+        logits[int(column)] = np.clip(logit, low, high)
     return logits
 
 
