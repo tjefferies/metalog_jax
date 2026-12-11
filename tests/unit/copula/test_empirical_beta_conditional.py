@@ -24,7 +24,8 @@ random streams (FR-018, FR-021, research.md R14), one compiled function for
 two patterns (FR-022), working memory (FR-015) and ``jax.eval_shape``. The tail
 and boundary classes at the end check the support at the bounds, partial
 overlap, rejected conditions (FR-025), and accuracy and validity under tail
-intervals (FR-023). Batches of conditions belong in classes of their own.
+intervals (FR-023). The batch classes last check (K, d) conditions against
+the K conditions one at a time (FR-022).
 
 Row weights are compared after normalization, log_weights - log_normalizer:
 the reference's raw weights include log(1/n), and the scenario's needn't.
@@ -2005,6 +2006,303 @@ class TailValidityTest(parameterized.TestCase):
         cdf = np.asarray(_tail_scenario(columns).cdf(jnp.asarray(x)))
         self.assertTrue(np.all((cdf >= 0.0) & (cdf <= 1.0)))
         self.assertTrue(np.all(np.diff(cdf, axis=0) >= 0.0))
+
+
+# Batches of conditions (FR-022, contracts/python-api.md § condition): K = 3
+# conditions on the d = 4 model, each with its own pattern of modes, so every
+# column is EQUAL, INTERVAL or FREE in some row of the batch.
+_BATCH_CONDITIONS = (
+    "d4_equal_interval_free_free",
+    "d4_free_free_interval_equal",
+    "d4_interval_equal_free_interval",
+)
+_BATCH_DIM = 4
+_BATCH_SIZE = len(_BATCH_CONDITIONS)
+# R22 promises batched conditions "match", not identical: each slice is held to
+# the tolerances table's rows for the empirical beta conditionals, the values
+# the reference tests above use (_LOG_DENSITY_ATOL for logpdf, _CDF_ATOL for
+# cdf, _PPF_RTOL for ppf and rvs, _LOG_WEIGHT_ATOL and _LOGIT_RTOL for the
+# cached leaves). Quantiles, samples included, are held to a relative 1e-8 of
+# each column's largest magnitude, as the batch property test holds them: a
+# value near 0 in an unbounded column has no meaningful relative error of its
+# own.
+_BATCH_TIES = (("tie_free", False), ("tied", True))
+
+
+def _batch_arrays(model, names):
+    """The stacked modes, lower and upper arrays of named conditions.
+
+    Args:
+        model: The model whose marginals map the conditions.
+        names: Keys of ``_CONDITIONS``, one per batch row.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: (modes, lower, upper), each
+        (K, d).
+    """
+    parts = [_condition(model.marginals, _CONDITIONS[name]) for name in names]
+    return tuple(np.stack(field) for field in zip(*parts, strict=True))
+
+
+@functools.cache
+def _batch_case(ties):
+    """The model, the batched scenario and the K single scenarios, built once.
+
+    Args:
+        ties: Whether the data has ties.
+
+    Returns:
+        tuple: (model, batched scenario, tuple of the K single scenarios).
+    """
+    model = _model(_ranks(_BATCH_DIM, ties))
+    modes, lower, upper = _batch_arrays(model, _BATCH_CONDITIONS)
+    batched = model.condition(
+        jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper)
+    )
+    singles = tuple(_condition_model(model, _CONDITIONS[n]) for n in _BATCH_CONDITIONS)
+    return model, batched, singles
+
+
+def _batch_slice(batched, k):
+    """Slice k of a batched scenario.
+
+    Args:
+        batched: A scenario whose leaves carry a leading batch axis.
+        k: The slice.
+
+    Returns:
+        The scenario of condition k alone.
+    """
+    return jax.tree.map(lambda leaf: leaf[k], batched)
+
+
+def _assert_quantiles_match(actual, expected, err_msg=""):
+    """Quantiles within a relative 1e-8 of each column's largest magnitude.
+
+    Args:
+        actual: (..., d) quantiles.
+        expected: (..., d) quantiles.
+        err_msg: Context for a failure.
+    """
+    expected = np.asarray(expected)
+    scale = np.max(np.abs(expected.reshape(-1, expected.shape[-1])), axis=0)
+    np.testing.assert_array_less(
+        np.abs(np.asarray(actual) - expected),
+        _PPF_RTOL * scale + np.finfo(np.float64).tiny,
+        err_msg=err_msg,
+    )
+
+
+def _assert_leading_axis(test, batched, single, size):
+    """Assert every leaf of a batch is a single scenario's leaf with a K axis.
+
+    Args:
+        test: The test case.
+        batched: The batched scenario.
+        single: A scenario of one condition.
+        size: The batch size K.
+    """
+    batched_leaves, batched_tree = jax.tree.flatten(batched)
+    single_leaves, single_tree = jax.tree.flatten(single)
+    test.assertEqual(batched_tree, single_tree)
+    for batched_leaf, single_leaf in zip(batched_leaves, single_leaves, strict=True):
+        test.assertEqual(np.shape(batched_leaf), (size, *np.shape(single_leaf)))
+
+
+def _batch_outputs(model):
+    """The evaluations compared between a batch and its single conditions.
+
+    The logpdf points differ per condition (each condition's own interior
+    quantiles), so logpdf takes them as a second, batched argument; the others
+    share their queries across the batch.
+
+    Args:
+        model: The model whose marginals map the CDF grid.
+
+    Returns:
+        dict[str, Callable]: Each output as a function of (scenario, points).
+    """
+    x = jnp.asarray(_grid_values(model))
+    p = jnp.asarray(_probabilities(_PROBABILITIES, _BATCH_DIM))
+    rv_params = _jax_params(_STREAM_SIZE)
+    return {
+        "logpdf": lambda scenario, points: scenario.logpdf(points),
+        "cdf": lambda scenario, _: scenario.cdf(x),
+        "ppf": lambda scenario, _: scenario.ppf(p),
+        "rvs": lambda scenario, _: scenario.rvs(rv_params),
+    }
+
+
+def _interior_points(singles):
+    """Each single scenario's quantiles at interior probabilities, stacked.
+
+    Args:
+        singles: The K single scenarios.
+
+    Returns:
+        jax.Array: (K, m, d) points inside each condition's support.
+    """
+    p = jnp.asarray(_probabilities(_INTERIOR_PROBABILITIES, _BATCH_DIM))
+    return jnp.stack([single.ppf(p) for single in singles])
+
+
+class BatchTest(parameterized.TestCase):
+    """A (K, d) batch of conditions matches the K conditions one at a time.
+
+    Every leaf of the batched scenario, the parent's included, carries the
+    leading K axis (data-model.md § Output shapes, "Batches"), so the batch is
+    used through ``jax.vmap`` directly, as a ``jax.vmap`` of the
+    single-condition path gives it.
+    """
+
+    @parameterized.named_parameters(*_BATCH_TIES)
+    def test_every_leaf_has_the_leading_batch_axis(self, ties):
+        """Each leaf is the single scenario's leaf with a leading K axis."""
+        _, batched, singles = _batch_case(ties)
+        self.assertIsInstance(
+            batched, empirical_beta.EmpiricalBetaConditionalMetalogCopula
+        )
+        _assert_leading_axis(self, batched, singles[0], _BATCH_SIZE)
+        _assert_leading_axis(self, batched.parent, singles[0].parent, _BATCH_SIZE)
+
+    @parameterized.named_parameters(*_BATCH_TIES)
+    def test_slices_store_their_condition_and_the_model(self, ties):
+        """Slice k stores condition k's arrays and the model, as given."""
+        model, batched, _ = _batch_case(ties)
+        modes, lower, upper = _batch_arrays(model, _BATCH_CONDITIONS)
+        np.testing.assert_array_equal(batched.modes, modes)
+        np.testing.assert_array_equal(batched.lower, lower)
+        np.testing.assert_array_equal(batched.upper, upper)
+        for k in range(_BATCH_SIZE):
+            with self.subTest(k=k):
+                _assert_trees_identical(_batch_slice(batched.parent, k), model)
+
+    @parameterized.named_parameters(*_BATCH_TIES)
+    def test_normalized_row_weights_match(self, ties):
+        """Each slice's log_weights - log_normalizer matches its single's."""
+        _, batched, singles = _batch_case(ties)
+        weights = (
+            np.asarray(batched.log_weights)
+            - np.asarray(batched.log_normalizer)[:, None]
+        )
+        for k, single in enumerate(singles):
+            with self.subTest(k=k):
+                np.testing.assert_allclose(
+                    weights[k],
+                    np.asarray(single.log_weights) - float(single.log_normalizer),
+                    atol=_LOG_WEIGHT_ATOL,
+                )
+
+    @parameterized.named_parameters(*_BATCH_TIES)
+    def test_interval_probability_and_logits_match(self, ties):
+        """Each slice's log interval probability and INTERVAL logits match."""
+        _, batched, singles = _batch_case(ties)
+        for k, single in enumerate(singles):
+            interval = np.asarray(single.modes) == _INTERVAL
+            with self.subTest(k=k, field="log_interval_probability"):
+                np.testing.assert_allclose(
+                    float(batched.log_interval_probability[k]),
+                    float(single.log_interval_probability),
+                    atol=_LOG_WEIGHT_ATOL,
+                )
+            for field in ("lower_logit", "upper_logit"):
+                with self.subTest(k=k, field=field):
+                    np.testing.assert_allclose(
+                        np.asarray(getattr(batched, field))[k][interval],
+                        np.asarray(getattr(single, field))[interval],
+                        rtol=_LOGIT_RTOL,
+                    )
+
+    @parameterized.named_parameters(*_BATCH_TIES)
+    def test_vmapped_outputs_match(self, ties):
+        """logpdf, cdf, ppf and rvs of each slice match its single condition."""
+        model, batched, singles = _batch_case(ties)
+        points = _interior_points(singles)
+        outputs = _batch_outputs(model)
+        batched_outputs = {
+            name: np.asarray(jax.vmap(output)(batched, points))
+            for name, output in outputs.items()
+        }
+        for k, single in enumerate(singles):
+            expected = {
+                name: np.asarray(output(single, points[k]))
+                for name, output in outputs.items()
+            }
+            with self.subTest(k=k, output="logpdf"):
+                np.testing.assert_allclose(
+                    batched_outputs["logpdf"][k],
+                    expected["logpdf"],
+                    rtol=0,
+                    atol=_LOG_DENSITY_ATOL,
+                )
+            with self.subTest(k=k, output="cdf"):
+                np.testing.assert_allclose(
+                    batched_outputs["cdf"][k], expected["cdf"], rtol=0, atol=_CDF_ATOL
+                )
+            for name in ("ppf", "rvs"):
+                with self.subTest(k=k, output=name):
+                    _assert_quantiles_match(
+                        batched_outputs[name][k], expected[name], err_msg=name
+                    )
+
+
+class BatchEdgeCaseTest(absltest.TestCase):
+    """A batch of one, and a batch given as nested lists."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the tie-free d = 4 model and its K single scenarios."""
+        super().setUpClass()
+        cls.model, _, cls.singles = _batch_case(False)
+
+    def _assert_slices_match(self, batched, names, singles):
+        """Assert a batch's shape, and that its slices match the singles.
+
+        Args:
+            batched: The batched scenario.
+            names: The batch's condition names, one per row.
+            singles: The single scenarios, one per row.
+        """
+        _assert_leading_axis(self, batched, singles[0], len(names))
+        outputs = _batch_outputs(self.model)
+        points = _interior_points(singles)
+        for name in ("logpdf", "cdf", "ppf"):
+            result = np.asarray(jax.vmap(outputs[name])(batched, points))
+            for k, single in enumerate(singles):
+                expected = np.asarray(outputs[name](single, points[k]))
+                with self.subTest(k=k, output=name):
+                    if name == "ppf":
+                        _assert_quantiles_match(result[k], expected)
+                    else:
+                        np.testing.assert_allclose(
+                            result[k],
+                            expected,
+                            rtol=0,
+                            atol=_LOG_DENSITY_ATOL if name == "logpdf" else _CDF_ATOL,
+                        )
+
+    def test_batch_of_one(self):
+        """(1, d) arrays give leaves with a leading axis of 1 that match."""
+        names = _BATCH_CONDITIONS[:1]
+        modes, lower, upper = _batch_arrays(self.model, names)
+        self.assertEqual(modes.shape, (1, _BATCH_DIM))
+        batched = self.model.condition(
+            jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper)
+        )
+        self._assert_slices_match(batched, names, self.singles[:1])
+
+    def test_nested_lists(self):
+        """(K, d) nested lists, modes as ConditionMode, batch like arrays."""
+        modes, lower, upper = _batch_arrays(self.model, _BATCH_CONDITIONS)
+        batched = self.model.condition(
+            [[ConditionMode(int(mode)) for mode in row] for row in modes],
+            lower.tolist(),
+            upper.tolist(),
+        )
+        for field, given in zip(_CONDITION_FIELDS, (modes, lower, upper), strict=True):
+            with self.subTest(field=field):
+                np.testing.assert_array_equal(getattr(batched, field), given)
+        self._assert_slices_match(batched, _BATCH_CONDITIONS, self.singles)
 
 
 if __name__ == "__main__":
