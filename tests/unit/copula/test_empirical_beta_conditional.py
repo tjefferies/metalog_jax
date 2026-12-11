@@ -2093,10 +2093,10 @@ def _assert_quantiles_match(actual, expected, err_msg=""):
     """
     expected = np.asarray(expected)
     scale = np.max(np.abs(expected.reshape(-1, expected.shape[-1])), axis=0)
+    error = np.abs(np.asarray(actual) - expected)
+    bound = _PPF_RTOL * scale + np.finfo(np.float64).tiny
     np.testing.assert_array_less(
-        np.abs(np.asarray(actual) - expected),
-        _PPF_RTOL * scale + np.finfo(np.float64).tiny,
-        err_msg=err_msg,
+        error, np.broadcast_to(bound, error.shape), err_msg=err_msg
     )
 
 

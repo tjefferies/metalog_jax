@@ -23,6 +23,10 @@ Classes:
     EmpiricalBetaConditionalMetalogCopula: An empirical beta model conditioned on a scenario.
     _RowTile: One fixed-size tile of a model's padded rows (private).
     _ConditionLeaves: A scenario's cached leaves before the floor check (private).
+    _LatticeSums: Weighted sums over one variable's rank lattice at one logit (private).
+    _WeightedWindow: A rank-lattice window with a variable's weights on it (private).
+    _EndWindow: An interval end's weighted window and sums (private).
+    _Bracket: A bracket around each quantile, with its residuals (private).
 
 Functions:
     _is_json_int: Whether a parsed JSON value is an integer, not a bool (private).
@@ -45,6 +49,23 @@ Functions:
     _log_weights_without_own_mass: Row log weights without a variable's own mass (private).
     _cumulative_lattice_weights: Cumulative row weights along each rank lattice (private).
     _condition_leaves: Compute a scenario's cached leaves (private).
+    _window_weights: A variable's weights on a window, below and above it (private).
+    _weighted_window: A rank-lattice window with a variable's weights on it (private).
+    _lattice_sums: One variable's weighted lattice sums at one logit (private).
+    _end_window: An interval end's weighted window and sums, exact at +-inf (private).
+    _column_ends: One variable's weighted windows at its interval's ends (private).
+    _conditional_tails: G_k, 1 - G_k and their derivatives from the lattice sums (private).
+    _uniform_tails: The uniform law's CDF pair on an interval, a fallback (private).
+    _column_tails: One variable's conditional CDF pair at a tile of logits (private).
+    _end_tails: An interval end's beta tails at given lattice indices (private).
+    _weight_above_end: The weight below a lattice index lying above an end (private).
+    _component_quantile_logits: One lattice point's truncated beta quantiles (private).
+    _quantile_start_logits: A start for the quantile from the lattice weights (private).
+    _quantile_steps: The small-side residual of G_k(t) = p and two steps (private).
+    _first_inside: The first candidate step inside a bracket (private).
+    _narrow: Move a bracket's end to an iterate, by the Illinois rule (private).
+    _false_position: The false-position point of a bracket (private).
+    _newton_quantile_logits: The bracketed Newton solve of G_k(t) = p (private).
 
 See Also:
     metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
@@ -71,9 +92,11 @@ from jax.typing import ArrayLike
 from metalog_jax.base.core import MetalogBase, _LogitScale
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula._lattice import (
+    LatticeWindow,
     _half_integer_ends,
     _log_beta,
     beta_cdf_window,
+    beta_window_chain,
     gather_ranks,
     lattice_log_norm,
 )
@@ -91,7 +114,9 @@ from metalog_jax.copula.enums import (
     CopulaFamily,
     DependenceEstimator,
     _Blocks,
+    _ConditionalPpf,
     _Floors,
+    _UniformClamp,
 )
 from metalog_jax.utils import assert_condition
 
@@ -1002,6 +1027,703 @@ def _condition_leaves(
     )
 
 
+class _LatticeSums(NamedTuple):
+    """Weighted sums over one variable's rank lattice at one logit t.
+
+    With W_j the scenario's conditional weight at lattice point j (research.md
+    R21) and u = sigmoid(t), the sums are over every lattice point.
+
+    Attributes:
+        below: sum_j W_j I_u(a_j, n + 1 - a_j), the weight below u.
+        above: sum_j W_j (1 - I_u(a_j, n + 1 - a_j)), the weight above u.
+        slope: The derivative of ``below`` with respect to t.
+        curvature: The second derivative of ``below`` with respect to t.
+    """
+
+    below: jax.Array
+    above: jax.Array
+    slope: jax.Array
+    curvature: jax.Array
+
+
+class _WeightedWindow(NamedTuple):
+    """One rank-lattice window at a logit, with the scenario's weights on it.
+
+    Attributes:
+        window: The ``LatticeWindow``: its start, I_u and 1 - I_u.
+        weights: The (size,) conditional weights W_j at the window's points.
+        weight_below: The stored weight below the window.
+        weight_above: The stored weight above the window; exactly 0 when the
+            window reaches the last real lattice point 2n - 2, past which
+            there is no weight but the stored total can differ by a rounding.
+    """
+
+    window: LatticeWindow
+    weights: jax.Array
+    weight_below: jax.Array
+    weight_above: jax.Array
+
+
+class _EndWindow(NamedTuple):
+    """An interval end's weighted window, sums and cumulative upper tails.
+
+    Attributes:
+        t: The end's logit, possibly infinite.
+        weighted: The ``_WeightedWindow`` at the logit capped to
+            +-``_LogitScale.BOUND``.
+        sums: The ``_LatticeSums`` at the end, exact at +-inf.
+        prefix: The (size + 1,) partial sums of W_j (1 - I_u(a_j)) over the
+            window, from 0.
+    """
+
+    t: jax.Array
+    weighted: _WeightedWindow
+    sums: _LatticeSums
+    prefix: jax.Array
+
+
+def _window_weights(
+    scenario: "EmpiricalBetaConditionalMetalogCopula",
+    column: jax.Array,
+    start: jax.Array,
+    size: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Return one variable's weights on a window and below and above it.
+
+    The window's per-point weights are the differences of the stored
+    cumulative weights over it, and the weights below and above it come
+    from the same cumulative weights (research.md R21). Past the last real
+    lattice point 2n - 2 there is no weight, but the stored total can differ
+    from the entry there by a rounding, so a window that reaches that point
+    has exactly 0 above it.
+
+    Args:
+        scenario: The empirical beta scenario.
+        column: The variable k, an integer scalar.
+        start: The window's first lattice index.
+        size: The window length.
+
+    Returns:
+        tuple[jax.Array, jax.Array, jax.Array]: The (size,) weights, the
+        weight below the window and the weight above it.
+    """
+    lattice = scenario.lattice_weights
+    first = (column.astype(jnp.int32), start)
+    cumulative = lax.dynamic_slice(lattice, first, (1, size + 1))[0]
+    reaches_top = start + size >= 2 * scenario.parent.num_rows - 1
+    above = jnp.where(reaches_top, 0.0, lattice[column, -1] - cumulative[-1])
+    return jnp.diff(cumulative), cumulative[0], above
+
+
+def _weighted_window(
+    scenario: "EmpiricalBetaConditionalMetalogCopula", column: jax.Array, t: jax.Array
+) -> _WeightedWindow:
+    """Return the rank-lattice window at t with one variable's weights on it.
+
+    The window's per-point weights are the differences of the stored
+    cumulative weights over it, and the weights below and above it come
+    from the same cumulative weights (research.md R21).
+
+    Args:
+        scenario: The empirical beta scenario.
+        column: The variable k, an integer scalar.
+        t: The logit, a finite float64 scalar.
+
+    Returns:
+        _WeightedWindow: The window and its weights.
+    """
+    parent = scenario.parent
+    window = beta_cdf_window(t, parent.num_rows, parent.lattice_log_norm)
+    weights, weight_below, weight_above = _window_weights(
+        scenario, column, window.start, window.cdf.shape[-1]
+    )
+    return _WeightedWindow(window, weights, weight_below, weight_above)
+
+
+def _lattice_sums(
+    scenario: "EmpiricalBetaConditionalMetalogCopula", column: jax.Array, t: jax.Array
+) -> _LatticeSums:
+    """Return one variable's weighted lattice sums at one logit.
+
+    One rank-lattice window at t costs one chain (``beta_window_chain``),
+    whatever n is (research.md R21). The sums are taken by parts: on each
+    chain I_u at a point is the terms at and above it plus the top end, so
+    sum_j W_j I_u(a_j) = sum_j T_j C_j + top sum_j W_j, with C_j the chain's
+    weight at and below j, and likewise sum_j W_j (1 - I_u(a_j)) = sum_j T_j
+    D_j + bottom sum_j W_j, with D_j the chain's weight strictly above j.
+    C and D are partial sums of positive weights, one pass each, and no
+    per-point CDF is formed. Below the window I_u is 1 and above it 0, so
+    the weights there are added to the first sum and the second. A chain
+    term times a / u is the beta density, so the slope is sum_j W_j T_j a_j
+    (1 - u), with du/dt = u (1 - u), and since dT_a/dt = T_a (a - n u), the
+    curvature is sum_j W_j T_j a_j (1 - u) (a_j - (n + 1) u).
+
+    Args:
+        scenario: The empirical beta scenario.
+        column: The variable k, an integer scalar.
+        t: The logit, a finite float64 scalar.
+
+    Returns:
+        _LatticeSums: The sums.
+    """
+    parent = scenario.parent
+    chain = beta_window_chain(t, parent.num_rows, parent.lattice_log_norm)
+    size = chain.terms.shape[-1]
+    weights, weight_below, weight_above = _window_weights(
+        scenario, column, chain.start, size
+    )
+    # Column c of the (size / 2, 2) layout holds the points of the chain
+    # (start + c) mod 2, in order.
+    pad = size % 2
+    pairs = jnp.pad(weights, (0, pad)).reshape(-1, 2)
+    paired_terms = jnp.pad(chain.terms, (0, pad)).reshape(-1, 2)
+    at_or_below = jnp.cumsum(pairs, axis=0)
+    strictly_above = jnp.concatenate(
+        [lax.cumsum(pairs, axis=0, reverse=True)[1:], jnp.zeros((1, 2))]
+    )
+    which = (chain.start + jnp.arange(2)) % 2
+    tops = jnp.stack([chain.ends[0][0], chain.ends[1][0]])[which]
+    bottoms = jnp.stack([chain.ends[0][1], chain.ends[1][1]])[which]
+    totals = at_or_below[-1]
+    a = 1.0 + 0.5 * (chain.start + jnp.arange(size))
+    densities = weights * chain.terms * a * jax.nn.sigmoid(-t)
+    n = parent.num_rows.astype(jnp.float64)
+    return _LatticeSums(
+        below=weight_below
+        + jnp.sum(paired_terms * at_or_below)
+        + jnp.dot(tops, totals),
+        above=weight_above
+        + jnp.sum(paired_terms * strictly_above)
+        + jnp.dot(bottoms, totals),
+        slope=jnp.sum(densities),
+        curvature=jnp.dot(densities, a - (n + 1.0) * jax.nn.sigmoid(t)),
+    )
+
+
+def _end_window(
+    scenario: "EmpiricalBetaConditionalMetalogCopula", column: jax.Array, t: jax.Array
+) -> _EndWindow:
+    """Return an interval end's weighted window and sums, exact at +-inf.
+
+    A finite end runs one window at its logit, capped to
+    +-``_LogitScale.BOUND``. At -inf every weight lies above the end, and at
+    +inf every weight lies below it.
+
+    Args:
+        scenario: The empirical beta scenario.
+        column: The variable k, an integer scalar.
+        t: The end's logit, a float64 scalar, possibly infinite.
+
+    Returns:
+        _EndWindow: The end's window, sums and partial upper-tail sums; the
+        derivatives are 0 at an infinite end.
+    """
+    bound = _LogitScale.BOUND.value
+    capped = jnp.clip(t, -bound, bound)
+    weighted = _weighted_window(scenario, column, capped)
+    sums = _lattice_sums(scenario, column, capped)
+    total = scenario.lattice_weights[column, -1]
+    low, high = (t == -jnp.inf), (t == jnp.inf)
+    sums = _LatticeSums(
+        below=jnp.where(low, 0.0, jnp.where(high, total, sums.below)),
+        above=jnp.where(low, total, jnp.where(high, 0.0, sums.above)),
+        slope=jnp.where(low | high, 0.0, sums.slope),
+        curvature=jnp.where(low | high, 0.0, sums.curvature),
+    )
+    upper_tails = weighted.weights * weighted.window.complement
+    prefix = jnp.concatenate([jnp.zeros(1), jnp.cumsum(upper_tails)])
+    return _EndWindow(t=t, weighted=weighted, sums=sums, prefix=prefix)
+
+
+def _column_ends(
+    scenario: "EmpiricalBetaConditionalMetalogCopula", column: jax.Array
+) -> tuple[_EndWindow, _EndWindow]:
+    """Return one variable's weighted windows at its interval's ends.
+
+    An ``INTERVAL`` variable's ends are its lower and upper logits; any other
+    variable's interval is the whole line, from -inf to +inf.
+
+    Args:
+        scenario: The empirical beta scenario.
+        column: The variable k, an integer scalar.
+
+    Returns:
+        tuple[_EndWindow, _EndWindow]: The lower and upper ends.
+    """
+    interval = scenario.modes[column] == ConditionMode.INTERVAL
+    lower = jnp.where(interval, scenario.lower_logit[column], -jnp.inf)
+    upper = jnp.where(interval, scenario.upper_logit[column], jnp.inf)
+    return _end_window(scenario, column, lower), _end_window(scenario, column, upper)
+
+
+def _uniform_tails(ends: tuple[_EndWindow, _EndWindow], t: jax.Array) -> _LatticeSums:
+    """Return the CDF pair of the uniform law on the interval, at logits t.
+
+    The fallback of ``_conditional_tails`` where every row's mass on the
+    interval underflows in the window's arithmetic, below about 1e-308 of
+    its weight: far past FR-023's 1e-12, where results need only be valid.
+    The masses are formed in log space on their small sides
+    (``_log_mass_from_tails``), so the result is in [0, 1], non-decreasing in
+    t, 0 at the lower end and 1 at the upper end.
+
+    Args:
+        ends: The interval's lower and upper ends.
+        t: The query logits.
+
+    Returns:
+        _LatticeSums: The uniform CDF as ``below``, its complement as
+        ``above``, its derivative with respect to t, and a curvature of 0.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> ends = tuple(
+        ...     _EndWindow(t=jnp.array(end), weighted=None, sums=None, prefix=None)
+        ...     for end in (0.0, jnp.inf)
+        ... )
+        >>> tails = _uniform_tails(ends, jnp.array([0.0, jnp.log(3.0)]))
+        >>> [round(float(g), 12) for g in tails.below]  # u = 1/2 and 3/4
+        [0.0, 0.5]
+    """
+
+    def log_tails(logit: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return jax.nn.log_sigmoid(logit), jax.nn.log_sigmoid(-logit)
+
+    lower, upper = log_tails(ends[0].t), log_tails(ends[1].t)
+    at_t = log_tails(t)
+    log_mass = _log_mass_from_tails(lower, upper)
+    return _LatticeSums(
+        below=jnp.exp(_log_mass_from_tails(lower, at_t) - log_mass),
+        above=jnp.exp(_log_mass_from_tails(at_t, upper) - log_mass),
+        slope=jnp.exp(at_t[0] + at_t[1] - log_mass),
+        curvature=jnp.zeros_like(t),
+    )
+
+
+def _conditional_tails(
+    ends: tuple[_EndWindow, _EndWindow], sums: _LatticeSums, t: jax.Array
+) -> _LatticeSums:
+    """Return G_k, 1 - G_k and their derivatives from the lattice sums.
+
+    With A and B the weight below and above a logit, the mass of (lower, t]
+    is A(t) - A(lower) = B(lower) - B(t), and that of (t, upper] is
+    A(upper) - A(t) = B(t) - B(upper) (research.md R7). Each difference is
+    taken from the side whose end term is smaller, so the cancellation is
+    at most a rounding of the smaller end's weight: for an upper-tail
+    interval the weight below its end can be 1/P times the interval's, and
+    there the upper sums are used. The two masses are then divided by their
+    sum, so G_k and 1 - G_k add to 1, G_k is exactly 0 at the lower end and
+    1 - G_k exactly 0 at the upper end. Where that sum is 0, every row's mass
+    on the interval having underflowed, the uniform law on the interval
+    stands in (``_uniform_tails``), so results stay valid (FR-023).
+
+    Args:
+        ends: The interval's lower and upper ends.
+        sums: The sums at the query logits.
+        t: The query logits.
+
+    Returns:
+        _LatticeSums: G_k as ``below``, 1 - G_k as ``above``, and the first
+        and second derivatives of G_k with respect to t.
+    """
+    lower, upper = ends[0].sums, ends[1].sums
+    below = jnp.where(
+        lower.below <= lower.above, sums.below - lower.below, lower.above - sums.above
+    )
+    above = jnp.where(
+        upper.above <= upper.below, sums.above - upper.above, upper.below - sums.below
+    )
+    below, above = jnp.maximum(below, 0.0), jnp.maximum(above, 0.0)
+    mass = below + above
+    tails = _LatticeSums(
+        below / mass, above / mass, sums.slope / mass, sums.curvature / mass
+    )
+    fallback = _uniform_tails(ends, t)
+    return jax.tree.map(
+        lambda value, uniform: jnp.where(mass > 0.0, value, uniform), tails, fallback
+    )
+
+
+def _column_tails(
+    scenario: "EmpiricalBetaConditionalMetalogCopula",
+    column: jax.Array,
+    ends: tuple[_EndWindow, _EndWindow],
+    t: jax.Array,
+) -> _LatticeSums:
+    """Return one variable's conditional CDF pair at a tile of logits.
+
+    Args:
+        scenario: The empirical beta scenario.
+        column: The variable k, an integer scalar.
+        ends: k's interval ends, from ``_column_ends``.
+        t: The (T,) finite logits.
+
+    Returns:
+        _LatticeSums: The (T,) G_k, 1 - G_k and the derivatives of G_k, as
+        ``_conditional_tails`` gives them.
+    """
+    sums = jax.vmap(lambda point: _lattice_sums(scenario, column, point))(t)
+    return _conditional_tails(ends, sums, t)
+
+
+def _end_tails(end: _EndWindow, index: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Return I and 1 - I at an interval end, at given lattice indices.
+
+    Inside the end's window they are the window's values; below it I is 1,
+    above it 0, and at an infinite end they are exact.
+
+    Args:
+        end: The interval end.
+        index: Lattice indices j.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: I_x(a_j) and 1 - I_x(a_j).
+    """
+    window = end.weighted.window
+    size = window.cdf.shape[-1]
+    offset = index - window.start
+    position = jnp.clip(offset, 0, size - 1)
+    below = jnp.where(offset < 0, 1.0, 0.0)
+    inside = (offset >= 0) & (offset < size)
+    lower = jnp.where(inside, window.cdf[position], below)
+    lower = jnp.where(end.t == -jnp.inf, 0.0, jnp.where(end.t == jnp.inf, 1.0, lower))
+    upper = jnp.where(inside, window.complement[position], 1.0 - below)
+    upper = jnp.where(end.t == -jnp.inf, 1.0, jnp.where(end.t == jnp.inf, 0.0, upper))
+    return lower, upper
+
+
+def _weight_above_end(
+    scenario: "EmpiricalBetaConditionalMetalogCopula",
+    column: jax.Array,
+    end: _EndWindow,
+    index: jax.Array,
+) -> jax.Array:
+    """Return sum over j < index of W_j (1 - I_x(a_j)), x an interval end.
+
+    It is the weight of the lattice points below ``index`` that lies above
+    x: the end's partial sums inside its window, 0 below it, and the stored
+    weights themselves past it, where 1 - I_x is 1.
+
+    Args:
+        scenario: The empirical beta scenario.
+        column: The variable k, an integer scalar.
+        end: The interval end.
+        index: Lattice indices from 0 to 2 n_pad.
+
+    Returns:
+        jax.Array: The weights, of the shape of ``index``.
+    """
+    lattice = scenario.lattice_weights
+    weighted = end.weighted
+    size = weighted.weights.shape[-1]
+    stop = weighted.window.start + size
+    inside = end.prefix[jnp.clip(index - weighted.window.start, 0, size)]
+    past = jnp.where(
+        (index > stop) & (weighted.weight_above > 0.0),
+        lattice[column, index] - lattice[column, stop],
+        0.0,
+    )
+    finite = inside + jnp.maximum(past, 0.0)
+    whole = lattice[column, index]
+    return jnp.where(end.t == -jnp.inf, whole, jnp.where(end.t == jnp.inf, 0.0, finite))
+
+
+def _component_quantile_logits(
+    scenario: "EmpiricalBetaConditionalMetalogCopula",
+    ends: tuple[_EndWindow, _EndWindow],
+    index: jax.Array,
+    place: jax.Array,
+) -> jax.Array:
+    """Return one lattice point's truncated beta quantiles, as logits.
+
+    The point a = 1 + j/2 holds Beta(a, n + 1 - a), truncated to the
+    interval; its quantile at ``place`` is I^-1(I_lo + place m) with m the
+    interval's mass, from the ends' windows, and the complement formed as
+    1 - I_hi + (1 - place) m, so whichever is smaller is a sum of positive
+    terms (research.md R7).
+
+    Args:
+        scenario: The empirical beta scenario.
+        ends: The interval's lower and upper ends.
+        index: The (T,) lattice indices j.
+        place: The (T,) probabilities inside the truncated beta.
+
+    Returns:
+        jax.Array: The (T,) logits.
+    """
+    below_lower, above_lower = _end_tails(ends[0], index)
+    below_upper, above_upper = _end_tails(ends[1], index)
+    mass = jnp.where(
+        below_upper <= _SMALL_SIDE,
+        below_upper - below_lower,
+        jnp.where(
+            above_lower <= _SMALL_SIDE,
+            above_lower - above_upper,
+            1.0 - below_lower - above_upper,
+        ),
+    )
+    p = below_lower + place * mass
+    q = above_upper + (1.0 - place) * mass
+    n = scenario.parent.num_rows.astype(jnp.float64)
+    ranks = jnp.clip(1.0 + 0.5 * index, 1.0, n)
+    return _beta_quantile_logits((ranks, p, q), n)
+
+
+def _quantile_start_logits(
+    scenario: "EmpiricalBetaConditionalMetalogCopula",
+    column: jax.Array,
+    ends: tuple[_EndWindow, _EndWindow],
+    p: jax.Array,
+) -> jax.Array:
+    """Return a start for the quantile from the cumulative lattice weights.
+
+    Variable k's conditional law is a mixture over its lattice points, with
+    point j's share W_j m_j, m_j its beta's mass on the interval. The
+    cumulative shares are the weight of the points below j above the lower
+    end minus that above the upper end (``_weight_above_end``), so a
+    bisection over the lattice, one read per step, finds the point at which
+    they reach p of the total, and p's place inside that point's share. The
+    start is that point's truncated beta quantile at the place
+    (``_component_quantile_logits``): exact when one point holds all the
+    weight, and within about one point's spread of the quantile when the
+    weight is spread over many. The bisection holds nothing of the
+    lattice's size.
+
+    Args:
+        scenario: The empirical beta scenario.
+        column: The variable k, an integer scalar.
+        ends: k's interval ends.
+        p: The (T,) probabilities.
+
+    Returns:
+        jax.Array: The (T,) start logits.
+    """
+
+    def share_below(index: jax.Array) -> jax.Array:
+        lower, upper = ends
+        return _weight_above_end(scenario, column, lower, index) - _weight_above_end(
+            scenario, column, upper, index
+        )
+
+    last = scenario.lattice_weights.shape[-1] - 1
+    target = p * share_below(jnp.asarray(last))
+
+    def bisect(
+        _: int, bounds: tuple[jax.Array, jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
+        low, high = bounds
+        middle = (low + high) // 2
+        reached = share_below(middle) >= target
+        return jnp.where(reached, low, middle), jnp.where(reached, middle, high)
+
+    init = (jnp.zeros(p.shape, jnp.int32), jnp.full(p.shape, last, jnp.int32))
+    low, high = lax.fori_loop(0, last.bit_length(), bisect, init)
+    before, through = share_below(low), share_below(high)
+    eps = _UniformClamp.EPS.value
+    place = jnp.clip((target - before) / (through - before), eps, 1.0 - eps)
+    return _component_quantile_logits(scenario, ends, low, place)
+
+
+def _quantile_steps(
+    sums: _LatticeSums, p: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Return the small-side residual of G_k(t) = p and two candidate steps.
+
+    Where G_k(t) is at most 1/2 the residual is r = log G_k(t) - log p, and
+    elsewhere r = log(1 - p) - log(1 - G_k(t)): both have the sign of
+    G_k(t) - p. On the log scale a beta mixture's tail is close to linear in
+    t, so the first step is Newton's on r, -r / r', with Halley's correction
+    1 / (1 - r r'' / (2 r'^2)) where that factor is between 2/3 and 2. Next
+    to a finite interval end G_k is instead close to linear in t, where the
+    second step, Newton's on G_k itself, -(G_k - p) / G_k' (formed from
+    1 - G_k on the upper side), converges at once.
+
+    Args:
+        sums: G_k, 1 - G_k and G_k's derivatives at the iterates.
+        p: The probabilities.
+
+    Returns:
+        tuple[jax.Array, jax.Array, jax.Array]: The residuals, the log-scale
+        steps and the linear steps.
+    """
+    lower_side = sums.below <= _SMALL_SIDE
+    side = jnp.where(lower_side, sums.below, sums.above)
+    residual = jnp.where(
+        lower_side,
+        jnp.log(sums.below) - jnp.log(p),
+        jnp.log1p(-p) - jnp.log(sums.above),
+    )
+    first = sums.slope / side
+    second = sums.curvature / side - jnp.where(lower_side, 1.0, -1.0) * first**2
+    newton = -residual / first
+    correction = residual * second / (2.0 * first**2)
+    halley = jnp.abs(correction) <= _SMALL_SIDE
+    gap = jnp.where(lower_side, sums.below - p, (1.0 - p) - sums.above)
+    return (
+        residual,
+        jnp.where(halley, newton / (1.0 - correction), newton),
+        -gap / sums.slope,
+    )
+
+
+def _first_inside(
+    candidates: tuple[jax.Array, ...], low: jax.Array, high: jax.Array
+) -> jax.Array:
+    """Return the first candidate inside [low, high], or the last candidate.
+
+    Args:
+        candidates: Candidate points, the last of them inside the bracket.
+        low: The bracket's lower ends.
+        high: The bracket's upper ends.
+
+    Returns:
+        jax.Array: The chosen points; a NaN candidate is never inside.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> candidates = (jnp.array([5.0, 0.5]), jnp.array([0.2, 0.7]), 0.5)
+        >>> _first_inside(candidates, 0.0, 1.0).tolist()
+        [0.2, 0.5]
+    """
+    chosen = candidates[-1]
+    for candidate in reversed(candidates[:-1]):
+        inside = (candidate >= low) & (candidate <= high)
+        chosen = jnp.where(inside, candidate, chosen)
+    return chosen
+
+
+class _Bracket(NamedTuple):
+    """A bracket around each root, with the residuals at its ends.
+
+    Attributes:
+        low: The lower ends, where the residual is negative.
+        high: The upper ends, where it isn't.
+        low_residual: The residuals at ``low``; -inf before any is known.
+        high_residual: The residuals at ``high``; +inf before any is known.
+        moved_low: Whether the last step moved the lower end.
+    """
+
+    low: jax.Array
+    high: jax.Array
+    low_residual: jax.Array
+    high_residual: jax.Array
+    moved_low: jax.Array
+
+
+def _narrow(bracket: _Bracket, t: jax.Array, residual: jax.Array) -> _Bracket:
+    """Move the bracket's end on the residual's side to t (Illinois rule).
+
+    When the same end moves twice in a row, the other end's residual is
+    halved, so the false-position point leaves a stalled end behind
+    (Dowell & Jarratt 1971).
+
+    Args:
+        bracket: The bracket.
+        t: The iterates, inside the bracket.
+        residual: The residuals at t.
+
+    Returns:
+        _Bracket: The narrowed bracket.
+    """
+    below = residual < 0.0
+    return _Bracket(
+        low=jnp.where(below, t, bracket.low),
+        high=jnp.where(below, bracket.high, t),
+        low_residual=jnp.where(
+            below,
+            residual,
+            jnp.where(
+                bracket.moved_low, bracket.low_residual, 0.5 * bracket.low_residual
+            ),
+        ),
+        high_residual=jnp.where(
+            below,
+            jnp.where(
+                bracket.moved_low, 0.5 * bracket.high_residual, bracket.high_residual
+            ),
+            residual,
+        ),
+        moved_low=below,
+    )
+
+
+def _false_position(bracket: _Bracket) -> jax.Array:
+    """Return where the line through the bracket's ends crosses 0.
+
+    Args:
+        bracket: The bracket.
+
+    Returns:
+        jax.Array: The points; NaN where an end's residual isn't finite, as
+        before the end is first evaluated.
+    """
+    width = bracket.high - bracket.low
+    span = bracket.high_residual - bracket.low_residual
+    point = bracket.low - bracket.low_residual * width / span
+    return jnp.where(jnp.isfinite(span), point, jnp.nan)
+
+
+def _newton_quantile_logits(
+    tails: Callable[[jax.Array], _LatticeSums],
+    p: jax.Array,
+    start: jax.Array,
+    bracket: tuple[jax.Array, jax.Array],
+) -> jax.Array:
+    """Return the bracketed Newton solve of G_k(t) = p on the logit scale.
+
+    Each step evaluates G_k and its first two derivatives once and narrows
+    the bracket on the sign of the small-side residual
+    (``_quantile_steps``). It then takes the first of these that lands
+    inside the bracket: Halley's step on the log scale, Newton's with the
+    curvature correction the same chain gives (research.md R7, its first
+    mitigation); Newton's step on G_k itself; the false-position point of
+    the bracket's ends, with the Illinois rule (``_narrow``); and the
+    bisection step. A conditional law with gaps between its rows' betas has
+    flat stretches where Newton's step lands far off, and there the false
+    position recovers in a step where bisection would take several. There
+    are ``_ConditionalPpf.NEWTON_STEPS`` steps, the same for every point, so
+    a point's result doesn't depend on the others in its tile.
+
+    Args:
+        tails: Maps (T,) logits to G_k, 1 - G_k and G_k's derivatives.
+        p: The (T,) probabilities.
+        start: The (T,) start logits.
+        bracket: The lowest and highest logits the solution may take.
+
+    Returns:
+        jax.Array: The (T,) logits.
+
+    References:
+        Dowell, M., & Jarratt, P. (1971). A modified regula falsi method for
+        computing the root of an equation. BIT Numerical Mathematics, 11(2),
+        168-174. https://doi.org/10.1007/BF01934364
+    """
+
+    def step(_: int, state: tuple[jax.Array, _Bracket]) -> tuple[jax.Array, _Bracket]:
+        t, ends = state
+        residual, log_step, linear_step = _quantile_steps(tails(t), p)
+        ends = _narrow(ends, t, residual)
+        candidates = (
+            t + log_step,
+            t + linear_step,
+            _false_position(ends),
+            0.5 * (ends.low + ends.high),
+        )
+        return _first_inside(candidates, ends.low, ends.high), ends
+
+    low = jnp.broadcast_to(bracket[0], p.shape)
+    high = jnp.broadcast_to(bracket[1], p.shape)
+    init = _Bracket(
+        low=low,
+        high=high,
+        low_residual=jnp.full(p.shape, -jnp.inf),
+        high_residual=jnp.full(p.shape, jnp.inf),
+        moved_low=jnp.zeros(p.shape, bool),
+    )
+    steps = _ConditionalPpf.NEWTON_STEPS.value
+    t, _ = lax.fori_loop(0, steps, step, (jnp.clip(start, low, high), init))
+    return t
+
+
 @struct.dataclass
 class EmpiricalBetaMetalogCopula(MetalogCopula):
     """Metalog marginals joined by the empirical beta copula.
@@ -1553,6 +2275,90 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         full = jnp.where(equal, values, t)
         log_density = self.parent._copula_logpdf_logits(full) - self.log_normalizer
         return jnp.where(jnp.any(~equal), log_density, 0.0)
+
+    def _conditional_cdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return each variable's conditional CDF at one tile of logits.
+
+        Variable k's CDF is G_k(u) = sum_i w_ik mass_i(lower_k, u], with w_ik
+        row i's weight without k's own interval mass and the masses those of
+        Beta(R_ik, n + 1 - R_ik); a variable that isn't ``INTERVAL`` has the
+        whole line for its interval (research.md R7). Rows with equal ranks
+        share a lattice point, so each sum runs over k's rank lattice: the
+        stored cumulative weight below one window, plus the window's chain
+        dotted with the window's weights (research.md R21). The interval's
+        ends cost one window each per variable, and each query one window per
+        variable. The masses below and above u come from whichever end keeps
+        the cancellation smallest (``_conditional_tails``), and the result is
+        G_k where it is at most 1/2 and 1 minus the mass above u otherwise.
+
+        The variables go through ``lax.map`` one at a time, so the tile holds
+        ``_Blocks.CDF_QUERY`` windows, whatever d is (FR-015). Every pattern
+        of modes runs the same code. The base class sets the ``EQUAL``
+        columns and the points outside each interval or support.
+
+        Args:
+            t: The (T, d) logits, capped to +-``_LogitScale.BOUND``; the
+                ``EQUAL`` columns are ignored.
+
+        Returns:
+            jax.Array: The (T, d) conditional CDFs.
+        """
+
+        def column_cdf(column: jax.Array) -> jax.Array:
+            ends = _column_ends(self, column)
+            tails = _column_tails(self, column, ends, t[:, column])
+            return jnp.where(tails.below <= _SMALL_SIDE, tails.below, 1.0 - tails.above)
+
+        return lax.map(column_cdf, jnp.arange(t.shape[-1])).T
+
+    def _conditional_ppf_logits(self, p: jax.Array) -> jax.Array:
+        """Return each variable's conditional quantile at one tile, as logits.
+
+        Variable k's quantile solves G_k(t) = p on the logit scale by a
+        bracketed Newton solve of ``_ConditionalPpf.NEWTON_STEPS`` steps, each
+        one evaluation of ``_conditional_cdf_logits``'s sums; the derivative
+        is the mixture's density, which the same chain gives (research.md
+        R7). The bracket is k's interval inside its clamp
+        (``_conditional_clamp``), so a solution past the clamp ends on it, as
+        the base class would clamp it. The start bisects the lattice for the
+        component whose cumulative share of the conditional mass reaches p,
+        then takes that component's truncated beta quantile
+        (``_quantile_start_logits``). Each step takes the first of a Halley
+        or Newton step, Illinois false position and bisection that lands
+        inside the bracket (``_newton_quantile_logits``).
+
+        Accuracy (FR-023): while the probability of the ``INTERVAL``
+        conditions given the ``EQUAL`` ones is at least 1e-12, the quantile
+        is within a relative 1e-8 for p from 0.001 to 0.999. Outside that
+        range of p the result stays valid, finite, inside its interval and
+        non-decreasing in p, and its accuracy is best-effort.
+
+        The variables go through ``lax.map`` one at a time, as in the CDF.
+        The base class maps the logits through each marginal's
+        ``_ppf_logit`` and sets the ``EQUAL`` columns to their values.
+
+        Args:
+            p: The (T, d) probabilities, in (0, 1).
+
+        Returns:
+            jax.Array: The (T, d) logits of the conditional quantiles.
+        """
+        clamp_low, clamp_high = self._clamp_bounds()
+        interval = self.modes == ConditionMode.INTERVAL
+        low = jnp.maximum(jnp.where(interval, self.lower_logit, -jnp.inf), clamp_low)
+        high = jnp.minimum(jnp.where(interval, self.upper_logit, jnp.inf), clamp_high)
+
+        def column_ppf(column: jax.Array) -> jax.Array:
+            ends = _column_ends(self, column)
+            probability = p[:, column]
+            return _newton_quantile_logits(
+                lambda t: _column_tails(self, column, ends, t),
+                probability,
+                _quantile_start_logits(self, column, ends, probability),
+                (low[column], high[column]),
+            )
+
+        return lax.map(column_ppf, jnp.arange(p.shape[-1])).T
 
     def _conditional_sample_logits(
         self, rv_params: MetalogRandomVariableParameters

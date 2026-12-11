@@ -22,10 +22,15 @@ The padded row count n_pad is static and the true row count n is traced, so
 every n in one power-of-two band runs through one compiled function. The query
 comes as a logit t, so log u and log(1 - u) are exact in both tails.
 
+Classes:
+    LatticeWindow: One query's beta CDFs over a window of the rank lattice.
+    LatticeChain: One query's chain terms over a window, and its ends.
+
 Functions:
     window_size: The static number of lattice points in a window.
     lattice_log_norm: The per-model constants log a + betaln(a, n + 1 - a).
     beta_cdf_window: I_u and 1 - I_u at every lattice point of one query's window.
+    beta_window_chain: One query's chain terms T_a(u) and chain ends, unsummed.
     gather_ranks: The pair (I_u, 1 - I_u) at the lattice points of given ranks.
 
 See Also:
@@ -315,6 +320,75 @@ def _chain_sums(
     return cdf, complement
 
 
+class LatticeChain(NamedTuple):
+    """One query's chain terms over a window of the rank lattice, and its ends.
+
+    Attributes:
+        start: The lattice index j of the window's first point, an int32 scalar.
+        terms: T_a(u) = u^a (1 - u)^(n - a) / (a B(a, n + 1 - a)) at the
+            window's points a = 1 + (start + k)/2; 0 past a = n.
+        ends: (top, bottom) for the integer chain, then the half-integer
+            chain: what each chain adds above its last point to I_u, and
+            below its first point to 1 - I_u.
+    """
+
+    start: jax.Array
+    terms: jax.Array
+    ends: tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]
+
+
+@jax.jit
+def beta_window_chain(
+    logit: ArrayLike, num_rows: ArrayLike, log_norm: jax.Array
+) -> LatticeChain:
+    """Return one query's chain terms and chain ends, before they are summed.
+
+    The window is ``beta_cdf_window``'s. On each chain, I_u at a point is
+    its own term, the terms above it and the chain's top end, and 1 - I_u is
+    the terms below it and the chain's bottom end (research.md R21), so a
+    caller that needs only weighted sums of I_u over the window can sum by
+    parts, with no sum per point. A term times a / u is the density of
+    Beta(a, n + 1 - a) at u.
+
+    Args:
+        logit: The query's logit, a float64 scalar.
+        num_rows: The true row count n, possibly traced.
+        log_norm: The (2 n_pad,) constants from ``lattice_log_norm``.
+
+    Returns:
+        The query's ``LatticeChain``.
+
+    Example:
+        >>> from metalog_jax.copula._lattice import (
+        ...     beta_window_chain,
+        ...     lattice_log_norm,
+        ... )
+        >>> chain = beta_window_chain(0.0, 2, lattice_log_norm(2, 64))
+        >>> # At u = 1/2, T_1 = 1/2 and T_2 = 1/4: densities T a / u = 1 and 1
+        >>> print([round(float(chain.terms[j]), 12) for j in (0, 2)])
+        [0.5, 0.25]
+        >>> print(round(float(chain.ends[0][1]), 12))  # (1 - 1/2)^2
+        0.25
+
+    References:
+        NIST Digital Library of Mathematical Functions, section 8.17(iv).
+    """
+    logit = jnp.asarray(logit, dtype=jnp.float64)
+    num_padded_rows = log_norm.shape[0] // 2
+    size = window_size(num_padded_rows)
+    n = jnp.asarray(num_rows, dtype=jnp.float64)
+    log_u = jax.nn.log_sigmoid(logit)
+    log_v = jax.nn.log_sigmoid(-logit)
+    start = _window_start(jax.nn.sigmoid(logit), num_rows, size, num_padded_rows)
+    a = 1.0 + 0.5 * (start + jnp.arange(size, dtype=jnp.int32))
+    exponent = (
+        a * log_u + (n - a) * log_v - lax.dynamic_slice(log_norm, (start,), (size,))
+    )
+    terms = jnp.exp(jnp.where(a <= n, exponent, -jnp.inf))
+    ends = ((jnp.zeros_like(n), jnp.exp(n * log_v)), _half_integer_ends(n, logit))
+    return LatticeChain(start, terms, ends)
+
+
 @jax.jit
 def beta_cdf_window(
     logit: ArrayLike, num_rows: ArrayLike, log_norm: jax.Array
@@ -359,22 +433,10 @@ def beta_cdf_window(
         and Dirichlet distributions. Electronic Communications in
         Probability, 22, 1-14.
     """
-    logit = jnp.asarray(logit, dtype=jnp.float64)
-    num_padded_rows = log_norm.shape[0] // 2
-    size = window_size(num_padded_rows)
-    n = jnp.asarray(num_rows, dtype=jnp.float64)
-    log_u = jax.nn.log_sigmoid(logit)
-    log_v = jax.nn.log_sigmoid(-logit)
-    start = _window_start(jax.nn.sigmoid(logit), num_rows, size, num_padded_rows)
-    index = start + jnp.arange(size, dtype=jnp.int32)
-    a = 1.0 + 0.5 * index
-    exponent = (
-        a * log_u + (n - a) * log_v - lax.dynamic_slice(log_norm, (start,), (size,))
-    )
-    terms = jnp.exp(jnp.where(a <= n, exponent, -jnp.inf))
-    ends = ((jnp.zeros_like(n), jnp.exp(n * log_v)), _half_integer_ends(n, logit))
-    cdf, complement = _chain_sums(terms, index % 2, ends)
-    return LatticeWindow(start, cdf, complement)
+    chain = beta_window_chain(logit, num_rows, log_norm)
+    index = chain.start + jnp.arange(chain.terms.shape[-1], dtype=jnp.int32)
+    cdf, complement = _chain_sums(chain.terms, index % 2, chain.ends)
+    return LatticeWindow(chain.start, cdf, complement)
 
 
 @jax.jit
