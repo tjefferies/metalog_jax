@@ -124,6 +124,9 @@ This table is what "within the documented tolerances" means in the spec. The val
 | Student-t `EQUAL` conditional `cdf`, `ppf` and `logpdf` | Index-sliced NumPy reference (Kotz & Nadarajah 2004) | `cdf`: absolute 1e-10. `ppf`: relative 1e-8. `logpdf`: absolute 1e-8. |
 | Student-t `cdf` and `copula_cdf`, 2 ≤ d ≤ 20 | `scipy.stats.multivariate_t(...).cdf`, Dunnett–Sobel at d = 2 | Absolute 1e-4 (FR-024) |
 | Batched fit against single fits | The same dataset fitted alone | Copula parameters bit-for-bit. Marginal coefficients within 1e-7 of the largest coefficient (FR-011). Outputs within the tolerance of their own row here, or looser where the coefficient difference requires, with the reason in the test's comment. |
+| Marginal `_ppf_logit` | `ppf(sigmoid(t))` where y = sigmoid(t) doesn't round. In the tails, a NumPy evaluation of the quantile function at the logit (Keelin 2016). | Relative 1e-8 |
+| Marginal `_logpdf_logit` | `logpdf(sigmoid(t))` where y doesn't round. In the tails, the same NumPy evaluation. | Absolute 1e-8 on the log density |
+| Marginal round trip `_cdf_logit(_ppf_logit(t))` = t, \|t\| ≤ 600, where the value doesn't round to a finite bound (research.md R20) | t | Relative 1e-12, and absolute 1e-12 for t near 0. The bisection narrows to the float64 spacing of t; about 4e-16 measured. |
 | Statistical checks (Kendall's τ of samples, KS of margins, recovery of ρ and ν) | The data, the marginal, the true parameters | Sampling error at fixed seeds: τ within ±0.03 at 5,000 rows and 10,000 draws. The other thresholds are set and explained in their tests. |
 
 The private special functions and the rank lattice have their own tolerances, against scipy, in research.md R1–R3 and R21.

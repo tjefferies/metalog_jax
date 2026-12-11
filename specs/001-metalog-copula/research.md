@@ -9,6 +9,7 @@ The Technical Context has no NEEDS CLARIFICATION items. The spec's clarification
 - **Changed:** R1, R2, R6, R7, R9, R12, R14, R15, R16, R17, R18 and R19.
 - **Changed after the consistency analysis (2026-12-10):** R6, R7, R16, R19, R20 and R21. They now state the range of p the conditional quantile tolerance covers, what working memory may grow with, that a batched fit is all or nothing, and that the marginal quantile step's compilation is a recorded exception.
 - **Changed after the second consistency analysis (2026-12-10):** R15, R16, R18, R19 and R22. They now state the load-time checks of saved ranks and mode values, the rest of the caller choices that may compile anew, query tiles for every evaluator, the benchmark harness files the copula phase touches, SC-008 as a comparison of measurements, and that padded against unpadded evaluation is held to a tolerance.
+- **Changed after the marginal logit-scale tests (2026-12-10):** R20. It now states where the round trip `_cdf_logit(_ppf_logit(t))` = t holds near a finite bound, and why it can't hold closer.
 - **Why R20 and R21 exist:** the spec now requires conditional accuracy deep in a tail (FR-023), and limits the time of the empirical beta joint CDF and of conditional quantiles (SC-011). The earlier design met neither. The measurements behind that are in "Measured costs" below.
 
 ## Codebase facts the design relies on
@@ -364,7 +365,12 @@ R21 and the change to R9 are the response.
   - Public `cdf_logit` and `ppf_logit` methods: a wider public API than this feature needs. They can be published later without a break.
 - **Reference:**
   - in the interior, `_ppf_logit(logit(y))` against `ppf(y)` and `_logpdf_logit(logit(y))` against `logpdf(y)`, for all four boundedness types and both term orders;
-  - in the tails, where y itself rounds, a NumPy evaluation of the paper's quantile function at the logit (Keelin 2016), and the round trip `_cdf_logit(_ppf_logit(t))` = t for |t| up to 600.
+  - in the tails, where y itself rounds, a NumPy evaluation of the paper's quantile function at the logit (Keelin 2016), and the round trip `_cdf_logit(_ppf_logit(t))` = t for |t| up to 600, where the value doesn't round to a finite bound (below).
+- **Round-trip limit near a finite bound:** `_cdf_logit` recovers t from the value x, so it can't recover more than x holds. x has the float64 spacing of the numbers around it.
+  - **Holds:** with no bound in that tail (UNBOUNDED, and the open side of the semi-bounded types), and where x approaches a bound at 0, because x keeps its relative precision near 0.
+  - **Saturates:** where x approaches a nonzero bound B, such as BOUNDED's upper bound 1 on [0, 1]. Near B, x − B is known only to about |B|·2⁻⁵³, half the spacing of float64 numbers near B. The recovered t is off by that amount divided by dx/dt. Once the distance to B falls below it, x rounds to B, and `_cdf_logit` returns ±∞. On [0, 1] the measured round-trip error reached 1e-3 near the upper bound.
+  - **Why it stays:** the loss is in the value, whatever computed it. The copula doesn't need this round trip: it takes logits from `_checked_cdf_logit` on values the caller gives, and sends logits to `_ppf_logit`. Nothing changes in the algorithm.
+  - **Tests:** the bounds sit at 0, with BOUNDED on [0, 1], so the tails test the logit evaluation rather than the rounding next to a bound. BOUNDED's round trip is checked for t from −600 to 0, where x approaches 0.
 
 ## R21. Rank-lattice evaluation of the beta mixture
 
