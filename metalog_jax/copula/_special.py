@@ -1,0 +1,1104 @@
+# Copyright: Travis Jefferies 2026
+"""Special functions the copulas need that JAX doesn't provide.
+
+JAX has the regularized incomplete beta and gamma functions but not their
+inverses. This module adds both inverses, each a fixed number of bracketed
+Halley steps from a closed-form starting point, so they run under ``jax.jit``
+and ``jax.vmap`` and give a point the same result alone as in a batch.
+
+The forward functions the solvers refine on are this module's own, not
+``jax.scipy.special.betainc`` and ``gammainc``: those take the log of their
+prefactor as a difference of ``lgamma`` values, which loses about ten digits at
+shape parameters near 1e5 (``lgamma(1e5)`` is about 1e6). Here the prefactors
+use the Stirling series correction, so only small, well-scaled terms are
+subtracted, and the inputs come in pairs (x, 1 - x) so a tail near 1 keeps its
+precision.
+
+Functions:
+    betaincinv: Inverse of the regularized incomplete beta function, in its
+        two-sided form: takes p and 1 - p, returns x and 1 - x.
+    gammaincinv: Inverse of the regularized lower incomplete gamma function.
+
+See Also:
+    metalog_jax.copula.enums: ``_InverseBeta`` and ``_InverseGamma``, the
+        iteration counts and switch-over points used here.
+    scipy.special.betaincinv: The reference the tests compare against.
+    scipy.special.gammaincinv: The reference the tests compare against.
+
+References:
+    Majumder, K. L., & Bhattacharjee, G. P. (1973). Algorithm AS 64: Inverse of
+    the incomplete beta function ratio. Journal of the Royal Statistical
+    Society, Series C (Applied Statistics), 22(3), 411-414.
+    Cran, G. W., Martin, K. J., & Thomas, G. E. (1977). Remark AS R19 and
+    Algorithm AS 109: A remark on Algorithms AS 63 and AS 64. Journal of the
+    Royal Statistical Society, Series C (Applied Statistics), 26(1), 111-114.
+    DiDonato, A. R., & Morris, A. H. (1986). Computation of the incomplete gamma
+    function ratios and their inverse. ACM Transactions on Mathematical
+    Software, 12(4), 377-393. https://doi.org/10.1145/22721.23109
+    DiDonato, A. R., & Morris, A. H. (1992). Algorithm 708: Significant digit
+    computation of the incomplete beta function ratios. ACM Transactions on
+    Mathematical Software, 18(3), 360-373. https://doi.org/10.1145/131766.131776
+"""
+
+import math
+from collections.abc import Callable
+from typing import Final, NamedTuple
+
+import chex
+import jax
+import jax.numpy as jnp
+from jax import lax
+from jax.scipy.special import ndtri
+
+from metalog_jax.copula.enums import (
+    _Blocks,
+    _InverseBeta,
+    _InverseGamma,
+    _StirlingSeries,
+)
+
+# Bernoulli numbers B_2, B_4, ..., B_16. The Stirling series for log Gamma(z) is
+# (z - 1/2) log z - z + log(2 pi) / 2 + sum_k B_2k / (2k (2k - 1) z^(2k - 1)).
+_BERNOULLI: Final = (
+    1 / 6,
+    -1 / 30,
+    1 / 42,
+    -1 / 30,
+    5 / 66,
+    -691 / 2730,
+    7 / 6,
+    -3617 / 510,
+)
+_STIRLING_COEFFICIENTS: Final = tuple(
+    b / ((2 * k + 2) * (2 * k + 1)) for k, b in enumerate(_BERNOULLI)
+)
+_HALF_LOG_TWO_PI: Final = 0.5 * math.log(2 * math.pi)
+_TINY: Final = float(jnp.finfo(jnp.float64).tiny)
+_EPS: Final = float(jnp.finfo(jnp.float64).eps)
+_HUGE: Final = float(jnp.finfo(jnp.float64).max)
+
+# A function of the unknown z that returns the residual f(z), the log of its
+# slope log f'(z) and the ratio f''(z) / f'(z), for one Halley step. The
+# residual is the log of a tail probability over its target (_log_residual).
+# The slope is passed as a log because a slope built as exp(L) / z lets XLA
+# rewrite f / slope as f * z / exp(L), and f * z underflows near 1e-300.
+_Residual = Callable[[chex.Array], tuple[chex.Array, chex.Array, chex.Array]]
+
+
+class _Bracket(NamedTuple):
+    """The state of a bracketed solve: the iterate, its bracket, its last step.
+
+    Attributes:
+        z: The current iterate.
+        lower: The largest point known to have a negative residual.
+        upper: The smallest point known to have a non-negative residual.
+        step: The last change in log z.
+    """
+
+    z: chex.Array
+    lower: chex.Array
+    upper: chex.Array
+    step: chex.Array
+
+
+class _Steps(NamedTuple):
+    """Iteration counts and the convergence test of a bracketed solve.
+
+    Attributes:
+        halley: Bracketed Halley steps.
+        bisection: Bisection steps for points Halley's method leaves unconverged.
+        converged_step: The size of a last Halley step in log z that counts
+            as converged.
+    """
+
+    halley: int
+    bisection: int
+    converged_step: float
+
+
+def _stirling_correction(z: chex.Array) -> chex.Array:
+    """Returns log Gamma(z) minus the leading Stirling terms.
+
+    delta(z) = log Gamma(z) - ((z - 1/2) log z - z + log(2 pi) / 2). From
+    ``_StirlingSeries.MIN_ARGUMENT`` up it is summed as the Stirling series, so
+    it never subtracts two values near log Gamma(z); below that it is taken from
+    ``lgamma``, whose values are small there.
+
+    Args:
+        z: Positive arguments.
+
+    Returns:
+        delta(z), elementwise.
+    """
+    threshold = _StirlingSeries.MIN_ARGUMENT.value
+    large = jnp.maximum(z, threshold)
+    inverse_square = 1.0 / (large * large)
+    series = jnp.zeros_like(large)
+    for coefficient in reversed(_STIRLING_COEFFICIENTS):
+        series = series * inverse_square + coefficient
+    small = jnp.minimum(z, threshold)
+    leading = (small - 0.5) * jnp.log(small) - small + _HALF_LOG_TWO_PI
+    return jnp.where(z >= threshold, series / large, lax.lgamma(small) - leading)
+
+
+def _log_pair(x: chex.Array, y: chex.Array) -> tuple[chex.Array, chex.Array]:
+    """Returns (log x, log y) for x + y = 1, each from the smaller of the two.
+
+    Args:
+        x: Points in (0, 1).
+        y: 1 - x; whichever of x and y is smaller is taken as exact.
+
+    Returns:
+        log x and log y, each to full relative precision.
+    """
+    x_is_smaller = x <= y
+    log_x = jnp.where(x_is_smaller, jnp.log(x), jnp.log1p(-y))
+    log_y = jnp.where(x_is_smaller, jnp.log1p(-x), jnp.log(y))
+    return log_x, log_y
+
+
+def _log_beta_prefactor(
+    a: chex.Array, b: chex.Array, x: chex.Array, y: chex.Array
+) -> chex.Array:
+    """Returns log(x^a y^b / B(a, b)) for x + y = 1.
+
+    Written about the mean x0 = a / (a + b) with Stirling corrections (DiDonato
+    & Morris 1992), so no two large log Gamma values are subtracted:
+    a log(x / x0) + b log(y / y0) + log(ab / (a + b)) / 2 - log(2 pi) / 2
+    + delta(a + b) - delta(a) - delta(b).
+
+    Args:
+        a: First shape parameter.
+        b: Second shape parameter.
+        x: Points in (0, 1).
+        y: 1 - x.
+
+    Returns:
+        The log prefactor, elementwise.
+    """
+    total = a + b
+    log_x, log_y = _log_pair(x, y)
+    log_x0, log_y0 = _log_pair(a / total, b / total)
+    corrections = (
+        _stirling_correction(total) - _stirling_correction(a) - _stirling_correction(b)
+    )
+    return (
+        a * (log_x - log_x0)
+        + b * (log_y - log_y0)
+        + 0.5 * jnp.log(a * b / total)
+        - _HALF_LOG_TWO_PI
+        + corrections
+    )
+
+
+def _settled(factor: chex.Array) -> chex.Array:
+    """Replaces a continued-fraction factor within one ulp of 1 by 1.
+
+    Once a continued fraction has converged its factors are 1 up to rounding,
+    and multiplying hundreds of them in would drift the value by hundreds of
+    ulps. Dropping them freezes the converged value.
+
+    Args:
+        factor: The factor a Lentz step multiplies the value by.
+
+    Returns:
+        The factor, or 1 where it is within float64 epsilon of 1.
+    """
+    return jnp.where(jnp.abs(factor - 1.0) <= _EPS, 1.0, factor)
+
+
+def _lentz_update(
+    numerator: chex.Array, c: chex.Array, d: chex.Array
+) -> tuple[chex.Array, chex.Array, chex.Array]:
+    """One step of the modified Lentz algorithm for a continued fraction.
+
+    Args:
+        numerator: The partial numerator of this step; the partial denominator
+            is 1.
+        c: The ratio of successive numerators so far.
+        d: The ratio of successive denominators so far.
+
+    Returns:
+        The updated (c, d) and the factor this step multiplies the value by.
+    """
+    d = 1.0 + numerator * d
+    d = 1.0 / jnp.where(jnp.abs(d) < _TINY, _TINY, d)
+    c = 1.0 + numerator / c
+    c = jnp.where(jnp.abs(c) < _TINY, _TINY, c)
+    return c, d, _settled(c * d)
+
+
+def _beta_continued_fraction(a: chex.Array, b: chex.Array, x: chex.Array) -> chex.Array:
+    """Evaluates the continued fraction of I_x(a, b) (DLMF section 8.17(v)).
+
+    I_x(a, b) = x^a (1 - x)^b / (a B(a, b)) times this value. It converges
+    quickly for x < (a + 1) / (a + b + 2); the number of terms is
+    ``_InverseBeta.CONTINUED_FRACTION_TERMS``.
+
+    Args:
+        a: First shape parameter.
+        b: Second shape parameter.
+        x: Points below (a + 1) / (a + b + 2).
+
+    Returns:
+        The continued fraction, elementwise.
+    """
+
+    def body(index, state):
+        c, d, value = state
+        m = index + 1.0
+        two_m = 2.0 * m
+        even = m * (b - m) * x / ((a + two_m - 1.0) * (a + two_m))
+        c, d, factor = _lentz_update(even, c, d)
+        value = value * factor
+        odd = -(a + m) * (a + b + m) * x / ((a + two_m) * (a + two_m + 1.0))
+        c, d, factor = _lentz_update(odd, c, d)
+        return c, d, value * factor
+
+    first = 1.0 - (a + b) * x / (a + 1.0)
+    d = 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
+    _, _, value = lax.fori_loop(
+        0,
+        _InverseBeta.CONTINUED_FRACTION_TERMS.value,
+        body,
+        (jnp.ones_like(x), d, d),
+    )
+    return value
+
+
+def _log_gamma_prefactor(a: chex.Array, x: chex.Array) -> chex.Array:
+    """Returns log(x^a e^(-x) / Gamma(a)).
+
+    Written about x = a with a Stirling correction (DiDonato & Morris 1986):
+    a log(x / a) - (x - a) + log(a / (2 pi)) / 2 - delta(a). Where x lies in
+    [a / 2, 2a], x - a is exact (Sterbenz's lemma) and log(x / a) is taken as
+    log1p((x - a) / a), which keeps its precision near x = a.
+
+    Args:
+        a: Shape parameters.
+        x: Positive points.
+
+    Returns:
+        The log prefactor, elementwise.
+    """
+    difference = x - a
+    near = (x >= 0.5 * a) & (x <= 2.0 * a)
+    log_ratio = jnp.where(near, jnp.log1p(difference / a), jnp.log(x / a))
+    return (
+        a * log_ratio
+        - difference
+        + 0.5 * jnp.log(a)
+        - _HALF_LOG_TWO_PI
+        - _stirling_correction(a)
+    )
+
+
+def _gamma_series(a: chex.Array, x: chex.Array, terms: int) -> chex.Array:
+    """Sums the power series of P(a, x) Gamma(a + 1) e^x / x^a (DLMF section 8.7).
+
+    The sum is 1 + x / (a + 1) + x^2 / ((a + 1)(a + 2)) + ...
+
+    Args:
+        a: Shape parameters.
+        x: Points, best below a + 1.
+        terms: Terms after the first.
+
+    Returns:
+        The series, elementwise.
+    """
+
+    def body(index, state):
+        term, total = state
+        term = term * x / (a + index + 1.0)
+        return term, total + term
+
+    ones = jnp.ones_like(x)
+    _, total = lax.fori_loop(0, terms, body, (ones, ones))
+    return total
+
+
+def _gamma_continued_fraction(a: chex.Array, x: chex.Array, terms: int) -> chex.Array:
+    """Evaluates the continued fraction of Q(a, x) e^x Gamma(a) / x^a.
+
+    Legendre's continued fraction (DLMF section 8.9) in its even contraction,
+    1 / (x + 1 - a - 1 (1 - a) / (x + 3 - a - ...)), evaluated by the
+    modified Lentz algorithm.
+
+    Args:
+        a: Shape parameters.
+        x: Points, best at or above a + 1.
+        terms: Partial fractions after the first.
+
+    Returns:
+        The continued fraction, elementwise.
+    """
+
+    def body(index, state):
+        c, d, value = state
+        n = index + 1.0
+        numerator = -n * (n - a)
+        denominator = x + 2.0 * n + 1.0 - a
+        d = numerator * d + denominator
+        d = 1.0 / jnp.where(jnp.abs(d) < _TINY, _TINY, d)
+        c = denominator + numerator / c
+        c = jnp.where(jnp.abs(c) < _TINY, _TINY, c)
+        return c, d, value * _settled(c * d)
+
+    first = x + 1.0 - a
+    d = 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
+    _, _, value = lax.fori_loop(0, terms, body, (jnp.full_like(x, 1.0 / _TINY), d, d))
+    return value
+
+
+def _complements(
+    direct: chex.Array, scaled: chex.Array, log_unit: chex.Array
+) -> tuple[chex.Array, chex.Array]:
+    """Returns a value and its complement 1 - value, both in a given unit.
+
+    Args:
+        direct: Where the value is the lower one of the pair.
+        scaled: The value divided by the unit, exp(log_unit).
+        log_unit: The log of the unit.
+
+    Returns:
+        The pair (lower, upper) divided by the unit, with the directly computed
+        value on the side ``direct`` names.
+    """
+    unit = jnp.exp(log_unit)
+    complement = (1.0 - scaled * unit) / unit
+    return (
+        jnp.where(direct, scaled, complement),
+        jnp.where(direct, complement, scaled),
+    )
+
+
+def _gammainc_pair(
+    a: chex.Array, x: chex.Array, terms: int, log_unit: chex.Array
+) -> tuple[chex.Array, chex.Array, chex.Array]:
+    """Returns P(a, x) and Q(a, x) in a given unit, and the log prefactor.
+
+    Below x = a + 1 the series gives P and Q = 1 - P; from there up the
+    continued fraction gives Q and P = 1 - Q. Each is accurate to full relative
+    precision on the side it computes, the smaller one. Both come divided by
+    exp(log_unit), so a value near 1e-300 is never formed (XLA's CPU backend
+    flushes subnormal floats to 0).
+
+    Args:
+        a: Shape parameters.
+        x: Positive points.
+        terms: Terms of the series and of the continued fraction.
+        log_unit: The log of the unit the results are divided by.
+
+    Returns:
+        P(a, x) and Q(a, x) over the unit, and log(x^a e^(-x) / Gamma(a)).
+    """
+    log_prefactor = _log_gamma_prefactor(a, x)
+    use_series = x < a + 1.0
+    lower = _gamma_series(a, x, terms) / a
+    upper = _gamma_continued_fraction(a, x, terms)
+    scaled = jnp.exp(log_prefactor - log_unit) * jnp.where(use_series, lower, upper)
+    p, q = _complements(use_series, scaled, log_unit)
+    return p, q, log_prefactor
+
+
+def _bgrat_coefficients(b: chex.Array) -> list[chex.Array]:
+    """Returns the coefficients p_n of DiDonato & Morris's BGRAT expansion.
+
+    p_0 = 1, and p_n = (b - 1) / (2n + 1)! + (1/n) sum_{m=1}^{n-1}
+    (m b - n) p_(n-m) / (2m + 1)! (DiDonato & Morris 1992, eq. 9.3).
+
+    Args:
+        b: The small shape parameter.
+
+    Returns:
+        p_0 through p_(N-1), N = ``_InverseBeta.ASYMPTOTIC_TERMS``.
+    """
+    coefficients = [jnp.ones_like(b)]
+    for n in range(1, _InverseBeta.ASYMPTOTIC_TERMS.value):
+        total = jnp.zeros_like(b)
+        for m in range(1, n):
+            inverse_factorial = 1.0 / float(math.factorial(2 * m + 1))
+            total = total + (m * b - n) * coefficients[n - m] * inverse_factorial
+        last = (b - 1.0) / float(math.factorial(2 * n + 1))
+        coefficients.append(total / n + last)
+    return coefficients
+
+
+def _bgrat(
+    a: chex.Array, b: chex.Array, x: chex.Array, y: chex.Array, log_unit: chex.Array
+) -> chex.Array:
+    """Returns I_x(a, b) for large a and small b by DiDonato & Morris's BGRAT.
+
+    With t = a + (b - 1) / 2 and u = -t log x, I_x(a, b) =
+    Gamma(a + b) / (Gamma(a) t^b) sum_n p_n J_n, where J_0 = Q(b, u) and the
+    J_n follow a two-term recurrence (DiDonato & Morris 1992, eqs. 9-9.6). It
+    stays accurate where x is near 1, which the continued fraction is not,
+    because u comes from log x = log1p(-y).
+
+    Args:
+        a: The large shape parameter.
+        b: The small shape parameter.
+        x: Points in [1/2, 1).
+        y: 1 - x.
+        log_unit: The log of the unit the result is divided by.
+
+    Returns:
+        I_x(a, b) over the unit, elementwise.
+    """
+    t = a + 0.5 * (b - 1.0)
+    log_x, _ = _log_pair(x, y)
+    u = -t * log_x
+    log_scale = (
+        (a - 0.5) * jnp.log1p(b / a)
+        + b * jnp.log1p((b + 1.0) / (2.0 * t))
+        - b
+        + _stirling_correction(a + b)
+        - _stirling_correction(a)
+    )
+    # Every J_n is carried in the unit exp(log_unit - log_scale), which turns
+    # the final sum into I_x(a, b) over exp(log_unit).
+    log_j_unit = log_unit - log_scale
+    _, j, log_h = _gammainc_pair(
+        b, u, _InverseBeta.ASYMPTOTIC_GAMMA_TERMS.value, log_j_unit
+    )
+    h = jnp.exp(log_h - log_j_unit)
+    log_x_squared = 0.25 * log_x * log_x
+    four_t_squared = 4.0 * t * t
+    power = jnp.ones_like(x)
+    total = j
+    for n, coefficient in enumerate(_bgrat_coefficients(b)[1:]):
+        b2n = b + 2.0 * n
+        j = (b2n * (b2n + 1.0) * j + (u + b2n + 1.0) * power * h) / four_t_squared
+        power = power * log_x_squared
+        total = total + coefficient * j
+    return total
+
+
+def _beta_tail(
+    a: chex.Array, b: chex.Array, x: chex.Array, y: chex.Array, log_unit: chex.Array
+) -> chex.Array:
+    """Returns I_x(a, b) for x below (a + 1) / (a + b + 2), in a given unit.
+
+    The continued fraction is used, except where a is at least
+    ``_InverseBeta.ASYMPTOTIC_MIN_LARGE_SHAPE`` and b at most
+    ``_InverseBeta.ASYMPTOTIC_MAX_SMALL_SHAPE`` and x at least 1/2: there x
+    can lie close to 1, where the continued fraction loses precision, and BGRAT
+    is used instead. (BGRAT is an expansion in powers of log x, so it is kept
+    away from small x.)
+
+    Args:
+        a: First shape parameter.
+        b: Second shape parameter.
+        x: Points below (a + 1) / (a + b + 2).
+        y: 1 - x.
+        log_unit: The log of the unit the result is divided by.
+
+    Returns:
+        I_x(a, b) over the unit, elementwise.
+    """
+    use_asymptotic = (
+        (a >= _InverseBeta.ASYMPTOTIC_MIN_LARGE_SHAPE.value)
+        & (b <= _InverseBeta.ASYMPTOTIC_MAX_SMALL_SHAPE.value)
+        & (x >= y)
+    )
+    prefactor = jnp.exp(_log_beta_prefactor(a, b, x, y) - log_unit)
+    continued = prefactor * _beta_continued_fraction(a, b, x) / a
+    asymptotic = _bgrat(a, b, x, y, log_unit)
+    return jnp.where(use_asymptotic, asymptotic, continued)
+
+
+def _betainc_pair(
+    a: chex.Array, b: chex.Array, x: chex.Array, y: chex.Array, log_unit: chex.Array
+) -> tuple[chex.Array, chex.Array]:
+    """Returns I_x(a, b) and I_y(b, a) = 1 - I_x(a, b) in a given unit.
+
+    Whichever of the two lies on the fast side of the continued fraction is
+    computed directly, and the other is 1 minus it. Both come divided by
+    exp(log_unit), so a value near 1e-300 is never formed (XLA's CPU backend
+    flushes subnormal floats to 0).
+
+    Args:
+        a: First shape parameter.
+        b: Second shape parameter.
+        x: Points in (0, 1).
+        y: 1 - x.
+        log_unit: The log of the unit the results are divided by.
+
+    Returns:
+        I_x(a, b) and I_y(b, a) over the unit, elementwise.
+    """
+    direct = x < (a + 1.0) / (a + b + 2.0)
+    scaled = _beta_tail(
+        jnp.where(direct, a, b),
+        jnp.where(direct, b, a),
+        jnp.where(direct, x, y),
+        jnp.where(direct, y, x),
+        log_unit,
+    )
+    return _complements(direct, scaled, log_unit)
+
+
+def _log_residual(
+    use_lower: chex.Array,
+    lower: chex.Array,
+    upper: chex.Array,
+    log_density: chex.Array,
+    density_curvature: chex.Array,
+) -> tuple[chex.Array, chex.Array, chex.Array]:
+    """Forms the log residual of a quantile and its Halley terms.
+
+    With F the lower tail probability (increasing in z), U = 1 - F the upper
+    one and tau the exact target, the residual is log(F / tau), or
+    log(tau / U) when the target is the upper tail. Both increase in z, and
+    both stay near-linear far into a tail (F is close to a power of z there),
+    where F / tau - 1 would saturate at -1 and Halley's method would crawl.
+
+    Args:
+        use_lower: Whether the target is the lower tail probability.
+        lower: F / tau.
+        upper: U / tau.
+        log_density: log(F'(z) / tau).
+        density_curvature: F''(z) / F'(z).
+
+    Returns:
+        The residual, the log of its slope, and the ratio of its second to its
+        first derivative.
+    """
+    sign = jnp.where(use_lower, 1.0, -1.0)
+    log_ratio = jnp.log(jnp.maximum(jnp.where(use_lower, lower, upper), 0.0))
+    log_slope = log_density - log_ratio
+    curvature = density_curvature - sign * jnp.exp(log_slope)
+    return sign * log_ratio, log_slope, curvature
+
+
+def _midpoint(lower: chex.Array, upper: chex.Array) -> chex.Array:
+    """Returns the geometric mean of two positive bracket ends.
+
+    Bisecting on the log scale reaches a root near 1e-300 as fast as one near 1.
+
+    Args:
+        lower: Lower bracket ends.
+        upper: Upper bracket ends.
+
+    Returns:
+        sqrt(lower * upper), without underflow.
+    """
+    return jnp.exp(0.5 * (jnp.log(lower) + jnp.log(upper)))
+
+
+def _halley_step(residual: _Residual, state: _Bracket) -> _Bracket:
+    """Takes one Halley step in log z, or a bisection step outside the bracket.
+
+    The step is taken in w = log z, where a log tail probability is close to
+    linear (F is close to a power of z deep in a tail), and applied as
+    z exp(-step), so z keeps its full relative precision: z itself is never
+    rebuilt from its log. In w the slope is z f'(z) and the curvature ratio is
+    1 + z f''(z) / f'(z).
+
+    Args:
+        residual: The residual function; increasing in z.
+        state: The current iterate and bracket.
+
+    Returns:
+        The next iterate and the tightened bracket.
+    """
+    f, log_slope, curvature = residual(state.z)
+    negative = f < 0.0
+    lower = jnp.where(negative, state.z, state.lower)
+    upper = jnp.where(negative, state.upper, state.z)
+    newton = f * jnp.exp(-(log_slope + jnp.log(state.z)))
+    halley = 1.0 - 0.5 * newton * (1.0 + state.z * curvature)
+    # Far from the root Halley's correction can be infinite or flip the step's
+    # sign; Newton's step is taken instead, and the bracket catches it.
+    halley = jnp.where(jnp.isfinite(halley) & (halley > 0.0), halley, 1.0)
+    candidate = state.z * jnp.exp(-newton / halley)
+    inside = jnp.isfinite(candidate) & (candidate >= lower) & (candidate <= upper)
+    z = jnp.where(inside, candidate, _midpoint(lower, upper))
+    return _Bracket(z, lower, upper, jnp.log(z) - jnp.log(state.z))
+
+
+def _bisect(
+    residual: _Residual, state: _Bracket, active: chex.Array, steps: int
+) -> chex.Array:
+    """Bisects the bracket of the points where ``active`` is true.
+
+    Args:
+        residual: The residual function; increasing in z.
+        state: The iterate and bracket Halley's method left.
+        active: Which points to bisect; the others keep their iterate.
+        steps: Bisection steps.
+
+    Returns:
+        The middle of each active point's final bracket, and the iterate of
+        every other point.
+    """
+
+    def body(_, ends):
+        lower, upper = ends
+        z = _midpoint(lower, upper)
+        negative = residual(z)[0] < 0.0
+        return (
+            jnp.where(active & negative, z, lower),
+            jnp.where(active & ~negative, z, upper),
+        )
+
+    lower, upper = lax.fori_loop(0, steps, body, (state.lower, state.upper))
+    return jnp.where(active, _midpoint(lower, upper), state.z)
+
+
+def _solve(
+    residual: _Residual, start: chex.Array, upper: float, steps: _Steps
+) -> chex.Array:
+    """Finds the root of an increasing residual in (0, upper].
+
+    ``steps.halley`` bracketed Halley steps run on every point. Where the last
+    step in log z is still larger than ``steps.converged_step``, bisection
+    takes over for ``steps.bisection`` steps on the bracket Halley's method
+    left. That loop runs only when some point needs it, and changes no other
+    point, so a point's result does not depend on the batch it is in.
+
+    Args:
+        residual: The residual function; increasing in z.
+        start: Starting points in (0, upper].
+        upper: The upper end of the initial bracket.
+        steps: Iteration counts and the convergence test.
+
+    Returns:
+        The roots, elementwise.
+    """
+    state = _Bracket(
+        start,
+        jnp.full_like(start, _TINY),
+        jnp.full_like(start, upper),
+        jnp.full_like(start, jnp.inf),
+    )
+    state = lax.fori_loop(
+        0, steps.halley, lambda _, s: _halley_step(residual, s), state
+    )
+    active = ~(jnp.abs(state.step) <= steps.converged_step)
+    return lax.cond(
+        jnp.any(active),
+        lambda bracket: _bisect(residual, bracket, active, steps.bisection),
+        lambda bracket: bracket.z,
+        state,
+    )
+
+
+def _map_tiles(
+    function: Callable[..., tuple[chex.Array, ...]],
+    arguments: tuple[chex.Array, ...],
+    padding: tuple[float, ...],
+) -> tuple[chex.Array, ...]:
+    """Applies an elementwise function tile by tile (research.md R22).
+
+    The arguments are broadcast, flattened and padded to whole tiles of
+    ``_Blocks.SPECIAL_FUNCTION`` points, and ``lax.map`` runs the function on
+    one tile at a time. Every point, alone or in a batch, then goes through the
+    same compiled kernel with the same shape, so its result is bit-for-bit the
+    same.
+
+    Args:
+        function: An elementwise function of the arguments that returns a
+            tuple of arrays.
+        arguments: float64 arrays that broadcast together.
+        padding: One valid value per argument, to fill the last tile.
+
+    Returns:
+        The function's outputs, each of the broadcast shape.
+    """
+    shape = jnp.broadcast_shapes(*(argument.shape for argument in arguments))
+    size = math.prod(shape)
+    tile = _Blocks.SPECIAL_FUNCTION.value
+    padded_size = max(1, -(-size // tile)) * tile
+    tiles = tuple(
+        jnp.pad(
+            jnp.broadcast_to(argument, shape).reshape(-1),
+            (0, padded_size - size),
+            constant_values=value,
+        ).reshape(-1, tile)
+        for argument, value in zip(arguments, padding, strict=True)
+    )
+    outputs = lax.map(lambda columns: function(*columns), tiles)
+    return tuple(output.reshape(-1)[:size].reshape(shape) for output in outputs)
+
+
+class _BetaSide(NamedTuple):
+    """The side a beta quantile is solved on, as the solver sees it.
+
+    The unknown z = min(x, 1 - x) solves I_z(alpha, beta) = r, equivalently
+    I_(1-z)(beta, alpha) = s, with r + s = 1. Whichever of r and s is smaller
+    is exact, and the residual is taken against it.
+
+    Attributes:
+        alpha: The shape parameter of z.
+        beta: The shape parameter of 1 - z.
+        r: The probability I_z(alpha, beta).
+        s: Its complement, I_(1-z)(beta, alpha).
+        lower: Whether z is x (true) or 1 - x (false).
+    """
+
+    alpha: chex.Array
+    beta: chex.Array
+    r: chex.Array
+    s: chex.Array
+    lower: chex.Array
+
+
+def _beta_side(a: chex.Array, b: chex.Array, p: chex.Array, q: chex.Array) -> _BetaSide:
+    """Chooses the side of the beta quantile to solve on (research.md R1).
+
+    x is at most 1/2 exactly when p <= I_1/2(a, b). That comparison is made on
+    the exact one of p and q: p against I_1/2(a, b), or q against
+    I_1/2(b, a).
+
+    Args:
+        a: First shape parameter.
+        b: Second shape parameter.
+        p: Probabilities.
+        q: 1 - p.
+
+    Returns:
+        The side to solve on.
+    """
+    half = jnp.full_like(p, 0.5)
+    half_ab, half_ba = _betainc_pair(a, b, half, half, jnp.zeros_like(p))
+    lower = jnp.where(p <= q, p <= half_ab, q >= half_ba)
+    return _BetaSide(
+        jnp.where(lower, a, b),
+        jnp.where(lower, b, a),
+        jnp.where(lower, p, q),
+        jnp.where(lower, q, p),
+        lower,
+    )
+
+
+def _beta_residual(side: _BetaSide) -> _Residual:
+    """Builds the residual of the beta quantile on one side.
+
+    Args:
+        side: The side to solve on.
+
+    Returns:
+        A function of z that returns the log residual against the smaller of r
+        and s, with its log slope and curvature ratio.
+    """
+    use_r = side.r <= side.s
+    log_target = jnp.log(jnp.where(use_r, side.r, side.s))
+
+    def residual(z):
+        one_minus_z = 1.0 - z
+        lower, upper = _betainc_pair(side.alpha, side.beta, z, one_minus_z, log_target)
+        log_density = (
+            _log_beta_prefactor(side.alpha, side.beta, z, one_minus_z)
+            - jnp.log(z)
+            - jnp.log1p(-z)
+            - log_target
+        )
+        curvature = (side.alpha - 1.0) / z - (side.beta - 1.0) / one_minus_z
+        return _log_residual(use_r, lower, upper, log_density, curvature)
+
+    return residual
+
+
+class _TailLogs(NamedTuple):
+    """The logs of a beta side's two probabilities and its normal deviate.
+
+    Attributes:
+        log_r: log r.
+        log_s: log s.
+        deviate: The standard normal quantile at s, so positive where r < 1/2.
+    """
+
+    log_r: chex.Array
+    log_s: chex.Array
+    deviate: chex.Array
+
+
+def _tail_logs(side: _BetaSide) -> _TailLogs:
+    """Takes the logs and the normal deviate of a side from its exact probability.
+
+    Args:
+        side: The side to solve on.
+
+    Returns:
+        log r, log s and the normal deviate, each to full precision.
+    """
+    use_r = side.r <= side.s
+    return _TailLogs(
+        jnp.where(use_r, jnp.log(side.r), jnp.log1p(-side.s)),
+        jnp.where(use_r, jnp.log1p(-side.r), jnp.log(side.s)),
+        jnp.where(use_r, -ndtri(side.r), ndtri(side.s)),
+    )
+
+
+def _beta_normal_start(side: _BetaSide, deviate: chex.Array) -> chex.Array:
+    """Returns the normal approximation to z of Cran, Martin & Thomas (1977).
+
+    It is meant for shape parameters of at least 1; the exact normal quantile
+    replaces their rational approximation of it.
+
+    Args:
+        side: The side to solve on.
+        deviate: The standard normal quantile at s.
+
+    Returns:
+        The log of the starting point.
+    """
+    alpha, beta = side.alpha, side.beta
+    shape = (deviate * deviate - 3.0) / 6.0
+    inverse_alpha, inverse_beta = 1.0 / (2.0 * alpha - 1.0), 1.0 / (2.0 * beta - 1.0)
+    harmonic = 2.0 / (inverse_alpha + inverse_beta)
+    w = deviate * jnp.sqrt(shape + harmonic) / harmonic - (
+        inverse_beta - inverse_alpha
+    ) * (shape + 5.0 / 6.0 - 2.0 / (3.0 * harmonic))
+    return jnp.log(alpha) - jnp.logaddexp(jnp.log(alpha), jnp.log(beta) + 2.0 * w)
+
+
+def _beta_power_start(side: _BetaSide, logs: _TailLogs) -> chex.Array:
+    """Returns the power-law approximation to z of AS 109 for small shapes.
+
+    It inverts the leading power of whichever tail the probability lies in,
+    z^alpha near 0 or (1 - z)^beta near 1.
+
+    Args:
+        side: The side to solve on.
+        logs: The side's log probabilities.
+
+    Returns:
+        The log of the starting point.
+    """
+    alpha, beta = side.alpha, side.beta
+    log_x0, log_y0 = _log_pair(alpha / (alpha + beta), beta / (alpha + beta))
+    log_lower = alpha * log_x0 - jnp.log(alpha)
+    log_total = jnp.logaddexp(log_lower, beta * log_y0 - jnp.log(beta))
+    from_lower = (jnp.log(alpha) + log_total + logs.log_r) / alpha
+    from_upper = jnp.log(-jnp.expm1((jnp.log(beta) + log_total + logs.log_s) / beta))
+    return jnp.where(logs.log_r < log_lower - log_total, from_lower, from_upper)
+
+
+def _beta_start(side: _BetaSide) -> chex.Array:
+    """Returns the starting point of the beta quantile (AS 109).
+
+    Two approximations are made: the normal one of Cran, Martin & Thomas
+    (1977) and the power-law one of AS 109, both on the log scale, so tails
+    near 1e-300 don't underflow. AS 109 picks by the shape parameters, but the
+    normal one fails deep in a tail, so the one whose leading tail term,
+    z^alpha (1 - z)^beta / (alpha B(alpha, beta)) against r or its mirror
+    against s, comes closer to the exact probability is kept.
+
+    Args:
+        side: The side to solve on.
+
+    Returns:
+        Starting points in [tiny, 1/2].
+    """
+    logs = _tail_logs(side)
+    use_r = side.r <= side.s
+    target = jnp.where(
+        use_r, logs.log_r + jnp.log(side.alpha), logs.log_s + jnp.log(side.beta)
+    )
+
+    def miss(log_z):
+        z = jnp.clip(jnp.exp(log_z), _TINY, 0.5)
+        lead = _log_beta_prefactor(side.alpha, side.beta, z, 1.0 - z)
+        return z, jnp.abs(lead - target)
+
+    normal, normal_miss = miss(_beta_normal_start(side, logs.deviate))
+    power, power_miss = miss(_beta_power_start(side, logs))
+    return jnp.where(normal_miss <= power_miss, normal, power)
+
+
+@jax.jit
+def betaincinv(
+    a: chex.Array, b: chex.Array, p: chex.Array, q: chex.Array
+) -> tuple[chex.Array, chex.Array]:
+    """Inverts the regularized incomplete beta function, from both sides.
+
+    Returns the x with I_x(a, b) = p, as the pair (x, 1 - x), each to full
+    relative precision (research.md R1). The caller passes p and q = 1 - p,
+    with whichever is smaller exact; the other may be 1 minus it, rounded. The
+    solver works on z = min(x, 1 - x): it compares p with I_1/2(a, b) to pick
+    the side, starts from AS 109 (Majumder & Bhattacharjee 1973; Cran, Martin
+    & Thomas 1977), and takes ``_InverseBeta.HALLEY_STEPS`` bracketed Halley
+    steps on the exact one of p and q, with ``_InverseBeta.BISECTION_FALLBACK``
+    bisection steps for any point those leave unconverged. The forward
+    function is this module's own: a continued fraction, or BGRAT (DiDonato &
+    Morris 1992) where one shape parameter is large and the other small, with
+    a prefactor that keeps its precision at large shape parameters. The
+    accuracy target, about 1e-12 relative against ``scipy.special.betaincinv``,
+    holds for a and b in [0.25, 1e5], and for one of them up to 5e5 where the
+    other is at most 50 (research.md R1).
+
+    Every step is elementwise with fixed iteration counts, so the function
+    works under ``jax.jit`` and ``jax.vmap``, and a point gives bit-for-bit the
+    same result alone as in a batch, on one backend (research.md R22).
+    Quantiles below the smallest normal float64 are not resolved.
+
+    Args:
+        a: First shape parameters, positive, float64.
+        b: Second shape parameters, positive, float64.
+        p: Probabilities in (0, 1).
+        q: 1 - p, exact where it is the smaller.
+
+    Returns:
+        x and 1 - x, each of the broadcast shape of the arguments.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> x, one_minus_x = betaincinv(
+        ...     jnp.array(2.0), jnp.array(3.0), jnp.array(0.25), jnp.array(0.75)
+        ... )
+        >>> print(round(float(x), 12), round(float(one_minus_x), 12))
+        0.243022083756 0.756977916244
+
+    References:
+        Majumder, K. L., & Bhattacharjee, G. P. (1973). Algorithm AS 64.
+        Applied Statistics, 22(3), 411-414.
+        Cran, G. W., Martin, K. J., & Thomas, G. E. (1977). Remark AS R19 and
+        Algorithm AS 109. Applied Statistics, 26(1), 111-114.
+        DiDonato, A. R., & Morris, A. H. (1992). Algorithm 708. ACM
+        Transactions on Mathematical Software, 18(3), 360-373.
+    """
+    arguments = tuple(jnp.asarray(value, dtype=jnp.float64) for value in (a, b, p, q))
+    x, one_minus_x = _map_tiles(_betaincinv_tile, arguments, (1.0, 1.0, 0.5, 0.5))
+    return x, one_minus_x
+
+
+def _betaincinv_tile(
+    a: chex.Array, b: chex.Array, p: chex.Array, q: chex.Array
+) -> tuple[chex.Array, chex.Array]:
+    """Solves one tile of ``betaincinv``.
+
+    Args:
+        a: First shape parameters.
+        b: Second shape parameters.
+        p: Probabilities.
+        q: 1 - p.
+
+    Returns:
+        x and 1 - x.
+    """
+    side = _beta_side(a, b, p, q)
+    steps = _Steps(
+        _InverseBeta.HALLEY_STEPS.value,
+        _InverseBeta.BISECTION_FALLBACK.value,
+        _InverseBeta.CONVERGED_STEP.value,
+    )
+    z = _solve(_beta_residual(side), _beta_start(side), 0.5, steps)
+    return jnp.where(side.lower, z, 1.0 - z), jnp.where(side.lower, 1.0 - z, z)
+
+
+def _gamma_residual(a: chex.Array, p: chex.Array) -> _Residual:
+    """Builds the residual of the gamma quantile.
+
+    Args:
+        a: Shape parameters.
+        p: Probabilities.
+
+    Returns:
+        A function of x that returns the log residual against p, or against
+        1 - p where p > 1/2 (1 - p is exact there), with its log slope and
+        curvature ratio.
+    """
+    use_p = p <= 0.5
+    log_target = jnp.log(jnp.where(use_p, p, 1.0 - p))
+
+    def residual(x):
+        lower, upper, log_prefactor = _gammainc_pair(
+            a, x, _InverseGamma.FORWARD_TERMS.value, log_target
+        )
+        log_density = log_prefactor - jnp.log(x) - log_target
+        curvature = (a - 1.0) / x - 1.0
+        return _log_residual(use_p, lower, upper, log_density, curvature)
+
+    return residual
+
+
+def _gamma_start(a: chex.Array, p: chex.Array) -> chex.Array:
+    """Returns the starting point of the gamma quantile.
+
+    The larger of the Wilson-Hilferty approximation and a tail approximation:
+    x = (p Gamma(a + 1))^(1/a) in the lower tail, a lower bound on the
+    quantile, and x = -log((1 - p) Gamma(a)) with one correction for the
+    power of x in the upper tail, the leading terms of the tail expansions
+    DiDonato & Morris (1986) start from.
+
+    Args:
+        a: Shape parameters.
+        p: Probabilities.
+
+    Returns:
+        Positive starting points.
+    """
+    lower_tail = p <= 0.5
+    q = 1.0 - p
+    deviate = jnp.where(lower_tail, ndtri(p), -ndtri(q))
+    cube_root = 1.0 - 1.0 / (9.0 * a) + deviate / (3.0 * jnp.sqrt(a))
+    wilson_hilferty = a * jnp.maximum(cube_root, 0.0) ** 3
+    from_lower = jnp.exp((jnp.log(p) + lax.lgamma(a + 1.0)) / a)
+    # Floored at 1 so its log, the next correction, is defined and not negative.
+    leading = jnp.maximum(-jnp.log(q) - lax.lgamma(a), 1.0)
+    from_upper = leading + (a - 1.0) * jnp.log(leading)
+    tail = jnp.where(lower_tail, from_lower, from_upper)
+    return jnp.clip(jnp.maximum(wilson_hilferty, tail), _TINY, _HUGE)
+
+
+@jax.jit
+def gammaincinv(a: chex.Array, p: chex.Array) -> chex.Array:
+    """Inverts the regularized lower incomplete gamma function.
+
+    Returns the x with P(a, x) = p (research.md R3). The solver starts from the
+    larger of the Wilson-Hilferty approximation and a tail approximation
+    (DiDonato & Morris 1986), and takes ``_InverseGamma.HALLEY_STEPS``
+    bracketed Halley steps, with ``_InverseGamma.BISECTION_FALLBACK``
+    bisection steps for any point those leave unconverged. Where p > 1/2 the
+    residual is taken against 1 - p, which is exact there, and the upper
+    function Q(a, x), so p up to the largest float64 below 1 is resolved. The
+    forward function is this module's own, with a prefactor that keeps its
+    precision at large shape parameters. ``_InverseGamma.FORWARD_TERMS`` is
+    sized for a up to 1e5, where the accuracy target, about 1e-12 relative
+    against ``scipy.special.gammaincinv``, holds.
+
+    Every step is elementwise with fixed iteration counts, so the function
+    works under ``jax.jit`` and ``jax.vmap``, and a point gives bit-for-bit the
+    same result alone as in a batch, on one backend (research.md R22).
+    Quantiles below the smallest normal float64 are not resolved.
+
+    Args:
+        a: Shape parameters, positive, float64.
+        p: Probabilities in (0, 1).
+
+    Returns:
+        The quantiles, of the broadcast shape of the arguments.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> print(round(float(gammaincinv(jnp.array(1.0), jnp.array(0.5))), 12))
+        0.69314718056
+
+    References:
+        DiDonato, A. R., & Morris, A. H. (1986). Computation of the incomplete
+        gamma function ratios and their inverse. ACM Transactions on
+        Mathematical Software, 12(4), 377-393.
+    """
+    arguments = (jnp.asarray(a, dtype=jnp.float64), jnp.asarray(p, dtype=jnp.float64))
+    (x,) = _map_tiles(_gammaincinv_tile, arguments, (1.0, 0.5))
+    return x
+
+
+def _gammaincinv_tile(a: chex.Array, p: chex.Array) -> tuple[chex.Array]:
+    """Solves one tile of ``gammaincinv``.
+
+    Args:
+        a: Shape parameters.
+        p: Probabilities.
+
+    Returns:
+        The quantiles, as a 1-tuple.
+    """
+    steps = _Steps(
+        _InverseGamma.HALLEY_STEPS.value,
+        _InverseGamma.BISECTION_FALLBACK.value,
+        _InverseGamma.CONVERGED_STEP.value,
+    )
+    return (_solve(_gamma_residual(a, p), _gamma_start(a, p), _HUGE, steps),)

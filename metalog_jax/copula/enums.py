@@ -170,12 +170,17 @@ class _Blocks(Enum):
             logsumexp across row tiles keeps memory at O(QUERY x ROW).
         CDF_QUERY: Query points per tile of the Student-t CDF.
         TAU_PAIRS: Variable pairs per tile of the Kendall tau-b computation.
+        SPECIAL_FUNCTION: Points per tile of the inverse beta and gamma
+            functions. Their work is elementwise, but XLA compiles a lone
+            scalar differently from an array, and the last bits can differ, so
+            a point goes through a tile of this size even when alone.
     """
 
     QUERY = 256
     ROW = 4096
     CDF_QUERY = 64
     TAU_PAIRS = 32
+    SPECIAL_FUNCTION = 128
 
 
 @unique
@@ -197,30 +202,86 @@ class _RankLattice(Enum):
 
 @unique
 class _InverseBeta(Enum):
-    """Iteration counts of the inverse regularized incomplete beta function.
+    """Iteration counts and switch-over points of the inverse incomplete beta.
+
+    Sized on the reference laptop against ``scipy.special.betaincinv``, and
+    against 40-digit mpmath where scipy was in doubt, over a and b in [0.25, 1e5] and over a up to 5e5 with b
+    up to 50, for tail probabilities from 1e-300 to 0.45 on both sides. Members
+    need distinct values, so no two may be equal.
 
     Attributes:
-        HALLEY_STEPS: Halley steps from the starting point.
-        BISECTION_FALLBACK: Bisection steps used where Halley's method leaves
-            its bracket.
+        HALLEY_STEPS: Bracketed Halley steps (in log x) from the starting point.
+            Every resolvable point converged within 5; 8 leaves a margin.
+        BISECTION_FALLBACK: Bisection steps on the bracket Halley's method
+            left, for any point it leaves unconverged. On the log scale, 64
+            halve a bracket as wide as [1e-308, 1/2] below float64 spacing.
+        CONVERGED_STEP: A last Halley step in log x at most this size counts
+            as converged; a point with a larger one gets the bisection steps.
+        CONTINUED_FRACTION_TERMS: Terms of the continued fraction of the
+            forward function I_x(a, b). It converges most slowly near the mean
+            with both shape parameters large: at a = b = 1e5, 150 terms leave
+            a relative error near 1e-11 and 250 reach rounding.
+        ASYMPTOTIC_MIN_LARGE_SHAPE: The forward function uses DiDonato &
+            Morris's (1992) BGRAT expansion, not the continued fraction, where
+            x >= 1/2, one shape parameter is at least this and the other at
+            most ASYMPTOTIC_MAX_SMALL_SHAPE. That is where x lies close to 1
+            and the continued fraction loses up to ten digits.
+        ASYMPTOTIC_MAX_SMALL_SHAPE: The largest small shape parameter BGRAT is
+            used for.
+        ASYMPTOTIC_TERMS: Terms of the BGRAT expansion.
+        ASYMPTOTIC_GAMMA_TERMS: Terms of the series or continued fraction of
+            the incomplete gamma function inside BGRAT, whose shape parameter
+            is at most ASYMPTOTIC_MAX_SMALL_SHAPE; 40 already reach rounding.
     """
 
-    HALLEY_STEPS = 12
+    HALLEY_STEPS = 8
     BISECTION_FALLBACK = 64
+    CONVERGED_STEP = 1e-12
+    CONTINUED_FRACTION_TERMS = 300
+    ASYMPTOTIC_MIN_LARGE_SHAPE = 15.0
+    ASYMPTOTIC_MAX_SMALL_SHAPE = 1.0
+    ASYMPTOTIC_TERMS = 30
+    ASYMPTOTIC_GAMMA_TERMS = 80
 
 
 @unique
 class _InverseGamma(Enum):
     """Iteration counts of the inverse regularized lower incomplete gamma function.
 
+    Sized on the reference laptop against ``scipy.special.gammaincinv``, over a
+    in [0.25, 1e5] and p from 1e-300 to 1 - 1e-16. Members need distinct
+    values, so no two may be equal.
+
     Attributes:
-        HALLEY_STEPS: Halley steps from the starting point.
-        BISECTION_FALLBACK: Bisection steps used where Halley's method leaves
-            its bracket.
+        HALLEY_STEPS: Bracketed Halley steps (in log x) from the starting point.
+            Every point converged within 4; 8 leaves a margin.
+        BISECTION_FALLBACK: Bisection steps on the bracket Halley's method
+            left, for any point it leaves unconverged.
+        CONVERGED_STEP: A last Halley step in log x at most this size counts
+            as converged; a point with a larger one gets the bisection steps.
+        FORWARD_TERMS: Terms of the series or continued fraction of the
+            forward function P(a, x). Near x = a both need about 9 sqrt(a)
+            terms: at a = 1e5, 2000 leave a relative error near 1e-12 and 3000
+            reach rounding. Larger a needs more.
     """
 
-    HALLEY_STEPS = 12
+    HALLEY_STEPS = 8
     BISECTION_FALLBACK = 64
+    CONVERGED_STEP = 1e-12
+    FORWARD_TERMS = 3000
+
+
+@unique
+class _StirlingSeries(Enum):
+    """Where the special functions switch to the Stirling series for log Gamma.
+
+    Attributes:
+        MIN_ARGUMENT: From this argument up, log Gamma(z) minus its leading
+            Stirling terms is summed as the Stirling series (to z^-15, an error
+            below 2e-18 here); below it, it is taken from lgamma.
+    """
+
+    MIN_ARGUMENT = 10.0
 
 
 @unique

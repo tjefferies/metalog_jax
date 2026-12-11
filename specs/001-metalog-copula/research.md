@@ -53,7 +53,7 @@ R21 and the change to R9 are the response.
   - **Iteration counts:** `_InverseBeta.HALLEY_STEPS` and `_InverseBeta.BISECTION_FALLBACK`, run with `lax.fori_loop` so the code jits and vmaps.
   - **Both sides, in and out (R20):** the solver takes p and its complement 1 − p as two arguments, and returns x and 1 − x, each to full relative precision. It solves for whichever of x and 1 − x is smaller: it compares p with I_½(a, b), and when x > ½ it solves I_y(b, a) = 1 − p for y = 1 − x. Callers turn the pair into logit(x) = log x − log(1 − x).
 - **Rationale:** one routine serves the t quantile, truncated-beta sampling for empirical beta, and the HDR path. A fixed iteration count gives fixed shapes and vmaps.
-- **Reference:** `scipy.special.betaincinv`. Target relative error ≈ 1e-12 over a ∈ [0.5, 1e5], b ∈ [0.5, 1e5], and p from 1e-300 to 1 − 1e-16.
+- **Reference:** `scipy.special.betaincinv`. Target relative error ≈ 1e-12 over a ∈ [0.25, 1e5], b ∈ [0.25, 1e5], and p from 1e-300 to 1 − 1e-16, and also where one shape parameter is up to 5e5 and the other at most 50, which covers the t functions' a = ν/2 ∈ [0.25, 5e5] with b = ½ (R2). Quantiles below the smallest normal float64 are out of range.
 - **Alternatives considered:** pure bisection, which needs about 1,000 steps for full precision in the tails; and a Newton method without a bracket, which diverges near 0 and 1.
 
 ## R2. Student-t CDF and quantile
