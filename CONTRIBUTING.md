@@ -49,7 +49,7 @@ Don't report vulnerabilities in a public issue. Use **Report a vulnerability** o
 git clone https://github.com/<your-username>/metalog_jax.git
 cd metalog_jax
 git checkout development
-make install        # uv sync --all-groups
+make install        # uv sync --locked --all-groups
 make test-quick     # about 3 minutes on a laptop CPU
 ```
 
@@ -263,7 +263,7 @@ The benchmark is a time-boxed plan of batch fits and sampling, each measurement 
    | `sbom` | grype scan of the environment; fails on critical vulnerabilities |
    | `build` | wheel and source distribution |
 
-   `make quality-gate` runs the fast checks locally. It skips `radon` (xenon covers its complexity check; see [Code style](#code-style) for the maintainability grade), `sbom` (`make sbom` needs syft and grype), and the slower jobs. `make ci` adds `make install`, the build, the docs, the notebooks and the lowest-version tests. Only CI runs the Python version matrix.
+   `make check-fast` (format, lint, types, tests) is the loop to run after each change. `make quality-gate` adds the other fast checks. It skips `radon` (xenon covers its complexity check; see [Code style](#code-style) for the maintainability grade), `sbom` (`make sbom` needs syft and grype), and the slower jobs. Its `semgrep` runs the project's rules in `.semgrep.yml`; the registry rulesets CI also runs are in `make semgrep-registry`. `make check` adds the docs, the notebooks and the build, and `make ci` is `make install` followed by `make check`. The checks whose result depends on the outside world are in `make monitor`: `audit-deps`, `semgrep-registry` and `lowest-deps` (the lowest-version tests, which CI runs on every pull request). Only CI runs the Python version matrix.
 4. **Keep compatibility.** A breaking change needs a migration path in the description. Files saved with `dumps()` or `save()` by earlier versions must still `load()`.
 5. **Respond to review,** and update the description if the change evolves.
 
