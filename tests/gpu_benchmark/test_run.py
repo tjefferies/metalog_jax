@@ -11,12 +11,15 @@ from unittest import mock
 
 import jax.numpy as jnp
 import numpy as np
-from absl.testing import absltest
+from absl.testing import absltest, parameterized
 
 from benchmarks.gpu import environment, measure, run
 from benchmarks.gpu.common import home_as_tilde, knee, sha256_file
 from benchmarks.gpu.data import correlated, quantiles
 from benchmarks.gpu.serve import ResultsServer
+from metalog_jax.base import MetalogBoundedness, MetalogFitMethod, MetalogParameters
+from metalog_jax.copula.enums import CopulaFamily
+from metalog_jax.copula.fit import fit_copula
 
 PLAN = json.loads(run.PACKAGE_DIR.joinpath("plan.json").read_text())
 CPU_PLAN = json.loads((run.REPO_DIR / "benchmarks/cpu/plan.json").read_text())
@@ -349,8 +352,29 @@ class CopulaPhaseTest(absltest.TestCase):
         self.assertEqual(gpu["rows"], [1000, 10000, 100000])
         self.assertEqual(gpu["dims"], [2, 5, 20])
         self.assertEqual(list(gpu["methods"]), ["empirical_beta"])
-        self.assertEqual(list(gpu["operations"]), ["fit", "rvs", "logpdf", "cdf"])
-        self.assertEqual(gpu["points"], {"rvs": 10000, "logpdf": 10000, "cdf": 1000})
+        self.assertEqual(
+            list(gpu["operations"]),
+            [
+                "fit",
+                "rvs",
+                "logpdf",
+                "cdf",
+                "condition",
+                "conditional_rvs",
+                "conditional_ppf",
+            ],
+        )
+        self.assertAlmostEqual(sum(gpu["operations"].values()), 1.0)
+        self.assertEqual(
+            gpu["points"],
+            {
+                "rvs": 10000,
+                "logpdf": 10000,
+                "cdf": 1000,
+                "conditional_rvs": 10000,
+                "conditional_ppf": 1000,
+            },
+        )
 
     def test_the_runner_dispatches_the_copula_phase(self):
         """run() hands the copula phase to run_copula."""
@@ -447,35 +471,60 @@ class CopulaPhaseTest(absltest.TestCase):
         )
 
 
-class CopulaMeasurementTest(absltest.TestCase):
+class CopulaMeasurementTest(parameterized.TestCase):
     """measure.py times each copula operation by the harness's protocol."""
 
-    def test_each_operation_is_timed(self):
+    @parameterized.named_parameters(
+        ("fit", "fit", None),
+        ("rvs", "rvs", 64),
+        ("logpdf", "logpdf", 64),
+        ("cdf", "cdf", 8),
+        ("condition", "condition", None),
+        ("conditional_rvs", "conditional_rvs", 64),
+        ("conditional_ppf", "conditional_ppf", 8),
+    )
+    def test_each_operation_is_timed(self, operation, points):
         """Every operation gives a first time and the fastest steady time."""
         plan = {**PLAN, "repetitions": 2, "repetition_budget_s": 30}
-        for operation, points in (
-            ("fit", None),
-            ("rvs", 64),
-            ("logpdf", 64),
-            ("cdf", 8),
-        ):
-            with self.subTest(operation=operation):
-                spec = {"phase": "copula", "kind": "copula", "method": "empirical_beta"}
-                spec |= {"operation": operation, "N": 200, "D": 2, "K": 5, "B": 1}
-                spec |= {"points": points, "correlation": 0.5}
-                clock = measure.CompileClock()
-                record = measure.MEASUREMENTS["copula"](spec, plan, clock)
-                self.assertEqual(
-                    (record["mode"], record["operation"], record["method"]),
-                    (operation, operation, "empirical_beta"),
-                )
-                self.assertEqual(
-                    (record["N"], record["D"], record["K"], record["B"]), (200, 2, 5, 1)
-                )
-                self.assertEqual(record["points"], points)
-                self.assertEqual(record["repetitions"], 2)
-                self.assertGreater(record["steady_s"], 0)
-                self.assertGreater(record["first_s"], 0)
+        spec = {"phase": "copula", "kind": "copula", "method": "empirical_beta"}
+        spec |= {"operation": operation, "N": 200, "D": 2, "K": 5, "B": 1}
+        spec |= {"points": points, "correlation": 0.5}
+        clock = measure.CompileClock()
+        record = measure.MEASUREMENTS["copula"](spec, plan, clock)
+        self.assertEqual(
+            (record["mode"], record["operation"], record["method"]),
+            (operation, operation, "empirical_beta"),
+        )
+        self.assertEqual(
+            (record["N"], record["D"], record["K"], record["B"]), (200, 2, 5, 1)
+        )
+        self.assertEqual(record["points"], points)
+        self.assertEqual(record["repetitions"], 2)
+        self.assertGreater(record["steady_s"], 0)
+        self.assertGreater(record["first_s"], 0)
+
+    def test_the_condition_of_the_conditional_lines(self):
+        """Variable 0 EQUAL at its median, 1 above its 90th percentile, the rest FREE."""
+        marginal = MetalogParameters(
+            boundedness=MetalogBoundedness.UNBOUNDED,
+            lower_bound=0.0,
+            upper_bound=0.0,
+            method=MetalogFitMethod.Feasible,
+            num_terms=5,
+        )
+        data = correlated(59, 0, 500, 4, 0.5)
+        model = fit_copula(
+            data, marginal, jnp.arange(4), family=CopulaFamily.EMPIRICAL_BETA
+        )
+        marginals = model.marginals
+        modes, lower, upper = measure.copula_condition(marginals)
+        np.testing.assert_array_equal(modes, [1, 2, 0, 0])
+        np.testing.assert_allclose(
+            lower[:2],
+            [marginals[0].ppf(jnp.asarray(0.5)), marginals[1].ppf(jnp.asarray(0.9))],
+        )
+        np.testing.assert_array_equal(lower[2:], -np.inf)
+        np.testing.assert_array_equal(upper[1:], np.inf)
 
 
 class DataTest(absltest.TestCase):

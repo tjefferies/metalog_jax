@@ -60,8 +60,22 @@
       "name": "copula",
       "share": 0.10,
       "methods": {"empirical_beta": 1.0},
-      "operations": {"fit": 0.55, "rvs": 0.15, "logpdf": 0.15, "cdf": 0.15},
-      "points": {"rvs": 10000, "logpdf": 10000, "cdf": 1000},
+      "operations": {
+        "fit": 0.4,
+        "rvs": 0.1,
+        "logpdf": 0.1,
+        "cdf": 0.1,
+        "condition": 0.05,
+        "conditional_rvs": 0.1,
+        "conditional_ppf": 0.15
+      },
+      "points": {
+        "rvs": 10000,
+        "logpdf": 10000,
+        "cdf": 1000,
+        "conditional_rvs": 10000,
+        "conditional_ppf": 1000
+      },
       "rows": [1000, 10000, 100000],
       "dims": [2, 5, 20],
       "num_terms": 5,

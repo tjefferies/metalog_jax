@@ -29,8 +29,12 @@ ends only that measurement:
    from 10⁶ to 10⁹ points.
 7. **Copula:** one empirical beta copula with 5-term Feasible marginals, fitted to one
    dataset of n rows and d variables, at n = 1,000, 10,000 and 100,000 and d = 2, 5
-   and 20: the jitted fit, `rvs` of 10,000 draws, `logpdf` at 10,000 points and `cdf`
-   at 1,000 points. Each operation goes up the sizes until one doesn't fit in its share
+   and 20: the jitted fit, `rvs` of 10,000 draws, `logpdf` at 10,000 points, `cdf`
+   at 1,000 points, the jitted `condition`, and the conditioned model's `rvs` of
+   10,000 draws and `ppf` on a (1,000, d) array of probabilities. The condition holds
+   variable 0 equal to its median, variable 1 above its 90th percentile, and leaves the
+   rest free; at d = 2 none is free. The conditional lines condition the model before
+   they're timed. Each operation goes up the sizes until one doesn't fit in its share
    of the phase.
 
 The same program runs on a CPU, with [`benchmarks/cpu/plan.json`](../cpu/plan.json) and

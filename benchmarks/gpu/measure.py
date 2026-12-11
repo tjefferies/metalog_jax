@@ -23,13 +23,15 @@ from jax.experimental import checkify
 from benchmarks.gpu.common import RESULT_PREFIX, to_json, utc_now
 from benchmarks.gpu.data import correlated, quantiles
 from metalog_jax.base import (
+    MetalogBase,
     MetalogBoundedness,
     MetalogFitMethod,
     MetalogInputData,
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
-from metalog_jax.copula.enums import CopulaFamily
+from metalog_jax.copula.base import MetalogCopula
+from metalog_jax.copula.enums import ConditionMode, CopulaFamily
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.grid_search import fit_grid
 from metalog_jax.metalog import fit
@@ -44,6 +46,9 @@ _UNIFORM_MARGIN = 1e-12
 # The copula phase's streams of benchmarks.gpu.data.correlated: the data a model is
 # fitted to, and the points it's evaluated at
 _FIT_STREAM, _QUERY_STREAM = 0, 1
+# The conditional lines' scenario: variable 0 EQUAL at this quantile of its marginal,
+# variable 1 in the INTERVAL above this one, and the rest FREE (research.md R18)
+_EQUAL_PROBABILITY, _INTERVAL_PROBABILITY = 0.5, 0.9
 
 
 class CompileClock:
@@ -346,12 +351,133 @@ def _copula_marginal(num_terms: int) -> MetalogParameters:
     )
 
 
+def copula_condition(
+    marginals: list[MetalogBase],
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """The scenario the conditional lines condition on, as ``condition``'s arguments.
+
+    Variable 0 is ``EQUAL`` to its marginal's median, variable 1 is in the
+    ``INTERVAL`` from its marginal's 90th percentile to +inf, and every other variable
+    is ``FREE``. At d = 2 no variable is ``FREE``.
+
+    Args:
+        marginals: The model's d fitted marginals, d >= 2.
+
+    Returns:
+        tuple: The (d,) modes, lower ends and upper ends.
+    """
+    free = len(marginals) - 2
+    modes = [ConditionMode.EQUAL, ConditionMode.INTERVAL] + [ConditionMode.FREE] * free
+    lower = jnp.concatenate(
+        [
+            jnp.stack(
+                [
+                    marginals[0].ppf(jnp.asarray(_EQUAL_PROBABILITY)),
+                    marginals[1].ppf(jnp.asarray(_INTERVAL_PROBABILITY)),
+                ]
+            ),
+            jnp.full(free, -jnp.inf),
+        ]
+    )
+    upper = jnp.full(len(marginals), jnp.inf)
+    return jnp.asarray([int(mode) for mode in modes]), lower, upper
+
+
+def _condition(model: MetalogCopula, modes, lower, upper):
+    """Condition a model: the call the ``condition`` line times."""
+    return model.condition(modes, lower, upper)
+
+
+def _query_points(spec: dict, plan: dict) -> jax.Array:
+    """A second sample from the data's distribution, ``points`` rows of it."""
+    return correlated(
+        plan["seed"], _QUERY_STREAM, spec["points"], spec["D"], spec["correlation"]
+    )
+
+
+def _probabilities(spec: dict, plan: dict) -> jax.Array:
+    """A (points, d) array of uniforms in (0, 1), for the conditional quantiles."""
+    return jax.random.uniform(
+        jax.random.fold_in(jax.random.key(plan["seed"]), _QUERY_STREAM),
+        (spec["points"], spec["D"]),
+        dtype=jnp.float64,
+        minval=_UNIFORM_MARGIN,
+        maxval=1 - _UNIFORM_MARGIN,
+    )
+
+
+def _sampling(spec: dict, plan: dict) -> MetalogRandomVariableParameters:
+    """Parameters for ``points`` draws from the plan's seed."""
+    prng = JaxUniformDistributionParameters(seed=plan["seed"])
+    return MetalogRandomVariableParameters(prng_params=prng, size=spec["points"])
+
+
+def _prepare_condition(model: MetalogCopula, spec: dict, plan: dict):
+    """``condition`` jitted inside checkify, so that it compiles once."""
+    del spec, plan
+    jitted = jax.jit(checkify.checkify(_condition))
+    arguments = copula_condition(model.marginals)
+
+    def condition_once():
+        err, scenario = jitted(model, *arguments)
+        err.throw()
+        return scenario
+
+    return condition_once, arguments
+
+
+def _prepare_rvs(model: MetalogCopula, spec: dict, plan: dict):
+    """The model's ``rvs`` of ``points`` draws."""
+    rv = _sampling(spec, plan)
+    return lambda: model.rvs(rv), ()
+
+
+def _prepare_logpdf(model: MetalogCopula, spec: dict, plan: dict):
+    """The model's ``logpdf`` at ``points`` values."""
+    x = _query_points(spec, plan)
+    return lambda: model.logpdf(x), x
+
+
+def _prepare_cdf(model: MetalogCopula, spec: dict, plan: dict):
+    """The model's ``cdf`` at ``points`` values."""
+    x = _query_points(spec, plan)
+    return lambda: model.cdf(x), x
+
+
+def _prepare_conditional_rvs(model: MetalogCopula, spec: dict, plan: dict):
+    """The scenario's ``rvs`` of ``points`` draws."""
+    scenario = model.condition(*copula_condition(model.marginals))
+    rv = _sampling(spec, plan)
+    return lambda: scenario.rvs(rv), scenario
+
+
+def _prepare_conditional_ppf(model: MetalogCopula, spec: dict, plan: dict):
+    """The scenario's ``ppf`` on a (``points``, d) array of probabilities."""
+    scenario = model.condition(*copula_condition(model.marginals))
+    p = _probabilities(spec, plan)
+    return lambda: scenario.ppf(p), (scenario, p)
+
+
+# How each copula line, but fit, prepares its call from the fitted model, untimed:
+# the call, and what preparing it built, to wait for
+_COPULA_CALLS = {
+    "rvs": _prepare_rvs,
+    "logpdf": _prepare_logpdf,
+    "cdf": _prepare_cdf,
+    "condition": _prepare_condition,
+    "conditional_rvs": _prepare_conditional_rvs,
+    "conditional_ppf": _prepare_conditional_ppf,
+}
+
+
 def _copula_operation(spec: dict, plan: dict, data: jax.Array, variable_ids):
     """The call a copula line times, and the seconds spent preparing it.
 
     The fit line times ``fit_copula`` jitted inside checkify, so that it compiles once.
-    The other lines fit the model eagerly first, untimed, and time its public method
-    as a user calls it.
+    The other lines fit the model eagerly first, untimed. The ``condition`` line times
+    ``condition`` jitted inside checkify, as the fit line times the fit. The other
+    lines time a public method as a user calls it: the model's, or for the conditional
+    lines the scenario's, which is conditioned eagerly while preparing.
 
     Args:
         spec: The measurement.
@@ -361,7 +487,7 @@ def _copula_operation(spec: dict, plan: dict, data: jax.Array, variable_ids):
 
     Returns:
         tuple: A function that runs the operation and blocks until it's done, and
-        the seconds spent fitting the model and drawing the points.
+        the seconds spent fitting and conditioning the model and drawing the points.
     """
     family = CopulaFamily[spec["method"].upper()]
     marginal = _copula_marginal(spec["K"])
@@ -376,25 +502,20 @@ def _copula_operation(spec: dict, plan: dict, data: jax.Array, variable_ids):
         return fit_once, 0.0
     began = time.perf_counter()
     model = fit_copula(data, marginal, variable_ids, family=family)
-    if spec["operation"] == "rvs":
-        prng = JaxUniformDistributionParameters(seed=plan["seed"])
-        rv = MetalogRandomVariableParameters(prng_params=prng, size=spec["points"])
-        argument, method = rv, model.rvs
-    else:
-        argument = correlated(
-            plan["seed"], _QUERY_STREAM, spec["points"], spec["D"], spec["correlation"]
-        )
-        method = model.logpdf if spec["operation"] == "logpdf" else model.cdf
-    jax.block_until_ready((model, argument))
-    return lambda: jax.block_until_ready(method(argument)), time.perf_counter() - began
+    call, prepared = _COPULA_CALLS[spec["operation"]](model, spec, plan)
+    jax.block_until_ready((model, prepared))
+    return lambda: jax.block_until_ready(call()), time.perf_counter() - began
 
 
 def measure_copula(spec: dict, plan: dict, clock: CompileClock) -> dict:
     """Time one copula operation on one (n, d) dataset (B = 1).
 
     The operations: ``fit``, ``rvs`` of ``points`` draws, ``logpdf`` at ``points``
-    values and ``cdf`` at ``points`` values. The values are a second sample from the
-    data's distribution, so they lie inside every marginal's support.
+    values, ``cdf`` at ``points`` values, ``condition`` on the scenario of
+    ``copula_condition``, and that scenario's ``conditional_rvs`` of ``points`` draws
+    and ``conditional_ppf`` on a (``points``, d) array of probabilities. The values
+    are a second sample from the data's distribution, so they lie inside every
+    marginal's support.
     """
     n, d = spec["N"], spec["D"]
     began = time.perf_counter()
