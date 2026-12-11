@@ -44,6 +44,13 @@ data-model.md § Validation directly, under jax.jit and under jax.vmap, the
 arrays stored as given, and the (K, d) batch as a jax.vmap) and the scenario's
 evaluators around the kernels: the EQUAL columns, the conditioned support, the
 per-variable clamp, shapes and query tiles.
+
+The scenario's saved-file envelope (contracts/json-format.md § Conditioned
+scenario) is tested through ``_SavableConditionable``, the conditionable model
+with ``_Serializable``'s parameters block, put in ``_FAMILY_LOADERS``: the round
+trip, the bounds as given with infinities and ignored NaNs as null, the
+dispatch to the family's scenario class, the envelope's checks, the conditions
+checked again with ``condition``'s messages, and the batched-scenario rejection.
 """
 
 import contextlib
@@ -839,11 +846,11 @@ def _serializable(model_class=_Serializable):
     )
 
 
-def _serializable_loader():
-    """Patch _FAMILY_LOADERS so EMPIRICAL_BETA files load as _Serializable."""
+def _serializable_loader(model_class=_Serializable):
+    """Patch _FAMILY_LOADERS so EMPIRICAL_BETA files load as model_class."""
     loader = _FamilyLoader(
         module=__name__,
-        name=_Serializable.__name__,
+        name=model_class.__name__,
         estimator=DependenceEstimator.EMPIRICAL_RANKS,
     )
     return mock.patch.dict(
@@ -1674,6 +1681,229 @@ class FamilyLoaderTest(absltest.TestCase):
         model_class = _load_family(0, 0, MetalogCopula)
         self.assertEqual(model_class.__name__, "EmpiricalBetaMetalogCopula")
         self.assertTrue(issubclass(model_class, MetalogCopula))
+
+
+# The scenario envelope (contracts/json-format.md § Conditioned scenario)
+_CONDITIONAL_FORMAT = "metalog_jax.copula.conditional"
+# The mixed condition's bounds as the file writes them: its ignored NaNs are null
+_MIXED_LOWER_JSON = [-1.0, 1.5, None]
+_MIXED_UPPER_JSON = [2.0, None, None]
+# ... and as they reload: each null is its bound's infinity
+_MIXED_LOWER_LOADED = (-1.0, 1.5, -np.inf)
+_MIXED_UPPER_LOADED = (2.0, np.inf, np.inf)
+
+
+@struct.dataclass
+class _SavableConditionable(_Serializable, _Conditionable):
+    """The conditionable independence model, with a parameters block."""
+
+
+class _ScenarioEnvelopeTestCase(parameterized.TestCase):
+    """Saves the mixed scenario, with the savable family's loader patched in."""
+
+    def setUp(self):
+        """Patch the loader, and condition and save the model."""
+        super().setUp()
+        self.enter_context(_serializable_loader(_SavableConditionable))
+        self.model = _independence(_SavableConditionable)
+        self.scenario = self.model.condition(*_arrays(_VALID_CONDITIONS["mixed"]))
+        self.text = self.scenario.dumps()
+
+    def _edited(self, edit):
+        """The saved JSON after ``edit`` changes its parsed object in place.
+
+        Args:
+            edit: A function that takes the parsed object and edits it.
+
+        Returns:
+            str: The edited JSON.
+        """
+        payload = json.loads(self.text)
+        edit(payload)
+        return json.dumps(payload)
+
+
+class ScenarioRoundTripTest(_ScenarioEnvelopeTestCase):
+    """dumps writes the scenario's envelope, and loads and load rebuild it."""
+
+    def _assert_reloaded(self, loaded):
+        """The reloaded mixed scenario: its class, parent and conditions."""
+        self.assertIsInstance(loaded, _IndependentScenario)
+        self.assertIsInstance(loaded.parent, _SavableConditionable)
+        self.assertEqual(
+            json.loads(loaded.parent.dumps()), json.loads(self.text)["parent"]
+        )
+        np.testing.assert_array_equal(loaded.modes, _MODES)
+        self.assertEqual(loaded.modes.dtype, jnp.int64)
+        np.testing.assert_array_equal(loaded.lower, _MIXED_LOWER_LOADED)
+        np.testing.assert_array_equal(loaded.upper, _MIXED_UPPER_LOADED)
+
+    def test_dumps_writes_the_envelope(self):
+        """The format, the parent's JSON, the modes and the bounds as given."""
+        payload = json.loads(self.text)
+        self.assertEqual(list(payload), list(copula_base._CONDITIONAL_SERIALIZED_KEYS))
+        self.assertEqual(payload["format"], _CONDITIONAL_FORMAT)
+        self.assertEqual(payload["format_version"], 1)
+        self.assertEqual(payload["parent"], json.loads(self.model.dumps()))
+        self.assertEqual(payload["modes"], list(_MODES))
+        self.assertEqual(payload["lower"], _MIXED_LOWER_JSON)
+        self.assertEqual(payload["upper"], _MIXED_UPPER_JSON)
+
+    def test_finite_ignored_entries_are_written_as_given(self):
+        """An ignored entry that is finite is kept, not replaced by null."""
+        scenario = self.model.condition(*_arrays(_VALID_CONDITIONS["all_free"]))
+        payload = json.loads(scenario.dumps())
+        self.assertEqual(payload["lower"], [0.0] * _DIM)
+        self.assertEqual(payload["upper"], [0.0] * _DIM)
+
+    def test_infinite_bounds_are_written_as_null(self):
+        """-inf in lower and +inf in upper are null, read back as infinities."""
+        scenario = self.model.condition(*_arrays(_VALID_CONDITIONS["whole_line"]))
+        payload = json.loads(scenario.dumps())
+        self.assertEqual(payload["lower"], [None] * _DIM)
+        self.assertEqual(payload["upper"], [None] * _DIM)
+        loaded = copula_base.ConditionalMetalogCopula.loads(scenario.dumps())
+        np.testing.assert_array_equal(loaded.lower, scenario.lower)
+        np.testing.assert_array_equal(loaded.upper, scenario.upper)
+
+    def test_loads_dispatches_to_the_familys_scenario(self):
+        """ConditionalMetalogCopula.loads rebuilds the family's scenario."""
+        self._assert_reloaded(copula_base.ConditionalMetalogCopula.loads(self.text))
+
+    def test_loads_on_the_family_scenario_class(self):
+        """The family's own scenario class can load its files too."""
+        self._assert_reloaded(_IndependentScenario.loads(self.text))
+
+    def test_save_writes_the_dumps_text_and_load_reads_it(self):
+        """The file holds exactly the dumps text, and load rebuilds it."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scenario.json"
+            self.scenario.save(path)
+            self.assertEqual(path.read_text(encoding="utf-8"), self.text)
+            self._assert_reloaded(copula_base.ConditionalMetalogCopula.load(path))
+
+
+class ScenarioDumpsErrorTest(_ScenarioEnvelopeTestCase):
+    """dumps rejects what a scenario's file can't hold."""
+
+    def test_batched_scenario_raises_value_error(self):
+        """A scenario from (K, d) conditions can't be serialized."""
+        rows = [_VALID_CONDITIONS[name] for name in _BATCH]
+        modes, lower, upper = (jnp.asarray(r) for r in zip(*rows, strict=True))
+        batched = self.model.condition(modes, lower, upper)
+        with self.assertRaisesRegex(ValueError, "batched"):
+            batched.dumps()
+
+    @parameterized.named_parameters(
+        ("nan_interval_end", "lower", 0, np.nan),
+        ("plus_infinity_as_a_lower_end", "lower", 0, np.inf),
+        ("minus_infinity_as_an_upper_end", "upper", 0, -np.inf),
+        ("nan_equal_value", "lower", 1, np.nan),
+    )
+    def test_bad_entry_a_mode_reads_raises_value_error(self, field, column, value):
+        """NaN, or the other infinity, in an entry a mode reads is rejected."""
+        bounds = getattr(self.scenario, field).at[column].set(value)
+        scenario = self.scenario.replace(**{field: bounds})
+        with self.assertRaisesRegex(ValueError, f"^{field}\\[{column}\\]"):
+            scenario.dumps()
+
+
+class ScenarioLoadErrorTest(_ScenarioEnvelopeTestCase):
+    """loads checks the envelope, the JSON types and the conditions."""
+
+    @parameterized.named_parameters(
+        *((key, key) for key in copula_base._CONDITIONAL_SERIALIZED_KEYS)
+    )
+    def test_missing_key_raises_value_error(self, key):
+        """Each top-level key is required."""
+        with self.assertRaisesRegex(ValueError, "expects the keys"):
+            copula_base.ConditionalMetalogCopula.loads(
+                self._edited(lambda p: p.pop(key))
+            )
+
+    def test_joint_model_file_raises_value_error(self):
+        """A joint model's file isn't a scenario's."""
+        with self.assertRaisesRegex(ValueError, "expects the keys"):
+            copula_base.ConditionalMetalogCopula.loads(self.model.dumps())
+
+    @parameterized.named_parameters(
+        ("joint_model_format", "format", "metalog_jax.copula"),
+        ("version_2", "format_version", 2),
+        ("version_bool", "format_version", True),
+    )
+    def test_unsupported_format_raises_value_error(self, key, value):
+        """Only the scenario format, version 1, loads."""
+        with self.assertRaisesRegex(ValueError, "^format"):
+            copula_base.ConditionalMetalogCopula.loads(
+                self._edited(lambda p: p.update({key: value}))
+            )
+
+    def test_parent_that_isnt_an_object_raises_value_error(self):
+        """The parent must be a joint model object."""
+        text = self._edited(lambda p: p.update(parent=[]))
+        with self.assertRaisesRegex(ValueError, "JSON object"):
+            copula_base.ConditionalMetalogCopula.loads(text)
+
+    def test_parent_is_checked_as_a_model(self):
+        """The parent goes through the model's own checks."""
+        text = self._edited(lambda p: p["parent"].update(variable_ids=[1, 1, 2]))
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            copula_base.ConditionalMetalogCopula.loads(text)
+
+    @parameterized.named_parameters(
+        ("modes_not_a_list", "modes", 0, "modes must be a list of integers"),
+        ("mode_bool", "modes", [True, 1, 0], "modes must be a list of integers"),
+        ("mode_float", "modes", [2.0, 1, 0], "modes must be a list of integers"),
+        ("lower_not_a_list", "lower", None, "lower must be a list of numbers"),
+        ("lower_string", "lower", ["a", 1.5, None], "lower must be a list of numbers"),
+        ("upper_bool", "upper", [2.0, None, False], "upper must be a list of numbers"),
+        (
+            "upper_nested",
+            "upper",
+            [[2.0], None, None],
+            "upper must be a list of numbers",
+        ),
+    )
+    def test_conditions_of_the_wrong_json_type_raise_value_error(
+        self, key, value, message
+    ):
+        """The modes are integers; the bounds are numbers and nulls."""
+        text = self._edited(lambda p: p.update({key: value}))
+        with self.assertRaisesRegex(ValueError, f"^{message}"):
+            copula_base.ConditionalMetalogCopula.loads(text)
+
+    def test_conditions_of_the_wrong_length_raise_conditions_error(self):
+        """A condition list of the wrong length fails condition()'s shape check."""
+        modes, lower, upper = ([_FREE] * 2, [0.0] * 2, [0.0] * 2)
+        with self.assertRaises(ValueError) as expected:
+            self.model.condition(modes, lower, upper)
+        text = self._edited(lambda p: p.update(modes=modes, lower=lower, upper=upper))
+        with self.assertRaisesWithLiteralMatch(ValueError, str(expected.exception)):
+            copula_base.ConditionalMetalogCopula.loads(text)
+
+    @parameterized.named_parameters(
+        *(
+            (name, name)
+            for name in ("equal_below_column_1", "empty_interval", "negative_mode")
+        )
+    )
+    def test_invalid_condition_raises_the_conditions_error(self, name):
+        """An edited condition fails with condition()'s exact message."""
+        modes, lower, upper = _rejected(name)
+        with self.assertRaises(ValueError) as expected:
+            self.model.condition(modes, lower, upper)
+        text = self._edited(
+            lambda p: p.update(
+                modes=modes.tolist(), lower=lower.tolist(), upper=upper.tolist()
+            )
+        )
+        with self.assertRaisesWithLiteralMatch(ValueError, str(expected.exception)):
+            copula_base.ConditionalMetalogCopula.loads(text)
+
+    def test_loading_with_another_scenario_class_raises_value_error(self):
+        """A file of the family's scenario can't load through an unrelated class."""
+        with self.assertRaisesRegex(ValueError, "_OvershootScenario.loads"):
+            _OvershootScenario.loads(self.text)
 
 
 if __name__ == "__main__":

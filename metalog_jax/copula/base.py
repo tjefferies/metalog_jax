@@ -30,6 +30,13 @@ own metalog JSON with a type tag. Each family writes and reads its own
 ``_FAMILY_LOADERS``, which names its module, imported only when a file of that
 family loads, so this module never imports a family module.
 
+A scenario saves as the JSON of contracts/json-format.md § Conditioned
+scenario: its own format name and version, the parent model's JSON, the modes
+by integer value, and the bounds as given, an infinite bound as ``null``. No
+cached leaf is saved: ``ConditionalMetalogCopula.loads`` loads the parent,
+checks the conditions as ``condition`` does, and calls the family's
+``_condition_single`` again, so every cached leaf is recomputed.
+
 ``MetalogCopula.condition`` conditions a model on a scenario: each variable
 ``FREE``, ``EQUAL`` to a value, or in an ``INTERVAL``. It checks the arrays'
 shapes and the rules every family shares in ``_validate_condition``, which
@@ -64,12 +71,16 @@ Functions:
     _conditional_clamp: A scenario's per-variable logit clamp (private).
     _conditional_sample_values: A scenario's clamped samples (private).
     _is_json_int: Whether a parsed JSON value is an integer, not a bool (private).
+    _is_json_number: Whether a parsed JSON value is a number, not a bool (private).
     _check_json_keys: Check a parsed JSON object's keys, raising ValueError.
     _check_format: Check a file's format name and version (private).
     _load_family: The family's model class, after the estimator check (private).
     _load_variable_ids: Parse and check a file's variable IDs (private).
     _marginal_json: One marginal's saved entry, its type tag and JSON (private).
     _load_marginal: Rebuild and re-certify one saved marginal (private).
+    _bounds_json: A scenario's bounds as saved, infinities as null (private).
+    _load_conditions: Parse a saved scenario's modes and bounds (private).
+    _load_bounds: Parse one saved bound list, null as an infinity (private).
 
 Every family's sampler draws its uniforms from ``_stream_uniforms``: variable j
 from the stream of its ID, never of its column, so reordering or adding
@@ -134,6 +145,10 @@ _FORMAT_NAME = "metalog_jax.copula"
 # The newest format_version this release writes. It reads every version from 1
 # up to this one (Principle VII).
 _FORMAT_VERSION = 1
+# The saved-file format of a conditioned scenario, and the newest version of it
+# this release writes and reads
+_CONDITIONAL_FORMAT_NAME = "metalog_jax.copula.conditional"
+_CONDITIONAL_FORMAT_VERSION = 1
 
 # The keys a saved joint model holds, in the order dumps writes them
 _SERIALIZED_KEYS = (
@@ -144,6 +159,15 @@ _SERIALIZED_KEYS = (
     "variable_ids",
     "marginals",
     "parameters",
+)
+# The keys a saved scenario holds, in the order dumps writes them
+_CONDITIONAL_SERIALIZED_KEYS = (
+    "format",
+    "format_version",
+    "parent",
+    "modes",
+    "lower",
+    "upper",
 )
 # The keys of each saved marginal entry
 _MARGINAL_ENTRY_KEYS = ("type", "model")
@@ -818,6 +842,18 @@ def _is_json_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_json_number(value: object) -> bool:
+    """Whether a parsed JSON value is a number; ``true`` and ``false`` aren't.
+
+    Args:
+        value: The value from ``json.loads``.
+
+    Returns:
+        bool: True for an int or a float other than a bool.
+    """
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
 def _check_json_keys(where: str, found: object, keys: tuple[str, ...]) -> dict:
     """Check that a parsed JSON value is an object with exactly the given keys.
 
@@ -857,27 +893,38 @@ def _check_json_keys(where: str, found: object, keys: tuple[str, ...]) -> dict:
     return found
 
 
-def _check_format(name: object, version: object) -> None:
-    """Check a saved model's format name and version.
+def _check_format(
+    name: object,
+    version: object,
+    *,
+    expected_name: str = _FORMAT_NAME,
+    newest_version: int = _FORMAT_VERSION,
+) -> None:
+    """Check a saved file's format name and version.
 
     Args:
         name: The file's ``format``.
         version: The file's ``format_version``.
+        expected_name: The format the reader expects: a joint model's
+            ``_FORMAT_NAME`` by default, or ``_CONDITIONAL_FORMAT_NAME``.
+        newest_version: The newest version of that format the reader supports.
 
     Raises:
-        ValueError: If the name isn't ``_FORMAT_NAME``, or the version isn't an
-            integer from 1 to ``_FORMAT_VERSION``.
+        ValueError: If the name isn't ``expected_name``, or the version isn't
+            an integer from 1 to ``newest_version``.
+
+    Example:
+        >>> _check_format("metalog_jax.copula", 1)
+        >>> _check_format("metalog_jax.copula", 1, expected_name="other")
+        Traceback (most recent call last):
+            ...
+        ValueError: format must be 'other', got 'metalog_jax.copula'
     """
-    if name != _FORMAT_NAME:
-        raise ValueError(f"format must be {_FORMAT_NAME!r}, got {name!r}")
-    supported = (
-        isinstance(version, int)
-        and not isinstance(version, bool)
-        and 1 <= version <= _FORMAT_VERSION
-    )
-    if not supported:
+    if name != expected_name:
+        raise ValueError(f"format must be {expected_name!r}, got {name!r}")
+    if not (_is_json_int(version) and 1 <= version <= newest_version):
         raise ValueError(
-            f"format_version must be an integer from 1 to {_FORMAT_VERSION}, "
+            f"format_version must be an integer from 1 to {newest_version}, "
             f"got {version!r}; a newer version needs a newer metalog_jax"
         )
 
@@ -998,6 +1045,106 @@ def _load_marginal(index: int, entry: object) -> MetalogBase:
     except checkify.JaxRuntimeError as exc:
         raise checkify.JaxRuntimeError(f"marginal {index}: {exc}") from exc
     return marginal
+
+
+def _bounds_json(
+    where: str, values: jax.Array, ignored: jax.Array, infinity: float
+) -> list[float | None]:
+    """Return a scenario's bounds as ``dumps`` writes them.
+
+    A finite bound is written as given, never clipped. The bound's own
+    infinity (-inf for ``lower``, +inf for ``upper``) is written as ``null``,
+    and so is any other non-finite entry a mode ignores, NaN included: JSON
+    has no token for it, and the scenario never reads it, so the reloaded
+    scenario, whose entry is that infinity, gives the same outputs.
+
+    Args:
+        where: ``"lower"`` or ``"upper"``, for the message.
+        values: The (d,) bounds.
+        ignored: The (d,) booleans: True where the mode ignores the entry.
+        infinity: The infinity ``null`` stands for: -inf or +inf.
+
+    Returns:
+        list[float | None]: The d entries, ``None`` for ``null``.
+
+    Raises:
+        ValueError: If an entry a mode reads is NaN or the other infinity,
+            which ``condition`` never accepts.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> values = jnp.array([1.5, jnp.inf, jnp.nan])
+        >>> _bounds_json("upper", values, jnp.array([False, False, True]), jnp.inf)
+        [1.5, None, None]
+    """
+    saved: list[float | None] = []
+    for index, (value, skip) in enumerate(
+        zip(np.asarray(values).tolist(), np.asarray(ignored).tolist(), strict=True)
+    ):
+        if math.isfinite(value):
+            saved.append(value)
+        elif value == infinity or skip:
+            saved.append(None)
+        else:
+            raise ValueError(
+                f"{where}[{index}] is {value}, which a file can't hold for a "
+                "mode that reads it"
+            )
+    return saved
+
+
+def _load_conditions(
+    payload: dict,
+) -> tuple[list[int], list[float], list[float]]:
+    """Parse a saved scenario's modes and bounds, ``null`` as an infinity.
+
+    Only the JSON types are checked here; the shapes and the values go through
+    the checks ``condition`` runs.
+
+    Args:
+        payload: The parsed scenario, its keys already checked.
+
+    Returns:
+        tuple[list[int], list[float], list[float]]: The modes, and the lower
+        and upper bounds, ``null`` read as -inf in ``lower`` and +inf in
+        ``upper``.
+
+    Raises:
+        ValueError: If ``modes`` isn't a list of integers, or a bound list
+            isn't a list of numbers and nulls.
+
+    Example:
+        >>> saved = {"modes": [2, 0], "lower": [1, None], "upper": [None, None]}
+        >>> _load_conditions(saved)
+        ([2, 0], [1.0, -inf], [inf, inf])
+    """
+    modes = payload["modes"]
+    if not isinstance(modes, list) or not all(_is_json_int(m) for m in modes):
+        raise ValueError(f"modes must be a list of integers, got {modes!r}")
+    lower = _load_bounds("lower", payload["lower"], -math.inf)
+    upper = _load_bounds("upper", payload["upper"], math.inf)
+    return modes, lower, upper
+
+
+def _load_bounds(where: str, saved: object, infinity: float) -> list[float]:
+    """Parse one saved bound list, ``null`` as the given infinity.
+
+    Args:
+        where: ``"lower"`` or ``"upper"``, for the message.
+        saved: The file's list.
+        infinity: The infinity ``null`` stands for: -inf or +inf.
+
+    Returns:
+        list[float]: The bounds.
+
+    Raises:
+        ValueError: If ``saved`` isn't a list of numbers and nulls.
+    """
+    if not isinstance(saved, list) or not all(
+        value is None or _is_json_number(value) for value in saved
+    ):
+        raise ValueError(f"{where} must be a list of numbers and nulls, got {saved!r}")
+    return [infinity if value is None else float(value) for value in saved]
 
 
 @struct.dataclass
@@ -1193,7 +1340,7 @@ class MetalogCopula:
         """Build the family's scenario for one condition.
 
         Every family overrides this hook. ``condition`` calls it, and
-        ``ConditionalMetalogCopula.loads`` will too, once
+        ``ConditionalMetalogCopula.loads`` does too, once
         ``_validate_condition`` has passed, so the arrays have shape (d,) and
         meet the shared rules: known modes, ``EQUAL`` values strictly inside the
         support, and ``INTERVAL`` ends ordered and overlapping the support. The
@@ -1747,9 +1894,27 @@ class MetalogCopula:
             >>> bool(np.array_equal(loaded.cdf(data[:5]), model.cdf(data[:5])))
             True
         """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
-        payload = _check_json_keys(
-            "A saved copula model", json.loads(json_string), _SERIALIZED_KEYS
-        )
+        return cls._from_json_object(json.loads(json_string))
+
+    @classmethod
+    def _from_json_object(cls, saved: object) -> "MetalogCopula":
+        """Load a model from its parsed JSON, as ``loads`` describes.
+
+        ``loads`` calls it on the parsed file, and
+        ``ConditionalMetalogCopula.loads`` on a scenario's ``parent``.
+
+        Args:
+            saved: The parsed joint model object.
+
+        Returns:
+            MetalogCopula: The model, an instance of the saved family's class.
+
+        Raises:
+            ValueError: As ``loads`` does.
+            NotImplementedError: As ``loads`` does.
+            checkify.JaxRuntimeError: As ``loads`` does.
+        """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
+        payload = _check_json_keys("A saved copula model", saved, _SERIALIZED_KEYS)
         _check_format(payload["format"], payload["format_version"])
         model_class = _load_family(payload["family"], payload["estimator"], cls)
         variable_ids = _load_variable_ids(payload["variable_ids"])
@@ -2193,3 +2358,172 @@ class ConditionalMetalogCopula:
         """  # noqa: DOC502 -- the parent's helper raises these
         self.parent._assert_marginals_fitted()
         return _conditional_sample_values(self, rv_params)
+
+    # Saving and loading (contracts/json-format.md § Conditioned scenario)
+
+    def dumps(self) -> str:
+        """Serialize the scenario to the JSON of contracts/json-format.md.
+
+        The file holds the format name ``"metalog_jax.copula.conditional"``
+        and its version, the parent as the object its own ``dumps`` writes,
+        the modes by integer value, and ``lower`` and ``upper`` as given, not
+        clipped to the support. A ``null`` stands for -inf in ``lower`` and
+        +inf in ``upper``. An entry a mode ignores (both ends of a ``FREE``
+        variable, the upper end of an ``EQUAL`` one) is written as given when
+        it is finite, and as ``null`` otherwise, NaN included, since JSON has
+        no token for NaN; the reloaded entry is then the infinity, which no
+        output reads. No cached leaf is written: ``loads`` recomputes them. The
+        file holds only standard JSON tokens.
+
+        A batched scenario, from (K, d) conditions, has a leading batch axis
+        on every leaf; it is detected by ``modes`` having a shape other than
+        (d,), and rejected.
+
+        Returns:
+            str: The JSON.
+
+        Raises:
+            ValueError: If the scenario is batched, an entry a mode reads is
+                NaN or the wrong infinity, or the parent's ``dumps`` raises.
+        """  # noqa: DOC502 -- the parent's dumps raises it too
+        dim = self.parent.dim
+        shape = jnp.shape(self.modes)
+        if shape != (dim,):
+            raise ValueError(
+                f"dumps saves one scenario, but modes has shape {shape}, not "
+                f"({dim},): a batched scenario can't be serialized; save each "
+                "scenario of the batch on its own"
+            )
+        free = self.modes == ConditionMode.FREE
+        payload = {
+            "format": _CONDITIONAL_FORMAT_NAME,
+            "format_version": _CONDITIONAL_FORMAT_VERSION,
+            "parent": json.loads(self.parent.dumps()),
+            "modes": [int(mode) for mode in np.asarray(self.modes)],
+            "lower": _bounds_json("lower", self.lower, free, -math.inf),
+            "upper": _bounds_json(
+                "upper", self.upper, self.modes != ConditionMode.INTERVAL, math.inf
+            ),
+        }
+        return json.dumps(payload, allow_nan=False)
+
+    @classmethod
+    def loads(cls, json_string: str) -> "ConditionalMetalogCopula":
+        """Load a scenario from the JSON that ``dumps`` writes.
+
+        Call it on ``ConditionalMetalogCopula``: it reads the parent's
+        ``family`` and returns that family's scenario. Called on a family's
+        scenario class, it also checks that the file holds that family.
+        Loading follows contracts/json-format.md § Loading rules, in this
+        order:
+
+        1. The top-level keys must be exactly those ``dumps`` writes, the
+           format ``"metalog_jax.copula.conditional"``, and the version 1
+           to 1.
+        2. The parent loads as ``MetalogCopula.loads`` loads a model, with
+           every check it makes.
+        3. The modes must be a list of integers, and each bound list a list
+           of numbers and nulls.
+        4. The conditions go through the checks ``condition`` runs, in its
+           order and with its messages: their shapes, the rules every family
+           shares, then the family's own rules in its ``_condition_single``,
+           which computes every cached leaf again (FR-026).
+
+        "Identical" outputs after a reload means bit-for-bit, on the same
+        backend, platform and library versions (FR-007). A file loaded by a
+        later release, whose tuning constants may differ, gives outputs within
+        the documented tolerances instead (FR-028).
+
+        Args:
+            json_string: The JSON that ``dumps`` wrote.
+
+        Returns:
+            ConditionalMetalogCopula: The scenario, an instance of the parent
+            family's scenario class.
+
+        Raises:
+            ValueError: If the JSON is malformed, a key is missing or unknown,
+                the format or version is unsupported, the parent fails to
+                load, a condition fails a check of ``condition``, or the
+                family's scenario isn't an instance of the class ``loads`` was
+                called on.
+            NotImplementedError: If the parent's family can't be loaded yet.
+            checkify.JaxRuntimeError: If a marginal fails its certificate.
+
+        Example:
+            >>> import jax.numpy as jnp
+            >>> import numpy as np
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.copula.enums import ConditionMode
+            >>> from metalog_jax.copula.fit import fit_copula
+            >>> data = np.random.default_rng(0).standard_normal((200, 2))
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.Feasible,
+            ...     lower_bound=0.0, upper_bound=0.0, num_terms=3
+            ... )
+            >>> model = fit_copula(data, params, [101, 205])
+            >>> scenario = model.condition(
+            ...     [ConditionMode.INTERVAL, ConditionMode.FREE],
+            ...     [0.5, -jnp.inf],
+            ...     [jnp.inf, jnp.inf],
+            ... )
+            >>> text = scenario.dumps()
+            >>> loaded = ConditionalMetalogCopula.loads(text)
+            >>> type(loaded).__name__, loaded.dumps() == text
+            ('EmpiricalBetaConditionalMetalogCopula', True)
+            >>> bool(np.array_equal(loaded.log_weights, scenario.log_weights))
+            True
+        """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
+        payload = _check_json_keys(
+            "A saved copula scenario",
+            json.loads(json_string),
+            _CONDITIONAL_SERIALIZED_KEYS,
+        )
+        _check_format(
+            payload["format"],
+            payload["format_version"],
+            expected_name=_CONDITIONAL_FORMAT_NAME,
+            newest_version=_CONDITIONAL_FORMAT_VERSION,
+        )
+        parent = MetalogCopula._from_json_object(payload["parent"])
+        modes, lower, upper = _condition_arrays(parent.dim, *_load_conditions(payload))
+        _validate_condition(parent.marginals, modes, lower, upper)
+        scenario = parent._condition_single(modes, lower, upper)
+        if not isinstance(scenario, cls):
+            raise ValueError(
+                f"The file holds a {type(scenario).__name__}, which "
+                f"{cls.__name__}.loads can't return; load it with "
+                "ConditionalMetalogCopula.loads"
+            )
+        return scenario
+
+    def save(self, path: Path) -> None:
+        """Save the scenario to a JSON file: exactly the text ``dumps`` returns.
+
+        Args:
+            path: The file to write, UTF-8.
+
+        Raises:
+            ValueError: As ``dumps`` does.
+        """  # noqa: DOC502 -- dumps raises it
+        Path(path).write_text(self.dumps(), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> "ConditionalMetalogCopula":
+        """Load a scenario from a file that ``save`` wrote, as ``loads`` does.
+
+        Args:
+            path: The file to read, UTF-8.
+
+        Returns:
+            ConditionalMetalogCopula: The scenario, an instance of the parent
+            family's scenario class.
+
+        Raises:
+            ValueError: As ``loads`` does.
+            NotImplementedError: As ``loads`` does.
+            checkify.JaxRuntimeError: As ``loads`` does.
+        """  # noqa: DOC502 -- loads raises these
+        return cls.loads(Path(path).read_text(encoding="utf-8"))
