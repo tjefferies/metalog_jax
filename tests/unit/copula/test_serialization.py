@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""Tests for saving and loading empirical beta copula models and scenarios.
+"""Tests for saving and loading copula models and scenarios of both families.
 
 A fitted model serializes with ``model.dumps()`` and ``model.save(path)``, and
 loads with the classmethods ``MetalogCopula.loads(s)`` and
@@ -35,6 +35,21 @@ file failing with the error ``condition`` raises (FR-026), the reload after
 batched-scenario rejection. The conditional classes are looked up on their
 modules when a test runs, so this module imports without them.
 
+The Student-t cases mirror these. The model's ``parameters`` block holds
+exactly ``correlation``, ``df``, ``df_method`` and ``projected``; the Cholesky
+factor is left out and recomputed on load. They cover the round trip of a
+profile-likelihood fit, a fixed-``df`` fit and a fit whose correlation was
+projected; a ``correlation`` that isn't a positive definite correlation matrix
+against the eigenvalue floor, or a ``df`` of 0 or less, rejected on load;
+stream IDs checked as the fit checks them; ``EQUAL`` scenarios round-tripped,
+with their cached leaves recomputed; an ``INTERVAL`` mode in a file rejected
+with ``condition()``'s error; and the reload after ``_Higham.ITERATIONS``,
+``_DfGrid.VALUES`` and ``_Blocks.QUERY`` change, and after
+``_Floors.EIGENVALUE`` goes down, the only way it may move (FR-028). The
+Student-t module is imported when a test runs, so these cases fail on their
+own while it is missing. The Student-t CDFs aren't compared here: they are
+numerical, with their own tolerance, and are checked in their own tests.
+
 Tuning Enums are patched by setting a member's ``_value_``, which is what
 ``.value`` reads, with JAX's caches cleared around each patch.
 
@@ -45,6 +60,7 @@ instead, because a new padding changes the shapes that sums reduce over.
 
 import contextlib
 import functools
+import importlib
 import json
 import math
 import tempfile
@@ -72,8 +88,12 @@ from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
 from metalog_jax.copula.enums import (
     ConditionMode,
     CopulaFamily,
+    DegreesOfFreedomMethod,
     DependenceEstimator,
+    _Blocks,
+    _DfGrid,
     _Floors,
+    _Higham,
     _RankLattice,
     _RankPadding,
 )
@@ -159,13 +179,15 @@ def _sampling_params():
     )
 
 
-def _outputs(model, data):
-    """Every evaluator at fixed points, and every sampler with a fixed seed.
+def _outputs(model, data, *, evaluators=_EVALUATORS):
+    """The evaluators at fixed points, and every sampler with a fixed seed.
 
     Args:
         model: The copula model.
         data: The (n, d) data the model was fitted to; its first rows are the
             joint evaluators' points, inside every marginal's support.
+        evaluators: The evaluators to call. The copula ones take uniforms, and
+            the joint ones take the data's first rows.
 
     Returns:
         dict: Each method's name mapped to its result as a NumPy array.
@@ -173,8 +195,10 @@ def _outputs(model, data):
     rng = np.random.default_rng(_SEED + 1)
     uniforms = jnp.asarray(rng.uniform(0.01, 0.99, (_NUM_POINTS, len(_IDS))))
     points = jnp.asarray(data[:_NUM_POINTS])
-    results = {name: getattr(model, name)(uniforms) for name in _COPULA_METHODS}
-    results.update({name: getattr(model, name)(points) for name in _JOINT_METHODS})
+    results = {
+        name: getattr(model, name)(uniforms if name in _COPULA_METHODS else points)
+        for name in evaluators
+    }
     results.update(
         {name: getattr(model, name)(_sampling_params()) for name in _SAMPLERS}
     )
@@ -232,10 +256,19 @@ class _FittedModelTestCase(parameterized.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        """Fit a three-variable model with Metalog and SPTMetalog marginals."""
+        """Fit the class's model."""
         super().setUpClass()
-        cls.data = _correlated_data(np.random.default_rng(_SEED), _NUM_ROWS)
-        cls.model = fit_copula(cls.data, list(_ENTRIES), list(_IDS))
+        cls.data, cls.model = cls._fit()
+
+    @staticmethod
+    def _fit():
+        """A three-variable empirical beta model, Metalog and SPTMetalog marginals.
+
+        Returns:
+            tuple: The (n, d) data and the model fitted to it.
+        """
+        data = _correlated_data(np.random.default_rng(_SEED), _NUM_ROWS)
+        return data, fit_copula(data, list(_ENTRIES), list(_IDS))
 
     def setUp(self):
         """Save the shared model, so each test fails on its own without dumps."""
@@ -694,12 +727,24 @@ def _tail_values(model):
 class _ConditionedScenarioTestCase(parameterized.TestCase):
     """Conditions the shared model on the mixed scenario, and saves its JSON."""
 
+    # The (modes, lower, upper) the class's scenario is conditioned on
+    conditions = _SCENARIOS["mixed"]
+
     @classmethod
     def setUpClass(cls):
-        """Fit the model, and condition it on the mixed scenario."""
+        """Fit the model, and condition it on the class's conditions."""
         super().setUpClass()
-        cls.data, cls.model = _conditional_fit()
-        cls.scenario = cls.model.condition(*_SCENARIOS["mixed"])
+        cls.data, cls.model = cls._fit()
+        cls.scenario = cls.model.condition(*cls.conditions)
+
+    @staticmethod
+    def _fit():
+        """The shared data and its empirical beta model.
+
+        Returns:
+            tuple: The (n, d) data and the model fitted to it.
+        """
+        return _conditional_fit()
 
     def setUp(self):
         """Save the scenario, so each test fails on its own without dumps."""
@@ -737,6 +782,22 @@ class _ConditionedScenarioTestCase(parameterized.TestCase):
             payload["upper"] = _bounds_json(upper)
 
         return self._edited(edit)
+
+    def _assert_load_raises_conditions_error(self, modes, lower, upper):
+        """Assert loads raises the ValueError that condition() raises.
+
+        Args:
+            modes: The mode of each variable, as integers.
+            lower: The lower bounds, as floats.
+            upper: The upper bounds, as floats.
+        """
+        with self.assertRaises(ValueError) as condition_error:
+            self.model.condition(modes, lower, upper)
+        text = self._with_conditions(modes, lower, upper)
+        with self.assertRaisesWithLiteralMatch(
+            ValueError, str(condition_error.exception)
+        ):
+            copula_base.ConditionalMetalogCopula.loads(text)
 
 
 class ConditionalRoundTripTest(_ConditionedScenarioTestCase):
@@ -942,22 +1003,6 @@ _INVALID_CONDITIONS = (
 class ConditionErrorsOnLoadTest(_ConditionedScenarioTestCase):
     """Edited conditions fail to load with condition()'s error (FR-026)."""
 
-    def _assert_load_raises_conditions_error(self, modes, lower, upper):
-        """Assert loads raises the ValueError that condition() raises.
-
-        Args:
-            modes: The mode of each variable, as integers.
-            lower: The lower bounds, as floats.
-            upper: The upper bounds, as floats.
-        """
-        with self.assertRaises(ValueError) as condition_error:
-            self.model.condition(modes, lower, upper)
-        text = self._with_conditions(modes, lower, upper)
-        with self.assertRaisesWithLiteralMatch(
-            ValueError, str(condition_error.exception)
-        ):
-            copula_base.ConditionalMetalogCopula.loads(text)
-
     @parameterized.named_parameters(*_INVALID_CONDITIONS)
     def test_invalid_condition_raises_the_condition_error(self, modes, lower, upper):
         """A bad EQUAL value, interval or mode fails as condition() fails."""
@@ -1012,6 +1057,641 @@ class BatchedScenarioTest(parameterized.TestCase):
         batched = model.condition(modes, lower, upper)
         with self.assertRaises(ValueError):
             batched.dumps()
+
+
+# Student-t models and scenarios (contracts/json-format.md § parameters for
+# STUDENT_T)
+
+_STUDENT_T_MODULE = "metalog_jax.copula.student_t"
+_STUDENT_T_PARAMETER_KEYS = ("correlation", "df", "df_method", "projected")
+_FIXED_DF = 4.0
+
+# The fits the model cases cover: df chosen on the grid, df given, and a Kendall
+# estimate that isn't positive definite, so Higham's projection repairs it
+_PROFILE_LIKELIHOOD = "profile_likelihood"
+_FIXED = "fixed_df"
+_PROJECTED = "projected"
+_FIT_KINDS = (_PROFILE_LIKELIHOOD, _FIXED, _PROJECTED)
+
+# In the projected fit's data, the second column reverses the first column's
+# lowest rows and the third its highest rows, two disjoint blocks of this many.
+# The pairs discordant in (2, 3) are then those discordant in (1, 2) and in
+# (1, 3), so tau_23 = tau_12 + tau_13 - 1 and the matrix sin(pi tau / 2) is
+# singular (its smallest eigenvalue about -1e-16), below the 1e-10 floor.
+_REVERSED_BLOCK = 60
+
+# The Student-t CDFs are numerical and tested on their own, so these are the
+# evaluators compared here
+_STUDENT_T_EVALUATORS = ("copula_logpdf", "copula_pdf", "logpdf", "pdf")
+
+# contracts/python-api.md § Tolerances, for a reload after a tuning Enum
+# changed (FR-028), which isn't bit-for-bit (research.md R22):
+# - "Student-t copula_logpdf and logpdf": absolute 1e-8 on the log density;
+# - densities: a relative 1e-8, what an absolute 1e-8 on the log means.
+_STUDENT_T_TOLERANCES = {
+    "copula_logpdf": {"atol": 1e-8, "rtol": 0.0},
+    "logpdf": {"atol": 1e-8, "rtol": 0.0},
+    "copula_pdf": {"atol": 0.0, "rtol": 1e-8},
+    "pdf": {"atol": 0.0, "rtol": 1e-8},
+}
+# contracts/python-api.md § Tolerances, "Student-t EQUAL conditional cdf, ppf
+# and logpdf": cdf absolute 1e-10, ppf relative 1e-8, logpdf absolute 1e-8 on
+# the log density, and pdf a relative 1e-8, what that means for the density.
+_STUDENT_T_CONDITIONAL_TOLERANCES = {
+    "logpdf": {"atol": 1e-8, "rtol": 0.0},
+    "pdf": {"atol": 0.0, "rtol": 1e-8},
+    "cdf": {"atol": 1e-10, "rtol": 0.0},
+    "ppf": {"atol": 0.0, "rtol": 1e-8},
+}
+
+# Tuning values a later release might choose. None of them is read on load:
+# the Higham iterations and the df grid are fit-time only, and the query tile
+# changes how the evaluators' work is split, not the saved parameters. Eight
+# points per tile split the 25 query points into four overlapping tiles.
+_FEW_HIGHAM_ITERATIONS = 7
+_COARSE_DF_GRID = (3.0, 30.0)
+_SMALL_QUERY_BLOCK = 8
+# The eigenvalue floor may only go down (FR-028)
+_LOWER_EIGENVALUE_FLOOR = 1e-12
+
+# The cached leaves of data-model.md StudentTConditionalMetalogCopula,
+# recomputed on load and never written. The conditional df isn't checked as
+# absent by name, because the parent's parameters hold a "df" key.
+_STUDENT_T_CACHED_LEAVES = ("location", "scale_cholesky", "df")
+_STUDENT_T_UNWRITTEN_LEAVES = ("location", "scale_cholesky")
+
+# EQUAL conditions only: the Student-t family rejects every INTERVAL. The
+# second variable's support is (0, +inf).
+_STUDENT_T_SCENARIOS = {
+    "equal_first": (
+        (_EQUAL, _FREE, _FREE),
+        (0.3, -_INF, -_INF),
+        (_INF, _INF, _INF),
+    ),
+    "equal_first_two": (
+        (_EQUAL, _EQUAL, _FREE),
+        (0.3, 1.2, -_INF),
+        (_INF, _INF, _INF),
+    ),
+    "all_free": ((_FREE,) * 3, (-_INF,) * 3, (_INF,) * 3),
+    "all_equal": ((_EQUAL,) * 3, (0.3, 1.2, -0.4), (_INF,) * 3),
+}
+
+# Conditions a file may be edited to hold that a Student-t condition() rejects:
+# (modes, lower, upper)
+_STUDENT_T_INVALID_CONDITIONS = (
+    (
+        "interval_inside_the_support",
+        (_FREE, _INTERVAL, _FREE),
+        (-_INF, 0.5, -_INF),
+        (_INF, 2.0, _INF),
+    ),
+    (
+        "whole_line_interval",
+        (_INTERVAL, _FREE, _FREE),
+        (-_INF, -_INF, -_INF),
+        (_INF, _INF, _INF),
+    ),
+    (
+        "interval_beside_an_equal",
+        (_EQUAL, _INTERVAL, _FREE),
+        (0.3, -5.0, -_INF),
+        (_INF, 2.0, _INF),
+    ),
+    (
+        "equal_on_the_lower_bound",
+        (_FREE, _EQUAL, _FREE),
+        (-_INF, 0.0, -_INF),
+        (_INF, _INF, _INF),
+    ),
+)
+
+# A correlation whose first two variables are nearly identical: its smallest
+# eigenvalue is 1 - rho = 5e-11, below the 1e-10 floor and above the lower one.
+_BETWEEN_FLOORS_RHO = 1.0 - 5e-11
+_BETWEEN_FLOORS = [
+    [1.0, _BETWEEN_FLOORS_RHO, 0.3],
+    [_BETWEEN_FLOORS_RHO, 1.0, 0.3],
+    [0.3, 0.3, 1.0],
+]
+
+# Correlations a file may be edited to hold, each rejected on load
+_INVALID_CORRELATIONS = (
+    # Eigenvalues near -0.8, 1.9 and 1.9
+    (
+        "indefinite",
+        [[1.0, 0.9, -0.9], [0.9, 1.0, 0.9], [-0.9, 0.9, 1.0]],
+    ),
+    # The first two variables identical: an eigenvalue of 0
+    (
+        "singular",
+        [[1.0, 1.0, 0.3], [1.0, 1.0, 0.3], [0.3, 0.3, 1.0]],
+    ),
+    ("below_the_eigenvalue_floor", _BETWEEN_FLOORS),
+    (
+        "not_symmetric",
+        [[1.0, 0.5, 0.2], [0.4, 1.0, 0.1], [0.2, 0.1, 1.0]],
+    ),
+    (
+        "diagonal_not_one",
+        [[2.0, 0.5, 0.2], [0.5, 1.0, 0.1], [0.2, 0.1, 1.0]],
+    ),
+    ("too_few_variables", [[1.0, 0.5], [0.5, 1.0]]),
+    (
+        "ragged",
+        [[1.0, 0.5, 0.2], [0.5, 1.0], [0.2, 0.1, 1.0]],
+    ),
+)
+
+
+def _student_t():
+    """The Student-t module, imported when a test runs.
+
+    Returns:
+        module: ``metalog_jax.copula.student_t``.
+    """
+    return importlib.import_module(_STUDENT_T_MODULE)
+
+
+def _singular_tau_data():
+    """Three columns whose Kendall correlation estimate is singular.
+
+    Each column holds the same normal quantiles; the second and third reverse
+    disjoint blocks of the first's order (see ``_REVERSED_BLOCK``).
+
+    Returns:
+        numpy.ndarray: The (n, 3) data.
+    """
+    values = stats.norm.ppf((np.arange(_NUM_ROWS) + 0.5) / _NUM_ROWS)
+    low = np.arange(_NUM_ROWS)
+    low[:_REVERSED_BLOCK] = low[:_REVERSED_BLOCK][::-1]
+    high = np.arange(_NUM_ROWS)
+    high[-_REVERSED_BLOCK:] = high[-_REVERSED_BLOCK:][::-1]
+    return np.column_stack([values, values[low], values[high]])
+
+
+@functools.cache
+def _student_t_fit(kind):
+    """The data and Student-t model of one of ``_FIT_KINDS``.
+
+    Args:
+        kind: The fit: df by profile likelihood, df fixed, or a projected
+            correlation (with df fixed).
+
+    Returns:
+        tuple: The (n, d) data and the model fitted to it.
+    """
+    df = None if kind == _PROFILE_LIKELIHOOD else _FIXED_DF
+    if kind == _PROJECTED:
+        data = _singular_tau_data()
+    else:
+        data = _correlated_data(np.random.default_rng(_SEED), _NUM_ROWS)
+    model = fit_copula(
+        data, list(_ENTRIES), list(_IDS), family=CopulaFamily.STUDENT_T, df=df
+    )
+    return data, model
+
+
+@functools.cache
+def _student_t_conditional_fit():
+    """The shared data, and its Student-t model with a lower-bounded marginal.
+
+    Returns:
+        tuple: The (n, d) data and its Student-t model, df by profile
+            likelihood.
+    """
+    data = _correlated_data(np.random.default_rng(_SEED), _NUM_ROWS)
+    model = fit_copula(
+        data,
+        list(_CONDITIONAL_ENTRIES),
+        list(_IDS),
+        family=CopulaFamily.STUDENT_T,
+    )
+    return data, model
+
+
+def _student_t_outputs(model, data):
+    """The compared Student-t evaluators, and every sampler with a fixed seed."""
+    return _outputs(model, data, evaluators=_STUDENT_T_EVALUATORS)
+
+
+@contextlib.contextmanager
+def _patched_fit_tuning():
+    """Patch the Higham iterations, the df grid and the query tile together.
+
+    Yields:
+        None: While the patches are in place.
+    """
+    with (
+        _patched_value(_Higham.ITERATIONS, _FEW_HIGHAM_ITERATIONS),
+        _patched_value(_DfGrid.VALUES, _COARSE_DF_GRID),
+        _patched_value(_Blocks.QUERY, _SMALL_QUERY_BLOCK),
+    ):
+        yield
+
+
+def _assert_same_parameters(loaded, model):
+    """Assert the loaded model's copula parameters are bit-for-bit the saved ones.
+
+    Args:
+        loaded: The reloaded model.
+        model: The model that was saved.
+    """
+    for name in ("correlation", "cholesky", "df", "projected", "variable_ids"):
+        np.testing.assert_array_equal(
+            getattr(loaded, name), getattr(model, name), err_msg=name
+        )
+
+
+class _StudentTModelTestCase(_FittedModelTestCase):
+    """Fits the profile-likelihood Student-t model once, and saves its JSON."""
+
+    @staticmethod
+    def _fit():
+        """The profile-likelihood Student-t model.
+
+        Returns:
+            tuple: The (n, d) data and the model fitted to it.
+        """
+        return _student_t_fit(_PROFILE_LIKELIHOOD)
+
+
+class StudentTRoundTripTest(parameterized.TestCase):
+    """A reloaded Student-t model gives identical outputs (FR-007, FR-026)."""
+
+    def test_the_fits_cover_both_df_methods_and_a_projection(self):
+        """The fits the round trips use are the kinds their names say."""
+        expected = {
+            _PROFILE_LIKELIHOOD: (DegreesOfFreedomMethod.PROFILE_LIKELIHOOD, False),
+            _FIXED: (DegreesOfFreedomMethod.FIXED, False),
+            _PROJECTED: (DegreesOfFreedomMethod.FIXED, True),
+        }
+        for kind, (df_method, projected) in expected.items():
+            _, model = _student_t_fit(kind)
+            self.assertEqual(model.df_method, df_method, msg=kind)
+            self.assertEqual(bool(model.projected), projected, msg=kind)
+
+    @parameterized.named_parameters(*((kind, kind) for kind in _FIT_KINDS))
+    def test_dumps_then_loads_gives_identical_outputs(self, kind):
+        """Every compared evaluator and sampler is bit-for-bit after a reload."""
+        data, model = _student_t_fit(kind)
+        loaded = MetalogCopula.loads(model.dumps())
+        self.assertIsInstance(loaded, _student_t().StudentTMetalogCopula)
+        _assert_outputs_identical(
+            _student_t_outputs(loaded, data), _student_t_outputs(model, data)
+        )
+
+    def test_save_then_load_gives_identical_outputs(self):
+        """Every compared evaluator and sampler is bit-for-bit after save and load."""
+        data, model = _student_t_fit(_PROFILE_LIKELIHOOD)
+        with _temporary_path() as path:
+            model.save(path)
+            loaded = MetalogCopula.load(path)
+        self.assertIsInstance(loaded, _student_t().StudentTMetalogCopula)
+        _assert_outputs_identical(
+            _student_t_outputs(loaded, data), _student_t_outputs(model, data)
+        )
+
+    @parameterized.named_parameters(*((kind, kind) for kind in _FIT_KINDS))
+    def test_reloaded_model_keeps_its_parameters(self, kind):
+        """Correlation, Cholesky factor, df, projected and IDs are identical."""
+        _, model = _student_t_fit(kind)
+        loaded = MetalogCopula.loads(model.dumps())
+        _assert_same_parameters(loaded, model)
+        for name in ("dim", "family", "estimator", "df_method"):
+            self.assertEqual(getattr(loaded, name), getattr(model, name), msg=name)
+        self.assertEqual(
+            [type(m) for m in loaded.marginals], [type(m) for m in model.marginals]
+        )
+
+    def test_the_family_class_loads_its_own_file(self):
+        """Called on StudentTMetalogCopula, loads reads a Student-t file."""
+        _, model = _student_t_fit(_PROFILE_LIKELIHOOD)
+        model_class = _student_t().StudentTMetalogCopula
+        self.assertIsInstance(model_class.loads(model.dumps()), model_class)
+
+    def test_the_other_familys_class_rejects_the_file(self):
+        """EmpiricalBetaMetalogCopula.loads can't return a Student-t model."""
+        _, model = _student_t_fit(_PROFILE_LIKELIHOOD)
+        with self.assertRaises(ValueError):
+            EmpiricalBetaMetalogCopula.loads(model.dumps())
+
+
+class StudentTFileContentsTest(_StudentTModelTestCase):
+    """What a Student-t model's file holds, and leaves out (json-format.md)."""
+
+    def setUp(self):
+        """Parse the saved JSON."""
+        super().setUp()
+        self.payload = json.loads(self.text)
+
+    def test_envelope_holds_exactly_the_joint_model_keys(self):
+        """The top level holds the format, version, enums, IDs, marginals, block."""
+        self.assertCountEqual(self.payload, _TOP_LEVEL_KEYS)
+        self.assertEqual(self.payload["format"], _FORMAT)
+        self.assertEqual(self.payload["format_version"], _FORMAT_VERSION)
+        self.assertEqual(self.payload["variable_ids"], list(_IDS))
+
+    @parameterized.named_parameters(
+        ("family", "family", CopulaFamily.STUDENT_T),
+        ("estimator", "estimator", DependenceEstimator.KENDALL_TAU_B),
+    )
+    def test_enums_are_stored_by_integer_value(self, key, member):
+        """The family and estimator are written as their Enum's integer value."""
+        self.assertIs(type(self.payload[key]), int)
+        self.assertEqual(self.payload[key], member.value)
+
+    def test_parameters_hold_exactly_the_student_t_keys(self):
+        """correlation, df, df_method and projected, and nothing else."""
+        self.assertCountEqual(self.payload["parameters"], _STUDENT_T_PARAMETER_KEYS)
+
+    def test_parameters_hold_the_models_values(self):
+        """Each saved parameter is the model's, the enum by integer value."""
+        parameters = self.payload["parameters"]
+        np.testing.assert_array_equal(parameters["correlation"], self.model.correlation)
+        self.assertEqual(parameters["df"], float(self.model.df))
+        self.assertIs(type(parameters["df_method"]), int)
+        self.assertEqual(
+            parameters["df_method"], DegreesOfFreedomMethod.PROFILE_LIKELIHOOD.value
+        )
+        self.assertIs(parameters["projected"], False)
+
+    def test_the_cholesky_factor_is_absent_from_the_file(self):
+        """The cached Cholesky factor isn't written: load recomputes it."""
+        self.assertNotIn("cholesky", self.text)
+
+    def test_reloaded_cholesky_factor_is_recomputed_identically(self):
+        """The Cholesky factor rebuilt on load is bit-for-bit the fitted one."""
+        loaded = MetalogCopula.loads(self.text)
+        np.testing.assert_array_equal(loaded.cholesky, self.model.cholesky)
+
+    def test_no_data_value_is_stored(self):
+        """No number in the file equals any of the continuous data's values."""
+        stored = set(_numbers(self.payload))
+        self.assertEmpty(stored & set(self.data.ravel().tolist()))
+
+
+class StudentTParameterErrorsTest(_StudentTModelTestCase):
+    """Bad Student-t parameter blocks fail to load with ValueError (FR-026)."""
+
+    @parameterized.named_parameters(*((key, key) for key in _STUDENT_T_PARAMETER_KEYS))
+    def test_missing_parameter_key_raises_value_error(self, key):
+        """Each Student-t parameter is required."""
+        text = self._edited(lambda p: p["parameters"].pop(key))
+        with self.assertRaises(ValueError):
+            MetalogCopula.loads(text)
+
+    @parameterized.named_parameters(
+        ("cholesky", "cholesky", np.eye(len(_IDS)).tolist()),
+        ("row_stream_id", "row_stream_id", _ROW_STREAM_ID),
+        ("ranks", "ranks", [[1.0] * len(_IDS)]),
+    )
+    def test_unknown_parameter_key_raises_value_error(self, key, value):
+        """A key the Student-t block doesn't define is rejected."""
+        text = self._edited(lambda p: p["parameters"].update({key: value}))
+        with self.assertRaises(ValueError):
+            MetalogCopula.loads(text)
+
+    @parameterized.named_parameters(("zero", 0.0), ("negative", -1.0))
+    def test_df_at_or_below_zero_raises_value_error(self, df):
+        """The degrees of freedom must be positive (data-model.md)."""
+        text = self._edited(lambda p: p["parameters"].update(df=df))
+        with self.assertRaises(ValueError):
+            MetalogCopula.loads(text)
+
+    @parameterized.named_parameters(
+        ("above_the_last_value", max(DegreesOfFreedomMethod).value + 1),
+        ("negative", -1),
+    )
+    def test_unknown_df_method_raises_value_error(self, value):
+        """A df_method that isn't a DegreesOfFreedomMethod value is rejected."""
+        text = self._edited(lambda p: p["parameters"].update(df_method=value))
+        with self.assertRaises(ValueError):
+            MetalogCopula.loads(text)
+
+    def test_the_other_familys_estimator_raises_value_error(self):
+        """A Student-t file must name the KENDALL_TAU_B estimator."""
+        estimator = DependenceEstimator.EMPIRICAL_RANKS.value
+        text = self._edited(lambda p: p.update(estimator=estimator))
+        with self.assertRaises(ValueError):
+            MetalogCopula.loads(text)
+
+    @parameterized.named_parameters(*_INVALID_CORRELATIONS)
+    def test_invalid_correlation_raises_value_error(self, correlation):
+        """A correlation that isn't d x d, symmetric, unit-diagonal and PD fails."""
+        text = self._edited(lambda p: p["parameters"].update(correlation=correlation))
+        with self.assertRaises(ValueError):
+            MetalogCopula.loads(text)
+
+
+class StudentTStreamIdErrorsTest(_StudentTModelTestCase):
+    """Bad variable IDs fail to load with the fit's ValueError (FR-018, FR-026)."""
+
+    @parameterized.named_parameters(
+        ("repeated_id", [101, 205, 101]),
+        ("negative_id", [101, -1, 330]),
+    )
+    def test_bad_variable_ids_raise_the_fits_value_error(self, variable_ids):
+        """The load error is the one fit_copula raises for the same IDs."""
+        with self.assertRaises(ValueError) as fit_error:
+            fit_copula(
+                self.data,
+                list(_ENTRIES),
+                variable_ids,
+                family=CopulaFamily.STUDENT_T,
+                df=_FIXED_DF,
+            )
+        text = self._edited(lambda p: p.update(variable_ids=variable_ids))
+        with self.assertRaisesWithLiteralMatch(ValueError, str(fit_error.exception)):
+            MetalogCopula.loads(text)
+
+
+class StudentTTuningChangeTest(_StudentTModelTestCase):
+    """A Student-t file still loads after tuning changes (FR-028, R22)."""
+
+    @parameterized.named_parameters(*((name, name) for name in _STUDENT_T_EVALUATORS))
+    def test_reload_under_new_fit_tuning_matches(self, method):
+        """New Higham iterations, df grid and query tile: outputs still match."""
+        expected = _student_t_outputs(self.model, self.data)[method]
+        with _patched_fit_tuning():
+            loaded = MetalogCopula.loads(self.text)
+            actual = _student_t_outputs(loaded, self.data)[method]
+        np.testing.assert_allclose(actual, expected, **_STUDENT_T_TOLERANCES[method])
+
+    @parameterized.named_parameters(*((kind, kind) for kind in _FIT_KINDS))
+    def test_reload_under_new_fit_tuning_keeps_the_parameters(self, kind):
+        """Load refits nothing: df off the new grid and rho stay as saved."""
+        _, model = _student_t_fit(kind)
+        text = model.dumps()
+        with _patched_fit_tuning():
+            loaded = MetalogCopula.loads(text)
+        _assert_same_parameters(loaded, model)
+        self.assertEqual(loaded.df_method, model.df_method)
+
+    @parameterized.named_parameters(*((kind, kind) for kind in _FIT_KINDS))
+    def test_saved_model_loads_under_a_lower_eigenvalue_floor(self, kind):
+        """Lowering the floor, the only way it may move, never breaks a file."""
+        data, model = _student_t_fit(kind)
+        expected = _student_t_outputs(model, data)
+        text = model.dumps()
+        with _patched_value(_Floors.EIGENVALUE, _LOWER_EIGENVALUE_FLOOR):
+            loaded = MetalogCopula.loads(text)
+            actual = _student_t_outputs(loaded, data)
+        _assert_same_parameters(loaded, model)
+        for method in _STUDENT_T_EVALUATORS:
+            np.testing.assert_allclose(
+                actual[method],
+                expected[method],
+                err_msg=method,
+                **_STUDENT_T_TOLERANCES[method],
+            )
+
+    def test_load_checks_the_correlation_against_the_current_floor(self):
+        """A matrix between the two floors is rejected, then loads once lowered."""
+        text = self._edited(
+            lambda p: p["parameters"].update(correlation=_BETWEEN_FLOORS)
+        )
+        with self.assertRaises(ValueError):
+            MetalogCopula.loads(text)
+        with _patched_value(_Floors.EIGENVALUE, _LOWER_EIGENVALUE_FLOOR):
+            loaded = MetalogCopula.loads(text)
+        np.testing.assert_array_equal(loaded.correlation, _BETWEEN_FLOORS)
+
+
+class _StudentTScenarioTestCase(_ConditionedScenarioTestCase):
+    """Conditions the shared Student-t model on two EQUAL variables."""
+
+    conditions = _STUDENT_T_SCENARIOS["equal_first_two"]
+
+    @staticmethod
+    def _fit():
+        """The shared data and its Student-t model.
+
+        Returns:
+            tuple: The (n, d) data and the model fitted to it.
+        """
+        return _student_t_conditional_fit()
+
+
+class StudentTConditionalRoundTripTest(_StudentTScenarioTestCase):
+    """A reloaded Student-t scenario gives identical outputs (FR-007, FR-026)."""
+
+    @parameterized.named_parameters(*((name, name) for name in _STUDENT_T_SCENARIOS))
+    def test_dumps_then_loads_gives_identical_outputs(self, name):
+        """Every evaluator and rvs is bit-for-bit after dumps and loads."""
+        scenario = self.model.condition(*_STUDENT_T_SCENARIOS[name])
+        loaded = copula_base.ConditionalMetalogCopula.loads(scenario.dumps())
+        _assert_outputs_identical(
+            _conditional_outputs(loaded), _conditional_outputs(scenario)
+        )
+
+    def test_save_then_load_gives_identical_outputs(self):
+        """Every evaluator and rvs is bit-for-bit after save and load."""
+        with _temporary_path() as path:
+            self.scenario.save(path)
+            loaded = copula_base.ConditionalMetalogCopula.load(path)
+        _assert_outputs_identical(
+            _conditional_outputs(loaded), _conditional_outputs(self.scenario)
+        )
+
+    def test_loads_returns_the_student_t_scenario_class(self):
+        """A Student-t parent loads as a Student-t scenario."""
+        module = _student_t()
+        loaded = copula_base.ConditionalMetalogCopula.loads(self.text)
+        self.assertIsInstance(loaded, module.StudentTConditionalMetalogCopula)
+        self.assertIsInstance(loaded.parent, module.StudentTMetalogCopula)
+
+    def test_reloaded_scenario_keeps_its_conditions_and_parent(self):
+        """The modes, bounds and the parent's parameters are identical."""
+        loaded = copula_base.ConditionalMetalogCopula.loads(self.text)
+        for actual, expected in zip(
+            (loaded.modes, loaded.lower, loaded.upper), self.conditions, strict=True
+        ):
+            np.testing.assert_array_equal(actual, expected)
+        _assert_same_parameters(loaded.parent, self.model)
+
+    @parameterized.named_parameters(
+        *((name, name) for name in _STUDENT_T_CACHED_LEAVES)
+    )
+    def test_cached_leaf_is_recomputed_identically_on_load(self, leaf):
+        """Each cached leaf, rebuilt on load, is bit-for-bit the original."""
+        loaded = copula_base.ConditionalMetalogCopula.loads(self.text)
+        np.testing.assert_array_equal(
+            getattr(loaded, leaf), getattr(self.scenario, leaf)
+        )
+
+
+class StudentTConditionalFileContentsTest(_StudentTScenarioTestCase):
+    """What a Student-t scenario's file holds, and leaves out (json-format.md)."""
+
+    def setUp(self):
+        """Parse the saved JSON."""
+        super().setUp()
+        self.payload = json.loads(self.text)
+
+    def test_envelope_holds_exactly_the_scenario_keys(self):
+        """The top level holds the format, version, parent and the conditions."""
+        self.assertCountEqual(self.payload, _CONDITIONAL_KEYS)
+        self.assertEqual(self.payload["format"], _CONDITIONAL_FORMAT)
+        self.assertEqual(self.payload["format_version"], _FORMAT_VERSION)
+
+    def test_parent_is_the_models_own_json(self):
+        """The parent is the joint model object that the model's dumps writes."""
+        self.assertEqual(self.payload["parent"], json.loads(self.model.dumps()))
+
+    def test_conditions_are_written_with_null_for_infinite_bounds(self):
+        """Modes by integer value; infinite bounds as null, finite as numbers."""
+        modes, lower, upper = self.conditions
+        self.assertEqual(self.payload["modes"], list(modes))
+        self.assertEqual(self.payload["lower"], _bounds_json(lower))
+        self.assertEqual(self.payload["upper"], _bounds_json(upper))
+
+    @parameterized.named_parameters(
+        *((name, name) for name in _STUDENT_T_UNWRITTEN_LEAVES)
+    )
+    def test_cached_leaf_is_absent_from_the_file(self, leaf):
+        """No cached leaf is written: load recomputes each one."""
+        self.assertNotIn(leaf, self.text)
+
+
+class StudentTConditionErrorsOnLoadTest(_StudentTScenarioTestCase):
+    """Edited conditions fail to load with condition()'s error (FR-026)."""
+
+    @parameterized.named_parameters(*_STUDENT_T_INVALID_CONDITIONS)
+    def test_invalid_condition_raises_the_condition_error(self, modes, lower, upper):
+        """Any INTERVAL mode, or a bad EQUAL value, fails as condition() fails."""
+        self._assert_load_raises_conditions_error(modes, lower, upper)
+
+
+class StudentTConditionalTuningChangeTest(_StudentTScenarioTestCase):
+    """A Student-t scenario reloads after tuning changes (FR-028, R22)."""
+
+    @parameterized.named_parameters(*((name, name) for name in _CONDITIONAL_EVALUATORS))
+    def test_reload_under_new_fit_tuning_matches(self, method):
+        """New Higham iterations, df grid and query tile: outputs still match."""
+        expected = _conditional_outputs(self.scenario)[method]
+        with _patched_fit_tuning():
+            loaded = copula_base.ConditionalMetalogCopula.loads(self.text)
+            actual = _conditional_outputs(loaded)[method]
+        _assert_same_parameters(loaded.parent, self.model)
+        np.testing.assert_allclose(
+            actual, expected, **_STUDENT_T_CONDITIONAL_TOLERANCES[method]
+        )
+
+    def test_saved_scenario_loads_under_a_lower_eigenvalue_floor(self):
+        """Lowering the floor, the only way it may move, never breaks a file."""
+        expected = _conditional_outputs(self.scenario)
+        with _patched_value(_Floors.EIGENVALUE, _LOWER_EIGENVALUE_FLOOR):
+            loaded = copula_base.ConditionalMetalogCopula.loads(self.text)
+            actual = _conditional_outputs(loaded)
+        _assert_same_parameters(loaded.parent, self.model)
+        for method in _CONDITIONAL_EVALUATORS:
+            np.testing.assert_allclose(
+                actual[method],
+                expected[method],
+                err_msg=method,
+                **_STUDENT_T_CONDITIONAL_TOLERANCES[method],
+            )
 
 
 if __name__ == "__main__":
