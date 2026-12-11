@@ -1000,6 +1000,99 @@ class MetalogBase:
             t = jnp.where(q >= self.upper_bound, jnp.inf, t)
         return t
 
+    @jax.jit
+    def _ppf_logit(self, t: chex.Numeric) -> chex.Numeric:
+        """Return the quantile at y = sigmoid(t), evaluated at the logit t.
+
+        The inverse of ``_cdf_logit``. Working with t rather than y keeps both
+        tails exact, where y itself rounds to 0 or 1, and the BOUNDED back-transform
+        returns a bound rather than NaN where M is large. It doesn't check the fit
+        or the range of t.
+
+        Args:
+            t: Logits of the probabilities, of any shape, in float64.
+
+        Returns:
+            chex.Numeric: Quantile values in the distribution's support, with the
+            shape of t.
+
+        References:
+            Keelin, T. W. (2016). The Metalog Distributions. Decision Analysis,
+            13(4), 243-277. https://doi.org/10.1287/deca.2016.0338
+
+        Example:
+            >>> import jax.numpy as jnp
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogInputData, MetalogParameters
+            >>> from metalog_jax.metalog import fit
+            >>> from metalog_jax.utils import DEFAULT_Y
+            >>>
+            >>> samples = jnp.array([1.2, 2.3, 2.8, 3.5, 4.1, 5.6, 6.2, 7.8, 9.1, 10.5])
+            >>> data = MetalogInputData.from_values(
+            ...     samples, DEFAULT_Y, precomputed_quantiles=False
+            ... )
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
+            ...     method=MetalogFitMethod.Feasible,
+            ...     num_terms=5, lower_bound=0.0, upper_bound=0.0
+            ... )
+            >>> m = fit(data, params)
+            >>> bool(jnp.allclose(m._ppf_logit(jnp.array(0.0)), m.ppf(0.5)))
+            True
+            >>> # sigmoid(-800) rounds to 0, but the value above the bound doesn't
+            >>> bool(m._ppf_logit(jnp.array(-800.0)) > 0.0)
+            True
+        """
+        _, mu, s = self._logit_parts()
+        return self._from_unbounded(_unbounded_ppf_at_logit(mu, s, t))
+
+    @jax.jit
+    def _logpdf_logit(self, t: chex.Numeric) -> chex.Numeric:
+        """Return the log density at the quantile of y = sigmoid(t).
+
+        The density of X at that quantile is y (1 - y) / (dM/dt dX/dM), so its log
+        is log_sigmoid(t) + log_sigmoid(-t) - log(dM/dt) - log(dX/dM), each term
+        exact in both tails. It doesn't check the fit or the range of t; where the
+        fit is infeasible, dM/dt < 0 and the result is NaN.
+
+        Args:
+            t: Logits of the probabilities, of any shape, in float64.
+
+        Returns:
+            chex.Numeric: Log-density values, with the shape of t.
+
+        References:
+            Keelin, T. W. (2016). The Metalog Distributions. Decision Analysis,
+            13(4), 243-277. https://doi.org/10.1287/deca.2016.0338
+
+        Example:
+            >>> import jax.numpy as jnp
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogInputData, MetalogParameters
+            >>> from metalog_jax.metalog import fit
+            >>> from metalog_jax.utils import DEFAULT_Y
+            >>>
+            >>> samples = jnp.array([1.2, 2.3, 2.8, 3.5, 4.1, 5.6, 6.2, 7.8, 9.1, 10.5])
+            >>> data = MetalogInputData.from_values(
+            ...     samples, DEFAULT_Y, precomputed_quantiles=False
+            ... )
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.Feasible,
+            ...     num_terms=5, lower_bound=0.0, upper_bound=0.0
+            ... )
+            >>> m = fit(data, params)
+            >>> y = jnp.array([0.1, 0.5, 0.9])
+            >>> t = jnp.log(y) - jnp.log1p(-y)
+            >>> bool(jnp.allclose(m._logpdf_logit(t), m.logpdf(y)))
+            True
+        """
+        engine, mu, s = self._logit_parts()
+        m = _unbounded_ppf_at_logit(mu, s, t)
+        log_dy_dt = jax.nn.log_sigmoid(t) + jax.nn.log_sigmoid(-t)
+        log_dm_dt = jnp.log(engine.level(1, mu, s, t))
+        return log_dy_dt - log_dm_dt - self._log_dx_dm(m)
+
     def _checked_cdf_logit(self, q: chex.Numeric) -> chex.Numeric:
         """Check the fit, then return _cdf_logit of q as a float array.
 
