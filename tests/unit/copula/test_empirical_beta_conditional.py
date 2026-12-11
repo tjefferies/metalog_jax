@@ -21,8 +21,10 @@ without ties, on mixes of ``EQUAL``, ``INTERVAL`` and ``FREE`` that put each of
 the four boundedness types in each mode. The other classes check the samples,
 the special cases of FR-021, the conditioned support, the output shapes, the
 random streams (FR-018, FR-021, research.md R14), one compiled function for
-two patterns (FR-022), working memory (FR-015) and ``jax.eval_shape``. Tail and
-boundary cases, and batches of conditions, belong in classes of their own.
+two patterns (FR-022), working memory (FR-015) and ``jax.eval_shape``. The tail
+and boundary classes at the end check the support at the bounds, partial
+overlap, rejected conditions (FR-025), and accuracy and validity under tail
+intervals (FR-023). Batches of conditions belong in classes of their own.
 
 Row weights are compared after normalization, log_weights - log_normalizer:
 the reference's raw weights include log(1/n), and the scenario's needn't.
@@ -31,8 +33,11 @@ the reference's raw weights include log(1/n), and the scenario's needn't.
 (research.md R22).
 """
 
+import dataclasses
 import functools
 import itertools
+import math
+import re
 
 import jax
 import jax.numpy as jnp
@@ -48,10 +53,11 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
+from metalog_jax.base.core import _LogitScale
 from metalog_jax.copula import base, empirical_beta
 from metalog_jax.copula.base import _stream_uniforms
 from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
-from metalog_jax.copula.enums import ConditionMode, _UniformClamp
+from metalog_jax.copula.enums import ConditionMode, _Floors, _UniformClamp
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.metalog import fit
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
@@ -1221,6 +1227,784 @@ class TransformTest(absltest.TestCase):
             with self.subTest(field=field):
                 self.assertEqual(getattr(scenario, field).shape, shape)
         self.assertEqual(scenario.parent.ranks.shape, (num_padded_rows, 4))
+
+
+# Tail and boundary cases (research.md R7, R19, R20) use the tie-free d = 4
+# model, whose supports are (0, +inf) for column 0, the real line for column 1,
+# (0, 1) for column 2 and (-inf, 0) for column 3. A condition is one
+# (mode, lower, upper) triple per column; a bound is a value, or a _Logit
+# mapped through the column's marginal.
+_TAIL_DIM = 4
+
+
+@dataclasses.dataclass(frozen=True)
+class _Logit:
+    """A bound given as a copula-scale logit.
+
+    Attributes:
+        logit: The logit t; the bound is the marginal's ``_ppf_logit(t)``.
+    """
+
+    logit: float
+
+
+def _logit(probability):
+    """logit(p), computed without cancellation near 1.
+
+    Args:
+        probability: The probability p, in (0, 1).
+
+    Returns:
+        float: log(p) - log(1 - p).
+    """
+    return math.log(probability) - math.log1p(-probability)
+
+
+_FREE_COLUMN = (_FREE, 0.0, 0.0)
+
+
+def _with_column(column, entry):
+    """A tail-model condition with one column set and the rest FREE.
+
+    Args:
+        column: The column to set.
+        entry: Its (mode, lower, upper) triple.
+
+    Returns:
+        tuple: The d (mode, lower, upper) triples.
+    """
+    columns = [_FREE_COLUMN] * _TAIL_DIM
+    columns[column] = entry
+    return tuple(columns)
+
+
+# Tail intervals: an upper tail is (x, +inf] with x the marginal's quantile at
+# 1 - P, a lower tail (-inf, x] with x its quantile at P, for an interval
+# probability P. The data is tie-free, so each copula margin is exactly uniform
+# and the interval probability is P itself; the reference confirms it. Column
+# 2's upper tail is left out: its values approach the bound 1 and round onto
+# it (research.md R20).
+_UPPER = "upper"
+_LOWER = "lower"
+_TAILS = (
+    (_UPPER, 0),
+    (_UPPER, 1),
+    (_UPPER, 3),
+    (_LOWER, 0),
+    (_LOWER, 1),
+    (_LOWER, 2),
+    (_LOWER, 3),
+)
+# FR-023's accuracy holds from P = 1e-2 down to 1e-12; below that, down to the
+# 1e-300 limit, only validity does.
+_ACCURACY_EXPONENTS = (-2, -4, -8, -12)
+_SMALLEST_ACCURATE_EXPONENT = -12
+_VALIDITY_EXPONENTS = (-50, -150, -250)
+# The reference's interval probability must be the target to a relative 1e-6:
+# the bounds round-trip through the marginal's logit to about 1e-13.
+_TARGET_LOG_PROBABILITY_ATOL = 1e-6
+_LOG_SMALLEST_ACCURATE_PROBABILITY = math.log(1e-12)
+
+# The p of tasks.md for the tail checks, inside FR-023's 0.001 to 0.999, and
+# that range widened by 1e-6 at each end, where only validity is required.
+_TAIL_PROBABILITIES = np.array([0.001, 0.01, 0.5, 0.9, 0.99, 0.999])
+_EXTREME_PROBABILITIES = np.array(
+    [1e-6, 0.001, 0.01, 0.5, 0.9, 0.99, 0.999, 1.0 - 1e-6]
+)
+_VALIDITY_SAMPLE_SIZE = 500
+
+# Two upper-tail intervals given an EQUAL value: logits of 100 put the joint
+# probability near 1e-231, inside the valid range, and logits of 200 near
+# 1e-405, below the limit; the reference confirms both. A single tail at the
+# largest logit a marginal represents has probability exp(-700), about 1e-304,
+# below the limit too.
+_JOINT_TAIL_LOGIT = 100.0
+_JOINT_BELOW_LIMIT_LOGIT = 200.0
+_JOINT_EQUAL_PROBABILITY = 0.4
+# A deep-tail EQUAL value: logits up to 600 round-trip through the marginals
+# (research.md R20).
+_DEEP_EQUAL_LOGIT = 600.0
+
+
+def _tail_columns(tail, column, exponent):
+    """A tail interval of probability 10**exponent on one column.
+
+    Args:
+        tail: ``_UPPER`` or ``_LOWER``.
+        column: The interval's column.
+        exponent: The decimal exponent of the interval probability.
+
+    Returns:
+        tuple: The d (mode, lower, upper) triples.
+    """
+    logit = _logit(10.0**exponent)
+    if tail == _UPPER:
+        return _with_column(column, (_INTERVAL, _Logit(-logit), math.inf))
+    return _with_column(column, (_INTERVAL, -math.inf, _Logit(logit)))
+
+
+def _joint_tail_columns(logit):
+    """Upper tails on columns 0 and 1 at a logit, given column 2 EQUAL.
+
+    Args:
+        logit: The intervals' lower ends, as logits.
+
+    Returns:
+        tuple: The d (mode, lower, upper) triples.
+    """
+    return (
+        (_INTERVAL, _Logit(logit), math.inf),
+        (_INTERVAL, _Logit(logit), math.inf),
+        (_EQUAL, _Logit(_logit(_JOINT_EQUAL_PROBABILITY)), 0.0),
+        _FREE_COLUMN,
+    )
+
+
+def _tail_case_name(tail, column, exponent):
+    """A test case's name.
+
+    Args:
+        tail: ``_UPPER`` or ``_LOWER``.
+        column: The interval's column.
+        exponent: The decimal exponent of the interval probability.
+
+    Returns:
+        str: For example ``upper_tail_column_0_p_1e-12``.
+    """
+    return f"{tail}_tail_column_{column}_p_1e{exponent}"
+
+
+def _tail_cases(exponents):
+    """Each tail at each interval probability.
+
+    Args:
+        exponents: The decimal exponents of the interval probabilities.
+
+    Returns:
+        list[tuple]: (name, columns, target probability) named parameters.
+    """
+    return [
+        (
+            _tail_case_name(tail, column, exponent),
+            _tail_columns(tail, column, exponent),
+            10.0**exponent,
+        )
+        for (tail, column), exponent in itertools.product(_TAILS, exponents)
+    ]
+
+
+_ACCURACY_CASES = _tail_cases(_ACCURACY_EXPONENTS)
+_SMALLEST_ACCURATE_CASES = _tail_cases((_SMALLEST_ACCURATE_EXPONENT,))
+# The joint case has no single target: the reference puts it between the limit
+# and 1e-12, and the test checks that.
+_VALIDITY_CASES = [
+    *_tail_cases(_VALIDITY_EXPONENTS),
+    ("joint_upper_tails_given_equal", _joint_tail_columns(_JOINT_TAIL_LOGIT), None),
+]
+
+# Supports' bounds as interval ends: column 0's lower bound 0, column 2's
+# bounds 0 and 1, and column 3's upper bound 0. The partly overlapping
+# version reaches past each bound, and is clipped to the bound-ended one.
+_BOUND_ENDED = (
+    (_INTERVAL, 0.0, _Logit(_logit(0.6))),
+    _FREE_COLUMN,
+    (_INTERVAL, 0.0, 1.0),
+    (_INTERVAL, _Logit(_logit(0.4)), 0.0),
+)
+_PARTLY_OVERLAPPING = (
+    (_INTERVAL, -1.0, _Logit(_logit(0.6))),
+    _FREE_COLUMN,
+    (_INTERVAL, -0.5, 1.5),
+    (_INTERVAL, _Logit(_logit(0.4)), 2.0),
+)
+
+# Deep-tail EQUAL values: column 0 near its bound 0, column 1 far up its tail.
+_DEEP_EQUAL = (
+    (_EQUAL, _Logit(-_DEEP_EQUAL_LOGIT), 0.0),
+    (_EQUAL, _Logit(_DEEP_EQUAL_LOGIT), 0.0),
+    _FREE_COLUMN,
+    _FREE_COLUMN,
+)
+
+# Conditions condition() rejects (FR-025), each a name and its triples.
+_INVALID_CONDITIONS = {
+    "equal_below_column_0": _with_column(0, (_EQUAL, -1.0, 0.0)),
+    "equal_on_the_lower_bound_of_column_0": _with_column(0, (_EQUAL, 0.0, 0.0)),
+    "equal_below_column_2": _with_column(2, (_EQUAL, -0.5, 0.0)),
+    "equal_on_the_lower_bound_of_column_2": _with_column(2, (_EQUAL, 0.0, 0.0)),
+    "equal_on_the_upper_bound_of_column_2": _with_column(2, (_EQUAL, 1.0, 0.0)),
+    "equal_above_column_2": _with_column(2, (_EQUAL, 1.5, 0.0)),
+    "equal_on_the_upper_bound_of_column_3": _with_column(3, (_EQUAL, 0.0, 0.0)),
+    "equal_above_column_3": _with_column(3, (_EQUAL, 1.0, 0.0)),
+    "empty_interval": _with_column(1, (_INTERVAL, 1.0, 1.0)),
+    "reversed_interval": _with_column(1, (_INTERVAL, 2.0, 1.0)),
+    "interval_below_the_support": _with_column(0, (_INTERVAL, -5.0, -1.0)),
+    "interval_ending_on_the_lower_bound": _with_column(0, (_INTERVAL, -5.0, 0.0)),
+    "interval_starting_on_the_upper_bound": _with_column(2, (_INTERVAL, 1.0, 2.0)),
+    "interval_above_the_support": _with_column(3, (_INTERVAL, 1.0, 3.0)),
+    "mode_above_the_last_value": _with_column(
+        1, (max(ConditionMode).value + 1, 0.0, 0.0)
+    ),
+    "negative_mode": _with_column(1, (-1, 0.0, 0.0)),
+    "upper_tail_below_the_limit": _with_column(
+        1, (_INTERVAL, _Logit(_LogitScale.BOUND.value), math.inf)
+    ),
+    "lower_tail_below_the_limit": _with_column(
+        0, (_INTERVAL, -math.inf, _Logit(-_LogitScale.BOUND.value))
+    ),
+    "joint_upper_tails_below_the_limit": _joint_tail_columns(_JOINT_BELOW_LIMIT_LOGIT),
+}
+_BELOW_THE_LIMIT = (
+    "upper_tail_below_the_limit",
+    "lower_tail_below_the_limit",
+    "joint_upper_tails_below_the_limit",
+)
+# An EQUAL value on a bound, and one outside the support on the same side.
+_EQUAL_ON_A_BOUND = (
+    (
+        "column_0_lower_bound",
+        "equal_on_the_lower_bound_of_column_0",
+        "equal_below_column_0",
+    ),
+    (
+        "column_2_lower_bound",
+        "equal_on_the_lower_bound_of_column_2",
+        "equal_below_column_2",
+    ),
+    (
+        "column_2_upper_bound",
+        "equal_on_the_upper_bound_of_column_2",
+        "equal_above_column_2",
+    ),
+    (
+        "column_3_upper_bound",
+        "equal_on_the_upper_bound_of_column_3",
+        "equal_above_column_3",
+    ),
+)
+# A number in an error message, as Python or NumPy prints it.
+_NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*(?:e[-+]?\d+)?|\binf\b|\bnan\b)")
+
+# Shapes other than (d,) and (K, d) for d = 4, given to one argument at a time.
+_BAD_SHAPES = (
+    ("scalar", ()),
+    ("one_short", (_TAIL_DIM - 1,)),
+    ("one_long", (_TAIL_DIM + 1,)),
+    ("batch_one_short", (2, _TAIL_DIM - 1)),
+    ("three_axes", (1, 2, _TAIL_DIM)),
+)
+_CONDITION_FIELDS = ("modes", "lower", "upper")
+
+
+@functools.cache
+def _tail_model():
+    """The tie-free d = 4 model, built once.
+
+    Returns:
+        EmpiricalBetaMetalogCopula: The model.
+    """
+    return _model(_ranks(_TAIL_DIM))
+
+
+def _bound_value(marginal, bound):
+    """A bound on the value scale.
+
+    Args:
+        marginal: The column's fitted marginal.
+        bound: A value, or a ``_Logit``.
+
+    Returns:
+        float: The value; a ``_Logit`` maps through ``_ppf_logit``.
+    """
+    if isinstance(bound, _Logit):
+        return float(marginal._ppf_logit(jnp.asarray(bound.logit)))
+    return float(bound)
+
+
+@functools.cache
+def _raw_condition(columns):
+    """The modes, lower and upper arrays of a tail-model condition.
+
+    Args:
+        columns: The d (mode, lower, upper) triples.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: (modes, lower, upper), each
+        (d,).
+    """
+    marginals = _tail_model().marginals
+    modes = np.asarray([mode for mode, _, _ in columns], dtype=np.int64)
+    lower, upper = (
+        np.asarray(
+            [
+                _bound_value(marginal, column[side])
+                for marginal, column in zip(marginals, columns, strict=True)
+            ],
+            dtype=np.float64,
+        )
+        for side in (1, 2)
+    )
+    return modes, lower, upper
+
+
+def _condition_call(model, modes, lower, upper):
+    """Condition a model: the function the transform tests wrap.
+
+    Args:
+        model: The model.
+        modes: The modes.
+        lower: The lower bounds.
+        upper: The upper bounds.
+
+    Returns:
+        ConditionalMetalogCopula: The scenario.
+    """
+    return model.condition(modes, lower, upper)
+
+
+def _condition_tail_model(columns):
+    """Condition the tail model directly.
+
+    Args:
+        columns: The d (mode, lower, upper) triples.
+
+    Returns:
+        EmpiricalBetaConditionalMetalogCopula: The scenario.
+    """
+    modes, lower, upper = _raw_condition(columns)
+    return _tail_model().condition(
+        jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper)
+    )
+
+
+@functools.cache
+def _tail_scenario(columns):
+    """The tail model conditioned on a condition, built once.
+
+    Args:
+        columns: The d (mode, lower, upper) triples.
+
+    Returns:
+        EmpiricalBetaConditionalMetalogCopula: The scenario.
+    """
+    return _condition_tail_model(columns)
+
+
+@functools.cache
+def _tail_reference(columns):
+    """The NumPy reference of the tail model on a condition, built once.
+
+    Args:
+        columns: The d (mode, lower, upper) triples.
+
+    Returns:
+        reference.EmpiricalBetaConditionalReference: The reference scenario.
+    """
+    model = _tail_model()
+    ranks = np.asarray(model.ranks)[: int(model.num_rows)]
+    return reference.EmpiricalBetaConditionalReference(
+        ranks, model.marginals, *_raw_condition(columns)
+    )
+
+
+@functools.cache
+def _tail_reference_quantiles(columns):
+    """The reference's brentq quantiles at the tail probabilities, built once.
+
+    Args:
+        columns: The d (mode, lower, upper) triples.
+
+    Returns:
+        np.ndarray: The (6, d) quantiles.
+    """
+    p = _probabilities(_TAIL_PROBABILITIES, _TAIL_DIM)
+    return _tail_reference(columns).ppf(p)
+
+
+def _assert_reference_reaches(columns, probability):
+    """Assert the reference's interval probability is the target.
+
+    Args:
+        columns: The d (mode, lower, upper) triples.
+        probability: The target interval probability.
+    """
+    np.testing.assert_allclose(
+        _tail_reference(columns).copula.log_interval_probability,
+        math.log(probability),
+        rtol=0.0,
+        atol=_TARGET_LOG_PROBABILITY_ATOL,
+    )
+
+
+def _assert_inside_intervals(values, columns):
+    """Assert each INTERVAL column of the values lies in (lower, upper].
+
+    Args:
+        values: The (m, d) values.
+        columns: The d (mode, lower, upper) triples.
+    """
+    modes, lower, upper = _raw_condition(columns)
+    for column in np.flatnonzero(modes == _INTERVAL):
+        column_values = values[:, column]
+        assert np.all(column_values > lower[column]), (column, column_values)
+        assert np.all(column_values <= upper[column]), (column, column_values)
+
+
+def _without_numbers(message):
+    """An error message with each number replaced by ``#``.
+
+    Args:
+        message: The message.
+
+    Returns:
+        str: The message, numbers aside.
+    """
+    return _NUMBER.sub("#", message)
+
+
+class BoundaryTest(parameterized.TestCase):
+    """Conditions at and past the supports' bounds (FR-025, research.md R7)."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the tie-free d = 4 model."""
+        super().setUpClass()
+        cls.model = _tail_model()
+
+    def _condition_error(self, name):
+        """The ValueError condition() raises on a named invalid condition.
+
+        Args:
+            name: A key of ``_INVALID_CONDITIONS``.
+
+        Returns:
+            ValueError: The error.
+        """
+        modes, lower, upper = _raw_condition(_INVALID_CONDITIONS[name])
+        with self.assertRaises(ValueError) as raised:
+            self.model.condition(
+                jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper)
+            )
+        return raised.exception
+
+    @parameterized.named_parameters(*_EQUAL_ON_A_BOUND)
+    def test_equal_on_a_bound_raises_the_outside_error(self, on_bound, outside):
+        """A value on a bound fails as a value past it does, numbers aside.
+
+        No message wording is given by the contracts, so the two messages are
+        compared with their numbers (the values) left out.
+        """
+        self.assertEqual(
+            _without_numbers(str(self._condition_error(on_bound))),
+            _without_numbers(str(self._condition_error(outside))),
+        )
+
+    def test_bounds_are_valid_interval_ends(self):
+        """Intervals ending on the supports' bounds are accepted as given."""
+        scenario = _condition_tail_model(_BOUND_ENDED)
+        modes, lower, upper = _raw_condition(_BOUND_ENDED)
+        np.testing.assert_array_equal(scenario.modes, modes)
+        np.testing.assert_array_equal(scenario.lower, lower)
+        np.testing.assert_array_equal(scenario.upper, upper)
+        np.testing.assert_allclose(
+            float(scenario.log_interval_probability),
+            _tail_reference(_BOUND_ENDED).copula.log_interval_probability,
+            atol=_LOG_WEIGHT_ATOL,
+        )
+
+    def test_partial_overlap_is_stored_as_given(self):
+        """Bounds past the support are kept, not clipped."""
+        scenario = _condition_tail_model(_PARTLY_OVERLAPPING)
+        _, lower, upper = _raw_condition(_PARTLY_OVERLAPPING)
+        np.testing.assert_array_equal(scenario.lower, lower)
+        np.testing.assert_array_equal(scenario.upper, upper)
+        self.assertEqual(lower[0], -1.0)
+        self.assertEqual(upper[2], 1.5)
+        self.assertEqual(upper[3], 2.0)
+
+    def test_partial_overlap_matches_the_clipped_interval(self):
+        """The bound logits are identical, and every result matches."""
+        overlapping = _condition_tail_model(_PARTLY_OVERLAPPING)
+        clipped = _condition_tail_model(_BOUND_ENDED)
+        for field in ("lower_logit", "upper_logit"):
+            with self.subTest(field=field):
+                np.testing.assert_array_equal(
+                    getattr(overlapping, field), getattr(clipped, field)
+                )
+        np.testing.assert_allclose(
+            float(overlapping.log_interval_probability),
+            float(clipped.log_interval_probability),
+            atol=_LOG_WEIGHT_ATOL,
+        )
+        inside = _tail_reference(_BOUND_ENDED).ppf(
+            _probabilities(_INTERIOR_PROBABILITIES, _TAIL_DIM)
+        )
+        x = jnp.asarray(np.vstack([inside, _grid_values(self.model)]))
+        p = jnp.asarray(_probabilities(_PROBABILITIES, _TAIL_DIM))
+        np.testing.assert_allclose(
+            np.asarray(overlapping.logpdf(jnp.asarray(inside))),
+            np.asarray(clipped.logpdf(jnp.asarray(inside))),
+            atol=_LOG_DENSITY_ATOL,
+        )
+        np.testing.assert_allclose(
+            np.asarray(overlapping.cdf(x)), np.asarray(clipped.cdf(x)), atol=_CDF_ATOL
+        )
+        np.testing.assert_allclose(
+            np.asarray(overlapping.ppf(p)), np.asarray(clipped.ppf(p)), rtol=_PPF_RTOL
+        )
+
+    def test_deep_tail_equal_is_accepted(self):
+        """EQUAL values at logits of -600 and 600 give the reference's weights."""
+        scenario = _condition_tail_model(_DEEP_EQUAL)
+        expected = _tail_reference(_DEEP_EQUAL).copula
+        num_rows = int(self.model.num_rows)
+        weights = np.asarray(scenario.log_weights)[:num_rows] - float(
+            scenario.log_normalizer
+        )
+        self.assertTrue(np.all(np.isfinite(weights)))
+        np.testing.assert_allclose(
+            weights,
+            expected.log_weights - expected.log_normalizer,
+            atol=_LOG_WEIGHT_ATOL,
+        )
+        self.assertEqual(float(scenario.log_interval_probability), 0.0)
+
+
+class RejectionTest(parameterized.TestCase):
+    """A rejected condition never returns a scenario (FR-025).
+
+    A direct call raises ValueError; under jax.jit the checkified call returns
+    an error, and under jax.vmap a batch with one bad row raises a checkify
+    error.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the model and one checkified, jitted condition()."""
+        super().setUpClass()
+        cls.model = _tail_model()
+        cls.checked = staticmethod(jax.jit(checkify.checkify(_condition_call)))
+
+    @parameterized.named_parameters(*((name, name) for name in _INVALID_CONDITIONS))
+    def test_direct_call_raises_value_error(self, name):
+        """condition() raises ValueError."""
+        modes, lower, upper = _raw_condition(_INVALID_CONDITIONS[name])
+        with self.assertRaises(ValueError):
+            self.model.condition(
+                jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper)
+            )
+
+    @parameterized.named_parameters(*((name, name) for name in _INVALID_CONDITIONS))
+    def test_jit_gives_a_checkify_error(self, name):
+        """Under a checkified jax.jit the call returns an error."""
+        modes, lower, upper = _raw_condition(_INVALID_CONDITIONS[name])
+        error, _ = self.checked(
+            self.model, jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper)
+        )
+        self.assertIsNotNone(error.get())
+        with self.assertRaises(checkify.JaxRuntimeError):
+            error.throw()
+
+    @parameterized.named_parameters(*((name, name) for name in _INVALID_CONDITIONS))
+    def test_vmap_raises_a_checkify_error(self, name):
+        """Under jax.vmap, a batch of a valid and the bad condition fails."""
+        rows = [_raw_condition(_with_column(0, _FREE_COLUMN))]
+        rows.append(_raw_condition(_INVALID_CONDITIONS[name]))
+        modes, lower, upper = (
+            jnp.asarray(np.stack(arrays)) for arrays in zip(*rows, strict=True)
+        )
+        with self.assertRaises(checkify.JaxRuntimeError):
+            jax.vmap(_condition_call, in_axes=(None, 0, 0, 0))(
+                self.model, modes, lower, upper
+            )
+
+    def test_valid_condition_passes_every_check(self):
+        """A valid mixed condition raises nothing, directly or transformed."""
+        modes, lower, upper = (
+            jnp.asarray(array) for array in _raw_condition(_BOUND_ENDED)
+        )
+        self.model.condition(modes, lower, upper)
+        error, _ = self.checked(self.model, modes, lower, upper)
+        self.assertIsNone(error.get())
+        jax.vmap(_condition_call, in_axes=(None, 0, 0, 0))(
+            self.model, modes[None], lower[None], upper[None]
+        )
+
+    @parameterized.named_parameters(*((name, name) for name in _BELOW_THE_LIMIT))
+    def test_reference_puts_the_tails_below_the_limit(self, name):
+        """The reference's interval probability is below 1e-300.
+
+        So the limit, and nothing else, rejects these conditions.
+        """
+        columns = _INVALID_CONDITIONS[name]
+        self.assertLess(
+            _tail_reference(columns).copula.log_interval_probability,
+            _Floors.LOG_INTERVAL_PROBABILITY.value,
+        )
+
+
+def _shape_condition(field, shape):
+    """An all-FREE condition with one argument of a bad shape.
+
+    Args:
+        field: ``modes``, ``lower`` or ``upper``: the argument to reshape.
+        shape: Its shape.
+
+    Returns:
+        dict[str, jax.Array]: The modes, lower and upper arguments.
+    """
+    arguments = {
+        "modes": jnp.zeros(_TAIL_DIM, dtype=jnp.int64),
+        "lower": jnp.zeros(_TAIL_DIM, dtype=_FLOAT64),
+        "upper": jnp.zeros(_TAIL_DIM, dtype=_FLOAT64),
+    }
+    arguments[field] = jnp.zeros(shape, dtype=arguments[field].dtype)
+    return arguments
+
+
+def _shape_cases():
+    """Each condition argument with each bad shape.
+
+    Returns:
+        list[tuple]: (name, field, shape) named parameters.
+    """
+    return [
+        (f"{field}_{label}", field, shape)
+        for field, (label, shape) in itertools.product(_CONDITION_FIELDS, _BAD_SHAPES)
+    ]
+
+
+class ShapeTest(parameterized.TestCase):
+    """Condition arrays of another shape than (d,) or (K, d) raise ValueError."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the tie-free d = 4 model."""
+        super().setUpClass()
+        cls.model = _tail_model()
+
+    @parameterized.named_parameters(*_shape_cases())
+    def test_direct_call_raises_value_error(self, field, shape):
+        """A direct call raises ValueError."""
+        with self.assertRaises(ValueError):
+            self.model.condition(**_shape_condition(field, shape))
+
+    @parameterized.named_parameters(*_shape_cases())
+    def test_traced_call_raises_value_error(self, field, shape):
+        """Tracing the call under a checkified jax.jit raises ValueError."""
+        arguments = _shape_condition(field, shape)
+        with self.assertRaises(ValueError):
+            jax.jit(checkify.checkify(_condition_call))(self.model, **arguments)
+
+
+class TailAccuracyTest(parameterized.TestCase):
+    """Accuracy under tail intervals of probability 1e-2 to 1e-12 (FR-023).
+
+    Each test first checks that the reference reaches the target probability.
+    """
+
+    @parameterized.named_parameters(*_ACCURACY_CASES)
+    def test_reference_reaches_the_target_probability(self, columns, probability):
+        """The reference's interval probability is the target."""
+        _assert_reference_reaches(columns, probability)
+
+    @parameterized.named_parameters(*_ACCURACY_CASES)
+    def test_ppf_matches_brentq(self, columns, probability):
+        """Quantiles at p from 0.001 to 0.999 are within a relative 1e-8."""
+        _assert_reference_reaches(columns, probability)
+        p = _probabilities(_TAIL_PROBABILITIES, _TAIL_DIM)
+        np.testing.assert_allclose(
+            np.asarray(_tail_scenario(columns).ppf(jnp.asarray(p))),
+            _tail_reference_quantiles(columns),
+            rtol=_PPF_RTOL,
+        )
+
+    @parameterized.named_parameters(*_ACCURACY_CASES)
+    def test_cdf_matches(self, columns, probability):
+        """CDFs at the reference's quantiles are within 1e-10."""
+        _assert_reference_reaches(columns, probability)
+        x = _tail_reference_quantiles(columns)
+        np.testing.assert_allclose(
+            np.asarray(_tail_scenario(columns).cdf(jnp.asarray(x))),
+            _tail_reference(columns).cdf(x),
+            atol=_CDF_ATOL,
+        )
+
+
+class TailQuantileRangeTest(parameterized.TestCase):
+    """At p = 1e-6 and 1 - 1e-6 under 1e-12 intervals, ppf stays valid.
+
+    There's no accuracy check: outside 0.001 to 0.999 it's best-effort.
+    """
+
+    @parameterized.named_parameters(*_SMALLEST_ACCURATE_CASES)
+    def test_extreme_ppf_is_finite_inside_and_non_decreasing(
+        self, columns, probability
+    ):
+        """Quantiles are finite, inside the interval and non-decreasing in p."""
+        _assert_reference_reaches(columns, probability)
+        p = _probabilities(_EXTREME_PROBABILITIES, _TAIL_DIM)
+        quantiles = np.asarray(_tail_scenario(columns).ppf(jnp.asarray(p)))
+        self.assertTrue(np.all(np.isfinite(quantiles)))
+        _assert_inside_intervals(quantiles, columns)
+        self.assertTrue(np.all(np.diff(quantiles, axis=0) >= 0.0))
+
+
+class TailValidityTest(parameterized.TestCase):
+    """Between 1e-12 and 1e-300, results stay valid (FR-023).
+
+    The samples come from the same seed for every case.
+    """
+
+    @parameterized.named_parameters(*_VALIDITY_CASES)
+    def test_reference_probability_is_in_the_range(self, columns, probability):
+        """The reference puts the interval probability below 1e-12 and above 1e-300.
+
+        A single tail is at its target; the joint case has none.
+        """
+        if probability is not None:
+            _assert_reference_reaches(columns, probability)
+        log_probability = _tail_reference(columns).copula.log_interval_probability
+        self.assertLess(log_probability, _LOG_SMALLEST_ACCURATE_PROBABILITY)
+        self.assertGreater(log_probability, _Floors.LOG_INTERVAL_PROBABILITY.value)
+
+    def _samples(self, columns):
+        """Draws from the scenario.
+
+        Args:
+            columns: The d (mode, lower, upper) triples.
+
+        Returns:
+            np.ndarray: The (500, d) samples.
+        """
+        scenario = _tail_scenario(columns)
+        return np.asarray(scenario.rvs(_jax_params(_VALIDITY_SAMPLE_SIZE)))
+
+    @parameterized.named_parameters(*_VALIDITY_CASES)
+    def test_samples_lie_inside_every_interval(self, columns, probability):
+        """Samples are finite, and inside each interval."""
+        del probability
+        samples = self._samples(columns)
+        self.assertTrue(np.all(np.isfinite(samples)))
+        _assert_inside_intervals(samples, columns)
+
+    @parameterized.named_parameters(*_VALIDITY_CASES)
+    def test_densities_are_finite(self, columns, probability):
+        """The log density and density at the samples are finite."""
+        del probability
+        scenario = _tail_scenario(columns)
+        samples = jnp.asarray(self._samples(columns))
+        self.assertTrue(np.all(np.isfinite(np.asarray(scenario.logpdf(samples)))))
+        self.assertTrue(np.all(np.isfinite(np.asarray(scenario.pdf(samples)))))
+
+    @parameterized.named_parameters(*_VALIDITY_CASES)
+    def test_cdfs_are_probabilities_and_non_decreasing(self, columns, probability):
+        """CDFs at each column's sorted samples are in [0, 1] and non-decreasing."""
+        del probability
+        x = np.sort(self._samples(columns), axis=0)
+        cdf = np.asarray(_tail_scenario(columns).cdf(jnp.asarray(x)))
+        self.assertTrue(np.all((cdf >= 0.0) & (cdf <= 1.0)))
+        self.assertTrue(np.all(np.diff(cdf, axis=0) >= 0.0))
 
 
 if __name__ == "__main__":
