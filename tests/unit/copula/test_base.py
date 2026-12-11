@@ -17,7 +17,19 @@
 
 The base class is abstract, so the tests use ``_Concrete``, a minimal subclass
 with no fields of its own.
+
+The marginal plumbing of research.md R20 is tested through ``_Independence``,
+the independence copula written as the three logit-scale kernels a family
+supplies: copula log density 0, copula CDF the product of the uniforms, and
+samples whose logits are standard logistic draws. With it the joint evaluators
+reduce to the marginals' own ``cdf`` and ``logpdf``, so the tests check the
+conversion between values, logits and uniforms, the support, the CDF's range,
+shapes, transforms, fixed-size query tiles and working memory (FR-015), and the
+sampler's clamp (FR-019), all without a fitted dependence.
 """
+
+import contextlib
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -26,10 +38,25 @@ from absl.testing import absltest, parameterized
 from flax import struct
 from jax.experimental import checkify
 
-from metalog_jax.base import MetalogBoundedness, MetalogFitMethod, MetalogParameters
-from metalog_jax.copula.base import MetalogCopula, _validate_stream_ids
-from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator
+from metalog_jax.base import (
+    MetalogBoundedness,
+    MetalogFitMethod,
+    MetalogParameters,
+    MetalogRandomVariableParameters,
+)
+from metalog_jax.copula.base import (
+    MetalogCopula,
+    _map_query_tiles,
+    _validate_stream_ids,
+)
+from metalog_jax.copula.enums import (
+    CopulaFamily,
+    DependenceEstimator,
+    _Blocks,
+    _UniformClamp,
+)
 from metalog_jax.metalog import Metalog
+from metalog_jax.utils import JaxUniformDistributionParameters
 
 _IDS = (101, 205, 330)
 
@@ -215,6 +242,482 @@ class MetalogCopulaTest(parameterized.TestCase):
         self.assertEqual(batched.variable_ids.shape, (2, 3))
         totals = jax.vmap(lambda m: jnp.sum(m.variable_ids))(batched)
         np.testing.assert_array_equal(totals, [sum(_IDS)] * 2)
+
+
+# The plumbing tests' marginals: a logistic on the real line, a log-logistic on
+# (0, inf) and a logit-logistic on (0, 1), one per kind of support. Each is a
+# two-term metalog with a positive slope, so it is feasible.
+_PLUMBING_IDS = (11, 22, 33)
+_SEED = 5
+_NUM_POINTS = 37
+_NUM_DRAWS = 50
+
+# Each evaluator against the marginals' own cdf and logpdf: the log density
+# goes through the logit scale here and through y in the marginal's logpdf, two
+# exact formulas that agree to rounding; the CDF bisects on the logit scale in
+# both. 1e-10 leaves room for the rounding of y near 0 and 1 in the reference.
+_ATOL = 1e-10
+_EVALUATORS = ("logpdf", "pdf", "cdf", "copula_logpdf", "copula_pdf", "copula_cdf")
+_SAMPLERS = ("rvs", "copula_rvs")
+_JOINT = ("logpdf", "pdf", "cdf")
+
+# Tiles far smaller than the defaults, and a query count that is a multiple of
+# neither, so the last tile overlaps the one before it (FR-015).
+_SMALL_QUERY_TILE = 8
+_SMALL_CDF_QUERY_TILE = 4
+
+# Working memory: the compiled evaluator's temporaries at 2**10 and 2**14 points.
+_FEW_QUERIES = 2**10
+_MANY_QUERIES = 2**14
+
+# A logit far outside the clamp of FR-019, which is about +-36.7.
+_HUGE_LOGIT = 1.0e3
+
+
+def _plumbing_marginal(boundedness, upper_bound=0.0):
+    """A feasible two-term metalog with its bounds at 0 (and upper_bound)."""
+    params = MetalogParameters(
+        boundedness=boundedness,
+        method=MetalogFitMethod.OLS,
+        num_terms=2,
+        lower_bound=0.0,
+        upper_bound=upper_bound,
+    )
+    return Metalog(metalog_params=params, a=jnp.asarray([0.25, 0.75]))
+
+
+def _plumbing_marginals():
+    """The three marginals: on the real line, on (0, inf) and on (0, 1)."""
+    return (
+        _plumbing_marginal(MetalogBoundedness.UNBOUNDED),
+        _plumbing_marginal(MetalogBoundedness.STRICTLY_LOWER_BOUND),
+        _plumbing_marginal(MetalogBoundedness.BOUNDED, upper_bound=1.0),
+    )
+
+
+@struct.dataclass
+class _Independence(MetalogCopula):
+    """The independence copula, as the logit-scale kernels a family supplies."""
+
+    def _copula_logpdf_logits(self, t):
+        """Log density 0 everywhere on the unit cube."""
+        return jnp.zeros(t.shape[:-1])
+
+    def _copula_cdf_logits(self, t):
+        """C(u) is the product of the uniforms."""
+        return jnp.prod(jax.nn.sigmoid(t), axis=-1)
+
+    def _copula_sample_logits(self, rv_params):
+        """Logits of independent uniforms: standard logistic draws."""
+        key = jax.random.PRNGKey(rv_params.prng_params.seed)
+        return jax.random.logistic(key, (rv_params.size, self.dim), jnp.float64)
+
+
+@struct.dataclass
+class _Overshoot(_Independence):
+    """Kernels that overshoot: a CDF outside [0, 1], logits beyond the clamp."""
+
+    def _copula_cdf_logits(self, t):
+        """1 + 1e-12 where the first logit is positive, -1e-12 elsewhere."""
+        return jnp.where(t[..., 0] > 0, 1.0 + 1e-12, -1e-12)
+
+    def _copula_sample_logits(self, rv_params):
+        """Alternating logits of +-1000 and +-inf, far outside the clamp."""
+        signs = jnp.where(jnp.arange(rv_params.size) % 2 == 0, 1.0, -1.0)
+        column = signs * _HUGE_LOGIT
+        return jnp.stack([column, -column, signs * jnp.inf], axis=-1)
+
+
+def _independence(model_class=_Independence):
+    """A d = 3 model of the given class with the three plumbing marginals."""
+    return model_class(
+        marginals=_plumbing_marginals(),
+        dim=3,
+        family=CopulaFamily.EMPIRICAL_BETA,
+        estimator=DependenceEstimator.EMPIRICAL_RANKS,
+        variable_ids=_PLUMBING_IDS,
+    )
+
+
+def _uniforms(num_points=_NUM_POINTS, dim=3):
+    """Fixed uniforms in [0.001, 0.999]."""
+    rng = np.random.default_rng(_SEED)
+    return rng.uniform(0.001, 0.999, size=(num_points, dim))
+
+
+def _values(model, u):
+    """Each column of u mapped through its marginal's quantile function."""
+    return np.stack(
+        [
+            np.asarray(m.ppf(jnp.asarray(u[:, j])))
+            for j, m in enumerate(model.marginals)
+        ],
+        axis=-1,
+    )
+
+
+def _inputs(model, method, u):
+    """The evaluator's input for uniforms u: u itself, or the values at u."""
+    return u if method.startswith("copula") else _values(model, u)
+
+
+def _params(size=_NUM_DRAWS):
+    """jax.random sampling parameters with the fixed seed."""
+    return MetalogRandomVariableParameters(
+        prng_params=JaxUniformDistributionParameters(seed=_SEED), size=size
+    )
+
+
+@contextlib.contextmanager
+def _small_tiles():
+    """Patch the query tiles to 8 and 4 points, with JAX's caches cleared."""
+    with contextlib.ExitStack() as stack:
+        stack.callback(jax.clear_caches)
+        stack.enter_context(
+            mock.patch.object(_Blocks.QUERY, "_value_", _SMALL_QUERY_TILE)
+        )
+        stack.enter_context(
+            mock.patch.object(_Blocks.CDF_QUERY, "_value_", _SMALL_CDF_QUERY_TILE)
+        )
+        jax.clear_caches()
+        yield
+
+
+class MarginalPlumbingTest(parameterized.TestCase):
+    """Values reach the copula as logits and come back through the marginals."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the independence model and its points."""
+        super().setUpClass()
+        cls.model = _independence()
+        cls.u = _uniforms()
+        cls.x = _values(cls.model, cls.u)
+
+    def _marginal_cdfs(self, x):
+        """Each marginal's own cdf of its column, (m, d)."""
+        return np.stack(
+            [np.asarray(m.cdf(x[:, j])) for j, m in enumerate(self.model.marginals)],
+            axis=-1,
+        )
+
+    def test_logpdf_is_the_sum_of_the_marginal_log_densities(self):
+        """Under independence the joint log density adds the marginals' logpdf."""
+        y = self._marginal_cdfs(self.x)
+        expected = sum(
+            np.asarray(m.logpdf(jnp.asarray(y[:, j])))
+            for j, m in enumerate(self.model.marginals)
+        )
+        np.testing.assert_allclose(self.model.logpdf(self.x), expected, atol=_ATOL)
+        np.testing.assert_allclose(self.model.pdf(self.x), np.exp(expected), rtol=_ATOL)
+
+    def test_cdf_is_the_product_of_the_marginal_cdfs(self):
+        """Under independence the joint CDF multiplies the marginals' cdf."""
+        expected = np.prod(self._marginal_cdfs(self.x), axis=-1)
+        np.testing.assert_allclose(self.model.cdf(self.x), expected, atol=_ATOL)
+
+    def test_copula_evaluators_take_uniforms(self):
+        """copula_logpdf is 0, copula_pdf 1 and copula_cdf the product of u."""
+        np.testing.assert_allclose(self.model.copula_logpdf(self.u), 0.0, atol=0.0)
+        np.testing.assert_allclose(self.model.copula_pdf(self.u), 1.0, atol=0.0)
+        np.testing.assert_allclose(
+            self.model.copula_cdf(self.u), np.prod(self.u, axis=-1), atol=_ATOL
+        )
+
+    def test_rvs_maps_clamped_logits_through_each_marginal(self):
+        """Column j of rvs is marginal j's quantile at the kernel's logits."""
+        params = _params()
+        key = jax.random.PRNGKey(_SEED)
+        t = jax.random.logistic(key, (_NUM_DRAWS, 3), jnp.float64)
+        samples = self.model.rvs(params)
+        self.assertEqual(samples.shape, (_NUM_DRAWS, 3))
+        for j, marginal in enumerate(self.model.marginals):
+            np.testing.assert_allclose(
+                samples[:, j], marginal._ppf_logit(t[:, j]), rtol=1e-14
+            )
+        np.testing.assert_allclose(
+            self.model.copula_rvs(params), jax.nn.sigmoid(t), rtol=1e-14
+        )
+
+    def test_nan_input_gives_nan(self):
+        """A NaN coordinate gives a NaN result rather than -inf or 0."""
+        x = self.x.copy()
+        x[0, 1] = np.nan
+        u = self.u.copy()
+        u[0, 1] = np.nan
+        self.assertTrue(np.isnan(self.model.logpdf(x)[0]))
+        self.assertTrue(np.isnan(self.model.copula_logpdf(u)[0]))
+        self.assertTrue(np.all(np.isfinite(self.model.logpdf(x)[1:])))
+
+
+class SupportAndRangeTest(parameterized.TestCase):
+    """-inf and 0 outside the support, without raising; CDFs in [0, 1]."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the independence model and its points."""
+        super().setUpClass()
+        cls.model = _independence()
+        cls.x = _values(cls.model, _uniforms())
+
+    @parameterized.named_parameters(
+        ("below_lower_bound", 1, -1.0),
+        ("on_lower_bound", 1, 0.0),
+        ("below_bounded_lower_bound", 2, -0.5),
+        ("above_bounded_upper_bound", 2, 1.5),
+        ("on_bounded_upper_bound", 2, 1.0),
+    )
+    def test_density_outside_the_support_is_zero(self, column, value):
+        """A value outside, or on a bound of, one support gives -inf and 0."""
+        x = self.x.copy()
+        x[::2, column] = value
+        log_density = np.asarray(self.model.logpdf(x))
+        np.testing.assert_array_equal(log_density[::2], -np.inf)
+        np.testing.assert_array_equal(self.model.pdf(x)[::2], 0.0)
+        self.assertTrue(np.all(np.isfinite(log_density[1::2])))
+
+    @parameterized.named_parameters(
+        ("zero", 0.0), ("one", 1.0), ("negative", -0.1), ("above_one", 1.5)
+    )
+    def test_copula_density_off_the_open_cube_is_zero(self, value):
+        """Uniforms on or off the edges of (0, 1)^d give -inf and 0."""
+        u = _uniforms()
+        u[:, 0] = value
+        np.testing.assert_array_equal(self.model.copula_logpdf(u), -np.inf)
+        np.testing.assert_array_equal(self.model.copula_pdf(u), 0.0)
+
+    def test_cdf_below_and_above_the_support(self):
+        """Below a lower bound the CDF is 0; above an upper bound u_j is 1."""
+        below, above = self.x.copy(), self.x.copy()
+        below[:, 1] = -1.0
+        above[:, 2] = 1.5
+        np.testing.assert_array_equal(self.model.cdf(below), 0.0)
+        y = np.stack(
+            [
+                np.asarray(m.cdf(self.x[:, j]))
+                for j, m in enumerate(self.model.marginals)
+            ],
+            axis=-1,
+        )
+        np.testing.assert_allclose(self.model.cdf(above), y[:, 0] * y[:, 1], atol=_ATOL)
+
+    def test_copula_cdf_at_the_edges_of_the_cube(self):
+        """A u of 1 drops a coordinate, 0 gives 0, and u off [0, 1] is clipped."""
+        u = _uniforms()
+        ones, zeros = u.copy(), u.copy()
+        ones[:, 0] = 1.0
+        zeros[:, 0] = 0.0
+        np.testing.assert_allclose(
+            self.model.copula_cdf(ones), u[:, 1] * u[:, 2], atol=_ATOL
+        )
+        np.testing.assert_array_equal(self.model.copula_cdf(zeros), 0.0)
+        ones[:, 0] = 1.5
+        zeros[:, 0] = -0.5
+        np.testing.assert_allclose(
+            self.model.copula_cdf(ones), u[:, 1] * u[:, 2], atol=_ATOL
+        )
+        np.testing.assert_array_equal(self.model.copula_cdf(zeros), 0.0)
+
+    @parameterized.named_parameters(("cdf", "cdf"), ("copula_cdf", "copula_cdf"))
+    def test_cdf_is_clipped_to_the_unit_interval(self, method):
+        """A kernel's rounding past 0 or 1 is clipped: results lie in [0, 1]."""
+        model = _independence(_Overshoot)
+        u = _uniforms()
+        values = np.asarray(getattr(model, method)(_inputs(model, method, u)))
+        np.testing.assert_array_equal(values, np.where(u[:, 0] > 0.5, 1.0, 0.0))
+
+    def test_samples_are_clamped_before_the_quantile(self):
+        """Logits of +-1000 and +-inf give finite samples and u in [EPS, 1 - EPS]."""
+        model = _independence(_Overshoot)
+        eps = _UniformClamp.EPS.value
+        samples = np.asarray(model.rvs(_params()))
+        self.assertTrue(np.all(np.isfinite(samples)))
+        uniforms = np.asarray(model.copula_rvs(_params()))
+        self.assertTrue(np.all((uniforms >= eps) & (uniforms <= 1.0 - eps)))
+        # sigmoid of the clamped logit lands within a few ulps of each edge
+        np.testing.assert_allclose(uniforms[0], [1.0 - eps, eps, 1.0 - eps], rtol=1e-14)
+        # Row 0's logits are (+, -, +), row 1's (-, +, -), and so on; each
+        # clamped sample is its marginal's quantile at EPS or 1 - EPS, to the
+        # rounding of the clamp on the logit scale
+        upward = np.arange(_NUM_DRAWS) % 2 == 0
+        for j, marginal in enumerate(model.marginals):
+            low, high = np.asarray(marginal.ppf(jnp.asarray([eps, 1.0 - eps])))
+            expected = np.where(upward == (j != 1), high, low)
+            with self.subTest(column=j):
+                np.testing.assert_allclose(samples[:, j], expected, rtol=1e-10)
+
+
+class ShapesAndTransformsTest(parameterized.TestCase):
+    """(..., d) inputs, jax.jit and jax.vmap (research.md R16, R22)."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the independence model and its uniforms."""
+        super().setUpClass()
+        cls.model = _independence()
+        cls.u = _uniforms()
+
+    def _points(self, method):
+        """The evaluator's (37, 3) inputs."""
+        return jnp.asarray(_inputs(self.model, method, self.u))
+
+    @parameterized.named_parameters(*((m, m) for m in _EVALUATORS))
+    def test_leading_shapes(self, method):
+        """(d,) gives (), (m, d) gives (m,), and (a, b, d) gives (a, b)."""
+        evaluate = getattr(self.model, method)
+        points = self._points(method)
+        batch = np.asarray(evaluate(points))
+        self.assertEqual(batch.shape, (_NUM_POINTS,))
+        single = evaluate(points[3])
+        self.assertEqual(single.shape, ())
+        np.testing.assert_array_equal(single, batch[3])
+        grid = evaluate(points[:36].reshape(4, 9, 3))
+        np.testing.assert_array_equal(grid, batch[:36].reshape(4, 9))
+
+    @parameterized.named_parameters(*((m, m) for m in _EVALUATORS))
+    def test_wrong_last_axis_raises_value_error(self, method):
+        """A last axis other than d, or a scalar, raises ValueError."""
+        evaluate = getattr(self.model, method)
+        for bad in (jnp.zeros((4, 2)), jnp.asarray(0.5)):
+            with self.subTest(shape=bad.shape), self.assertRaises(ValueError):
+                evaluate(bad)
+
+    @parameterized.named_parameters(*((m, m) for m in _EVALUATORS))
+    def test_jit_evaluation_is_identical_to_eager(self, method):
+        """Under checkify(jax.jit(...)) each evaluator gives the eager bits."""
+        points = self._points(method)
+        error, jitted = checkify.checkify(
+            jax.jit(lambda model, x: getattr(model, method)(x))
+        )(self.model, points)
+        error.throw()
+        np.testing.assert_array_equal(jitted, getattr(self.model, method)(points))
+
+    @parameterized.named_parameters(*((m, m) for m in _SAMPLERS))
+    def test_jit_sampling_is_identical_to_eager(self, method):
+        """Under checkify(jax.jit(...)) each sampler gives the eager bits."""
+        params = _params()
+        error, jitted = checkify.checkify(
+            jax.jit(lambda model, rv_params: getattr(model, method)(rv_params))
+        )(self.model, params)
+        error.throw()
+        np.testing.assert_array_equal(jitted, getattr(self.model, method)(params))
+
+    @parameterized.named_parameters(*((m, m) for m in _EVALUATORS))
+    def test_vmap_over_points_matches_the_batch(self, method):
+        """jax.vmap over single (d,) points matches one batched call."""
+        points = self._points(method)
+        mapped = jax.vmap(getattr(self.model, method))(points)
+        self.assertEqual(mapped.shape, (_NUM_POINTS,))
+        np.testing.assert_allclose(
+            mapped, getattr(self.model, method)(points), rtol=1e-14
+        )
+
+    @parameterized.named_parameters(*((m, m) for m in _JOINT))
+    def test_infeasible_marginal_is_reported_under_checkify(self, method):
+        """The joint evaluators check each marginal's fit, as cdf does."""
+        bad = self.model.marginals[0].replace(a=jnp.asarray([0.0, -1.0]))
+        model = self.model.replace(marginals=(bad, *self.model.marginals[1:]))
+        error, _ = checkify.checkify(jax.jit(lambda m, x: getattr(m, method)(x)))(
+            model, self._points(method)
+        )
+        self.assertIsNotNone(error.get())
+
+
+class QueryTileTest(parameterized.TestCase):
+    """Fixed-size query tiles: small tiles match, memory doesn't grow (FR-015)."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the independence model and its uniforms."""
+        super().setUpClass()
+        cls.model = _independence()
+        cls.u = _uniforms()
+
+    @parameterized.named_parameters(*((m, m) for m in _EVALUATORS))
+    def test_small_tiles_match_one_tile(self, method):
+        """37 queries over 8- or 4-point tiles match one default tile.
+
+        The kernels work point by point, so the results are identical.
+        """
+        points = jnp.asarray(_inputs(self.model, method, self.u))
+        expected = np.asarray(getattr(self.model, method)(points))
+        with _small_tiles():
+            actual = np.asarray(getattr(self.model, method)(points))
+        np.testing.assert_array_equal(actual, expected)
+
+    def _temp_bytes(self, method, num_queries):
+        """The compiled evaluator's temporary memory at num_queries points."""
+        points = jax.ShapeDtypeStruct((num_queries, 3), jnp.float64)
+        compiled = (
+            jax.jit(checkify.checkify(lambda model, x: getattr(model, method)(x)))
+            .lower(self.model, points)
+            .compile()
+        )
+        temp_bytes = getattr(compiled.memory_analysis(), "temp_size_in_bytes", None)
+        if temp_bytes is None:
+            self.skipTest(
+                f"the {jax.default_backend()} backend doesn't report the compiled "
+                "code's temporary memory"
+            )
+        return temp_bytes
+
+    @parameterized.named_parameters(*((m, m) for m in _EVALUATORS))
+    def test_working_memory_does_not_grow_with_the_queries(self, method):
+        """2**10 and 2**14 query points compile to the same temporary memory."""
+        self.assertEqual(
+            self._temp_bytes(method, _MANY_QUERIES),
+            self._temp_bytes(method, _FEW_QUERIES),
+        )
+
+
+class MapQueryTilesTest(absltest.TestCase):
+    """_map_query_tiles runs a kernel over fixed-size tiles of the queries."""
+
+    def test_every_tile_has_the_tile_size(self):
+        """Few, many and an exact multiple of points all reach the kernel as (4, 2)."""
+        shapes = set()
+
+        def kernel(block):
+            shapes.add(block.shape)
+            return block.sum(axis=-1)
+
+        for num in (1, 3, 4, 9, 12):
+            points = jnp.arange(2.0 * num).reshape(num, 2)
+            with self.subTest(num=num):
+                np.testing.assert_array_equal(
+                    _map_query_tiles(kernel, points, 4), points.sum(axis=-1)
+                )
+        self.assertEqual(shapes, {(4, 2)})
+
+    def test_pytree_outputs_with_trailing_axes(self):
+        """A kernel may return a tuple, with trailing axes on each part."""
+        points = jnp.arange(18.0).reshape(9, 2)
+        total, doubled = _map_query_tiles(
+            lambda b: (b.sum(axis=-1), 2.0 * b), points, 4
+        )
+        np.testing.assert_array_equal(total, points.sum(axis=-1))
+        np.testing.assert_array_equal(doubled, 2.0 * points)
+
+    def test_no_points_give_empty_results(self):
+        """Zero points give zero results of the kernel's dtype."""
+        result = _map_query_tiles(lambda b: b.sum(axis=-1), jnp.zeros((0, 2)), 4)
+        self.assertEqual(result.shape, (0,))
+
+
+class AbstractKernelTest(parameterized.TestCase):
+    """A subclass that leaves out a kernel fails when it is used."""
+
+    @parameterized.named_parameters(
+        ("copula_logpdf", "copula_logpdf"),
+        ("copula_cdf", "copula_cdf"),
+        ("copula_rvs", "copula_rvs"),
+    )
+    def test_missing_kernel_raises_not_implemented_error(self, method):
+        """_Concrete has no kernels, so each copula method raises."""
+        model = _model()
+        argument = _params() if method == "copula_rvs" else _uniforms()
+        with self.assertRaises(NotImplementedError):
+            getattr(model, method)(argument)
 
 
 if __name__ == "__main__":
