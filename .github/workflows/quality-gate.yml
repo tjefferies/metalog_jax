@@ -147,6 +147,10 @@ jobs:
       - name: Check docstring coverage
         run: uv run interrogate metalog_jax/
 
+      - name: Check the copula's own docstring coverage
+        # Threshold: COPULA_COVERAGE_MIN in the Makefile's Policy block
+        run: make copula-interrogate
+
   pydoclint:
     # Google-style docstring checks; config in [tool.pydoclint] in pyproject.toml
     runs-on: ubuntu-latest
@@ -244,6 +248,12 @@ jobs:
             --cov-report=term \
             --cov-report=xml:coverage.xml \
             --cov-report=html:coverage_html
+
+      - name: Check the copula's own branch coverage
+        # Reads the coverage data from the step above; threshold:
+        # COPULA_COVERAGE_MIN in the Makefile's Policy block
+        if: matrix.python-version == env.COVERAGE_PYTHON
+        run: make copula-coverage
 
       - name: Run tests
         if: matrix.python-version != env.COVERAGE_PYTHON

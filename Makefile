@@ -23,6 +23,8 @@ RUN := uv run --locked
 
 PACKAGE := metalog_jax
 TESTS := tests
+# The copula subpackage, held to its own floor below
+COPULA := $(PACKAGE)/copula
 # The oldest supported Python, from requires-python in pyproject.toml
 PYTHON_MIN := $(shell sed -n 's/^requires-python *= *">= *\([0-9.]*\).*/\1/p' pyproject.toml)
 # The dependency group that holds pytest and the test tools
@@ -52,6 +54,12 @@ ACT_FLAGS :=
 XENON_FLAGS := --max-absolute B --max-modules A --max-average A
 BANDIT_FLAGS := --severity-level high --confidence-level high
 
+# The copula's own floor for branch coverage and docstring coverage, on top of the
+# whole-package floors in pyproject.toml, so a well-covered rest of the package
+# can't hide an under-tested copula. CI runs the copula-* targets, so it uses
+# this number too.
+COPULA_COVERAGE_MIN := 95
+
 # Licenses allowed for runtime dependencies (what ships to users)
 LICENSE_ALLOWED := MIT;BSD;Apache;PSF;Python Software Foundation;ISC;Unlicense;Public Domain;CC0;Zlib;Historical Permission Notice and Disclaimer;Mozilla Public License;Academic Free License;0BSD
 
@@ -69,9 +77,10 @@ SEMGREP_EXCLUDED_RULES :=
 AUDIT_IGNORES :=
 AUDIT_REVIEW_BY :=
 
-.PHONY: help install format format-check lint typecheck interrogate pydoclint zizmor \
-        zizmor-online radon radon-mi radon-cc xenon test test-quick doctest \
-        coverage-html lowest-deps semgrep semgrep-registry bandit audit-deps sbom \
+.PHONY: help install format format-check lint typecheck interrogate \
+        copula-interrogate pydoclint zizmor zizmor-online radon radon-mi radon-cc \
+        xenon test copula-coverage test-quick doctest coverage-html lowest-deps \
+        semgrep semgrep-registry bandit audit-deps sbom \
         security license-check build docs docs-html docs-serve docs-live docs-clean \
         docs-rebuild notebooks check-fast quality-gate check monitor ci ci-list \
         ci-local clean
@@ -94,6 +103,8 @@ install: ## Install every dependency group exactly as locked in uv.lock.
 
 ##@ Code quality
 
+COPULA_INTERROGATE = $(RUN) interrogate --fail-under $(COPULA_COVERAGE_MIN) $(COPULA)/
+
 format: ## Auto-format the package and tests with Ruff.
 	$(RUN) ruff format $(PACKAGE)/ $(TESTS)/
 
@@ -106,8 +117,12 @@ lint: ## Ruff linter; changes nothing.
 typecheck: ## ty type checker.
 	$(RUN) ty check
 
-interrogate: ## Docstring coverage (threshold in pyproject.toml).
+interrogate: ## Docstring coverage (threshold in pyproject.toml), and the copula's own.
 	$(RUN) interrogate $(PACKAGE)/
+	$(COPULA_INTERROGATE)
+
+copula-interrogate: ## Docstring coverage of the copula on its own (COPULA_COVERAGE_MIN).
+	$(COPULA_INTERROGATE)
 
 pydoclint: ## Docstrings agree with signatures (Google style).
 	$(RUN) pydoclint $(PACKAGE)/
@@ -130,12 +145,19 @@ xenon: ## Fail when complexity exceeds the budget (block B, module A, average A)
 
 ##@ Testing
 
-test: ## Tests with branch coverage; fails under the floor in pyproject.toml.
+COPULA_COVERAGE = $(RUN) coverage report --include='$(COPULA)/*' \
+	--fail-under=$(COPULA_COVERAGE_MIN)
+
+test: ## Tests with branch coverage; fails under the floor in pyproject.toml or the copula's.
 	$(RUN) pytest $(TESTS)/ \
 		--cov=$(PACKAGE) \
 		--cov-report=term \
 		--cov-report=xml:coverage.xml \
 		--cov-report=html:coverage_html
+	$(COPULA_COVERAGE)
+
+copula-coverage: ## The copula's own branch coverage, from the last coverage run's data.
+	$(COPULA_COVERAGE)
 
 test-quick: ## Tests without coverage (faster iteration).
 	$(RUN) pytest $(TESTS)/

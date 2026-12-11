@@ -250,10 +250,10 @@ The benchmark is a time-boxed plan of batch fits and sampling, each measurement 
    | `ruff` | format check and lint |
    | `radon` | maintainability A, complexity B or better |
    | `xenon` | complexity B or better per function, A per module and on average |
-   | `interrogate` | docstring coverage at or above the `pyproject.toml` threshold |
+   | `interrogate` | docstring coverage at or above the `pyproject.toml` threshold, and of `metalog_jax/copula` on its own at or above the Makefile's `COPULA_COVERAGE_MIN` |
    | `pydoclint` | Google-style docstring sections match signatures and bodies |
    | `ty` | type check |
-   | `pytest` | full suite on every Python version in the `pyproject.toml` classifiers (3.11 to 3.14); branch coverage of at least 95% is measured on 3.12, which uploads to Codecov |
+   | `pytest` | full suite on every Python version in the `pyproject.toml` classifiers (3.11 to 3.14); branch coverage of at least 95% is measured on 3.12, which uploads to Codecov, and `metalog_jax/copula` must reach the Makefile's `COPULA_COVERAGE_MIN` on its own |
    | `doctest` | every docstring example runs |
    | `lowest-deps` | full suite on Python 3.11 with the lowest allowed dependency versions |
    | `docs` | Sphinx build with warnings as errors |
