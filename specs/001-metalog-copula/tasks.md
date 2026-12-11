@@ -159,7 +159,7 @@ Single-package library: `metalog_jax/copula/` for code, `tests/unit/copula/`, `t
 - [X] T053 [US3] Implement conditional `dumps`/`loads`/`save`/`load` in `metalog_jax/copula/base.py` per contracts/json-format.md § Conditioned scenario and § Loading rules: the bounds as given with ±∞ as `null`; cached leaves recomputed on load; the conditions validated again by the T049 function and the family's own rules; `ValueError` from `dumps` on a batched scenario. Docs: a round-trip doctest
 - [X] T054 [P] [US3] Add to the copula phase (both plans, the `run.py` handler and the `measure.py` kind, with their `tests/gpu_benchmark/test_run.py` cases; R18): empirical beta `condition` (setup), conditional `rvs` of 10,000, and conditional `ppf` on a (1,000, d) array, under one `EQUAL`, one `INTERVAL` above the variable's 90th percentile, and the rest `FREE`
 - [X] T055 [US3] Run `benchmarks/cpu/run.sh` on `development` and on the branch for PR 3; record the hardware and both sets of numbers in the PR body, never in commits; apply the SC-008 rule to the existing phases; check `condition`, conditional `rvs` and conditional `ppf` against SC-011. If the conditional `ppf` misses 10 s at n = 100,000 and d = 20, apply the R7 mitigations in order in `metalog_jax/copula/empirical_beta.py` and `metalog_jax/copula/_lattice.py`, and measure again. If it still misses, stop and take the criterion back to the spec; don't make the measurement easier
-- [ ] T056 [US3] Run `make ci` once at the repository root for PR 3 and fix every failure
+- [X] T056 [US3] Run `make ci` once at the repository root for PR 3 and fix every failure
 
 **Checkpoint**: User Stories 1–3 work. PR 3 is ready to merge only when T056's `make ci` passes.
 
