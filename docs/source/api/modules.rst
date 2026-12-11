@@ -164,6 +164,38 @@ Ranks and Kendall's Tau
    :no-undoc-members:
    :show-inheritance:
 
+Rank Lattice Beta CDFs
+~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._lattice
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Base Copula Model
+~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula.base
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Empirical Beta Copula
+~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula.empirical_beta
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Fitting
+~~~~~~~
+
+.. automodule:: metalog_jax.copula.fit
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 Utilities
 ---------
 
