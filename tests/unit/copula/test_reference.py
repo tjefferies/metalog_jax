@@ -14,6 +14,11 @@ identities that hold whatever the implementation (research.md R7, R19):
 - a tail row mass matches its exact binomial sum, and a tail interval's
   quantiles invert its CDF;
 - every mode ``EQUAL`` gives a log density of 0 and step CDFs.
+
+The Student-t tests use ``higham_nearest_correlation``, ``floor_eigenvalues``,
+``dunnett_sobel_cdf`` and ``StudentTConditionalReference``, checked here
+against Higham's (2002) worked example, ``scipy.stats.multivariate_t``, known
+orthant probabilities, the bivariate closed form and quadrature.
 """
 
 import math
@@ -21,7 +26,7 @@ import math
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
-from scipy import special, stats
+from scipy import integrate, special, stats
 
 from metalog_jax.base import (
     MetalogBoundedness,
@@ -390,6 +395,288 @@ class ValueScaleTest(absltest.TestCase):
         )
         below = np.array([[self.equal_value, -0.3, 0.4]])
         np.testing.assert_array_equal(self.model.logpdf(below), -np.inf)
+
+
+# Higham (2002), section 4: the nearest correlation matrix to this
+# indefinite unit-diagonal matrix, printed to 4 decimals in the paper.
+_HIGHAM_EXAMPLE = np.array([[1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]])
+_HIGHAM_NEAREST = np.array(
+    [[1.0, 0.7607, 0.1573], [0.7607, 1.0, 0.7607], [0.1573, 0.7607, 1.0]]
+)
+_HIGHAM_PRINTED_ATOL = 5e-5
+# A converged run: alternating projections converge linearly, and 10,000
+# iterations with a relative step of 1e-14 reach the fixed point.
+_CONVERGED_ITERATIONS = 10_000
+_CONVERGED_TOLERANCE = 1e-14
+# A projection that changes nothing: one eigendecomposition and its
+# reconstruction, a few ulps of each entry.
+_PROJECTION_ATOL = 1e-14
+# The library's eigenvalue floor (research.md R8, _Floors.EIGENVALUE).
+_EIGENVALUE_FLOOR = 1e-10
+_POSITIVE_DEFINITE = np.array([[1.0, 0.5, 0.2], [0.5, 1.0, -0.3], [0.2, -0.3, 1.0]])
+# Pairwise correlations no correlation matrix can have together.
+_INDEFINITE = np.array(
+    [
+        [1.0, 0.9, 0.7, -0.4],
+        [0.9, 1.0, -0.6, 0.5],
+        [0.7, -0.6, 1.0, 0.8],
+        [-0.4, 0.5, 0.8, 1.0],
+    ]
+)
+
+
+class HighamTest(absltest.TestCase):
+    """The Higham projection returns the nearest correlation matrix."""
+
+    def test_matches_the_paper_example(self):
+        """Higham's section 4 example converges to the printed matrix."""
+        nearest = reference.higham_nearest_correlation(
+            _HIGHAM_EXAMPLE,
+            iterations=_CONVERGED_ITERATIONS,
+            tolerance=_CONVERGED_TOLERANCE,
+        )
+        np.testing.assert_allclose(nearest, _HIGHAM_NEAREST, atol=_HIGHAM_PRINTED_ATOL)
+
+    def test_leaves_a_correlation_matrix_unchanged(self):
+        """A positive definite correlation matrix is its own projection."""
+        np.testing.assert_allclose(
+            reference.higham_nearest_correlation(_POSITIVE_DEFINITE),
+            _POSITIVE_DEFINITE,
+            atol=_PROJECTION_ATOL,
+        )
+
+    def test_output_is_a_correlation_matrix(self):
+        """The default 100 iterations give a symmetric, unit-diagonal PSD matrix."""
+        nearest = reference.higham_nearest_correlation(_INDEFINITE)
+        self.assertLess(np.linalg.eigvalsh(_INDEFINITE).min(), 0.0)
+        np.testing.assert_array_equal(nearest, nearest.T)
+        np.testing.assert_array_equal(np.diag(nearest), 1.0)
+        self.assertGreater(np.linalg.eigvalsh(nearest).min(), -_PROJECTION_ATOL)
+
+    def test_is_nearer_than_clipping(self):
+        """The projection is nearer the input than clipping and rescaling it."""
+        nearest = reference.higham_nearest_correlation(
+            _INDEFINITE,
+            iterations=_CONVERGED_ITERATIONS,
+            tolerance=_CONVERGED_TOLERANCE,
+        )
+        clipped = reference.floor_eigenvalues(_INDEFINITE, _EIGENVALUE_FLOOR)
+        self.assertLess(
+            np.linalg.norm(nearest - _INDEFINITE),
+            np.linalg.norm(clipped - _INDEFINITE),
+        )
+
+    def test_floor_gives_a_positive_definite_correlation_matrix(self):
+        """After the floor, the matrix has a unit diagonal and a Cholesky factor."""
+        repaired = reference.floor_eigenvalues(
+            reference.higham_nearest_correlation(_INDEFINITE), _EIGENVALUE_FLOOR
+        )
+        np.testing.assert_array_equal(repaired, repaired.T)
+        np.testing.assert_array_equal(np.diag(repaired), 1.0)
+        self.assertGreater(np.linalg.eigvalsh(repaired).min(), 0.0)
+        np.linalg.cholesky(repaired)
+
+
+# scipy's multivariate_t CDF is randomized quasi-Monte Carlo: at a million
+# points its error is near 1e-8 at d = 2 (4e-8 measured over these cases), so
+# 1e-6 checks the closed form well inside the library's 1e-4.
+_SCIPY_MAXPTS = 1_000_000
+_SCIPY_SEED = 1
+_SCIPY_CDF_ATOL = 1e-6
+# Two evaluations of a closed form: a few ulps over a df // 2-term series.
+_CLOSED_FORM_ATOL = 1e-14
+
+
+class DunnettSobelTest(parameterized.TestCase):
+    """The Dunnett-Sobel closed form is the bivariate t CDF."""
+
+    @parameterized.product(df=(1, 2, 3, 4, 7), rho=(-0.8, 0.0, 0.6))
+    def test_matches_scipy(self, df, rho):
+        """It matches scipy's multivariate_t CDF, for even and odd df."""
+        points = np.array([[1.0, -0.5], [-2.0, 1.5]])
+        expected = [
+            stats.multivariate_t(shape=[[1.0, rho], [rho, 1.0]], df=df).cdf(
+                point, maxpts=_SCIPY_MAXPTS, random_state=_SCIPY_SEED
+            )
+            for point in points
+        ]
+        np.testing.assert_allclose(
+            reference.dunnett_sobel_cdf(points, rho, df),
+            expected,
+            atol=_SCIPY_CDF_ATOL,
+        )
+
+    @parameterized.product(df=(1, 2, 5, 10), rho=(-0.9, -0.3, 0.0, 0.5, 0.95))
+    def test_orthant_probability(self, df, rho):
+        """P(X_1 <= 0, X_2 <= 0) = 1/4 + arcsin(rho) / (2 pi), for any df."""
+        np.testing.assert_allclose(
+            reference.dunnett_sobel_cdf([[0.0, 0.0]], rho, df),
+            0.25 + np.arcsin(rho) / (2 * np.pi),
+            atol=_CLOSED_FORM_ATOL,
+        )
+
+    @parameterized.product(df=(1, 2, 3, 6))
+    def test_uncorrelated_half_line(self, df):
+        """At rho = 0, X_1's sign is independent of X_2: P = t_df(k) / 2."""
+        k = np.array([-1.7, 0.4, 2.5])
+        points = np.column_stack([np.zeros(3), k])
+        np.testing.assert_allclose(
+            reference.dunnett_sobel_cdf(points, 0.0, df),
+            stats.t.cdf(k, df) / 2,
+            atol=_CLOSED_FORM_ATOL,
+        )
+
+    def test_symmetric_and_infinite_limits(self):
+        """Swapping h and k changes nothing, and an infinite limit gives a margin."""
+        points = np.array([[0.7, -1.2], [-1.2, 0.7]])
+        swapped = reference.dunnett_sobel_cdf(points, 0.4, 3)
+        self.assertAlmostEqual(swapped[0], swapped[1], delta=_CLOSED_FORM_ATOL)
+        limits = np.array([[np.inf, 0.7], [0.7, np.inf], [-np.inf, 0.7]])
+        np.testing.assert_allclose(
+            reference.dunnett_sobel_cdf(limits, 0.4, 3),
+            [stats.t.cdf(0.7, 3), stats.t.cdf(0.7, 3), 0.0],
+        )
+
+    @parameterized.named_parameters(
+        ("fractional_df", 2.5, 0.3),
+        ("zero_df", 0, 0.3),
+        ("unit_rho", 3, 1.0),
+    )
+    def test_rejects_invalid_parameters(self, df, rho):
+        """A df that isn't a positive integer, or |rho| = 1, raises."""
+        with self.assertRaises(ValueError):
+            reference.dunnett_sobel_cdf([[0.0, 0.0]], rho, df)
+
+
+_T_DF = 4.0
+_T_MODES = np.array([_FREE, _EQUAL, _FREE])
+_T_VALUES = np.array([np.nan, 0.8, np.nan])
+_T_POINTS = np.array([[0.1, 0.0, -0.4], [1.5, 0.0, 2.0], [-2.2, 0.0, 0.3]])
+# Two log densities from the same formula through different factorizations:
+# a few ulps of each term.
+_T_LOGPDF_ATOL = 1e-12
+# Quadrature of the conditional density, to scipy quad's absolute 1e-14;
+# 1e-12 is 100 times tighter than the library's 1e-10.
+_QUAD_EPSABS = 1e-14
+_QUAD_ATOL = 1e-12
+# A quantile inverted by scipy.stats.t: the CDF at it is p within a few ulps
+# of the incomplete beta function.
+_T_ROUND_TRIP_RTOL = 1e-12
+
+
+class StudentTConditionalTest(parameterized.TestCase):
+    """The index-sliced conditional is the multivariate t conditional."""
+
+    def setUp(self):
+        """Condition the d = 3 test model on variable 1 = 0.8."""
+        super().setUp()
+        self.conditional = reference.StudentTConditionalReference(
+            _POSITIVE_DEFINITE, _T_DF, _T_MODES, _T_VALUES
+        )
+
+    def test_bivariate_closed_form(self):
+        """At d = 2, X_2 | X_1 = a ~ t_{nu+1}(rho a, (nu + a^2)(1 - rho^2) / (nu + 1))."""
+        rho, a = 0.6, -1.3
+        conditional = reference.StudentTConditionalReference(
+            np.array([[1.0, rho], [rho, 1.0]]),
+            _T_DF,
+            np.array([_EQUAL, _FREE]),
+            np.array([a, np.nan]),
+        )
+        self.assertEqual(conditional.df, _T_DF + 1)
+        np.testing.assert_allclose(conditional.location, [rho * a])
+        np.testing.assert_allclose(
+            conditional.scale,
+            [[(_T_DF + a * a) * (1 - rho * rho) / (_T_DF + 1)]],
+        )
+
+    def test_logpdf_is_joint_over_marginal(self):
+        """The conditional log density is the joint's minus the EQUAL margin's."""
+        full = _T_POINTS.copy()
+        full[:, 1] = _T_VALUES[1]
+        joint = stats.multivariate_t(shape=_POSITIVE_DEFINITE, df=_T_DF).logpdf(full)
+        margin = stats.t.logpdf(_T_VALUES[1], _T_DF)
+        np.testing.assert_allclose(
+            self.conditional.logpdf(_T_POINTS), joint - margin, atol=_T_LOGPDF_ATOL
+        )
+
+    def test_two_equal_variables(self):
+        """With two EQUAL variables, the density is the joint over their pair's."""
+        values = np.array([-0.5, 1.1, np.nan])
+        conditional = reference.StudentTConditionalReference(
+            _POSITIVE_DEFINITE, _T_DF, np.array([_EQUAL, _EQUAL, _FREE]), values
+        )
+        self.assertEqual(conditional.df, _T_DF + 2)
+        free = np.array([-1.0, 0.2, 2.4])
+        full = np.column_stack([np.full(3, -0.5), np.full(3, 1.1), free])
+        joint = stats.multivariate_t(shape=_POSITIVE_DEFINITE, df=_T_DF).logpdf(full)
+        pair = stats.multivariate_t(shape=_POSITIVE_DEFINITE[:2, :2], df=_T_DF).logpdf(
+            values[:2]
+        )
+        np.testing.assert_allclose(
+            conditional.logpdf(full), joint - pair, atol=_T_LOGPDF_ATOL
+        )
+
+    @parameterized.named_parameters(("variable_0", 0), ("variable_2", 2))
+    def test_cdf_matches_quadrature(self, column):
+        """Each free CDF is the integral of the joint over the EQUAL margin."""
+        pair = [column, 1]
+        joint = stats.multivariate_t(
+            shape=_POSITIVE_DEFINITE[np.ix_(pair, pair)], df=_T_DF
+        )
+        margin = stats.t.pdf(_T_VALUES[1], _T_DF)
+
+        def density(x):
+            return joint.pdf([x, _T_VALUES[1]]) / margin
+
+        cdf = self.conditional.cdf(_T_POINTS)
+        for row, point in enumerate(_T_POINTS[:, column]):
+            expected, _ = integrate.quad(density, -np.inf, point, epsabs=_QUAD_EPSABS)
+            self.assertAlmostEqual(cdf[row, column], expected, delta=_QUAD_ATOL)
+
+    def test_ppf_inverts_cdf_and_equal_is_a_step(self):
+        """Free quantiles invert the CDF; the EQUAL column is its value and a step."""
+        p = np.column_stack([_PROBABILITIES] * 3)
+        quantiles = self.conditional.ppf(p)
+        np.testing.assert_array_equal(quantiles[:, 1], _T_VALUES[1])
+        cdf = self.conditional.cdf(quantiles)
+        np.testing.assert_allclose(
+            cdf[:, [0, 2]], p[:, [0, 2]], rtol=_T_ROUND_TRIP_RTOL
+        )
+        np.testing.assert_array_equal(cdf[:, 1], 1.0)
+        below = self.conditional.cdf(quantiles - 0.1)
+        np.testing.assert_array_equal(below[:, 1], 0.0)
+
+    def test_all_free_is_unconditional(self):
+        """With every mode FREE, the law is the parent t and its copula."""
+        conditional = reference.StudentTConditionalReference(
+            _POSITIVE_DEFINITE, _T_DF, np.full(3, _FREE), np.full(3, np.nan)
+        )
+        self.assertEqual(conditional.df, _T_DF)
+        np.testing.assert_array_equal(conditional.location, 0.0)
+        np.testing.assert_allclose(conditional.scale, _POSITIVE_DEFINITE)
+        np.testing.assert_allclose(
+            conditional.cdf(_T_POINTS), stats.t.cdf(_T_POINTS, _T_DF)
+        )
+        joint = stats.multivariate_t(shape=_POSITIVE_DEFINITE, df=_T_DF)
+        margins = np.sum(stats.t.logpdf(_T_POINTS, _T_DF), axis=1)
+        np.testing.assert_allclose(
+            conditional.copula_logpdf(_T_POINTS),
+            joint.logpdf(_T_POINTS) - margins,
+            atol=_T_LOGPDF_ATOL,
+        )
+
+    def test_all_equal_is_degenerate(self):
+        """With every mode EQUAL, both log densities are 0."""
+        values = np.array([0.3, -0.2, 1.0])
+        conditional = reference.StudentTConditionalReference(
+            _POSITIVE_DEFINITE, _T_DF, np.full(3, _EQUAL), values
+        )
+        np.testing.assert_array_equal(conditional.logpdf(_T_POINTS), 0.0)
+        np.testing.assert_array_equal(conditional.copula_logpdf(_T_POINTS), 0.0)
+        np.testing.assert_array_equal(
+            conditional.ppf(np.full((2, 3), 0.3)), [values] * 2
+        )
 
 
 if __name__ == "__main__":

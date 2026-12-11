@@ -40,7 +40,25 @@ A condition is a ``ConditionMode`` per variable: ``FREE`` ignores ``lower`` and
 (lower, upper], with infinite ends allowed. Interval masses are computed on the
 small side, 1 - I_u(a, b) as I_{1 - u}(b, a) from the logit, so a mass of 1e-12
 in either tail keeps its relative accuracy.
+
+Student-t copula (research.md R8, R11, R12), each written from its paper:
+
+- ``higham_nearest_correlation(matrix, iterations=..., tolerance=...)``: the
+  nearest correlation matrix in the Frobenius norm, by Higham's (2002)
+  alternating projections with Dykstra's correction.
+  ``floor_eigenvalues(matrix, floor)``: the repair the library runs after it,
+  eigenvalues clipped to a floor and the matrix rescaled to a unit diagonal.
+- ``dunnett_sobel_cdf(upper, rho, df)``: the bivariate Student-t CDF in closed
+  form for an integer df (Dunnett & Sobel 1954), in the recursive form of
+  Genz (2004, section 2.2).
+- ``StudentTConditionalReference(correlation, df, modes, values)``: the
+  standard multivariate t conditioned on its ``EQUAL`` variables, from
+  index-sliced matrices (Kotz & Nadarajah 2004, section 1.11), with values on
+  the t scale, and per-dimension CDFs and quantiles and the joint conditional
+  log density from ``scipy.stats.t`` and ``scipy.stats.multivariate_t``.
 """
+
+import math
 
 import numpy as np
 from scipy import optimize, special, stats
@@ -667,3 +685,398 @@ class EmpiricalBetaConditionalReference:
             The (m,) densities, the exponential of ``logpdf``.
         """
         return np.exp(self.logpdf(x))
+
+
+def _project_positive_semidefinite(matrix: np.ndarray) -> np.ndarray:
+    """Return the nearest positive semidefinite matrix in the Frobenius norm.
+
+    Higham (2002), Theorem 3.4 with W = I: the negative eigenvalues of the
+    symmetric matrix are set to 0.
+
+    Args:
+        matrix: A symmetric matrix, shape (d, d).
+
+    Returns:
+        The projection, shape (d, d), symmetric.
+    """
+    eigenvalues, eigenvectors = np.linalg.eigh(matrix)
+    projected = (eigenvectors * np.maximum(eigenvalues, 0.0)) @ eigenvectors.T
+    return (projected + projected.T) / 2
+
+
+def higham_nearest_correlation(
+    matrix: np.ndarray, *, iterations: int = 100, tolerance: float = 0.0
+) -> np.ndarray:
+    """Return the nearest correlation matrix by Higham's (2002) Algorithm 3.3.
+
+    Alternating projections onto the positive semidefinite matrices S and the
+    unit-diagonal matrices U, with Dykstra's correction applied to the
+    projection onto S (U is affine and needs none), in the unweighted
+    Frobenius norm:
+
+        R = Y - dS;  X = P_S(R);  dS = X - R;  Y = P_U(X).
+
+    The defaults mirror the library's fixed iteration count
+    (``_Higham.ITERATIONS`` = 100): with ``tolerance`` 0 every iteration runs
+    unless Y stops changing exactly.
+
+    Args:
+        matrix: A symmetric matrix with a unit diagonal, shape (d, d).
+        iterations: The most iterations to run.
+        tolerance: Stop once ||Y_k - Y_{k-1}||_F <= tolerance * ||Y_k||_F.
+
+    Returns:
+        Y after the last iteration, shape (d, d): symmetric with an exactly
+        unit diagonal, and positive semidefinite to within the iteration's
+        convergence.
+    """
+    target = np.asarray(matrix, dtype=np.float64)
+    y = (target + target.T) / 2
+    correction = np.zeros_like(y)
+    for _ in range(iterations):
+        residual = y - correction
+        x = _project_positive_semidefinite(residual)
+        correction = x - residual
+        previous = y
+        y = x.copy()
+        np.fill_diagonal(y, 1.0)
+        change = np.linalg.norm(y - previous)
+        if change <= tolerance * np.linalg.norm(y):
+            break
+    return y
+
+
+def floor_eigenvalues(matrix: np.ndarray, floor: float) -> np.ndarray:
+    """Clip a symmetric matrix's eigenvalues to a floor, then restore a unit diagonal.
+
+    The repair research.md R8 runs after the Higham projection: eigenvalues
+    below ``floor`` are raised to it, and the result D M D, with
+    D = diag(M)^(-1/2), has a unit diagonal again.
+
+    Args:
+        matrix: A symmetric matrix, shape (d, d).
+        floor: The smallest eigenvalue to keep, positive.
+
+    Returns:
+        The repaired correlation matrix, shape (d, d), symmetric with a unit
+        diagonal.
+    """
+    eigenvalues, eigenvectors = np.linalg.eigh(np.asarray(matrix, dtype=np.float64))
+    clipped = (eigenvectors * np.maximum(eigenvalues, floor)) @ eigenvectors.T
+    scale = 1.0 / np.sqrt(np.diag(clipped))
+    rescaled = clipped * np.outer(scale, scale)
+    rescaled = (rescaled + rescaled.T) / 2
+    np.fill_diagonal(rescaled, 1.0)
+    return rescaled
+
+
+# The odd-df series' leading term is an angle in [0, 1) turns, but atan2 returns
+# (-1/2, 1/2]: a negative result is shifted up by one turn. Genz's (2004) code
+# shifts only below -1e-15, so an angle of 0 that rounds slightly negative
+# stays 0 rather than becoming 1.
+_ATAN_ROUNDING = 1e-15
+
+
+def _dunnett_sobel_even(h: float, k: float, rho: float, df: int) -> float:
+    """Dunnett & Sobel's (1954) bivariate t CDF for an even df.
+
+    Genz (2004), section 2.2: the even-df series, with each term's beta
+    functions updated by recursion.
+
+    Args:
+        h: The first upper limit, finite.
+        k: The second upper limit, finite.
+        rho: The correlation, in (-1, 1).
+        df: The degrees of freedom, even and positive.
+
+    Returns:
+        P(X_1 <= h, X_2 <= k).
+    """
+    one_minus_rho2 = 1.0 - rho * rho
+    x_hk, x_kh = _dunnett_sobel_ratios(h, k, rho, df)
+    sign_h = np.sign(h - rho * k)
+    sign_k = np.sign(k - rho * h)
+    total = math.atan2(math.sqrt(one_minus_rho2), -rho) / (2 * math.pi)
+    gamma_h = h / math.sqrt(16 * (df + h * h))
+    gamma_k = k / math.sqrt(16 * (df + k * k))
+    beta_kh = 2 * math.atan2(math.sqrt(x_kh), math.sqrt(1 - x_kh)) / math.pi
+    step_kh = 2 * math.sqrt(x_kh * (1 - x_kh)) / math.pi
+    beta_hk = 2 * math.atan2(math.sqrt(x_hk), math.sqrt(1 - x_hk)) / math.pi
+    step_hk = 2 * math.sqrt(x_hk * (1 - x_hk)) / math.pi
+    for j in range(1, df // 2 + 1):
+        total += gamma_h * (1 + sign_k * beta_kh) + gamma_k * (1 + sign_h * beta_hk)
+        beta_kh += step_kh
+        step_kh *= 2 * j * (1 - x_kh) / (2 * j + 1)
+        beta_hk += step_hk
+        step_hk *= 2 * j * (1 - x_hk) / (2 * j + 1)
+        gamma_h *= (2 * j - 1) / (2 * j * (1 + h * h / df))
+        gamma_k *= (2 * j - 1) / (2 * j * (1 + k * k / df))
+    return total
+
+
+def _dunnett_sobel_odd(h: float, k: float, rho: float, df: int) -> float:
+    """Dunnett & Sobel's (1954) bivariate t CDF for an odd df.
+
+    Genz (2004), section 2.2: the odd-df series, whose leading term is the
+    df = 1 (bivariate Cauchy) probability.
+
+    Args:
+        h: The first upper limit, finite.
+        k: The second upper limit, finite.
+        rho: The correlation, in (-1, 1).
+        df: The degrees of freedom, odd and positive.
+
+    Returns:
+        P(X_1 <= h, X_2 <= k).
+    """
+    one_minus_rho2 = 1.0 - rho * rho
+    x_hk, x_kh = _dunnett_sobel_ratios(h, k, rho, df)
+    sign_h = np.sign(h - rho * k)
+    sign_k = np.sign(k - rho * h)
+    root_df = math.sqrt(df)
+    q = math.sqrt(h * h + k * k - 2 * rho * h * k + df * one_minus_rho2)
+    hk_rho = h * k + rho * df
+    hk_minus = h * k - df
+    h_plus_k = h + k
+    total = math.atan2(
+        -root_df * (hk_minus * q + h_plus_k * hk_rho),
+        hk_minus * hk_rho - df * h_plus_k * q,
+    ) / (2 * math.pi)
+    if total < -_ATAN_ROUNDING:
+        total += 1.0
+    gamma_h = h / (2 * math.pi * root_df * (1 + h * h / df))
+    gamma_k = k / (2 * math.pi * root_df * (1 + k * k / df))
+    beta_kh = step_kh = math.sqrt(x_kh)
+    beta_hk = step_hk = math.sqrt(x_hk)
+    for j in range(1, (df - 1) // 2 + 1):
+        total += gamma_h * (1 + sign_k * beta_kh) + gamma_k * (1 + sign_h * beta_hk)
+        step_kh *= (2 * j - 1) * (1 - x_kh) / (2 * j)
+        beta_kh += step_kh
+        step_hk *= (2 * j - 1) * (1 - x_hk) / (2 * j)
+        beta_hk += step_hk
+        gamma_h *= 2 * j / ((2 * j + 1) * (1 + h * h / df))
+        gamma_k *= 2 * j / ((2 * j + 1) * (1 + k * k / df))
+    return total
+
+
+def _dunnett_sobel_ratios(
+    h: float, k: float, rho: float, df: int
+) -> tuple[float, float]:
+    """Return the beta-function arguments of the Dunnett-Sobel series.
+
+    x_hk = (h - rho k)^2 / ((h - rho k)^2 + (1 - rho^2)(df + k^2)), and x_kh
+    the same with h and k swapped (Genz 2004, section 2.2).
+
+    Args:
+        h: The first upper limit, finite.
+        k: The second upper limit, finite.
+        rho: The correlation, in (-1, 1).
+        df: The degrees of freedom.
+
+    Returns:
+        The pair (x_hk, x_kh), each in [0, 1).
+    """
+    one_minus_rho2 = 1.0 - rho * rho
+    h_rk = (h - rho * k) ** 2
+    k_rh = (k - rho * h) ** 2
+    return (
+        h_rk / (h_rk + one_minus_rho2 * (df + k * k)),
+        k_rh / (k_rh + one_minus_rho2 * (df + h * h)),
+    )
+
+
+def _dunnett_sobel_point(h: float, k: float, rho: float, df: int) -> float:
+    """Return the bivariate t CDF at one point, with infinite limits allowed.
+
+    Args:
+        h: The first upper limit.
+        k: The second upper limit.
+        rho: The correlation, in (-1, 1).
+        df: The degrees of freedom, a positive integer.
+
+    Returns:
+        P(X_1 <= h, X_2 <= k).
+    """
+    if h == -np.inf or k == -np.inf:
+        return 0.0
+    if h == np.inf:
+        return float(stats.t.cdf(k, df))
+    if k == np.inf:
+        return float(stats.t.cdf(h, df))
+    series = _dunnett_sobel_even if df % 2 == 0 else _dunnett_sobel_odd
+    return series(h, k, rho, df)
+
+
+def dunnett_sobel_cdf(upper: np.ndarray, rho: float, df: int) -> np.ndarray:
+    """Evaluate the standard bivariate Student-t CDF in closed form.
+
+    For an integer df, Dunnett & Sobel (1954) write P(X_1 <= h, X_2 <= k) of
+    the standard bivariate t (zero location, unit scales, correlation rho) as
+    a finite series of df // 2 terms. This follows Genz's (2004, section 2.2)
+    statement of it, with the series' beta functions updated by recursion.
+
+    Args:
+        upper: The upper limits (h, k), shape (m, 2); infinities allowed.
+        rho: The correlation, in (-1, 1).
+        df: The degrees of freedom, a positive integer.
+
+    Returns:
+        The CDF at each point, shape (m,).
+
+    Raises:
+        ValueError: If df is not a positive integer or rho is not in (-1, 1).
+    """
+    if int(df) != df or df < 1:
+        raise ValueError(f"df must be a positive integer, got {df}")
+    if not -1.0 < rho < 1.0:
+        raise ValueError(f"rho must lie in (-1, 1), got {rho}")
+    points = np.asarray(upper, dtype=np.float64).reshape(-1, 2)
+    return np.array(
+        [_dunnett_sobel_point(h, k, float(rho), int(df)) for h, k in points]
+    )
+
+
+class StudentTConditionalReference:
+    """The standard multivariate t conditioned on its ``EQUAL`` variables.
+
+    Kotz & Nadarajah (2004), section 1.11: if X ~ t_nu(0, P) in d dimensions
+    and the k variables S take the values q_S, the free variables F follow
+
+        t_{nu + k}(P_FS P_SS^-1 q_S,
+                   (nu + q_S' P_SS^-1 q_S) / (nu + k)
+                   * (P_FF - P_FS P_SS^-1 P_SF)).
+
+    Everything is on the t scale, q = t_nu^-1(u), and computed from
+    index-sliced submatrices with ``numpy.linalg.solve``, independently of
+    the library's masked full-size matrices (research.md R11). Modes are
+    ``ConditionMode`` values; anything that isn't ``EQUAL`` counts as free.
+
+    Attributes:
+        correlation: The correlation matrix P, shape (d, d).
+        parent_df: The unconditional degrees of freedom nu.
+        modes: The ``ConditionMode`` value of each variable, shape (d,).
+        values: The ``EQUAL`` values q_S on the t scale, in place, shape (d,);
+            the free entries are unused.
+        equal_index: The ``EQUAL`` variables' indices, in order.
+        free_index: The free variables' indices, in order.
+        location: The conditional location, one entry per free variable.
+        scale: The conditional scale matrix over the free variables.
+        df: The conditional degrees of freedom, nu + k.
+    """
+
+    def __init__(
+        self,
+        correlation: np.ndarray,
+        df: float,
+        modes: np.ndarray,
+        values: np.ndarray,
+    ) -> None:
+        """Condition the standard multivariate t on its ``EQUAL`` variables.
+
+        Args:
+            correlation: The correlation matrix P, shape (d, d), positive
+                definite.
+            df: The degrees of freedom nu, positive.
+            modes: ``ConditionMode`` values, shape (d,).
+            values: The ``EQUAL`` values on the t scale, shape (d,); ignored
+                for the other modes.
+        """
+        self.correlation = np.asarray(correlation, dtype=np.float64)
+        self.parent_df = float(df)
+        self.modes = np.asarray(modes, dtype=np.int64)
+        self.values = np.asarray(values, dtype=np.float64)
+        equal = self.modes == ConditionMode.EQUAL.value
+        self.equal_index = np.flatnonzero(equal)
+        self.free_index = np.flatnonzero(~equal)
+        s, f = self.equal_index, self.free_index
+        p_ss = self.correlation[np.ix_(s, s)]
+        p_fs = self.correlation[np.ix_(f, s)]
+        p_ff = self.correlation[np.ix_(f, f)]
+        q_s = self.values[s]
+        weights = np.linalg.solve(p_ss, q_s)
+        mahalanobis = float(q_s @ weights)
+        self.location = p_fs @ weights
+        schur = p_ff - p_fs @ np.linalg.solve(p_ss, p_fs.T)
+        self.df = self.parent_df + s.size
+        self.scale = (self.parent_df + mahalanobis) / self.df * schur
+
+    def _free_scales(self) -> np.ndarray:
+        """Return each free variable's univariate conditional scale.
+
+        Returns:
+            sqrt of the scale matrix's diagonal, one entry per free variable.
+        """
+        return np.sqrt(np.diag(self.scale))
+
+    def cdf(self, t: np.ndarray) -> np.ndarray:
+        """Return each variable's conditional CDF on the t scale.
+
+        A free variable j follows t_{nu + k}(location_j, sqrt(scale_jj)); an
+        ``EQUAL`` variable is a step, 1 from its value on and 0 below it.
+
+        Args:
+            t: Query points on the t scale, shape (m, d).
+
+        Returns:
+            The (m, d) conditional CDFs.
+        """
+        t = np.asarray(t, dtype=np.float64)
+        result = (t >= self.values).astype(np.float64)
+        result[:, self.free_index] = stats.t.cdf(
+            t[:, self.free_index], self.df, self.location, self._free_scales()
+        )
+        return result
+
+    def ppf(self, p: np.ndarray) -> np.ndarray:
+        """Return each variable's conditional quantile on the t scale.
+
+        Args:
+            p: Probabilities in (0, 1), shape (m, d).
+
+        Returns:
+            The (m, d) quantiles: ``scipy.stats.t.ppf`` of each free
+            variable's conditional law, and the value for an ``EQUAL`` one.
+        """
+        p = np.asarray(p, dtype=np.float64)
+        result = np.broadcast_to(self.values, p.shape).copy()
+        result[:, self.free_index] = stats.t.ppf(
+            p[:, self.free_index], self.df, self.location, self._free_scales()
+        )
+        return result
+
+    def logpdf(self, t: np.ndarray) -> np.ndarray:
+        """Return the joint conditional log density of the free variables.
+
+        ``scipy.stats.multivariate_t`` with the conditional location, scale
+        and df, at the free columns of t. ``EQUAL`` columns are ignored.
+
+        Args:
+            t: Query points on the t scale, shape (m, d).
+
+        Returns:
+            The (m,) log densities; 0 when every variable is ``EQUAL``.
+        """
+        t = np.asarray(t, dtype=np.float64)
+        if self.free_index.size == 0:
+            return np.zeros(t.shape[0])
+        distribution = stats.multivariate_t(
+            loc=self.location, shape=self.scale, df=self.df
+        )
+        return np.reshape(distribution.logpdf(t[:, self.free_index]), t.shape[0])
+
+    def copula_logpdf(self, t: np.ndarray) -> np.ndarray:
+        """Return the conditional copula log density of the free variables.
+
+        The density of the free copula uniforms u_F = t_nu(q_F) given the
+        ``EQUAL`` ones: ``logpdf`` minus each free variable's unconditional
+        t_nu log density, the Jacobian of q = t_nu^-1(u).
+
+        Args:
+            t: Query points on the t scale, q = t_nu^-1(u), shape (m, d).
+
+        Returns:
+            The (m,) log densities; 0 when every variable is ``EQUAL``.
+        """
+        t = np.asarray(t, dtype=np.float64)
+        margins = stats.t.logpdf(t[:, self.free_index], self.parent_df)
+        return self.logpdf(t) - np.sum(margins, axis=1)
