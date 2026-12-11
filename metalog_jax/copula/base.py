@@ -30,8 +30,18 @@ own metalog JSON with a type tag. Each family writes and reads its own
 ``_FAMILY_LOADERS``, which names its module, imported only when a file of that
 family loads, so this module never imports a family module.
 
+``MetalogCopula.condition`` conditions a model on a scenario: each variable
+``FREE``, ``EQUAL`` to a value, or in an ``INTERVAL``. It checks the arrays'
+shapes and the rules every family shares in ``_validate_condition``, which
+loading a saved scenario calls too, then calls the family's hook
+``_condition_single`` on one (d,) condition, or through ``jax.vmap`` on a
+(K, d) batch. ``ConditionalMetalogCopula`` holds the scenario and its
+evaluators, which run a family's four conditional kernels through the same
+query tiles and marginal conversions as the model's.
+
 Classes:
     MetalogCopula: Abstract joint model of metalog marginals and a copula.
+    ConditionalMetalogCopula: Abstract model conditioned on a scenario.
 
 Functions:
     _validate_stream_ids: Check the variable IDs and the row stream ID (private).
@@ -47,6 +57,12 @@ Functions:
     _sample_logits: A family's sample logits, clamped by FR-019 (private).
     _sample_values: Clamped sample logits through each marginal (private).
     _sample_uniforms: Clamped sample logits as uniforms (private).
+    _support_ends: Each marginal's support ends on the value scale (private).
+    _condition_arrays: Check a condition's dtype and shapes (private).
+    _assert_columns: Check (..., d) booleans, naming the first failure (private).
+    _validate_condition: The condition checks every family shares (private).
+    _conditional_clamp: A scenario's per-variable logit clamp (private).
+    _conditional_sample_values: A scenario's clamped samples (private).
     _is_json_int: Whether a parsed JSON value is an integer, not a bool (private).
     _check_json_keys: Check a parsed JSON object's keys, raising ValueError.
     _check_format: Check a file's format name and version (private).
@@ -93,8 +109,10 @@ from jax.experimental import checkify
 from jax.typing import ArrayLike
 
 from metalog_jax.base.core import MetalogBase, _jax_uniforms, _LogitScale
+from metalog_jax.base.enums import MetalogBoundedness
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula.enums import (
+    ConditionMode,
     CopulaFamily,
     DependenceEstimator,
     _Blocks,
@@ -135,6 +153,38 @@ _MARGINAL_MODEL_KEYS = ("a", "metalog_params")
 _MARGINAL_TYPES: dict[str, type[MetalogBase]] = {
     cls.__name__: cls for cls in (Metalog, SPTMetalog)
 }
+
+
+# The boundedness types whose support has a finite lower or upper end
+_HAS_LOWER_END = frozenset(
+    {MetalogBoundedness.STRICTLY_LOWER_BOUND, MetalogBoundedness.BOUNDED}
+)
+_HAS_UPPER_END = frozenset(
+    {MetalogBoundedness.STRICTLY_UPPER_BOUND, MetalogBoundedness.BOUNDED}
+)
+
+# The numbers of axes condition takes: (d,), or (K, d) for a batch of K
+_CONDITION_NDIMS = (1, 2)
+
+# The messages of the shared condition checks. Each names the variable, then
+# the values at fault, all scalars, so one check gives one message whatever
+# the numbers; a value on a bound and one past it fail the same check.
+_UNKNOWN_MODE = (
+    "variable {} has mode {}, which isn't a ConditionMode value: "
+    + ", ".join(f"{mode.name}={mode.value}" for mode in ConditionMode)
+)
+_EQUAL_AT_LOW_END = (
+    "variable {} is EQUAL to {}, which must lie above its support's lower end {}"
+)
+_EQUAL_AT_HIGH_END = (
+    "variable {} is EQUAL to {}, which must lie below its support's upper end {}"
+)
+_EMPTY_INTERVAL = (
+    "variable {} has the INTERVAL ({}, {}], whose lower end must be below its upper end"
+)
+_INTERVAL_OFF_SUPPORT = (
+    "variable {} has the INTERVAL ({}, {}], which must overlap its support ({}, {})"
+)
 
 
 class _FamilyLoader(NamedTuple):
@@ -436,29 +486,30 @@ def _cdf_from_logits(model: "MetalogCopula", t: jax.Array) -> jax.Array:
 
 @functools.partial(jax.jit, static_argnames=("tile_fn", "block"))
 def _evaluate(
-    model: "MetalogCopula",
+    model: "MetalogCopula | ConditionalMetalogCopula",
     points: jax.Array,
-    tile_fn: Callable[["MetalogCopula", jax.Array], jax.Array],
+    tile_fn: Callable[[Any, jax.Array], jax.Array],
     block: _Blocks,
 ) -> jax.Array:
     """Run a tile function over fixed-size tiles of (..., d) points.
 
-    The evaluators of ``MetalogCopula`` all run through here, compiled, so an
-    eager call and a call under ``jax.jit`` run the same code. The tile size is
-    read from ``block`` when the call is traced.
+    The evaluators of ``MetalogCopula`` and ``ConditionalMetalogCopula`` all run
+    through here, compiled, so an eager call and a call under ``jax.jit`` run
+    the same code. The tile size is read from ``block`` when the call is traced.
 
     Args:
-        model: The copula model.
+        model: The copula model or conditioned scenario.
         points: The (..., d) query points, in float64.
-        tile_fn: Maps the model and a (tile, d) block to (tile,) results.
+        tile_fn: Maps the model and a (tile, d) block to (tile,) results, or to
+            (tile, d) results for the per-variable evaluators.
         block: The ``_Blocks`` member that sizes the tiles.
 
     Returns:
-        jax.Array: The (...) results.
+        jax.Array: The (...) results, or (..., d) for per-variable results.
     """
     flat = points.reshape(-1, points.shape[-1])
     values = _map_query_tiles(functools.partial(tile_fn, model), flat, block.value)
-    return values.reshape(points.shape[:-1])
+    return values.reshape(points.shape[:-1] + values.shape[1:])
 
 
 def _clamp_bound() -> float:
@@ -501,10 +552,7 @@ def _sample_values(
     Returns:
         jax.Array: The (size, d) joint samples.
     """
-    t = _sample_logits(model, rv_params)
-    return jnp.stack(
-        [m._ppf_logit(t[:, j]) for j, m in enumerate(model.marginals)], axis=-1
-    )
+    return model._marginal_values(_sample_logits(model, rv_params))
 
 
 @jax.jit
@@ -522,6 +570,240 @@ def _sample_uniforms(
     """
     eps = _UniformClamp.EPS.value
     return jnp.clip(jax.nn.sigmoid(_sample_logits(model, rv_params)), eps, 1.0 - eps)
+
+
+def _support_ends(marginals: Sequence[MetalogBase]) -> tuple[jax.Array, jax.Array]:
+    """Return the ends of each marginal's support on the value scale.
+
+    Args:
+        marginals: The d marginals.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The (d,) float64 lower and upper ends, -inf
+        and +inf where the support has no end on that side.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> positive = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> [end.tolist() for end in _support_ends([positive])]
+        [[0.0], [inf]]
+    """
+    lower = [
+        m.lower_bound if m.boundedness in _HAS_LOWER_END else -jnp.inf
+        for m in marginals
+    ]
+    upper = [
+        m.upper_bound if m.boundedness in _HAS_UPPER_END else jnp.inf for m in marginals
+    ]
+    return (
+        jnp.asarray(lower, dtype=jnp.float64),
+        jnp.asarray(upper, dtype=jnp.float64),
+    )
+
+
+def _condition_arrays(
+    dim: int, modes: ArrayLike, lower: ArrayLike, upper: ArrayLike
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Return a condition's arrays, after checking their dtype and shapes.
+
+    The checks are static, so they raise ``ValueError`` on a direct call and
+    while the call is traced alike.
+
+    Args:
+        dim: The model's ``dim``, d.
+        modes: The ``ConditionMode`` values, as a list, a NumPy or a JAX array.
+        lower: The ``EQUAL`` values and ``INTERVAL`` lower ends.
+        upper: The ``INTERVAL`` upper ends.
+
+    Returns:
+        tuple[jax.Array, jax.Array, jax.Array]: ``modes`` as an integer array,
+        and ``lower`` and ``upper`` as float64 arrays, each of shape (d,) or
+        (K, d).
+
+    Raises:
+        ValueError: If ``modes`` isn't integer, an array's shape isn't (d,) or
+            (K, d), or the three shapes differ.
+
+    Example:
+        >>> modes, lower, upper = _condition_arrays(2, [0, 1], [0.0, 1.5], [0, 0])
+        >>> modes.tolist(), lower.dtype, upper.shape
+        ([0, 1], dtype('float64'), (2,))
+    """
+    modes = jnp.asarray(modes)
+    if not jnp.issubdtype(modes.dtype, jnp.integer):
+        raise ValueError(f"modes must hold ConditionMode integers, got {modes.dtype}")
+    arrays = {
+        "modes": modes,
+        "lower": jnp.asarray(lower, dtype=jnp.float64),
+        "upper": jnp.asarray(upper, dtype=jnp.float64),
+    }
+    for name, array in arrays.items():
+        if array.ndim not in _CONDITION_NDIMS or array.shape[-1] != dim:
+            raise ValueError(
+                f"{name} must have shape ({dim},) or (K, {dim}), got {array.shape}"
+            )
+    shapes = {array.shape for array in arrays.values()}
+    if len(shapes) != 1:
+        raise ValueError(f"modes, lower and upper must share one shape, got {shapes}")
+    return arrays["modes"], arrays["lower"], arrays["upper"]
+
+
+def _assert_columns(ok: jax.Array, message: str, *columns: jax.Array) -> None:
+    """Check that ``ok`` holds everywhere, naming the first variable that fails.
+
+    The message gets the failing variable's index, then each of ``columns`` at
+    that entry, so it holds scalars only, never an array: two failures of one
+    check give the same message apart from those numbers.
+
+    Args:
+        ok: The (..., d) booleans that must all be true.
+        message: The message, with a ``{}`` for the variable index and one for
+            each column.
+        *columns: Arrays that broadcast to the shape of ``ok``.
+
+    Raises:
+        ValueError: On a direct call, if any entry of ``ok`` is false.
+        checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> values = jnp.array([1.0, -2.0, 3.0])
+        >>> _assert_columns(values > 0, "variable {} is {}", values)
+        Traceback (most recent call last):
+            ...
+        ValueError: variable 1 is -2.0
+    """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
+    flat = ok.reshape(-1)
+    first = jnp.argmin(flat)
+    values = [jnp.broadcast_to(c, ok.shape).reshape(-1)[first] for c in columns]
+    assert_condition(
+        jnp.all(flat), message, first % ok.shape[-1], *values, error=ValueError
+    )
+
+
+def _validate_condition(
+    marginals: Sequence[MetalogBase],
+    modes: jax.Array,
+    lower: jax.Array,
+    upper: jax.Array,
+) -> None:
+    """Check a condition against the rules every family shares.
+
+    These are the checks of data-model.md § Validation that don't depend on the
+    family; ``condition`` and ``loads`` both call this function, so a bad call
+    and a hand-edited file fail alike (FR-026). Every mode must be ``FREE``,
+    ``EQUAL`` or ``INTERVAL``. An ``EQUAL`` value must lie strictly inside its
+    marginal's support, compared with the marginal's bounds on the value scale
+    (research.md R7): a value on a bound fails the same check, with the same
+    message, as a value past it on that side. An ``INTERVAL`` (lower, upper]
+    needs lower < upper and must overlap the support, so a bound of the support
+    is a valid end, and an interval ending on the lower bound, or starting on
+    the upper one, is rejected. NaN fails every check it enters. Entries a
+    mode ignores aren't checked. The checks go through ``assert_condition``.
+
+    Args:
+        marginals: The model's d marginals.
+        modes: The (d,) or (K, d) integer modes.
+        lower: The (d,) or (K, d) float64 values and lower ends.
+        upper: The (d,) or (K, d) float64 upper ends.
+
+    Raises:
+        ValueError: On a direct call, if a check fails, naming the variable.
+        checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> positive = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> modes = jnp.array([ConditionMode.EQUAL])
+        >>> upper = jnp.zeros(1)
+        >>> _validate_condition([positive], modes, jnp.array([0.5]), upper)
+        >>> _validate_condition([positive], modes, jnp.array([0.0]), upper)
+        Traceback (most recent call last):
+            ...
+        ValueError: variable 0 is EQUAL to 0.0, which must lie above its ...
+    """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
+    low_end, high_end = _support_ends(marginals)
+    known = functools.reduce(jnp.logical_or, [modes == mode for mode in ConditionMode])
+    _assert_columns(known, _UNKNOWN_MODE, modes)
+    equal = modes == ConditionMode.EQUAL
+    _assert_columns(~equal | (lower > low_end), _EQUAL_AT_LOW_END, lower, low_end)
+    _assert_columns(~equal | (lower < high_end), _EQUAL_AT_HIGH_END, lower, high_end)
+    interval = modes == ConditionMode.INTERVAL
+    _assert_columns(~interval | (lower < upper), _EMPTY_INTERVAL, lower, upper)
+    overlaps = (lower < high_end) & (upper > low_end)
+    _assert_columns(
+        ~interval | overlaps, _INTERVAL_OFF_SUPPORT, lower, upper, low_end, high_end
+    )
+
+
+def _conditional_clamp(
+    modes: jax.Array, lower_logit: jax.Array, upper_logit: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Return each variable's clamp on the copula-scale logit of a scenario.
+
+    A ``FREE`` (or ``EQUAL``) variable keeps the clamp of FR-019,
+    +-L with L = logit(1 - ``_UniformClamp.EPS``). An ``INTERVAL`` variable's
+    clamp widens to reach its interval, [min(-L, lower_logit), max(L,
+    upper_logit)], capped at +-``_LogitScale.BOUND``, so a sample or quantile
+    inside a tail interval beyond L isn't pulled out of it.
+
+    Args:
+        modes: The (d,) integer modes.
+        lower_logit: The (d,) copula-scale logits of the interval lower ends.
+        upper_logit: The (d,) copula-scale logits of the interval upper ends.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The (d,) lower and upper clamp bounds.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> modes = jnp.array([ConditionMode.FREE, ConditionMode.INTERVAL])
+        >>> low, high = _conditional_clamp(
+        ...     modes, jnp.array([0.0, 50.0]), jnp.array([0.0, jnp.inf])
+        ... )
+        >>> [round(v, 1) for v in low.tolist()], [round(v, 1) for v in high.tolist()]
+        ([-36.7, -36.7], [36.7, 700.0])
+    """
+    clamp = _clamp_bound()
+    cap = _LogitScale.BOUND.value
+    interval = modes == ConditionMode.INTERVAL
+    low = jnp.maximum(jnp.minimum(-clamp, lower_logit), -cap)
+    high = jnp.minimum(jnp.maximum(clamp, upper_logit), cap)
+    return jnp.where(interval, low, -clamp), jnp.where(interval, high, clamp)
+
+
+@jax.jit
+def _conditional_sample_values(
+    scenario: "ConditionalMetalogCopula", rv_params: MetalogRandomVariableParameters
+) -> jax.Array:
+    """Return a scenario's clamped sample logits mapped through each marginal.
+
+    Args:
+        scenario: The conditioned scenario.
+        rv_params: The sampling parameters.
+
+    Returns:
+        jax.Array: The (size, d) samples, ``EQUAL`` columns repeating the value.
+    """
+    low, high = scenario._clamp_bounds()
+    t = jnp.clip(scenario._conditional_sample_logits(rv_params), low, high)
+    return scenario._with_equal_values(scenario.parent._marginal_values(t))
 
 
 def _is_json_int(value: object) -> bool:
@@ -905,6 +1187,37 @@ class MetalogCopula:
         """
         raise NotImplementedError(f"{type(self).__name__} has no sampling kernel")
 
+    def _condition_single(
+        self, modes: jax.Array, lower: jax.Array, upper: jax.Array
+    ) -> "ConditionalMetalogCopula":
+        """Build the family's scenario for one condition.
+
+        Every family overrides this hook. ``condition`` calls it, and
+        ``ConditionalMetalogCopula.loads`` will too, once
+        ``_validate_condition`` has passed, so the arrays have shape (d,) and
+        meet the shared rules: known modes, ``EQUAL`` values strictly inside the
+        support, and ``INTERVAL`` ends ordered and overlapping the support. The
+        hook computes the family's cached leaves, runs the family's own checks
+        through ``assert_condition`` with ``ValueError``, and returns its
+        ``ConditionalMetalogCopula`` subclass with ``parent=self`` and the three
+        arrays as given. It must be traceable: ``condition`` runs it under
+        ``jax.vmap`` for a batch, and callers run it under ``jax.jit`` and
+        ``jax.eval_shape``, with ``modes`` a traced leaf.
+
+        Args:
+            modes: The (d,) integer ``ConditionMode`` values.
+            lower: The (d,) float64 ``EQUAL`` values and ``INTERVAL`` lower
+                ends, as given.
+            upper: The (d,) float64 ``INTERVAL`` upper ends, as given.
+
+        Returns:
+            ConditionalMetalogCopula: The family's scenario.
+
+        Raises:
+            NotImplementedError: Always, in the base class.
+        """
+        raise NotImplementedError(f"{type(self).__name__} can't be conditioned")
+
     # The parameters block of the saved file: each family overrides these two.
 
     def _parameters_json(self) -> dict:
@@ -1008,6 +1321,23 @@ class MetalogCopula:
         """
         return jnp.stack(
             [m._cdf_logit(x[:, j]) for j, m in enumerate(self.marginals)], axis=-1
+        )
+
+    def _marginal_values(self, t: jax.Array) -> jax.Array:
+        """Return each marginal's quantile at its column's copula-scale logit.
+
+        The way back from the copula to the values (research.md R20), the
+        inverse of ``_marginal_logits``. The samplers and the conditional
+        quantile clamp the logits before they get here.
+
+        Args:
+            t: The (T, d) logits.
+
+        Returns:
+            jax.Array: The (T, d) values, column j on variable j's scale.
+        """
+        return jnp.stack(
+            [m._ppf_logit(t[:, j]) for j, m in enumerate(self.marginals)], axis=-1
         )
 
     def _joint_log_density_tile(self, x: jax.Array) -> jax.Array:
@@ -1258,6 +1588,67 @@ class MetalogCopula:
         """
         return _sample_uniforms(self, rv_params)
 
+    def condition(
+        self, modes: ArrayLike, lower: ArrayLike, upper: ArrayLike
+    ) -> "ConditionalMetalogCopula":
+        """Condition the model on a scenario, or on a batch of K scenarios.
+
+        Variable j is ``FREE`` (unconditioned), ``EQUAL`` to ``lower[j]``, or
+        in the ``INTERVAL`` (``lower[j]``, ``upper[j]``], whose ends may be
+        infinite. Values and ends are on each variable's own scale. An entry a
+        mode ignores (both ends of a ``FREE`` variable, the upper end of an
+        ``EQUAL`` one) may hold anything, and the scenario stores all three
+        arrays as given, never clipped. An interval that partly overlaps the
+        support is clipped to it silently.
+
+        ``modes`` is a traced leaf, so a new pattern of modes doesn't compile
+        anew (FR-022). With (K, d) arrays the result is a ``jax.vmap`` of the
+        single-condition path: every leaf of the batched scenario, the
+        parent's included, carries a leading K axis, so slice k matches
+        conditioning on row k alone, and the batch is used through
+        ``jax.vmap`` and can't be saved. Its memory is K times one scenario's,
+        the parent's leaves included: for the empirical beta family each
+        scenario caches d x (2 n_pad + 1) lattice weights, about 42 MB at
+        n_pad = 131,072 and d = 20 (research.md R21).
+
+        Args:
+            modes: The (d,) or (K, d) ``ConditionMode`` values, as a list (of
+                integers or members), a NumPy or a JAX integer array.
+            lower: The ``EQUAL`` values and ``INTERVAL`` lower ends, of the same
+                shape.
+            upper: The ``INTERVAL`` upper ends, of the same shape.
+
+        Returns:
+            ConditionalMetalogCopula: The family's scenario, batched when the
+            input is.
+
+        Raises:
+            ValueError: If ``modes`` isn't integer, or the arrays' shapes aren't
+                one (d,) or (K, d), even when the call is traced; or, on a
+                direct call, if a mode isn't a ``ConditionMode`` value, an
+                ``EQUAL`` value isn't strictly inside its marginal's support
+                (a bound is outside), an ``INTERVAL`` has lower >= upper or
+                misses the support, or the family's own check fails.
+            checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
+                Under ``jax.jit`` the call needs ``checkify.checkify``.
+            NotImplementedError: If the model is batched; condition each model
+                of the batch through ``jax.vmap`` instead.
+            NotFittedError: If a marginal has no coefficients.
+        """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
+        if jnp.ndim(self.variable_ids) != 1:
+            raise NotImplementedError(
+                "condition takes one model; condition a batched model through "
+                "jax.vmap over the model"
+            )
+        modes, lower, upper = _condition_arrays(self.dim, modes, lower, upper)
+        self._assert_marginals_fitted()
+        _validate_condition(self.marginals, modes, lower, upper)
+        if modes.ndim == 1:
+            return self._condition_single(modes, lower, upper)
+        return jax.vmap(type(self)._condition_single, in_axes=(None, 0, 0, 0))(
+            self, modes, lower, upper
+        )
+
     # Saving and loading (contracts/json-format.md)
 
     def dumps(self) -> str:
@@ -1402,3 +1793,403 @@ class MetalogCopula:
             checkify.JaxRuntimeError: As ``loads`` does.
         """  # noqa: DOC502 -- loads raises these
         return cls.loads(Path(path).read_text(encoding="utf-8"))
+
+
+@struct.dataclass
+class ConditionalMetalogCopula:
+    """Abstract scenario: a copula model conditioned on some of its variables.
+
+    Built by ``MetalogCopula.condition``, never directly. Each variable is
+    ``FREE``, ``EQUAL`` to ``lower[j]``, or in the ``INTERVAL`` (``lower[j]``,
+    ``upper[j]``], with infinite ends allowed (data-model.md §
+    ConditionalMetalogCopula). The scenario is a pytree: ``parent`` is an
+    ordinary pytree node, and ``modes``, ``lower`` and ``upper`` are leaves, so
+    the scenario is a ``jax.jit`` argument, and a new pattern of modes doesn't
+    compile anew (FR-022). A batch of K conditions has a leading K axis on
+    every leaf, the parent's included, and is used through ``jax.vmap``. Each
+    family's subclass adds its cached leaves, computed by ``condition``.
+
+    The evaluators live here, on the logit scale (research.md R20), and run
+    through the model's query tiles (FR-015). A family supplies four kernels:
+
+    - ``_conditional_logpdf_logits``: a (T, d) tile of logits to the (T,)
+      conditional copula log density of the non-``EQUAL`` variables;
+    - ``_conditional_cdf_logits``: a (T, d) tile of logits to the (T, d)
+      per-variable conditional CDFs, on the copula scale;
+    - ``_conditional_ppf_logits``: a (T, d) tile of probabilities to the
+      (T, d) copula-scale logits of the per-variable conditional quantiles;
+    - ``_conditional_sample_logits``: the sampling parameters to (size, d)
+      copula-scale logits.
+
+    Around them the base class converts values to logits and back, masks the
+    conditioned support, sets the ``EQUAL`` columns (a step at the value in
+    ``cdf``, the value itself in ``ppf`` and ``rvs``, ignored in ``logpdf``),
+    and clamps each logit as ``_conditional_clamp`` says. Only the uniform
+    streams are guaranteed under a reordering of the variables, not the
+    samples (research.md R14).
+
+    Attributes:
+        parent: The conditioned model, of the family's ``MetalogCopula``
+            subclass.
+        modes: The (d,) integer ``ConditionMode`` values, one per variable.
+        lower: The (d,) float64 ``EQUAL`` values and ``INTERVAL`` lower ends,
+            as given (-inf allowed); ignored for ``FREE``.
+        upper: The (d,) float64 ``INTERVAL`` upper ends, as given (+inf
+            allowed); ignored otherwise.
+
+    Example:
+        ConditionalMetalogCopula is abstract; a family's ``condition`` builds
+        its subclass:
+
+            >>> ConditionalMetalogCopula(parent=None, modes=0, lower=0, upper=0)
+            Traceback (most recent call last):
+                ...
+            TypeError: ConditionalMetalogCopula is abstract; build a scenario ...
+    """
+
+    parent: MetalogCopula
+    modes: chex.Array
+    lower: chex.Array
+    upper: chex.Array
+
+    def __post_init__(self) -> None:
+        """Refuse to build the abstract class itself.
+
+        Raises:
+            TypeError: If ``ConditionalMetalogCopula`` itself is instantiated.
+        """
+        if type(self) is ConditionalMetalogCopula:
+            raise TypeError(
+                "ConditionalMetalogCopula is abstract; build a scenario with "
+                "MetalogCopula.condition"
+            )
+
+    # Logit-scale kernels: each family overrides these four.
+
+    def _conditional_logpdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return the conditional copula log density of one tile of logits.
+
+        Every family overrides this kernel. ``logpdf`` calls it on one query
+        tile of ``_Blocks.QUERY`` points at a time, with finite logits only:
+        the ``EQUAL`` columns, and any infinite or NaN logit, arrive as 0, and
+        such points are masked afterwards, as are the points outside an
+        ``INTERVAL``. The kernel returns the log density, given the
+        conditions, of the non-``EQUAL`` variables' uniforms: 0 when every
+        variable is ``EQUAL``, and the model's copula log density when every
+        one is ``FREE``. The marginal log densities are added by the caller. It
+        must work point by point (research.md R22).
+
+        Args:
+            t: The (T, d) finite logits of the uniforms.
+
+        Returns:
+            jax.Array: The (T,) conditional copula log densities.
+
+        Raises:
+            NotImplementedError: Always, in the base class.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no density kernel")
+
+    def _conditional_cdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return each variable's conditional CDF at the uniforms sigmoid(t).
+
+        Every family overrides this kernel. ``cdf`` calls it on one query tile
+        of ``_Blocks.CDF_QUERY`` points at a time, with logits in
+        [-_LogitScale.BOUND, _LogitScale.BOUND], and the ``EQUAL`` columns and
+        NaN logits at 0.
+        Its results are clipped to [0, 1] afterwards; a coordinate below its
+        support, or at or below its interval, is set to 0, and one above its
+        support, or at or above its interval's upper end, to 1, and the
+        ``EQUAL`` columns are replaced, so the kernel needn't handle any of
+        these. It must work point by point (research.md R22).
+
+        Args:
+            t: The (T, d) logits of the uniforms.
+
+        Returns:
+            jax.Array: The (T, d) per-variable conditional CDFs.
+
+        Raises:
+            NotImplementedError: Always, in the base class.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no CDF kernel")
+
+    def _conditional_ppf_logits(self, p: jax.Array) -> jax.Array:
+        """Return each variable's conditional quantile, as a copula-scale logit.
+
+        Every family overrides this kernel. ``ppf`` calls it on one query tile
+        of ``_Blocks.CDF_QUERY`` points at a time, then clamps each column as
+        ``_conditional_clamp`` says, maps it through the marginal's
+        ``_ppf_logit``, and replaces the ``EQUAL`` columns by their values, so
+        the kernel's ``EQUAL`` columns are ignored. It must work point by point
+        (research.md R22).
+
+        Args:
+            p: The (T, d) probabilities.
+
+        Returns:
+            jax.Array: The (T, d) logits of the conditional quantiles.
+
+        Raises:
+            NotImplementedError: Always, in the base class.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no quantile kernel")
+
+    def _conditional_sample_logits(
+        self, rv_params: MetalogRandomVariableParameters
+    ) -> jax.Array:
+        """Return the copula-scale logits of ``rv_params.size`` samples.
+
+        Every family overrides this kernel. Each non-``EQUAL`` variable draws
+        from its ID's stream through ``_stream_uniforms``, and an ``EQUAL``
+        variable draws nothing (FR-021). ``rvs`` clamps each column as
+        ``_conditional_clamp`` says, maps it through the marginal's
+        ``_ppf_logit``, and replaces the ``EQUAL`` columns by their values, so
+        the kernel's ``EQUAL`` columns are ignored.
+
+        Args:
+            rv_params: The sampling parameters; ``size`` is static.
+
+        Returns:
+            jax.Array: The (size, d) logits of the samples.
+
+        Raises:
+            NotImplementedError: Always, in the base class.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no sampling kernel")
+
+    def _interval_logits(self) -> tuple[jax.Array, jax.Array]:
+        """Return the ends of the conditions as copula-scale logits.
+
+        Each end goes through its marginal's CDF logit, so it is -inf at or
+        below the support and +inf at or above it: a partly overlapping
+        interval gets the logits of its clipped version (research.md R7). Only
+        the ``INTERVAL`` entries are read. A family that caches these logits
+        overrides this method to return its leaves.
+
+        Returns:
+            tuple[jax.Array, jax.Array]: The (d,) lower and upper logits.
+        """
+        ends = jnp.stack([self.lower, self.upper])
+        t = self.parent._marginal_logits(ends)
+        return t[0], t[1]
+
+    # The plumbing shared by the conditional evaluators
+
+    def _clamp_bounds(self) -> tuple[jax.Array, jax.Array]:
+        """Return each variable's clamp, from ``_conditional_clamp``.
+
+        Returns:
+            tuple[jax.Array, jax.Array]: The (d,) lower and upper clamp bounds.
+        """
+        return _conditional_clamp(self.modes, *self._interval_logits())
+
+    def _with_equal_values(self, values: jax.Array) -> jax.Array:
+        """Replace the ``EQUAL`` columns of (T, d) values by their values.
+
+        Args:
+            values: The (T, d) values.
+
+        Returns:
+            jax.Array: The values, column j ``lower[j]`` where j is ``EQUAL``.
+        """
+        return jnp.where(self.modes == ConditionMode.EQUAL, self.lower, values)
+
+    def _log_density_tile(self, x: jax.Array) -> jax.Array:
+        """The conditional log density of one tile of values.
+
+        Args:
+            x: The (T, d) values; the ``EQUAL`` columns are ignored.
+
+        Returns:
+            jax.Array: The (T,) log densities, -inf outside the conditioned
+            support.
+        """
+        free = self.modes != ConditionMode.EQUAL
+        t = jnp.where(free, self.parent._marginal_logits(x), 0.0)
+        safe = _safe_logits(t)
+        log_marginals = sum(
+            jnp.where(free[j], m._logpdf_logit(safe[:, j]), 0.0)
+            for j, m in enumerate(self.parent.marginals)
+        )
+        interval = self.modes == ConditionMode.INTERVAL
+        inside = ~interval | ((x > self.lower) & (x <= self.upper))
+        log_density = jnp.where(
+            jnp.all(inside, axis=-1),
+            self._conditional_logpdf_logits(safe) + log_marginals,
+            -jnp.inf,
+        )
+        return _mask_log_density(log_density, t)
+
+    def _density_tile(self, x: jax.Array) -> jax.Array:
+        """The conditional density of one tile of values.
+
+        Args:
+            x: The (T, d) values; the ``EQUAL`` columns are ignored.
+
+        Returns:
+            jax.Array: The (T,) densities, 0 outside the conditioned support.
+        """
+        return jnp.exp(self._log_density_tile(x))
+
+    def _cdf_tile(self, x: jax.Array) -> jax.Array:
+        """Each variable's conditional CDF at one tile of values.
+
+        Args:
+            x: The (T, d) values.
+
+        Returns:
+            jax.Array: The (T, d) CDFs, in [0, 1]; NaN where x is NaN.
+        """
+        free = self.modes != ConditionMode.EQUAL
+        t = self.parent._marginal_logits(x)
+        bound = _LogitScale.BOUND.value
+        kernel_t = jnp.where(free, _safe_logits(jnp.clip(t, -bound, bound)), 0.0)
+        cdf = jnp.clip(self._conditional_cdf_logits(kernel_t), 0.0, 1.0)
+        interval = self.modes == ConditionMode.INTERVAL
+        below = (t == -jnp.inf) | (interval & (x <= self.lower))
+        above = (t == jnp.inf) | (interval & (x >= self.upper))
+        cdf = jnp.where(below, 0.0, jnp.where(above, 1.0, cdf))
+        step = jnp.where(x >= self.lower, 1.0, 0.0)
+        return jnp.where(jnp.isnan(x), jnp.nan, jnp.where(free, cdf, step))
+
+    def _ppf_tile(self, p: jax.Array) -> jax.Array:
+        """Each variable's conditional quantile at one tile of probabilities.
+
+        Args:
+            p: The (T, d) probabilities.
+
+        Returns:
+            jax.Array: The (T, d) values, ``EQUAL`` columns at their values.
+        """
+        low, high = self._clamp_bounds()
+        t = jnp.clip(self._conditional_ppf_logits(p), low, high)
+        return self._with_equal_values(self.parent._marginal_values(t))
+
+    # Public evaluators and sampler
+
+    def logpdf(self, x: ArrayLike) -> jax.Array:
+        """Return the conditional log density of the non-``EQUAL`` variables.
+
+        The ``EQUAL`` columns of x are ignored. The result is finite inside
+        the conditioned support (each non-``EQUAL`` variable inside its
+        marginal's support, and inside its interval when it has one, the
+        upper end included) and -inf outside it, without raising; NaN where a
+        used value is NaN. It is 0 when every variable is ``EQUAL``, and the
+        model's ``logpdf`` when every one is ``FREE``. Runs through query tiles
+        of ``_Blocks.QUERY`` points (FR-015). A new shape of x compiles anew
+        (FR-012).
+
+        Args:
+            x: The (..., d) values, each column on its variable's scale.
+
+        Returns:
+            jax.Array: The (...) conditional log densities.
+
+        Raises:
+            ValueError: If the last axis of x isn't ``dim``.
+            NotFittedError: If a marginal has no coefficients.
+            checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+        """  # noqa: DOC502 -- the parent's helpers raise these
+        points = self.parent._points(x)
+        self.parent._assert_marginals_fitted()
+        return _evaluate(
+            self, points, ConditionalMetalogCopula._log_density_tile, _Blocks.QUERY
+        )
+
+    def pdf(self, x: ArrayLike) -> jax.Array:
+        """Return the conditional density, ``exp(logpdf(x))``.
+
+        Args:
+            x: The (..., d) values; the ``EQUAL`` columns are ignored.
+
+        Returns:
+            jax.Array: The (...) densities, 0 outside the conditioned support.
+
+        Raises:
+            ValueError: If the last axis of x isn't ``dim``.
+            NotFittedError: If a marginal has no coefficients.
+            checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+        """  # noqa: DOC502 -- the parent's helpers raise these
+        points = self.parent._points(x)
+        self.parent._assert_marginals_fitted()
+        return _evaluate(
+            self, points, ConditionalMetalogCopula._density_tile, _Blocks.QUERY
+        )
+
+    def cdf(self, x: ArrayLike) -> jax.Array:
+        """Return each variable's conditional CDF, per dimension.
+
+        Column j is variable j's CDF given the conditions: 0 at or below its
+        interval or support, 1 at or above it, and a step at the value for an
+        ``EQUAL`` variable (1 from the value up). Runs through query tiles of
+        ``_Blocks.CDF_QUERY`` points (FR-015). A new shape of x compiles anew
+        (FR-012).
+
+        Args:
+            x: The (..., d) values, each column on its variable's scale.
+
+        Returns:
+            jax.Array: The (..., d) CDFs, in [0, 1]; NaN where x is NaN.
+
+        Raises:
+            ValueError: If the last axis of x isn't ``dim``.
+            NotFittedError: If a marginal has no coefficients.
+            checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+        """  # noqa: DOC502 -- the parent's helpers raise these
+        points = self.parent._points(x)
+        self.parent._assert_marginals_fitted()
+        return _evaluate(
+            self, points, ConditionalMetalogCopula._cdf_tile, _Blocks.CDF_QUERY
+        )
+
+    def ppf(self, p: ArrayLike) -> jax.Array:
+        """Return each variable's conditional quantile, per dimension.
+
+        Column j is variable j's quantile at ``p[..., j]`` given the
+        conditions; an ``EQUAL`` variable returns its value. The copula-scale
+        logit is clamped as ``_conditional_clamp`` says before the marginal's
+        quantile, so the result is finite. Runs through query tiles of
+        ``_Blocks.CDF_QUERY`` points (FR-015). A new shape of p compiles anew
+        (FR-012).
+
+        Args:
+            p: The (..., d) probabilities, in (0, 1).
+
+        Returns:
+            jax.Array: The (..., d) quantiles, column j on variable j's scale.
+
+        Raises:
+            ValueError: If the last axis of p isn't ``dim``.
+            NotFittedError: If a marginal has no coefficients.
+            checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+        """  # noqa: DOC502 -- the parent's helpers raise these
+        points = self.parent._points(p)
+        self.parent._assert_marginals_fitted()
+        return _evaluate(
+            self, points, ConditionalMetalogCopula._ppf_tile, _Blocks.CDF_QUERY
+        )
+
+    def rvs(self, rv_params: MetalogRandomVariableParameters) -> jax.Array:
+        """Draw samples given the conditions.
+
+        Each non-``EQUAL`` variable draws from its ID's stream, and an
+        ``EQUAL`` variable draws nothing and repeats its value (FR-021). The
+        copula-scale logits are clamped as ``_conditional_clamp`` says before
+        each marginal's quantile, so no sample is infinite. Only the uniform
+        streams, not the samples, are guaranteed under a reordering of the
+        variables (research.md R14). A new ``size`` or a new type of
+        ``prng_params`` compiles anew; a new seed doesn't (FR-012).
+
+        Args:
+            rv_params: The sampling parameters; ``size`` is static.
+
+        Returns:
+            jax.Array: The (size, d) samples, column j on variable j's scale.
+
+        Raises:
+            NotFittedError: If a marginal has no coefficients.
+            checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+        """  # noqa: DOC502 -- the parent's helper raises these
+        self.parent._assert_marginals_fitted()
+        return _conditional_sample_values(self, rv_params)

@@ -33,10 +33,22 @@ The saved-file envelope of contracts/json-format.md is tested through
 tests cover the round trip, the envelope's key, format, family, estimator, ID
 and marginal checks, the batched-model rejection, and the two parameters hooks
 that each family implements.
+
+Conditioning is tested through ``_Conditionable``, the independence model whose
+``_condition_single`` hook wraps the condition in ``_IndependentScenario``: the
+independence copula given its conditions, written as the four conditional
+kernels a family supplies. Under independence each variable's conditional law
+is its marginal truncated to its interval, so the tests check
+``MetalogCopula.condition`` (its dtype and shape checks, the shared rules of
+data-model.md § Validation directly, under jax.jit and under jax.vmap, the
+arrays stored as given, and the (K, d) batch as a jax.vmap) and the scenario's
+evaluators around the kernels: the EQUAL columns, the conditioned support, the
+per-variable clamp, shapes and query tiles.
 """
 
 import contextlib
 import json
+import re
 import tempfile
 from pathlib import Path
 from unittest import mock
@@ -54,6 +66,7 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
+from metalog_jax.base.core import _LogitScale
 from metalog_jax.copula import base as copula_base
 from metalog_jax.copula.base import (
     MetalogCopula,
@@ -65,6 +78,7 @@ from metalog_jax.copula.base import (
     _validate_stream_ids,
 )
 from metalog_jax.copula.enums import (
+    ConditionMode,
     CopulaFamily,
     DependenceEstimator,
     _Blocks,
@@ -1064,6 +1078,592 @@ class ParametersHooksTest(absltest.TestCase):
             _Concrete._from_parameters_json(
                 {}, marginals=model.marginals, variable_ids=model.variable_ids
             )
+
+
+# Conditioning (data-model.md § ConditionalMetalogCopula, § Validation). The
+# base is tested through _IndependentScenario, the independence copula given
+# its conditions, written as the four kernels a family supplies: under
+# independence each variable's conditional law is its marginal, truncated to
+# its interval, so the scenario's evaluators reduce to the marginals'.
+_FREE = ConditionMode.FREE.value
+_EQUAL = ConditionMode.EQUAL.value
+_INTERVAL = ConditionMode.INTERVAL.value
+_DIM = 3
+# A condition on the plumbing marginals (supports R, (0, inf) and (0, 1)):
+# column 0 in (-1, 2], column 1 EQUAL to 1.5, column 2 FREE. The entries the
+# modes ignore are NaN, to show they are stored as given and never checked.
+_MODES = (_INTERVAL, _EQUAL, _FREE)
+_LOWER = (-1.0, 1.5, np.nan)
+_UPPER = (2.0, np.nan, np.nan)
+_INTERVAL_ENDS = (-1.0, 2.0)
+# Conditions condition() accepts, as (modes, lower, upper).
+_VALID_CONDITIONS = {
+    "mixed": (_MODES, _LOWER, _UPPER),
+    "all_free": ((_FREE,) * 3, (0.0,) * 3, (0.0,) * 3),
+    "all_equal": ((_EQUAL,) * 3, (-3.0, 0.5, 0.5), (0.0,) * 3),
+    "whole_line": ((_INTERVAL,) * 3, (-np.inf,) * 3, (np.inf,) * 3),
+    "bounds_as_interval_ends": ((_FREE, _INTERVAL, _INTERVAL), (0, 0, 0), (0, 4, 1)),
+    "partial_overlap": ((_FREE, _INTERVAL, _INTERVAL), (0, -5, -1), (0, 2, 0.5)),
+}
+# Conditions condition() rejects, each one bad column in an all-FREE condition:
+# (column, mode, lower, upper).
+_REJECTED_CONDITIONS = {
+    "equal_below_column_1": (1, _EQUAL, -1.0, 0.0),
+    "equal_on_the_lower_bound_of_column_1": (1, _EQUAL, 0.0, 0.0),
+    "equal_below_column_2": (2, _EQUAL, -0.5, 0.0),
+    "equal_on_the_lower_bound_of_column_2": (2, _EQUAL, 0.0, 0.0),
+    "equal_on_the_upper_bound_of_column_2": (2, _EQUAL, 1.0, 0.0),
+    "equal_above_column_2": (2, _EQUAL, 1.5, 0.0),
+    "equal_to_minus_infinity": (0, _EQUAL, -np.inf, 0.0),
+    "equal_to_nan": (0, _EQUAL, np.nan, 0.0),
+    "empty_interval": (0, _INTERVAL, 1.0, 1.0),
+    "reversed_interval": (0, _INTERVAL, 2.0, 1.0),
+    "nan_interval": (0, _INTERVAL, np.nan, 1.0),
+    "interval_below_the_support": (1, _INTERVAL, -5.0, -1.0),
+    "interval_ending_on_the_lower_bound": (1, _INTERVAL, -5.0, 0.0),
+    "interval_starting_on_the_upper_bound": (2, _INTERVAL, 1.0, 2.0),
+    "interval_above_the_support": (2, _INTERVAL, 1.5, 3.0),
+    "mode_above_the_last_value": (0, max(ConditionMode).value + 1, 0.0, 0.0),
+    "negative_mode": (0, -1, 0.0, 0.0),
+}
+# An EQUAL value on a bound, and one past it on the same side.
+_ON_AND_PAST_A_BOUND = (
+    ("column_1_lower", "equal_on_the_lower_bound_of_column_1", "equal_below_column_1"),
+    ("column_2_lower", "equal_on_the_lower_bound_of_column_2", "equal_below_column_2"),
+    ("column_2_upper", "equal_on_the_upper_bound_of_column_2", "equal_above_column_2"),
+)
+# A number in an error message, as Python or NumPy prints it.
+_NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*(?:e[-+]?\d+)?|\binf\b|\bnan\b)")
+# Shapes other than (d,) and (K, d), given to one argument at a time.
+_BAD_SHAPES = (
+    ("scalar", ()),
+    ("one_short", (_DIM - 1,)),
+    ("one_long", (_DIM + 1,)),
+    ("batch_one_short", (2, _DIM - 1)),
+    ("three_axes", (1, 2, _DIM)),
+    ("batch_of_a_single_argument", (2, _DIM)),
+)
+_CONDITION_FIELDS = ("modes", "lower", "upper")
+# A logit beyond the clamp of FR-019, and the copula-scale logit of the
+# tail interval's lower end in the clamp tests.
+_TAIL_LOGIT = 100.0
+_CONDITIONAL_EVALUATORS = ("logpdf", "pdf", "cdf", "ppf")
+# The batch: K = 3 conditions, one per row.
+_BATCH = ("mixed", "all_free", "partial_overlap")
+
+
+@struct.dataclass
+class _IndependentScenario(copula_base.ConditionalMetalogCopula):
+    """The independence copula given its conditions, as the four kernels."""
+
+    def _interval_uniforms(self):
+        """Each interval's lower uniform and mass; 0 and 1 for the others."""
+        low, high = self._interval_logits()
+        interval = self.modes == _INTERVAL
+        low_u = jnp.where(interval, jax.nn.sigmoid(low), 0.0)
+        mass = jnp.where(interval, jax.nn.sigmoid(high) - jax.nn.sigmoid(low), 1.0)
+        return low_u, mass
+
+    def _conditional_logpdf_logits(self, t):
+        """Minus the log interval masses, at every point."""
+        _, mass = self._interval_uniforms()
+        return jnp.broadcast_to(-jnp.sum(jnp.log(mass)), t.shape[:-1])
+
+    def _conditional_cdf_logits(self, t):
+        """Each marginal uniform, renormalized on its interval."""
+        low_u, mass = self._interval_uniforms()
+        return (jax.nn.sigmoid(t) - low_u) / mass
+
+    def _conditional_ppf_logits(self, p):
+        """The logit of each interval's quantile."""
+        low_u, mass = self._interval_uniforms()
+        u = low_u + p * mass
+        return jnp.log(u) - jnp.log1p(-u)
+
+    def _conditional_sample_logits(self, rv_params):
+        """The quantile kernel at the uniforms of the variables' streams."""
+        u = _stream_uniforms(
+            rv_params.prng_params, self.parent.variable_ids, rv_params.size
+        )
+        return self._conditional_ppf_logits(u)
+
+
+@struct.dataclass
+class _OvershootScenario(_IndependentScenario):
+    """Quantile and sample logits of +-1000, far beyond every clamp."""
+
+    def _conditional_ppf_logits(self, p):
+        """+1000 where p > 1/2, -1000 elsewhere."""
+        return jnp.where(p > 0.5, _HUGE_LOGIT, -_HUGE_LOGIT)
+
+    def _conditional_sample_logits(self, rv_params):
+        """Alternating rows of +1000 and -1000."""
+        signs = jnp.where(jnp.arange(rv_params.size) % 2 == 0, 1.0, -1.0)
+        return jnp.broadcast_to(signs[:, None] * _HUGE_LOGIT, (rv_params.size, _DIM))
+
+
+@struct.dataclass
+class _BareScenario(copula_base.ConditionalMetalogCopula):
+    """A scenario with no kernels, so each evaluator raises."""
+
+
+@struct.dataclass
+class _Conditionable(_Independence):
+    """The independence model, conditioned into an _IndependentScenario."""
+
+    def _condition_single(self, modes, lower, upper):
+        """Wrap the condition, as a family's hook does after its own checks."""
+        return _IndependentScenario(parent=self, modes=modes, lower=lower, upper=upper)
+
+
+def _arrays(condition):
+    """A condition's (modes, lower, upper) as JAX arrays."""
+    modes, lower, upper = condition
+    return (
+        jnp.asarray(modes, dtype=jnp.int64),
+        jnp.asarray(lower, dtype=jnp.float64),
+        jnp.asarray(upper, dtype=jnp.float64),
+    )
+
+
+def _rejected(name):
+    """The rejected condition's arrays: all FREE but its one bad column."""
+    column, mode, lower, upper = _REJECTED_CONDITIONS[name]
+    modes, lowers, uppers = [_FREE] * _DIM, [0.0] * _DIM, [0.0] * _DIM
+    modes[column], lowers[column], uppers[column] = mode, lower, upper
+    return _arrays((modes, lowers, uppers))
+
+
+def _condition_call(model, modes, lower, upper):
+    """Condition a model: the function the transform tests wrap."""
+    return model.condition(modes, lower, upper)
+
+
+def _scenario(name="mixed", scenario_class=_IndependentScenario):
+    """The conditionable model conditioned on a named valid condition."""
+    model = _independence(_Conditionable)
+    scenario = model.condition(*_arrays(_VALID_CONDITIONS[name]))
+    if scenario_class is _IndependentScenario:
+        return scenario
+    return scenario_class(
+        parent=model, modes=scenario.modes, lower=scenario.lower, upper=scenario.upper
+    )
+
+
+def _without_numbers(message):
+    """The message with every number replaced by '#'."""
+    return _NUMBER.sub("#", message)
+
+
+class ConditionTest(parameterized.TestCase):
+    """condition() checks, stores and dispatches a condition to the family."""
+
+    def test_conditional_base_class_cannot_be_instantiated(self):
+        """ConditionalMetalogCopula is abstract."""
+        model = _independence(_Conditionable)
+        with self.assertRaisesRegex(TypeError, "abstract"):
+            copula_base.ConditionalMetalogCopula(
+                parent=model, modes=None, lower=None, upper=None
+            )
+
+    def test_condition_hook_raises_not_implemented_error(self):
+        """A family without _condition_single can't be conditioned."""
+        with self.assertRaisesRegex(NotImplementedError, "_Concrete"):
+            _model().condition(*_arrays(_VALID_CONDITIONS["mixed"]))
+
+    def test_batched_model_raises_not_implemented_error(self):
+        """A batched model is conditioned through jax.vmap, not directly."""
+        model = _independence(_Conditionable)
+        batched = jax.tree.map(lambda leaf: jnp.stack([leaf, leaf]), model)
+        with self.assertRaises(NotImplementedError):
+            batched.condition(*_arrays(_VALID_CONDITIONS["mixed"]))
+
+    def test_dispatches_to_the_family_and_stores_as_given(self):
+        """The family's scenario holds the model and the arrays as given."""
+        scenario = _scenario()
+        self.assertIsInstance(scenario, _IndependentScenario)
+        self.assertIsInstance(scenario, copula_base.ConditionalMetalogCopula)
+        self.assertIs(scenario.parent.__class__, _Conditionable)
+        np.testing.assert_array_equal(scenario.modes, _MODES)
+        np.testing.assert_array_equal(scenario.lower, _LOWER)
+        np.testing.assert_array_equal(scenario.upper, _UPPER)
+
+    @parameterized.named_parameters(
+        ("members", [ConditionMode.INTERVAL, ConditionMode.EQUAL, ConditionMode.FREE]),
+        ("ints", list(_MODES)),
+        ("numpy_int32", np.asarray(_MODES, dtype=np.int32)),
+        ("jax", jnp.asarray(_MODES)),
+    )
+    def test_takes_lists_numpy_and_jax_arrays(self, modes):
+        """Modes as ConditionMode members, ints or arrays; bounds as lists."""
+        model = _independence(_Conditionable)
+        scenario = model.condition(modes, list(_LOWER), np.asarray(_UPPER))
+        np.testing.assert_array_equal(scenario.modes, _MODES)
+        self.assertEqual(scenario.lower.dtype, jnp.float64)
+
+    @parameterized.named_parameters(*((n, n) for n in _VALID_CONDITIONS))
+    def test_valid_conditions_pass_every_check(self, name):
+        """A valid condition passes directly, under jit and under vmap."""
+        model = _independence(_Conditionable)
+        modes, lower, upper = _arrays(_VALID_CONDITIONS[name])
+        scenario = model.condition(modes, lower, upper)
+        np.testing.assert_array_equal(scenario.lower, lower)
+        np.testing.assert_array_equal(scenario.upper, upper)
+        error, _ = jax.jit(checkify.checkify(_condition_call))(
+            model, modes, lower, upper
+        )
+        self.assertIsNone(error.get())
+        jax.vmap(_condition_call, in_axes=(None, 0, 0, 0))(
+            model, modes[None], lower[None], upper[None]
+        )
+
+    def test_eval_shape(self):
+        """jax.eval_shape traces condition() and gives the fields' shapes."""
+        model = _independence(_Conditionable)
+        _, scenario = jax.eval_shape(
+            checkify.checkify(_condition_call),
+            model,
+            *_arrays(_VALID_CONDITIONS["mixed"]),
+        )
+        self.assertIsInstance(scenario, _IndependentScenario)
+        for field in _CONDITION_FIELDS:
+            self.assertEqual(getattr(scenario, field).shape, (_DIM,))
+
+    def test_two_patterns_share_one_compiled_function(self):
+        """The modes are a traced leaf: a new pattern doesn't compile anew."""
+        model = _independence(_Conditionable)
+        points = jnp.asarray(_values(model, _uniforms()))
+
+        def evaluate(model, modes, lower, upper):
+            scenario = model.condition(modes, lower, upper)
+            return scenario.logpdf(points), scenario.cdf(points)
+
+        checked = jax.jit(checkify.checkify(evaluate))
+        for name in ("mixed", "partial_overlap"):
+            error, _ = checked(model, *_arrays(_VALID_CONDITIONS[name]))
+            error.throw()
+        self.assertEqual(checked._cache_size(), 1)
+
+
+class ConditionShapeTest(parameterized.TestCase):
+    """Arrays of a shape other than (d,) or (K, d) raise ValueError."""
+
+    def _arguments(self, field, shape):
+        """An all-FREE condition with one argument of the given shape."""
+        arguments = dict(
+            zip(_CONDITION_FIELDS, _arrays(_VALID_CONDITIONS["all_free"]), strict=True)
+        )
+        arguments[field] = jnp.zeros(shape, dtype=arguments[field].dtype)
+        return arguments
+
+    @parameterized.product(field=_CONDITION_FIELDS, shape=[s for _, s in _BAD_SHAPES])
+    def test_direct_and_traced_calls_raise_value_error(self, field, shape):
+        """The shape check is static, so tracing raises it as well."""
+        model = _independence(_Conditionable)
+        arguments = self._arguments(field, shape)
+        with self.assertRaises(ValueError):
+            model.condition(**arguments)
+        with self.assertRaises(ValueError):
+            jax.jit(checkify.checkify(_condition_call))(model, **arguments)
+
+    def test_float_modes_raise_value_error(self):
+        """Modes must be integers, not floats that look like them."""
+        model = _independence(_Conditionable)
+        with self.assertRaisesRegex(ValueError, "modes"):
+            model.condition([0.0, 1.0, 2.0], _LOWER, _UPPER)
+
+
+class ConditionValidationTest(parameterized.TestCase):
+    """A rejected condition never returns a scenario (FR-025)."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the conditionable model and a checkified, jitted condition()."""
+        super().setUpClass()
+        cls.model = _independence(_Conditionable)
+        cls.checked = staticmethod(jax.jit(checkify.checkify(_condition_call)))
+
+    def _error(self, name):
+        """The ValueError a direct call raises on a rejected condition."""
+        with self.assertRaises(ValueError) as context:
+            self.model.condition(*_rejected(name))
+        return context.exception
+
+    @parameterized.named_parameters(*((n, n) for n in _REJECTED_CONDITIONS))
+    def test_direct_call_raises_value_error_naming_the_variable(self, name):
+        """A direct call raises ValueError naming the bad column."""
+        column = _REJECTED_CONDITIONS[name][0]
+        self.assertIn(f"variable {column} ", str(self._error(name)))
+
+    @parameterized.named_parameters(*((n, n) for n in _REJECTED_CONDITIONS))
+    def test_jit_gives_a_checkify_error(self, name):
+        """Under a checkified jax.jit the call returns an error."""
+        error, _ = self.checked(self.model, *_rejected(name))
+        self.assertIsNotNone(error.get())
+        with self.assertRaises(checkify.JaxRuntimeError):
+            error.throw()
+
+    @parameterized.named_parameters(*((n, n) for n in _REJECTED_CONDITIONS))
+    def test_vmap_raises_a_checkify_error(self, name):
+        """Under jax.vmap, a batch of a valid and the bad condition fails."""
+        rows = [_arrays(_VALID_CONDITIONS["all_free"]), _rejected(name)]
+        modes, lower, upper = (jnp.stack(arrays) for arrays in zip(*rows, strict=True))
+        with self.assertRaises(checkify.JaxRuntimeError):
+            jax.vmap(_condition_call, in_axes=(None, 0, 0, 0))(
+                self.model, modes, lower, upper
+            )
+
+    @parameterized.named_parameters(*((n, n) for n in _REJECTED_CONDITIONS))
+    def test_a_batch_with_a_bad_row_raises_value_error(self, name):
+        """A direct (K, d) call is checked before the vmap, as a direct call."""
+        rows = [_arrays(_VALID_CONDITIONS["all_free"]), _rejected(name)]
+        modes, lower, upper = (jnp.stack(arrays) for arrays in zip(*rows, strict=True))
+        with self.assertRaisesRegex(ValueError, "variable"):
+            self.model.condition(modes, lower, upper)
+
+    @parameterized.named_parameters(*_ON_AND_PAST_A_BOUND)
+    def test_equal_on_a_bound_fails_as_a_value_past_it(self, on_bound, past):
+        """A value on a bound and one past it get one message, but the numbers."""
+        self.assertEqual(
+            _without_numbers(str(self._error(on_bound))),
+            _without_numbers(str(self._error(past))),
+        )
+
+
+class ConditionalEvaluatorTest(parameterized.TestCase):
+    """The scenario's evaluators around the kernels, under independence."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Conditions the model on the mixed condition, and builds points."""
+        super().setUpClass()
+        cls.scenario = _scenario()
+        cls.marginals = cls.scenario.parent.marginals
+        u = _uniforms()
+        cls.x = _values(cls.scenario.parent, u)
+        low, high = _INTERVAL_ENDS
+        cls.x[:, 0] = np.linspace(low + 0.01, high, _NUM_POINTS)
+
+    def _marginal_cdf(self, j, x):
+        """Marginal j's own CDF at x."""
+        return np.asarray(self.marginals[j].cdf(jnp.asarray(x)))
+
+    def test_logpdf_truncates_the_interval_and_drops_the_equal_column(self):
+        """The log density is log f0 - log mass0 + log f2; column 1 (EQUAL) doesn't count."""
+        low, high = _INTERVAL_ENDS
+        mass = self._marginal_cdf(0, high) - self._marginal_cdf(0, low)
+        expected = sum(
+            np.asarray(self.marginals[j].logpdf(self._marginal_cdf(j, self.x[:, j])))
+            for j in (0, 2)
+        ) - np.log(mass)
+        np.testing.assert_allclose(self.scenario.logpdf(self.x), expected, atol=1e-9)
+        np.testing.assert_allclose(
+            self.scenario.pdf(self.x), np.exp(expected), rtol=1e-9
+        )
+
+    def test_equal_columns_are_ignored_bit_for_bit(self):
+        """Replacing the EQUAL column, even by NaN, leaves logpdf identical."""
+        moved = self.x.copy()
+        moved[:, 1] = np.nan
+        np.testing.assert_array_equal(
+            self.scenario.logpdf(moved), self.scenario.logpdf(self.x)
+        )
+
+    def test_outside_the_interval_is_minus_inf_and_its_upper_end_inside(self):
+        """At or below the lower end, or above the upper end, logpdf is -inf."""
+        low, high = _INTERVAL_ENDS
+        points = np.repeat(self.x[:1], 4, axis=0)
+        points[:, 0] = (low, low - 1.0, high + 1.0, high)
+        logpdf = np.asarray(self.scenario.logpdf(points))
+        np.testing.assert_array_equal(logpdf[:3], -np.inf)
+        self.assertTrue(np.isfinite(logpdf[3]))
+        np.testing.assert_array_equal(self.scenario.pdf(points)[:3], 0.0)
+
+    def test_outside_the_support_is_minus_inf_and_nan_gives_nan(self):
+        """A FREE value outside its support gives -inf, a NaN value NaN."""
+        points = np.repeat(self.x[:1], 2, axis=0)
+        points[:, 2] = (1.5, np.nan)
+        logpdf = np.asarray(self.scenario.logpdf(points))
+        self.assertEqual(logpdf[0], -np.inf)
+        self.assertTrue(np.isnan(logpdf[1]))
+
+    def test_cdf_is_per_variable(self):
+        """Truncated, a step at the EQUAL value, and the FREE marginal's CDF."""
+        low, high = _INTERVAL_ENDS
+        cdf = np.asarray(self.scenario.cdf(self.x))
+        self.assertEqual(cdf.shape, (_NUM_POINTS, _DIM))
+        truncated = (
+            self._marginal_cdf(0, self.x[:, 0]) - self._marginal_cdf(0, low)
+        ) / (self._marginal_cdf(0, high) - self._marginal_cdf(0, low))
+        np.testing.assert_allclose(cdf[:, 0], truncated, atol=1e-10)
+        np.testing.assert_array_equal(cdf[:, 1], self.x[:, 1] >= _LOWER[1])
+        np.testing.assert_allclose(
+            cdf[:, 2], self._marginal_cdf(2, self.x[:, 2]), atol=1e-10
+        )
+
+    def test_cdf_is_0_below_and_1_above_and_nan_at_nan(self):
+        """Below an interval or support 0, above 1, the step at the value 1."""
+        low, high = _INTERVAL_ENDS
+        points = np.asarray(
+            [[low, _LOWER[1], -1.0], [high + 1.0, 2.0, 2.0], [np.nan] * 3]
+        )
+        cdf = np.asarray(self.scenario.cdf(points))
+        np.testing.assert_array_equal(cdf[0], (0.0, 1.0, 0.0))
+        np.testing.assert_array_equal(cdf[1], (1.0, 1.0, 1.0))
+        self.assertTrue(np.all(np.isnan(cdf[2])))
+
+    def test_ppf_inverts_cdf_and_returns_the_equal_value(self):
+        """cdf(ppf(p)) = p on the non-EQUAL columns; the EQUAL one is its value."""
+        p = _uniforms()
+        quantiles = np.asarray(self.scenario.ppf(p))
+        np.testing.assert_array_equal(quantiles[:, 1], _LOWER[1])
+        cdf = np.asarray(self.scenario.cdf(quantiles))
+        np.testing.assert_allclose(cdf[:, [0, 2]], p[:, [0, 2]], atol=1e-10)
+
+    def test_rvs_repeat_the_value_and_lie_in_the_interval(self):
+        """EQUAL repeats its value; INTERVAL samples lie in (lower, upper]."""
+        low, high = _INTERVAL_ENDS
+        samples = np.asarray(self.scenario.rvs(_params()))
+        self.assertEqual(samples.shape, (_NUM_DRAWS, _DIM))
+        np.testing.assert_array_equal(samples[:, 1], _LOWER[1])
+        self.assertTrue(np.all((samples[:, 0] > low) & (samples[:, 0] <= high)))
+        self.assertTrue(np.all((samples[:, 2] > 0.0) & (samples[:, 2] < 1.0)))
+
+    def test_all_free_matches_the_model(self):
+        """With every mode FREE, logpdf is the model's and cdf the marginals'."""
+        scenario = _scenario("all_free")
+        model = scenario.parent
+        np.testing.assert_allclose(
+            scenario.logpdf(self.x), model.logpdf(self.x), atol=1e-12
+        )
+        expected = np.stack([self._marginal_cdf(j, self.x[:, j]) for j in range(3)], -1)
+        np.testing.assert_allclose(scenario.cdf(self.x), expected, atol=1e-10)
+
+    def test_all_equal_logpdf_is_zero(self):
+        """With every mode EQUAL, logpdf is 0 and rvs repeat the values."""
+        scenario = _scenario("all_equal")
+        np.testing.assert_array_equal(scenario.logpdf(self.x), 0.0)
+        values = _VALID_CONDITIONS["all_equal"][1]
+        np.testing.assert_array_equal(
+            scenario.rvs(_params()), np.broadcast_to(values, (_NUM_DRAWS, _DIM))
+        )
+
+    @parameterized.named_parameters(*((m, m) for m in _CONDITIONAL_EVALUATORS))
+    def test_leading_shapes_and_wrong_last_axis(self, method):
+        """(d,) and (a, b, d) inputs; a last axis other than d raises."""
+        evaluate = getattr(self.scenario, method)
+        points = jnp.asarray(_uniforms() if method == "ppf" else self.x)
+        batch = np.asarray(evaluate(points))
+        trailing = batch.shape[1:]
+        np.testing.assert_array_equal(evaluate(points[3]), batch[3])
+        grid = evaluate(points[:36].reshape(4, 9, _DIM))
+        np.testing.assert_array_equal(grid, batch[:36].reshape(4, 9, *trailing))
+        with self.assertRaises(ValueError):
+            evaluate(jnp.zeros((4, 2)))
+
+    @parameterized.named_parameters(*((m, m) for m in _CONDITIONAL_EVALUATORS))
+    def test_small_tiles_match_one_tile(self, method):
+        """37 queries over small tiles give the bits of one tile."""
+        points = jnp.asarray(_uniforms() if method == "ppf" else self.x)
+        expected = np.asarray(getattr(self.scenario, method)(points))
+        with _small_tiles():
+            actual = np.asarray(getattr(self.scenario, method)(points))
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_the_scenario_is_a_jit_argument(self):
+        """Under checkify(jax.jit(...)) the evaluators give the eager bits."""
+        error, jitted = checkify.checkify(
+            jax.jit(
+                lambda scenario, x, params: (scenario.logpdf(x), scenario.rvs(params))
+            )
+        )(self.scenario, jnp.asarray(self.x), _params())
+        error.throw()
+        np.testing.assert_array_equal(jitted[0], self.scenario.logpdf(self.x))
+        np.testing.assert_array_equal(jitted[1], self.scenario.rvs(_params()))
+
+    @parameterized.named_parameters(
+        *((m, m) for m in (*_CONDITIONAL_EVALUATORS, "rvs"))
+    )
+    def test_missing_kernel_raises_not_implemented_error(self, method):
+        """A scenario without kernels fails when it is used."""
+        scenario = _scenario(scenario_class=_BareScenario)
+        argument = _params() if method == "rvs" else jnp.asarray(_uniforms())
+        with self.assertRaises(NotImplementedError):
+            getattr(scenario, method)(argument)
+
+
+class ConditionalClampTest(absltest.TestCase):
+    """The clamp of FR-019, widened to reach an INTERVAL in a far tail."""
+
+    def test_clamp_bounds_per_mode(self):
+        """FREE and EQUAL keep +-L; INTERVAL reaches its ends, capped at 700."""
+        clamp = copula_base._clamp_bound()
+        modes = jnp.asarray([_FREE, _EQUAL, _INTERVAL, _INTERVAL, _INTERVAL])
+        lower_logit = jnp.asarray([5.0, 5.0, 1.0, _TAIL_LOGIT, -jnp.inf])
+        upper_logit = jnp.asarray([6.0, 6.0, 2.0, jnp.inf, -_TAIL_LOGIT])
+        low, high = copula_base._conditional_clamp(modes, lower_logit, upper_logit)
+        bound = _LogitScale.BOUND.value
+        np.testing.assert_array_equal(low, [-clamp, -clamp, -clamp, -clamp, -bound])
+        np.testing.assert_array_equal(high, [clamp, clamp, clamp, bound, clamp])
+
+    def test_quantiles_and_samples_are_clamped_per_column(self):
+        """A tail interval keeps logits beyond L; FREE ones stop at +-L."""
+        model = _independence(_Conditionable)
+        tail_value = float(model.marginals[0]._ppf_logit(jnp.asarray(_TAIL_LOGIT)))
+        modes = jnp.asarray([_INTERVAL, _FREE, _FREE])
+        lower = jnp.asarray([tail_value, 0.0, 0.0])
+        upper = jnp.asarray([jnp.inf, 0.0, 0.0])
+        condition = model.condition(modes, lower, upper)
+        scenario = _OvershootScenario(
+            parent=model, modes=condition.modes, lower=lower, upper=upper
+        )
+        clamp = copula_base._clamp_bound()
+        bound = _LogitScale.BOUND.value
+        p = jnp.asarray([[0.9, 0.9, 0.9], [0.1, 0.1, 0.1]])
+        for values in (scenario.ppf(p), scenario.rvs(_params(size=2))):
+            t = np.asarray(model._marginal_logits(jnp.asarray(values)))
+            np.testing.assert_allclose(t[:, 0], [bound, -clamp], rtol=1e-9)
+            np.testing.assert_allclose(t[:, 1], [clamp, -clamp], rtol=1e-9)
+
+
+class ConditionBatchTest(absltest.TestCase):
+    """(K, d) conditions: a jax.vmap of the single-condition path."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Conditions the model on a batch of three, and on each alone."""
+        super().setUpClass()
+        cls.model = _independence(_Conditionable)
+        rows = [_arrays(_VALID_CONDITIONS[name]) for name in _BATCH]
+        cls.arrays = [jnp.stack(arrays) for arrays in zip(*rows, strict=True)]
+        cls.batched = cls.model.condition(*cls.arrays)
+        cls.singles = [cls.model.condition(*row) for row in rows]
+
+    def test_every_leaf_has_the_leading_batch_axis(self):
+        """Every leaf, the parent's included, is a single leaf with a K axis."""
+        batched_leaves, batched_tree = jax.tree.flatten(self.batched)
+        single_leaves, single_tree = jax.tree.flatten(self.singles[0])
+        self.assertEqual(batched_tree, single_tree)
+        for batched_leaf, single_leaf in zip(
+            batched_leaves, single_leaves, strict=True
+        ):
+            self.assertEqual(
+                np.shape(batched_leaf), (len(_BATCH), *np.shape(single_leaf))
+            )
+
+    def test_slices_match_the_single_conditions(self):
+        """Slice k stores row k and the model, and evaluates as row k alone."""
+        points = jnp.asarray(_values(self.model, _uniforms()))
+        logpdf = jax.vmap(lambda scenario: scenario.logpdf(points))(self.batched)
+        cdf = jax.vmap(lambda scenario: scenario.cdf(points))(self.batched)
+        for k, single in enumerate(self.singles):
+            sliced = jax.tree.map(lambda leaf, k=k: leaf[k], self.batched)
+            for got, want in zip(
+                jax.tree.leaves(sliced), jax.tree.leaves(single), strict=True
+            ):
+                np.testing.assert_array_equal(got, want)
+            np.testing.assert_allclose(logpdf[k], single.logpdf(points), atol=1e-12)
+            np.testing.assert_allclose(cdf[k], single.cdf(points), atol=1e-12)
 
 
 class FamilyLoaderTest(absltest.TestCase):
