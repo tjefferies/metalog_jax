@@ -7,7 +7,12 @@ per-model constants, and checks the ranks and stream IDs through
 ``assert_condition`` (FR-026). ``test_empirical_beta.py`` covers the kernels;
 these tests cover the constructor alone: the field values, the padding, and
 each check, on a direct call and under ``checkify.checkify(jax.jit(...))``.
+One more test covers the density kernel's row tiles where the tile size
+doesn't divide the padded row count, which the kernel tests don't reach.
 """
+
+import contextlib
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -20,8 +25,9 @@ from metalog_jax.base import MetalogBoundedness, MetalogFitMethod, MetalogParame
 from metalog_jax.copula._lattice import lattice_log_norm
 from metalog_jax.copula._ranks import padded_row_count
 from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
-from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator
+from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator, _Blocks
 from metalog_jax.metalog import Metalog
+from tests.unit.copula import reference
 
 _IDS = (101, 205)
 _ROW_STREAM_ID = 206
@@ -147,6 +153,45 @@ class ValidationTest(parameterized.TestCase):
             model.replace(family=CopulaFamily.STUDENT_T)
         with self.assertRaisesRegex(ValueError, "estimator"):
             model.replace(estimator=DependenceEstimator.KENDALL_TAU_B)
+
+
+@contextlib.contextmanager
+def _row_tile(rows):
+    """Patch ``_Blocks.ROW``, with JAX's caches cleared on entry and exit.
+
+    Args:
+        rows: The patched number of rows per tile.
+
+    Yields:
+        None: While the patch is in place.
+    """
+    with contextlib.ExitStack() as stack:
+        stack.callback(jax.clear_caches)
+        stack.enter_context(mock.patch.object(_Blocks.ROW, "_value_", rows))
+        jax.clear_caches()
+        yield
+
+
+class DensityRowTileTest(parameterized.TestCase):
+    """Row tiles that don't divide n_pad still count each real row once."""
+
+    @parameterized.named_parameters(
+        # 5 rows in 3-row tiles: two tiles, the second part padding
+        ("tiles_end_before_the_padding", 5, 3),
+        # 62 of 64 rows in 48-row tiles: the second tile starts at row 16,
+        # overlapping the first, whose rows it must not count again
+        ("last_tile_overlaps", 62, 48),
+    )
+    def test_copula_logpdf_matches_reference(self, num_rows, rows_per_tile):
+        """copula_logpdf is within 1e-8 of the reference at 20 points."""
+        rng = np.random.default_rng(0)
+        ranks = np.stack([rng.permutation(num_rows) + 1.0 for _ in _IDS], axis=1)
+        u = rng.uniform(0.01, 0.99, size=(20, len(_IDS)))
+        with _row_tile(rows_per_tile):
+            actual = _build(ranks=ranks).copula_logpdf(u)
+        np.testing.assert_allclose(
+            actual, reference.empirical_beta_logpdf(ranks, u), rtol=0.0, atol=1e-8
+        )
 
 
 if __name__ == "__main__":

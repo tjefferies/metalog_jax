@@ -15,10 +15,13 @@ hand-edited file go through the same checks (FR-026).
 
 Classes:
     EmpiricalBetaMetalogCopula: Metalog marginals joined by the empirical beta copula.
+    _RowTile: One fixed-size tile of a model's padded rows (private).
 
 Functions:
     _validate_ranks: Check that unpadded ranks are average ranks (private).
     _log_beta_norm: Each row's sum of betaln(R, n + 1 - R) over its columns (private).
+    _fold_row_tiles: Fold a step over fixed-size tiles of a model's rows (private).
+    _logsumexp_update: One step of an online logsumexp over row tiles (private).
 
 See Also:
     metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
@@ -31,19 +34,21 @@ References:
     https://doi.org/10.1016/j.jmva.2016.11.010
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any, NamedTuple
 
 import chex
 import jax
 import jax.numpy as jnp
 from flax import struct
+from jax import lax
 from jax.typing import ArrayLike
 
 from metalog_jax.base.core import MetalogBase
 from metalog_jax.copula._lattice import _log_beta, lattice_log_norm
 from metalog_jax.copula._ranks import pad_rows, padded_row_count
 from metalog_jax.copula.base import MetalogCopula, _validate_stream_ids
-from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator
+from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator, _Blocks
 from metalog_jax.utils import assert_condition
 
 # The number of dimensions of the (n, d) ranks matrix
@@ -129,6 +134,130 @@ def _log_beta_norm(
     a = jnp.where(real, ranks, 1.0)
     b = jnp.where(real, n + 1.0 - ranks, 1.0)
     return jnp.where(mask, jnp.sum(_log_beta(a, b), axis=-1), 0.0)
+
+
+class _RowTile(NamedTuple):
+    """One fixed-size tile of an empirical beta model's padded rows.
+
+    Attributes:
+        ranks: The (tile, d) ranks of the tile's rows.
+        log_beta_norm: The (tile,) normalizers c_i of the tile's rows.
+        live: The (tile,) row mask: True on a real row that no earlier tile
+            covered.
+    """
+
+    ranks: jax.Array
+    log_beta_norm: jax.Array
+    live: jax.Array
+
+
+def _fold_row_tiles(
+    model: "EmpiricalBetaMetalogCopula",
+    step: Callable[[Any, _RowTile], Any],
+    init: Any,
+) -> Any:
+    """Fold a step over fixed-size tiles of a model's padded rows, in order.
+
+    A tile holds min(``_Blocks.ROW``, n_pad) rows, read from ``_Blocks.ROW`` when
+    the call is traced. A ``lax.fori_loop`` slices tile k out of the model's
+    arrays in place, so no temporary grows with n_pad (FR-015). Real rows come
+    first, so the loop runs only the ceil(n / tile) tiles that hold one; its
+    trip count is traced, so the loop is never unrolled, and its working memory
+    is the same at every n_pad of at least one tile. When the tile size doesn't
+    divide n_pad, the last tile ends at the last row, overlapping the one
+    before, and its rows that the earlier tile covered are marked dead, so each
+    real row is live in exactly one tile. The tiles run in a fixed order, so
+    the fold's rounding doesn't depend on the batch. The traced trip count
+    makes the fold a ``lax.while_loop``, which reverse-mode differentiation
+    doesn't support.
+
+    Args:
+        model: The empirical beta model.
+        step: Maps the carry and a ``_RowTile`` to the next carry.
+        init: The initial carry.
+
+    Returns:
+        Any: The carry after the last tile.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> model = EmpiricalBetaMetalogCopula.from_ranks(
+        ...     ranks=jnp.array([[1.0, 2.0], [2.0, 1.0], [3.0, 3.0]]),
+        ...     marginals=(logistic, logistic),
+        ...     variable_ids=[101, 205],
+        ...     row_stream_id=206,
+        ... )
+        >>> int(_fold_row_tiles(model, lambda total, rows: total + rows.live.sum(), 0))
+        3
+    """
+    num_padded_rows = model.num_padded_rows
+    tile = min(_Blocks.ROW.value, num_padded_rows)
+    offsets = jnp.arange(tile)
+
+    def run_tile(index: jax.Array, carry: Any) -> Any:
+        first = index * tile
+        start = jnp.minimum(first, num_padded_rows - tile)
+        # With one tile the slices below are the whole arrays, so XLA would
+        # hoist the step's work out of the loop and keep its results alive.
+        # Tying the arrays to the loop index keeps the work in the loop, so the
+        # memory is the same at every n_pad.
+        (ranks, log_beta_norm, mask), _ = lax.optimization_barrier(
+            ((model.ranks, model.log_beta_norm, model.mask), index)
+        )
+        rows = _RowTile(
+            ranks=lax.dynamic_slice_in_dim(ranks, start, tile),
+            log_beta_norm=lax.dynamic_slice_in_dim(log_beta_norm, start, tile),
+            live=lax.dynamic_slice_in_dim(mask, start, tile)
+            & (start + offsets >= first),
+        )
+        return step(carry, rows)
+
+    # Only the tiles that hold a real row run, as real rows come first
+    num_tiles = (model.num_rows + tile - 1) // tile
+    return lax.fori_loop(0, num_tiles, run_tile, init)
+
+
+def _logsumexp_update(
+    carry: tuple[jax.Array, jax.Array], scores: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Fold one tile of scores into an online logsumexp over its last axis.
+
+    The carry is the running maximum m and the running sum of exp(score - m).
+    A tile whose scores are all -inf, such as a tile of padded rows, leaves the
+    carry as it was: the shift is taken as 0 wherever the new maximum is -inf,
+    so -inf - (-inf) never makes a NaN.
+
+    Args:
+        carry: The (T,) running maxima, -inf before any finite score, and the
+            (T,) running scaled sums.
+        scores: The (T, tile) scores, -inf on rows that don't count.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The updated maxima and scaled sums.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> init = (jnp.array([-jnp.inf]), jnp.array([0.0]))
+        >>> carry = _logsumexp_update(init, jnp.array([[0.0, -jnp.inf]]))
+        >>> carry = _logsumexp_update(carry, jnp.array([[-jnp.inf, -jnp.inf]]))
+        >>> carry = _logsumexp_update(carry, jnp.array([[0.0, -jnp.inf]]))
+        >>> float(carry[0][0] + jnp.log(carry[1][0])) == float(jnp.log(2.0))
+        True
+    """
+    running_max, total = carry
+    new_max = jnp.maximum(running_max, jnp.max(scores, axis=-1))
+    shift = jnp.where(jnp.isfinite(new_max), new_max, 0.0)
+    scaled = jnp.sum(jnp.exp(scores - shift[:, None]), axis=-1)
+    return new_max, total * jnp.exp(running_max - shift) + scaled
 
 
 @struct.dataclass
@@ -277,3 +406,42 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
             lattice_log_norm=lattice_log_norm(n, num_padded_rows),
             row_stream_id=jnp.asarray(row_stream_id, dtype=jnp.int64),
         )
+
+    def _copula_logpdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return the empirical beta copula log density at sigmoid(t), one tile.
+
+        Row i's log density is s_i = [L | L'] [R_i - 1 | n - R_i]^T - c_i,
+        where L = log_sigmoid(t) and L' = log_sigmoid(-t) are log u and
+        log(1 - u), exact in both tails, and c_i is ``log_beta_norm``. The
+        copula log density is the logsumexp over rows of s_i - log n, with
+        padded rows at -inf (Segers, Sibuya & Tsukahara 2017, eq. 2.4;
+        research.md R6). The rows run through ``_fold_row_tiles`` with an
+        online logsumexp, so working memory is O(T x ``_Blocks.ROW``), whatever
+        n_pad. Each point's result depends only on its own logits.
+
+        Args:
+            t: The (T, d) finite logits of the uniforms.
+
+        Returns:
+            jax.Array: The (T,) copula log densities.
+
+        References:
+            Segers, J., Sibuya, M., & Tsukahara, H. (2017). The empirical beta
+            copula. Journal of Multivariate Analysis, 155, 35-51, eq. (2.4).
+            https://doi.org/10.1016/j.jmva.2016.11.010
+        """
+        logs = jnp.concatenate([jax.nn.log_sigmoid(t), jax.nn.log_sigmoid(-t)], axis=-1)
+        n = self.num_rows.astype(jnp.float64)
+        log_weight = -jnp.log(n)
+
+        def step(
+            carry: tuple[jax.Array, jax.Array], rows: _RowTile
+        ) -> tuple[jax.Array, jax.Array]:
+            exponents = jnp.concatenate([rows.ranks - 1.0, n - rows.ranks], axis=-1)
+            scores = logs @ exponents.T + (log_weight - rows.log_beta_norm)
+            return _logsumexp_update(carry, jnp.where(rows.live, scores, -jnp.inf))
+
+        num_points = t.shape[0]
+        init = (jnp.full(num_points, -jnp.inf), jnp.zeros(num_points))
+        running_max, total = _fold_row_tiles(self, step, init)
+        return running_max + jnp.log(total)
