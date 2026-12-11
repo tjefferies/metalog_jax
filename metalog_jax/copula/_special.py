@@ -14,18 +14,30 @@ use the Stirling series correction, so only small, well-scaled terms are
 subtracted, and the inputs come in pairs (x, 1 - x) so a tail near 1 keeps its
 precision.
 
+The Student-t CDF and quantile function are built on the beta relation, each
+evaluated on its small side and each with a logit-scale form, so neither tail
+rounds a probability near 1.
+
 Functions:
     betaincinv: Inverse of the regularized incomplete beta function, in its
         two-sided form: takes p and 1 - p, returns x and 1 - x.
     gammaincinv: Inverse of the regularized lower incomplete gamma function.
+    t_cdf: Student-t CDF, through the beta relation on the small side.
+    t_cdf_logit: Logit of the Student-t CDF, accurate in both tails.
+    t_ppf: Student-t quantile function, through ``betaincinv``.
+    t_ppf_logit: Student-t quantile function at a logit, accurate in both
+        tails.
 
 See Also:
     metalog_jax.copula.enums: ``_InverseBeta`` and ``_InverseGamma``, the
         iteration counts and switch-over points used here.
     scipy.special.betaincinv: The reference the tests compare against.
     scipy.special.gammaincinv: The reference the tests compare against.
+    scipy.stats.t: The reference the t functions' tests compare against.
 
 References:
+    Abramowitz, M., & Stegun, I. A. (Eds.). (1964). Handbook of Mathematical
+    Functions, 26.7.1. National Bureau of Standards.
     Majumder, K. L., & Bhattacharjee, G. P. (1973). Algorithm AS 64: Inverse of
     the incomplete beta function ratio. Journal of the Royal Statistical
     Society, Series C (Applied Statistics), 22(3), 411-414.
@@ -76,6 +88,8 @@ _HALF_LOG_TWO_PI: Final = 0.5 * math.log(2 * math.pi)
 _TINY: Final = float(jnp.finfo(jnp.float64).tiny)
 _EPS: Final = float(jnp.finfo(jnp.float64).eps)
 _HUGE: Final = float(jnp.finfo(jnp.float64).max)
+_LOG_TINY: Final = math.log(_TINY)
+_HALF_LOG_PI: Final = 0.5 * math.log(math.pi)  # log Gamma(1/2)
 
 # A function of the unknown z that returns the residual f(z), the log of its
 # slope log f'(z) and the ratio f''(z) / f'(z), for one Halley step. The
@@ -1102,3 +1116,278 @@ def _gammaincinv_tile(a: chex.Array, p: chex.Array) -> tuple[chex.Array]:
         _InverseGamma.CONVERGED_STEP.value,
     )
     return (_solve(_gamma_residual(a, p), _gamma_start(a, p), _HUGE, steps),)
+
+
+def _t_beta_pair(df: chex.Array, t: chex.Array) -> tuple[chex.Array, chex.Array]:
+    """Returns the beta relation's x = df / (df + t^2) and y = 1 - x for -|t|.
+
+    Both are computed directly, never as 1 minus the other, and without
+    forming t^2 where it would overflow: below |t| = sqrt(df) from
+    s = t^2 / df, above it from r = df / t^2. y carries the tail of F at
+    large df, where F is sensitive to its last bits.
+
+    Args:
+        df: Degrees of freedom.
+        t: Points.
+
+    Returns:
+        x and y, elementwise. Where |t| exceeds about 1e154 sqrt(df), x
+        underflows to 0.
+    """
+    magnitude = jnp.abs(t)
+    near = magnitude * magnitude <= df
+    s = jnp.where(near, magnitude * magnitude / df, 1.0)
+    r = jnp.where(near, 1.0, df / magnitude / magnitude)
+    x = jnp.where(near, 1.0 / (1.0 + s), r / (1.0 + r))
+    y = jnp.where(near, s / (1.0 + s), 1.0 / (1.0 + r))
+    return x, y
+
+
+def _t_small_side(df: chex.Array, t: chex.Array) -> chex.Array:
+    """Returns the small-side probability F(-|t|) = I_x(df / 2, 1/2) / 2.
+
+    Args:
+        df: Degrees of freedom.
+        t: Points.
+
+    Returns:
+        F(-|t|), at most 1/2, to full relative precision.
+    """
+    x, y = _t_beta_pair(df, t)
+    probability, _ = _betainc_pair(
+        0.5 * df, jnp.full_like(df, 0.5), x, y, jnp.zeros_like(df)
+    )
+    return 0.5 * probability
+
+
+def _t_cdf_tile(df: chex.Array, t: chex.Array) -> tuple[chex.Array]:
+    """Evaluates one tile of ``t_cdf``.
+
+    Args:
+        df: Degrees of freedom.
+        t: Points.
+
+    Returns:
+        F(t), as a 1-tuple.
+    """
+    small = _t_small_side(df, t)
+    return (jnp.where(t > 0.0, 1.0 - small, small),)
+
+
+def _t_cdf_logit_tile(df: chex.Array, t: chex.Array) -> tuple[chex.Array]:
+    """Evaluates one tile of ``t_cdf_logit``.
+
+    Args:
+        df: Degrees of freedom.
+        t: Points.
+
+    Returns:
+        logit F(t), as a 1-tuple.
+    """
+    small = _t_small_side(df, t)
+    return (jnp.sign(t) * (jnp.log1p(-small) - jnp.log(small)),)
+
+
+def _t_quantile(df: chex.Array, tail: chex.Array, upper: chex.Array) -> chex.Array:
+    """Returns the t quantile from its small-side probability.
+
+    With (x, 1 - x) = I^-1(2 tail; df / 2, 1/2) from the two-sided
+    ``betaincinv``, |t| = sqrt(df) sqrt(1 - x) / sqrt(x), which can't
+    overflow. Where the leading term of I_x near 0, x^a / (a B(a, 1/2)),
+    puts x below the smallest normal float64, which ``betaincinv`` can't
+    resolve, x is taken from that term on the log scale; the terms it drops
+    are of relative size x there, below float64 precision.
+
+    Args:
+        df: Degrees of freedom.
+        tail: The smaller of p and 1 - p, exact, in (0, 1/2].
+        upper: Whether p is above 1/2, so the quantile is positive.
+
+    Returns:
+        The quantiles.
+    """
+    a = 0.5 * df
+    median = tail >= 0.5
+    two_tail = jnp.where(median, 0.5, 2.0 * tail)
+    x, one_minus_x = _betaincinv_tile(
+        a, jnp.full_like(df, 0.5), two_tail, 1.0 - two_tail
+    )
+    log_leading_x = (
+        jnp.log(two_tail)
+        + jnp.log(a)
+        + lax.lgamma(a)
+        + _HALF_LOG_PI
+        - lax.lgamma(a + 0.5)
+    ) / a
+    root_df = jnp.sqrt(df)
+    magnitude = jnp.where(
+        log_leading_x < _LOG_TINY,
+        root_df * jnp.exp(-0.5 * log_leading_x),
+        root_df * (jnp.sqrt(one_minus_x) / jnp.sqrt(x)),
+    )
+    return jnp.where(median, 0.0, jnp.where(upper, magnitude, -magnitude))
+
+
+def _t_ppf_tile(df: chex.Array, p: chex.Array) -> tuple[chex.Array]:
+    """Solves one tile of ``t_ppf``.
+
+    Args:
+        df: Degrees of freedom.
+        p: Probabilities.
+
+    Returns:
+        The quantiles, as a 1-tuple.
+    """
+    upper = p > 0.5
+    return (_t_quantile(df, jnp.where(upper, 1.0 - p, p), upper),)
+
+
+def _t_ppf_logit_tile(df: chex.Array, logit: chex.Array) -> tuple[chex.Array]:
+    """Solves one tile of ``t_ppf_logit``.
+
+    Args:
+        df: Degrees of freedom.
+        logit: Logits of the probabilities.
+
+    Returns:
+        The quantiles, as a 1-tuple.
+    """
+    odds = jnp.exp(-jnp.abs(logit))
+    return (_t_quantile(df, odds / (1.0 + odds), logit > 0.0),)
+
+
+def _t_arguments(df: chex.Array, value: chex.Array) -> tuple[chex.Array, chex.Array]:
+    """Converts a t function's arguments to float64 arrays.
+
+    Args:
+        df: Degrees of freedom.
+        value: Points, probabilities or logits.
+
+    Returns:
+        Both as float64 arrays.
+    """
+    return jnp.asarray(df, dtype=jnp.float64), jnp.asarray(value, dtype=jnp.float64)
+
+
+@jax.jit
+def t_cdf(df: chex.Array, x: chex.Array) -> chex.Array:
+    """Evaluates the Student-t CDF.
+
+    For x <= 0, F(x) = I_(df / (df + x^2))(df / 2, 1/2) / 2 (Abramowitz &
+    Stegun 26.7.1), and F(x) = 1 - F(-x) for x > 0. The small side F(-|x|) is
+    always the one evaluated, with this module's own incomplete beta function,
+    so the lower tail keeps full relative precision down to the smallest
+    normal float64, at df up to 1e6 (research.md R2). In the upper tail F(x)
+    rounds toward 1; ``t_cdf_logit`` keeps that tail's precision.
+
+    Every step is elementwise with fixed iteration counts, so a point gives
+    bit-for-bit the same result alone as in a batch, under ``jax.jit`` and
+    ``jax.vmap`` alike (research.md R22).
+
+    Args:
+        df: Degrees of freedom, positive, float64.
+        x: Points.
+
+    Returns:
+        F(x), of the broadcast shape of the arguments.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> print(round(float(t_cdf(jnp.array(1.0), jnp.array(-1.0))), 12))
+        0.25
+
+    References:
+        Abramowitz, M., & Stegun, I. A. (Eds.). (1964). Handbook of
+        Mathematical Functions, 26.7.1. National Bureau of Standards.
+    """
+    (probability,) = _map_tiles(_t_cdf_tile, _t_arguments(df, x), (1.0, -1.0))
+    return probability
+
+
+@jax.jit
+def t_cdf_logit(df: chex.Array, x: chex.Array) -> chex.Array:
+    """Evaluates the logit of the Student-t CDF.
+
+    From the small-side probability p_s = F(-|x|), evaluated as in ``t_cdf``,
+    logit F(x) = sign(x) (log(1 - p_s) - log p_s) (research.md R2). No
+    probability near 1 is formed, so both tails keep full precision.
+
+    Args:
+        df: Degrees of freedom, positive, float64.
+        x: Points.
+
+    Returns:
+        log(F(x) / (1 - F(x))), of the broadcast shape of the arguments.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> print(round(float(t_cdf_logit(jnp.array(1.0), jnp.array(1.0))), 12))
+        1.098612288668
+
+    References:
+        Abramowitz, M., & Stegun, I. A. (Eds.). (1964). Handbook of
+        Mathematical Functions, 26.7.1. National Bureau of Standards.
+    """
+    (logit,) = _map_tiles(_t_cdf_logit_tile, _t_arguments(df, x), (1.0, -1.0))
+    return logit
+
+
+@jax.jit
+def t_ppf(df: chex.Array, p: chex.Array) -> chex.Array:
+    """Evaluates the Student-t quantile function.
+
+    For p <= 1/2, x = I^-1(2p; df / 2, 1/2) through ``betaincinv`` and
+    t = -sqrt(df (1 - x) / x), formed so that it can't overflow; for p > 1/2
+    the result is mirrored, with 1 - p, which is exact there, as the tail
+    (research.md R2). The accuracy target of ``betaincinv`` carries over, for
+    df from 0.5 to 1e6. A tail probability below about 1e-16 can't be passed
+    as p near 1; ``t_ppf_logit`` takes it as a logit.
+
+    Args:
+        df: Degrees of freedom, positive, float64.
+        p: Probabilities in (0, 1).
+
+    Returns:
+        The quantiles, of the broadcast shape of the arguments.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> print(round(float(t_ppf(jnp.array(1.0), jnp.array(0.75))), 12))
+        1.0
+
+    References:
+        Abramowitz, M., & Stegun, I. A. (Eds.). (1964). Handbook of
+        Mathematical Functions, 26.7.1. National Bureau of Standards.
+    """
+    (quantile,) = _map_tiles(_t_ppf_tile, _t_arguments(df, p), (1.0, 0.25))
+    return quantile
+
+
+@jax.jit
+def t_ppf_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
+    """Evaluates the Student-t quantile function at a logit.
+
+    Returns the quantile at p = sigmoid(logit). The smaller of p and 1 - p,
+    exp(-|logit|) / (1 + exp(-|logit|)), is read from the logit with full
+    relative precision and solved for as in ``t_ppf``, so neither tail
+    rounds a probability near 1 (research.md R2).
+
+    Args:
+        df: Degrees of freedom, positive, float64.
+        logit: Logits log(p / (1 - p)).
+
+    Returns:
+        The quantiles, of the broadcast shape of the arguments.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> logit = jnp.log(jnp.array(3.0))
+        >>> print(round(float(t_ppf_logit(jnp.array(1.0), logit)), 12))
+        1.0
+
+    References:
+        Abramowitz, M., & Stegun, I. A. (Eds.). (1964). Handbook of
+        Mathematical Functions, 26.7.1. National Bureau of Standards.
+    """
+    (quantile,) = _map_tiles(_t_ppf_logit_tile, _t_arguments(df, logit), (1.0, -1.0))
+    return quantile
