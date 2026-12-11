@@ -19,18 +19,15 @@ evaluated on its small side and each with a logit-scale form, so neither tail
 rounds a probability near 1.
 
 Functions:
-    betaincinv: Inverse of the regularized incomplete beta function, in its
-        two-sided form: takes p and 1 - p, returns x and 1 - x.
+    betaincinv: Two-sided inverse of the regularized incomplete beta function.
     gammaincinv: Inverse of the regularized lower incomplete gamma function.
     t_cdf: Student-t CDF, through the beta relation on the small side.
     t_cdf_logit: Logit of the Student-t CDF, accurate in both tails.
     t_ppf: Student-t quantile function, through ``betaincinv``.
-    t_ppf_logit: Student-t quantile function at a logit, accurate in both
-        tails.
+    t_ppf_logit: Student-t quantile function at a logit, accurate in both tails.
 
 See Also:
-    metalog_jax.copula.enums: ``_InverseBeta`` and ``_InverseGamma``, the
-        iteration counts and switch-over points used here.
+    metalog_jax.copula.enums: ``_InverseBeta`` and ``_InverseGamma`` iteration settings.
     scipy.special.betaincinv: The reference the tests compare against.
     scipy.special.gammaincinv: The reference the tests compare against.
     scipy.stats.t: The reference the t functions' tests compare against.
@@ -1274,7 +1271,7 @@ def t_cdf(df: chex.Array, x: chex.Array) -> chex.Array:
     """Evaluates the Student-t CDF.
 
     For x <= 0, F(x) = I_(df / (df + x^2))(df / 2, 1/2) / 2 (Abramowitz &
-    Stegun 26.7.1), and F(x) = 1 - F(-x) for x > 0. The small side F(-|x|) is
+    Stegun 26.7.1), and F(x) = 1 - F(-x) for x > 0. The small side ``F(-|x|)`` is
     always the one evaluated, with this module's own incomplete beta function,
     so the lower tail keeps full relative precision down to the smallest
     normal float64, at df up to 1e6 (research.md R2). In the upper tail F(x)
@@ -1308,7 +1305,7 @@ def t_cdf(df: chex.Array, x: chex.Array) -> chex.Array:
 def t_cdf_logit(df: chex.Array, x: chex.Array) -> chex.Array:
     """Evaluates the logit of the Student-t CDF.
 
-    From the small-side probability p_s = F(-|x|), evaluated as in ``t_cdf``,
+    From the small-side probability p_s = ``F(-|x|)``, evaluated as in ``t_cdf``,
     logit F(x) = sign(x) (log(1 - p_s) - log p_s) (research.md R2). No
     probability near 1 is formed, so both tails keep full precision.
 
@@ -1368,7 +1365,7 @@ def t_ppf_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
     """Evaluates the Student-t quantile function at a logit.
 
     Returns the quantile at p = sigmoid(logit). The smaller of p and 1 - p,
-    exp(-|logit|) / (1 + exp(-|logit|)), is read from the logit with full
+    ``exp(-|logit|) / (1 + exp(-|logit|))``, is read from the logit with full
     relative precision and solved for as in ``t_ppf``, so neither tail
     rounds a probability near 1 (research.md R2).
 

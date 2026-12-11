@@ -23,8 +23,7 @@ Functions:
     kendall_tau_b: The matrix of exact Kendall tau-b over the real rows.
 
 See Also:
-    metalog_jax.copula.enums: ``_RankPadding`` (the minimum padded row count)
-        and ``_Blocks`` (the number of column pairs vmapped at once).
+    metalog_jax.copula.enums: ``_RankPadding`` and ``_Blocks``, the sizes used here.
     scipy.stats.rankdata: The reference for the average ranks.
     scipy.stats.kendalltau: The reference for tau-b.
 

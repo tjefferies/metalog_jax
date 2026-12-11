@@ -134,6 +134,36 @@ Engine
    :no-undoc-members:
    :show-inheritance:
 
+Copulas
+-------
+
+.. automodule:: metalog_jax.copula
+   :no-members:
+
+Enumerations
+~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula.enums
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Special Functions
+~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._special
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Ranks and Kendall's Tau
+~~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._ranks
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 Utilities
 ---------
 

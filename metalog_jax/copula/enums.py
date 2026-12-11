@@ -14,10 +14,8 @@ checks saved files against.
 
 Classes:
     CopulaFamily: Copula families (EMPIRICAL_BETA, STUDENT_T).
-    DependenceEstimator: How the dependence is estimated (EMPIRICAL_RANKS,
-        KENDALL_TAU_B).
-    DegreesOfFreedomMethod: How the Student-t degrees of freedom are chosen
-        (FIXED, PROFILE_LIKELIHOOD).
+    DependenceEstimator: Dependence estimators (EMPIRICAL_RANKS, KENDALL_TAU_B).
+    DegreesOfFreedomMethod: Student-t degrees of freedom (FIXED, PROFILE_LIKELIHOOD).
     ConditionMode: How a variable is conditioned (FREE, EQUAL, INTERVAL).
 
 Example:
@@ -28,8 +26,7 @@ Example:
     <CopulaFamily.EMPIRICAL_BETA: 0>
 
 See Also:
-    metalog_jax.base.enums: CustomIntEnum, the base of the public enums, and the
-        marginal library's own enums.
+    metalog_jax.base.enums: CustomIntEnum, the base of the public enums.
     metalog_jax.copula: The copula package these enums configure.
 
 References:
