@@ -11,6 +11,17 @@ Constitution Principle VI asks every copula family for the Sklar invariants
 - fitting a model's own samples recovers its dependence within sampling error;
 - outputs with a different row padding match (R22: "matches", not identical).
 
+Conditioned scenarios (US3) add three more:
+
+- conditional samples satisfy their conditions and their marginals' supports
+  (SC-004, FR-021);
+- a scenario with every mode FREE, or with whole-line intervals, matches the
+  unconditional model and its marginals (FR-021);
+- a batch of conditions matches the conditions taken one at a time (FR-022).
+
+Conditions come from ``strategies.copula_conditions()``, whose levels sit on the
+copula scale and are mapped onto each variable's scale by its fitted marginal.
+
 Datasets come from ``strategies.copula_datasets()``: Gaussian copula data, tie-free,
 with each column mapped onto the support of its own boundedness type, so shapes
 (d, n), boundedness, term order and dependence come from short fixed lists. Each
@@ -24,6 +35,7 @@ a real bug, add a regression test in tests/unit/copula or tests/integration.
 
 from unittest import mock
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
@@ -38,7 +50,7 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
-from metalog_jax.copula.enums import _RankPadding
+from metalog_jax.copula.enums import ConditionMode, _RankPadding
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.metalog import Metalog
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
@@ -92,6 +104,19 @@ _LARGER_MIN_ROWS = 1024
 # and the window's truncation (below 1e-30 per term, R21) may differ.
 _CDF_ATOL = 1e-10
 _LOGPDF_ATOL = 1e-8
+
+# A scenario with every mode FREE or whole-line intervals, and a batched
+# scenario's slices, are held to the tolerances table's row for them
+# (contracts/python-api.md § Tolerances): absolute 1e-8 on logpdf, absolute
+# 1e-10 on each per-variable cdf and relative 1e-8 on each per-variable ppf.
+# A quantile that crosses 0 (an unbounded column) has no relative accuracy to
+# keep, so the ppf tolerance is relative to the column's largest magnitude.
+_CONDITIONAL_LOGPDF_ATOL = 1e-8
+_CONDITIONAL_CDF_ATOL = 1e-10
+_CONDITIONAL_PPF_RTOL = 1e-8
+
+# The number K of conditions in a batch; one size bounds compilation
+_NUM_CONDITIONS = 3
 
 # Strictly increasing maps of the real line. Applied to a column they change its
 # values but not its ranks, so they leave the empirical beta copula unchanged.
@@ -269,6 +294,116 @@ def _tau_tolerance(num_rows):
     return _TAU_STANDARD_ERRORS * standard_error
 
 
+def _level_value(marginal, level):
+    """A copula-scale condition level on the marginal's scale.
+
+    Args:
+        marginal: The variable's fitted marginal.
+        level: A level from strategies.CONDITION_VALUE_LEVELS or
+            strategies.CONDITION_INTERVAL_LEVELS.
+
+    Returns:
+        float: -inf at level 0, +inf at level 1, the marginal's ppf otherwise.
+    """
+    if level <= 0.0:
+        return -np.inf
+    if level >= 1.0:
+        return np.inf
+    return float(marginal.ppf(jnp.asarray(level)))
+
+
+def _condition_arrays(model, condition):
+    """The (d,) modes, lower and upper arrays ``condition`` takes.
+
+    Args:
+        model: The fitted copula whose marginals map the levels.
+        condition: A strategies.CopulaCondition.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: Mode values, lower and upper,
+            each of shape (d,), lower and upper on each variable's scale.
+    """
+    modes = np.array([mode.value for mode in condition.modes])
+    lower, upper = (
+        np.array(
+            [
+                _level_value(marginal, level)
+                for marginal, level in zip(model.marginals, levels, strict=True)
+            ]
+        )
+        for levels in (condition.lower_levels, condition.upper_levels)
+    )
+    return modes, lower, upper
+
+
+def _condition(model, modes, lower, upper):
+    """Condition the model on NumPy arrays.
+
+    Args:
+        model: The fitted copula.
+        modes: ConditionMode values, shape (d,) or (K, d).
+        lower: EQUAL values and INTERVAL lower ends, the same shape.
+        upper: INTERVAL upper ends, the same shape.
+
+    Returns:
+        ConditionalMetalogCopula: The scenario, batched for (K, d) input.
+    """
+    return model.condition(jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper))
+
+
+def _whole_line_condition(model, unconstrained_modes):
+    """A scenario of FREE variables and intervals from -inf to +inf.
+
+    Args:
+        model: The fitted copula.
+        unconstrained_modes: Each variable's mode, FREE or INTERVAL, length d.
+
+    Returns:
+        ConditionalMetalogCopula: The scenario, whose every variable is free.
+    """
+    dim = len(unconstrained_modes)
+    modes = np.array([mode.value for mode in unconstrained_modes])
+    return _condition(model, modes, np.full(dim, -np.inf), np.full(dim, np.inf))
+
+
+def _assert_quantiles_match(actual, expected, err_msg=""):
+    """Quantiles within a relative 1e-8 of each column's largest magnitude.
+
+    Args:
+        actual: (..., d) quantiles.
+        expected: (..., d) reference quantiles.
+        err_msg: Context for a failure.
+    """
+    expected = np.asarray(expected)
+    scale = np.max(np.abs(expected.reshape(-1, expected.shape[-1])), axis=0)
+    np.testing.assert_array_less(
+        np.abs(np.asarray(actual) - expected),
+        _CONDITIONAL_PPF_RTOL * scale + np.finfo(np.float64).tiny,
+        err_msg=err_msg,
+    )
+
+
+def _inside_support(column, marginal):
+    """Whether every value is finite and inside the marginal's closed support.
+
+    The support is checked closed: near a nonzero bound such as 1 a value can
+    round onto the bound (research.md R20), as in the unit sampling tests.
+
+    Args:
+        column: The samples of one variable.
+        marginal: The variable's fitted marginal.
+
+    Returns:
+        bool: True if every value is finite and inside the support.
+    """
+    inside = np.isfinite(column)
+    if strategies.uses_lower(marginal.boundedness):
+        inside &= column >= float(marginal.lower_bound)
+    if strategies.uses_upper(marginal.boundedness):
+        inside &= column <= float(marginal.upper_bound)
+    return bool(np.all(inside))
+
+
 class SklarInvariantsTest(parameterized.TestCase):
     """Sklar's invariants of the empirical beta copula (Principle VI)."""
 
@@ -374,6 +509,154 @@ class PaddingInvariantsTest(parameterized.TestCase):
         np.testing.assert_allclose(
             padded_logpdf, expected_logpdf, rtol=0, atol=_LOGPDF_ATOL
         )
+
+
+class ConditionalInvariantsTest(parameterized.TestCase):
+    """Conditioned scenarios keep their conditions and reduce correctly (US3)."""
+
+    @FEW
+    @given(dataset=strategies.copula_datasets(), methods=_METHODS, data=st.data())
+    def test_conditional_samples_satisfy_their_conditions(self, dataset, methods, data):
+        """EQUAL columns repeat, INTERVAL columns lie in (lower, upper] (SC-004)."""
+        model = _fit_dataset(dataset, methods)
+        dim = len(dataset.boundedness)
+        condition = data.draw(strategies.copula_conditions(dim), label="condition")
+        modes, lower, upper = _condition_arrays(model, condition)
+        scenario = _condition(model, modes, lower, upper)
+        samples = np.asarray(scenario.rvs(_rv_params(_SAMPLE_SEED)))
+        self.assertEqual(samples.shape, (_NUM_DRAWS, dim))
+        for j, marginal in enumerate(model.marginals):
+            column = samples[:, j]
+            message = f"column {j}, {condition.modes[j].name}"
+            self.assertTrue(_inside_support(column, marginal), msg=message)
+            if condition.modes[j] == ConditionMode.EQUAL:
+                np.testing.assert_array_equal(
+                    column, np.full(_NUM_DRAWS, lower[j]), err_msg=message
+                )
+            elif condition.modes[j] == ConditionMode.INTERVAL:
+                self.assertTrue(np.all(column > lower[j]), msg=message)
+                self.assertTrue(np.all(column <= upper[j]), msg=message)
+
+    @FEW
+    @given(
+        dataset=strategies.copula_datasets(),
+        methods=_METHODS,
+        unconstrained_modes=st.lists(
+            st.sampled_from((ConditionMode.FREE, ConditionMode.INTERVAL)),
+            min_size=max(strategies.COPULA_DIMS),
+            max_size=max(strategies.COPULA_DIMS),
+        ),
+    )
+    def test_unconstrained_scenario_matches_the_model(
+        self, dataset, methods, unconstrained_modes
+    ):
+        """Every mode FREE or a whole-line INTERVAL gives the model's outputs.
+
+        What's compared follows what FR-021 and the contract promise: "equals the
+        unconditional model within the documented tolerances", so logpdf against
+        the model's, and each variable's cdf and ppf against its marginal's, each
+        within the tolerances table's row. The samples are not compared bit for
+        bit: the conditional rvs picks a row by a categorical draw over
+        cumulative weights (R7) where the model takes floor(u_row n) (R14), so a
+        row choice may differ, and only the samples' law is promised. Each
+        sample column is therefore tested against its marginal by KS, as the
+        model's own samples are.
+        """
+        model = _fit_dataset(dataset, methods)
+        dim = len(dataset.boundedness)
+        scenario = _whole_line_condition(model, unconstrained_modes[:dim])
+        uniforms = _interior_uniforms(dim)
+        points = _to_variable_scale(model, uniforms)
+        np.testing.assert_allclose(
+            np.asarray(scenario.logpdf(jnp.asarray(points))),
+            np.asarray(model.logpdf(jnp.asarray(points))),
+            rtol=0,
+            atol=_CONDITIONAL_LOGPDF_ATOL,
+        )
+        expected_cdf = np.column_stack(
+            [
+                np.asarray(marginal.cdf(jnp.asarray(points[:, j])))
+                for j, marginal in enumerate(model.marginals)
+            ]
+        )
+        np.testing.assert_allclose(
+            np.asarray(scenario.cdf(jnp.asarray(points))),
+            expected_cdf,
+            rtol=0,
+            atol=_CONDITIONAL_CDF_ATOL,
+        )
+        _assert_quantiles_match(scenario.ppf(jnp.asarray(uniforms)), points)
+        samples = np.asarray(scenario.rvs(_rv_params(_SAMPLE_SEED)))
+        self.assertEqual(samples.shape, (_NUM_DRAWS, dim))
+        for j, (column, marginal) in enumerate(
+            zip(samples.T, model.marginals, strict=True)
+        ):
+            pvalue = stats.kstest(
+                column, lambda x, m=marginal: np.asarray(m.cdf(jnp.asarray(x)))
+            ).pvalue
+            self.assertGreater(pvalue, _KS_ALPHA, msg=f"column {j}")
+
+    @FEW
+    @given(dataset=strategies.copula_datasets(), methods=_METHODS, data=st.data())
+    def test_batch_of_conditions_matches_conditions_one_at_a_time(
+        self, dataset, methods, data
+    ):
+        """Slice k of a (K, d) scenario matches conditioning on condition k alone.
+
+        FR-022 and R22 promise "matches", not identical, so each output is held
+        to the tolerances table's row for conditional results. A batched
+        scenario's leaves all carry the leading K axis (data-model.md), so it's
+        evaluated through jax.vmap, as the contract says a batch is used.
+        """
+        model = _fit_dataset(dataset, methods)
+        dim = len(dataset.boundedness)
+        conditions = data.draw(
+            st.lists(
+                strategies.copula_conditions(dim),
+                min_size=_NUM_CONDITIONS,
+                max_size=_NUM_CONDITIONS,
+            ),
+            label="conditions",
+        )
+        arrays = [_condition_arrays(model, condition) for condition in conditions]
+        modes, lower, upper = (np.stack(parts) for parts in zip(*arrays, strict=True))
+        batched = _condition(model, modes, lower, upper)
+        uniforms = jnp.asarray(_interior_uniforms(dim))
+        points = jnp.asarray(_to_variable_scale(model, np.asarray(uniforms)))
+        rv_params = _rv_params(_SAMPLE_SEED)
+        outputs = {
+            "logpdf": lambda s: s.logpdf(points),
+            "cdf": lambda s: s.cdf(points),
+            "ppf": lambda s: s.ppf(uniforms),
+            "rvs": lambda s: s.rvs(rv_params),
+        }
+        batched_outputs = {
+            name: np.asarray(jax.vmap(output)(batched))
+            for name, output in outputs.items()
+        }
+        for k, (single_modes, single_lower, single_upper) in enumerate(arrays):
+            single = _condition(model, single_modes, single_lower, single_upper)
+            message = f"condition {k}"
+            np.testing.assert_allclose(
+                batched_outputs["logpdf"][k],
+                np.asarray(outputs["logpdf"](single)),
+                rtol=0,
+                atol=_CONDITIONAL_LOGPDF_ATOL,
+                err_msg=message,
+            )
+            np.testing.assert_allclose(
+                batched_outputs["cdf"][k],
+                np.asarray(outputs["cdf"](single)),
+                rtol=0,
+                atol=_CONDITIONAL_CDF_ATOL,
+                err_msg=message,
+            )
+            for name in ("ppf", "rvs"):
+                _assert_quantiles_match(
+                    batched_outputs[name][k],
+                    outputs[name](single),
+                    err_msg=f"{message}, {name}",
+                )
 
 
 if __name__ == "__main__":

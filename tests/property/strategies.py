@@ -24,6 +24,7 @@ from metalog_jax.base import (
     MetalogParameters,
     SPTMetalogParameters,
 )
+from metalog_jax.copula.enums import ConditionMode
 from metalog_jax.feasibility import (
     DEFAULT_TERM_ORDER,
     TermOrder,
@@ -48,6 +49,12 @@ TERM_ORDERS = tuple(TermOrder)
 DEPENDENCE = (0.0, 0.8, -0.6)
 # Small and large stream IDs, up to the largest int32, so ID handling is exercised
 COPULA_VARIABLE_IDS = (0, 1, 2, 7, 1_000, 65_536, 2**31 - 2, 2**31 - 1)
+CONDITION_MODES = tuple(ConditionMode)
+# Copula-scale levels an EQUAL value sits at: inside the support, out of the tails
+CONDITION_VALUE_LEVELS = (0.1, 0.25, 0.5, 0.75, 0.9)
+# Copula-scale interval ends, at least 0.2 apart, so no condition is near the
+# 1e-300 rejection limit; 0 stands for -inf and 1 for +inf
+CONDITION_INTERVAL_LEVELS = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 
 
 MIRROR_BOUNDEDNESS = {
@@ -633,4 +640,71 @@ def copula_datasets(draw, dim=None, num_rows=None, dependence=None):
         term_order=draw(st.sampled_from(TERM_ORDERS)),
         variable_ids=draw(copula_variable_ids(dim)),
         correlation=correlation,
+    )
+
+
+class CopulaCondition(NamedTuple):
+    """One draw of copula_conditions(): a mode and two copula-scale levels each.
+
+    The levels are on the copula scale, so a test maps them onto each variable's
+    scale through its fitted marginal's ppf, with level 0 as -inf and 1 as +inf.
+
+    Attributes:
+        modes: Each variable's ConditionMode, length d.
+        lower_levels: The EQUAL value's level, the INTERVAL's lower end, or 0
+            (ignored) for FREE.
+        upper_levels: The INTERVAL's upper end, or the lower level (EQUAL) or 1
+            (FREE), both ignored.
+    """
+
+    modes: tuple[ConditionMode, ...]
+    lower_levels: tuple[float, ...]
+    upper_levels: tuple[float, ...]
+
+
+@st.composite
+def copula_condition_levels(draw, mode):
+    """The (lower, upper) copula-scale levels of one variable's condition.
+
+    Args:
+        draw: Hypothesis's draw function.
+        mode: The variable's ConditionMode.
+
+    Returns:
+        tuple[float, float]: An EQUAL value's level twice, an INTERVAL's two
+            distinct ends in order, or (0, 1) for FREE.
+    """
+    if mode == ConditionMode.EQUAL:
+        level = draw(st.sampled_from(CONDITION_VALUE_LEVELS))
+        return level, level
+    if mode == ConditionMode.INTERVAL:
+        ends = draw(
+            st.lists(
+                st.sampled_from(CONDITION_INTERVAL_LEVELS),
+                min_size=2,
+                max_size=2,
+                unique=True,
+            )
+        )
+        return min(ends), max(ends)
+    return CONDITION_INTERVAL_LEVELS[0], CONDITION_INTERVAL_LEVELS[-1]
+
+
+@st.composite
+def copula_conditions(draw, dim):
+    """A condition on dim variables, any mix of FREE, EQUAL and INTERVAL.
+
+    Args:
+        draw: Hypothesis's draw function.
+        dim: Number of variables d.
+
+    Returns:
+        A CopulaCondition.
+    """
+    modes = tuple(draw(st.sampled_from(CONDITION_MODES)) for _ in range(dim))
+    levels = [draw(copula_condition_levels(mode)) for mode in modes]
+    return CopulaCondition(
+        modes=modes,
+        lower_levels=tuple(lower for lower, _ in levels),
+        upper_levels=tuple(upper for _, upper in levels),
     )
