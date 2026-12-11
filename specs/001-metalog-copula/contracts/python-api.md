@@ -127,6 +127,7 @@ This table is what "within the documented tolerances" means in the spec. The val
 | Marginal `_ppf_logit` | `ppf(sigmoid(t))` where y = sigmoid(t) doesn't round. In the tails, a NumPy evaluation of the quantile function at the logit (Keelin 2016). | Relative 1e-8 |
 | Marginal `_logpdf_logit` | `logpdf(sigmoid(t))` where y doesn't round. In the tails, the same NumPy evaluation. | Absolute 1e-8 on the log density |
 | Marginal round trip `_cdf_logit(_ppf_logit(t))` = t, \|t\| ≤ 600, where the value doesn't round to a finite bound (research.md R20) | t | Relative 1e-12, and absolute 1e-12 for t near 0. The bisection narrows to the float64 spacing of t; about 4e-16 measured. |
+| Rank-lattice chain (`_lattice.beta_cdf_window`, `gather_ranks`): I_u and 1 − I_u at every lattice point, n_pad ∈ {64, 4,096, 131,072}, u from 1e-12 to 1 − 1e-12 given as logits | `scipy.special.betainc` and `betaincc`; uⁿ and (1 − u)ⁿ at the integer chain ends | Relative 1e-10, plus absolute 1e-30 for what the window drops (research.md R21). The per-model constants: absolute 1e-11 at their closed-form ends. |
 | Statistical checks (Kendall's τ of samples, KS of margins, recovery of ρ and ν) | The data, the marginal, the true parameters | Sampling error at fixed seeds: τ within ±0.03 at 5,000 rows and 10,000 draws. The other thresholds are set and explained in their tests. |
 
 The private special functions and the rank lattice have their own tolerances, against scipy, in research.md R1–R3 and R21.
