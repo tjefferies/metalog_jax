@@ -33,10 +33,14 @@ Functions:
     _fold_row_tiles: Fold a step over fixed-size tiles of a model's rows (private).
     _logsumexp_update: One step of an online logsumexp over row tiles (private).
     _beta_quantile_logits: One variable's beta quantiles as logits (private).
+    _truncated_beta_quantile_logits: One variable's truncated beta quantiles as logits (private).
     _log_diff_exp: log(exp(big) - exp(small)) in log space (private).
     _equal_log_weights: Each row's log weight given the EQUAL conditions (private).
     _log_lattice_tails: Log beta tails at every rank-lattice point (private).
+    _lattice_index: Each rank's rank-lattice index (private).
+    _column_log_tails: One variable's log beta tails at given lattice indices (private).
     _log_beta_tails: Every row's log beta tails, one logit per variable (private).
+    _log_mass_from_tails: A beta log mass on an interval, from its tails (private).
     _log_interval_masses: Each row's log beta mass on each interval (private).
     _log_weights_without_own_mass: Row log weights without a variable's own mass (private).
     _cumulative_lattice_weights: Cumulative row weights along each rank lattice (private).
@@ -375,18 +379,19 @@ def _logsumexp_update(
 
 
 def _beta_quantile_logits(
-    column: tuple[jax.Array, jax.Array], num_rows: jax.Array
+    column: tuple[jax.Array, jax.Array, jax.Array], num_rows: jax.Array
 ) -> jax.Array:
-    """Return one variable's Beta(R, n + 1 - R) quantiles at u, as logits.
+    """Return one variable's Beta(R, n + 1 - R) quantiles at p, as logits.
 
     The two-sided ``betaincinv`` gives x and 1 - x, each to full relative
     precision, so the logit log(x) - log(1 - x) keeps its precision in both
-    tails. q = 1 - u is exact where it is the smaller of u and q, as
-    ``betaincinv`` asks: u is at least 1/2 there, so the subtraction is exact.
+    tails. The caller passes p and q = 1 - p with whichever is smaller exact,
+    as ``betaincinv`` asks: for a uniform u, q = 1 - u is exact where it is the
+    smaller, as u is at least 1/2 there.
 
     Args:
-        column: The variable's (size,) ranks R of the chosen rows and its
-            (size,) uniforms u.
+        column: The variable's (size,) ranks R of the chosen rows, its (size,)
+            probabilities p and their (size,) complements q.
         num_rows: The true row count n.
 
     Returns:
@@ -395,13 +400,74 @@ def _beta_quantile_logits(
     Example:
         >>> import jax.numpy as jnp
         >>> # Beta(1, 2) has median 1 - 1/sqrt(2), whose logit is -asinh(1)
-        >>> column = (jnp.array([1.0, 2.0]), jnp.array([0.5, 0.5]))
+        >>> half = jnp.array([0.5, 0.5])
+        >>> column = (jnp.array([1.0, 2.0]), half, half)
         >>> [round(float(t), 12) for t in _beta_quantile_logits(column, 2)]
         [-0.88137358702, 0.88137358702]
     """
-    ranks, uniforms = column
-    x, one_minus_x = betaincinv(ranks, num_rows + 1.0 - ranks, uniforms, 1.0 - uniforms)
+    ranks, p, q = column
+    x, one_minus_x = betaincinv(ranks, num_rows + 1.0 - ranks, p, q)
     return jnp.log(x) - jnp.log(one_minus_x)
+
+
+def _truncated_beta_quantile_logits(
+    model: "EmpiricalBetaMetalogCopula",
+    column: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+) -> jax.Array:
+    """Return one variable's truncated beta quantiles at u, as logits.
+
+    Row i's Beta(a, b), a = R_i and b = n + 1 - R_i, truncated to (lower,
+    upper] has the quantile I^-1(I_lo + u (I_hi - I_lo)) (research.md R7).
+    The target p = I_lo + u m and its complement q = S_hi + (1 - u) m, with
+    the mass m = I_hi - I_lo and S = 1 - I, are each a sum of positive terms,
+    formed in log space from the whole-lattice tails (``_column_log_tails``)
+    and the small-side mass (``_log_mass_from_tails``), so whichever is
+    smaller keeps its relative accuracy deep in either tail, and the
+    two-sided ``betaincinv`` solves on that side. From -inf to +inf the mass
+    is 1 and p is u: a ``FREE`` variable takes the same path.
+
+    Args:
+        model: The empirical beta model.
+        column: The variable's (size,) ranks of the chosen rows, its (size,)
+            uniforms, and its interval's lower and upper logits, scalars.
+
+    Returns:
+        jax.Array: The (size,) logits, before the clamp.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> model = EmpiricalBetaMetalogCopula.from_ranks(
+        ...     ranks=jnp.array([[1.0, 2.0], [2.0, 1.0]]),
+        ...     marginals=(logistic, logistic),
+        ...     variable_ids=[101, 205],
+        ...     row_stream_id=206,
+        ... )
+        >>> # Beta(2, 1) above 1/2 has its median where x^2 = 5/8
+        >>> column = (jnp.array([2.0]), jnp.array([0.5]), 0.0, jnp.inf)
+        >>> x = jax.nn.sigmoid(_truncated_beta_quantile_logits(model, column))
+        >>> [round(float(v), 12) for v in x ** 2]
+        [0.625]
+    """
+    ranks, uniforms, lower_logit, upper_logit = column
+    index = _lattice_index(model, ranks)
+    log_below_lower, log_above_lower = _column_log_tails(model, lower_logit, index)
+    log_below_upper, log_above_upper = _column_log_tails(model, upper_logit, index)
+    log_mass = _log_mass_from_tails(
+        (log_below_lower, log_above_lower), (log_below_upper, log_above_upper)
+    )
+    log_p = jnp.logaddexp(log_below_lower, jnp.log(uniforms) + log_mass)
+    log_q = jnp.logaddexp(log_above_upper, jnp.log1p(-uniforms) + log_mass)
+    n = model.num_rows.astype(jnp.float64)
+    return _beta_quantile_logits((ranks, jnp.exp(log_p), jnp.exp(log_q)), n)
 
 
 def _log_diff_exp(big: jax.Array, small: jax.Array) -> jax.Array:
@@ -549,12 +615,101 @@ def _log_lattice_tails(
     )
 
 
+def _lattice_index(model: "EmpiricalBetaMetalogCopula", ranks: jax.Array) -> jax.Array:
+    """Return the rank-lattice index 2 (R - 1) of each rank, inside the lattice.
+
+    Args:
+        model: The empirical beta model.
+        ranks: Ranks R of any shape; padded rows' 0 maps to index 0.
+
+    Returns:
+        jax.Array: The int32 indices, of the shape of ``ranks``.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> model = EmpiricalBetaMetalogCopula.from_ranks(
+        ...     ranks=jnp.array([[1.0, 2.0], [2.0, 1.0]]),
+        ...     marginals=(logistic, logistic),
+        ...     variable_ids=[101, 205],
+        ...     row_stream_id=206,
+        ... )
+        >>> _lattice_index(model, jnp.array([0.0, 1.0, 1.5, 2.0])).tolist()
+        [0, 0, 1, 2]
+    """
+    num_lattice_points = model.lattice_log_norm.shape[0]
+    index = jnp.round(2.0 * (ranks - 1.0)).astype(jnp.int32)
+    return jnp.clip(index, 0, num_lattice_points - 1)
+
+
+def _column_log_tails(
+    model: "EmpiricalBetaMetalogCopula", t: jax.Array, index: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Return one variable's log beta tails at one logit, at given lattice indices.
+
+    The whole-lattice chain of ``_log_lattice_tails`` runs at t capped to
+    +-``_LogitScale.BOUND``, and each index reads its pair log I_u(a,
+    n + 1 - a) and log(1 - I_u). An infinite logit gives the exact ends, log
+    (0, 1) at -inf and log (1, 0) at +inf.
+
+    Args:
+        model: The empirical beta model.
+        t: The variable's logit, a scalar; NaN isn't allowed.
+        index: The lattice indices to read, from ``_lattice_index``.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The log lower tails and log upper tails,
+        of the shape of ``index``.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> model = EmpiricalBetaMetalogCopula.from_ranks(
+        ...     ranks=jnp.array([[1.0, 2.0], [2.0, 1.0]]),
+        ...     marginals=(logistic, logistic),
+        ...     variable_ids=[101, 205],
+        ...     row_stream_id=206,
+        ... )
+        >>> # Beta(1, 2) has 3/4 below 1/2, and all of its mass below +inf
+        >>> index = jnp.array([0, 2])
+        >>> [round(float(v), 12) for v in jnp.exp(
+        ...     _column_log_tails(model, jnp.array(0.0), index)[0])]
+        [0.75, 0.25]
+        >>> _column_log_tails(model, jnp.array(jnp.inf), index)[1].tolist()
+        [-inf, -inf]
+    """
+    bound = _LogitScale.BOUND.value
+    log_lower, log_upper = _log_lattice_tails(
+        jnp.clip(t, -bound, bound), model.num_rows, model.lattice_log_norm
+    )
+    low, high = (t == -jnp.inf), (t == jnp.inf)
+    log_lower = jnp.where(low, -jnp.inf, jnp.where(high, 0.0, log_lower[index]))
+    log_upper = jnp.where(low, 0.0, jnp.where(high, -jnp.inf, log_upper[index]))
+    return log_lower, log_upper
+
+
 def _log_beta_tails(
     model: "EmpiricalBetaMetalogCopula", t: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
     """Return every row's log beta lower and upper tails, one logit per variable.
 
-    Variable j's tails come from ``_log_lattice_tails`` at t_j, one variable
+    Variable j's tails come from ``_column_log_tails`` at t_j, one variable
     at a time, and each row reads its pair log I_u(R_ij, n + 1 - R_ij) and
     log(1 - I_u) at its rank's lattice index 2 (R_ij - 1). An infinite logit
     gives the exact ends, log (0, 1) at -inf and log (1, 0) at +inf; the
@@ -592,23 +747,51 @@ def _log_beta_tails(
         >>> jnp.round(jnp.exp(log_upper[:2]), 12).tolist()
         [[0.25, 0.0], [0.75, 0.0]]
     """
-    bound = _LogitScale.BOUND.value
-    num_lattice_points = model.lattice_log_norm.shape[0]
-    index = jnp.round(2.0 * (model.ranks - 1.0)).astype(jnp.int32)
-    index = jnp.clip(index, 0, num_lattice_points - 1)
+    index = _lattice_index(model, model.ranks)
+    log_lower, log_upper = lax.map(
+        lambda column: _column_log_tails(model, *column), (t, index.T)
+    )
+    return log_lower.T, log_upper.T
 
-    def column(arguments: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
-        logit, rows = arguments
-        log_lower, log_upper = _log_lattice_tails(
-            jnp.clip(logit, -bound, bound), model.num_rows, model.lattice_log_norm
-        )
-        return log_lower[rows], log_upper[rows]
 
-    log_lower, log_upper = lax.map(column, (t, index.T))
-    low, high = (t == -jnp.inf), (t == jnp.inf)
-    log_lower = jnp.where(low, -jnp.inf, jnp.where(high, 0.0, log_lower.T))
-    log_upper = jnp.where(low, 0.0, jnp.where(high, -jnp.inf, log_upper.T))
-    return log_lower, log_upper
+def _log_mass_from_tails(
+    lower_end: tuple[jax.Array, jax.Array], upper_end: tuple[jax.Array, jax.Array]
+) -> jax.Array:
+    """Return a beta distribution's log mass on (lower, upper], on the small side.
+
+    The mass is the difference of the two lower tails while the upper end's
+    lower tail is at most 1/2, the difference of the two upper tails while
+    the lower end's upper tail is, and otherwise 1 minus both small tails
+    (research.md R7). The differences are taken in log space, so a small
+    mass in either tail keeps its relative accuracy.
+
+    Args:
+        lower_end: The log lower and log upper tails at the lower end.
+        upper_end: The log lower and log upper tails at the upper end.
+
+    Returns:
+        jax.Array: The log masses, -inf where the interval holds none.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> lower_end = (jnp.log(jnp.array([0.25])), jnp.log(jnp.array([0.75])))
+        >>> upper_end = (jnp.log(jnp.array([0.75])), jnp.log(jnp.array([0.25])))
+        >>> [round(float(m), 12) for m in jnp.exp(
+        ...     _log_mass_from_tails(lower_end, upper_end))]
+        [0.5]
+    """
+    log_below_lower, log_above_lower = lower_end
+    log_below_upper, log_above_upper = upper_end
+    lower_tails = _log_diff_exp(log_below_upper, log_below_lower)
+    upper_tails = _log_diff_exp(log_above_lower, log_above_upper)
+    small_tails = jnp.exp(log_below_lower) + jnp.exp(log_above_upper)
+    middle = jnp.log1p(-jnp.minimum(small_tails, 1.0))
+    log_small_side = jnp.log(_SMALL_SIDE)
+    return jnp.where(
+        log_below_upper <= log_small_side,
+        lower_tails,
+        jnp.where(log_above_lower <= log_small_side, upper_tails, middle),
+    )
 
 
 def _log_interval_masses(
@@ -669,15 +852,8 @@ def _log_interval_masses(
     t = jnp.where(interval, jnp.stack([lower_logit, upper_logit]), 0.0)
     log_below_lower, log_above_lower = _log_beta_tails(model, t[0])
     log_below_upper, log_above_upper = _log_beta_tails(model, t[1])
-    lower_tails = _log_diff_exp(log_below_upper, log_below_lower)
-    upper_tails = _log_diff_exp(log_above_lower, log_above_upper)
-    small_tails = jnp.exp(log_below_lower) + jnp.exp(log_above_upper)
-    middle = jnp.log1p(-jnp.minimum(small_tails, 1.0))
-    log_small_side = jnp.log(_SMALL_SIDE)
-    masses = jnp.where(
-        log_below_upper <= log_small_side,
-        lower_tails,
-        jnp.where(log_above_lower <= log_small_side, upper_tails, middle),
+    masses = _log_mass_from_tails(
+        (log_below_lower, log_above_lower), (log_below_upper, log_above_upper)
     )
     return jnp.where(interval & model.mask[:, None], masses, 0.0)
 
@@ -1179,7 +1355,8 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         )
         n = self.num_rows.astype(jnp.float64)
         rows = jnp.minimum(jnp.floor(uniforms[:, -1] * n), n - 1.0).astype(jnp.int64)
-        columns = (self.ranks[rows].T, uniforms[:, :-1].T)
+        u = uniforms[:, :-1].T
+        columns = (self.ranks[rows].T, u, 1.0 - u)
         logits = lax.map(lambda column: _beta_quantile_logits(column, n), columns)
         return logits.T
 
@@ -1343,3 +1520,94 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
             tuple[jax.Array, jax.Array]: The (d,) lower and upper logits.
         """
         return self.lower_logit, self.upper_logit
+
+    def _conditional_logpdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return the conditional copula log density of one tile of logits.
+
+        The density of the non-``EQUAL`` uniforms given the conditions is
+        sum_i w_i^EQ prod_(non-EQUAL j) f_ij(u_j) / Z (research.md R7), with
+        w_i^EQ row i's weight given the ``EQUAL`` values, f_ij the density
+        of Beta(R_ij, n + 1 - R_ij), and Z = exp(``log_normalizer``). The
+        numerator is the model's copula density with the ``EQUAL`` columns
+        set to their values' logits, capped to +-``_LogitScale.BOUND`` as
+        the weights' are, so it runs through the model's own kernel: the
+        query tile of ``_Blocks.QUERY`` points against row tiles of
+        ``_Blocks.ROW`` rows with an online logsumexp, whose working memory
+        grows with neither the query count nor n (FR-015). Every pattern of
+        modes runs the same code: with every mode ``FREE``, Z is 1 and the
+        result is the model's copula log density; with every mode ``EQUAL``,
+        the numerator is Z, and the density of no variables is exactly 1, so
+        the mask of non-``EQUAL`` variables, empty there, sets the result to
+        exactly 0 rather than log Z - log Z's rounding. The base class masks
+        the points outside the intervals and supports.
+
+        Args:
+            t: The (T, d) finite logits; the ``EQUAL`` columns are ignored.
+
+        Returns:
+            jax.Array: The (T,) conditional copula log densities.
+        """
+        bound = _LogitScale.BOUND.value
+        equal = self.modes == ConditionMode.EQUAL
+        values = jnp.clip(jnp.where(equal, self.lower_logit, 0.0), -bound, bound)
+        full = jnp.where(equal, values, t)
+        log_density = self.parent._copula_logpdf_logits(full) - self.log_normalizer
+        return jnp.where(jnp.any(~equal), log_density, 0.0)
+
+    def _conditional_sample_logits(
+        self, rv_params: MetalogRandomVariableParameters
+    ) -> jax.Array:
+        """Return the copula-scale logits of ``rv_params.size`` samples.
+
+        Each sample picks the first row whose cumulative normalized weight
+        exceeds u_row, the row stream's uniform, capped at n - 1: a
+        categorical draw over the rows given the conditions. Each
+        non-``EQUAL`` variable k then takes its chosen row's beta quantile at
+        u_k, the uniform of its own ID's stream: truncated to its interval
+        for ``INTERVAL`` (``_truncated_beta_quantile_logits``), and plain for
+        ``FREE``, whose interval is the whole line (research.md R7, R14). The
+        modes are traced, so every variable's stream is read and an
+        ``EQUAL`` variable's uniform is left unused: its column depends on
+        nothing it draws, and ``rvs`` replaces it by the value, so its ID
+        moves no sample (FR-021). The columns go through ``lax.map`` one at
+        a time, as the model's sampler does. ``rvs`` clamps each column as
+        ``_conditional_clamp`` says.
+
+        Only the uniform streams, not the samples, are guaranteed under a
+        reordering of the variables (research.md R14): the row weights sum
+        terms over the variables in column order, so a reordering can move a
+        weight by a rounding error, and with it, rarely, a row choice.
+
+        Args:
+            rv_params: The sampling parameters; ``size`` is static.
+
+        Returns:
+            jax.Array: The (size, d) logits of the samples.
+
+        Raises:
+            NotImplementedError: If ``rv_params.prng_params`` is
+                ``HDRPRNGParameters``.
+            chex.AssertionError: If ``size`` isn't positive or exceeds
+                ``max_draws``.
+        """  # noqa: DOC502 -- _stream_uniforms raises these
+        parent = self.parent
+        uniforms = _stream_uniforms(
+            rv_params.prng_params,
+            jnp.append(parent.variable_ids, parent.row_stream_id),
+            rv_params.size,
+            max_draws=rv_params.max_draws,
+        )
+        cumulative = jnp.cumsum(jnp.exp(self.log_weights - self.log_normalizer))
+        chosen = jnp.searchsorted(cumulative, uniforms[:, -1], side="right")
+        rows = jnp.minimum(chosen, parent.num_rows - 1)
+        interval = self.modes == ConditionMode.INTERVAL
+        columns = (
+            parent.ranks[rows].T,
+            uniforms[:, :-1].T,
+            jnp.where(interval, self.lower_logit, -jnp.inf),
+            jnp.where(interval, self.upper_logit, jnp.inf),
+        )
+        logits = lax.map(
+            lambda column: _truncated_beta_quantile_logits(parent, column), columns
+        )
+        return logits.T

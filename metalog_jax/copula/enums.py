@@ -381,7 +381,11 @@ class _UniformClamp(Enum):
 
     Attributes:
         EPS: Uniforms are clamped to [EPS, 1 - EPS] before any quantile
-            transform, and copula-scale logits to +-logit(EPS). Identical to
+            transform, and copula-scale logits to +-logit(EPS). A conditioned
+            scenario widens the logit clamp of an ``INTERVAL`` variable to
+            take in its interval, [min(-logit(1 - EPS), lower), max(logit(1 -
+            EPS), upper)] capped at +-``_LogitScale.BOUND``, so its samples
+            and quantiles stay inside a tail interval. Identical to
             ``2.0**-53``, the float64 spacing just below 1, so 1 - EPS is the
             largest float64 below 1.
     """
