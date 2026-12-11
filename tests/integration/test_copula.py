@@ -37,6 +37,7 @@ import functools
 import itertools
 import json
 import pathlib
+import tempfile
 
 import jax
 import jax.numpy as jnp
@@ -495,9 +496,10 @@ class SaveAndReloadScenarioTest(parameterized.TestCase):
         """
         if route == "string":
             return MetalogCopula.loads(self.saved)
-        path = pathlib.Path(self.create_tempdir().full_path) / "model.json"
-        self.model.save(path)
-        return MetalogCopula.load(path)
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "model.json"
+            self.model.save(path)
+            return MetalogCopula.load(path)
 
     @parameterized.named_parameters(("dumps_loads", "string"), ("save_load", "file"))
     def test_reloaded_model_gives_identical_outputs(self, route):
