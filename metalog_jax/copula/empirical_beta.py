@@ -13,9 +13,16 @@ Every model is built through ``EmpiricalBetaMetalogCopula.from_ranks``, which
 ``fit_copula`` and ``loads`` both call, so the ranks of a fit and of a
 hand-edited file go through the same checks (FR-026).
 
+``EmpiricalBetaMetalogCopula.condition`` gives an
+``EmpiricalBetaConditionalMetalogCopula``: the same mixture over the rows, with
+row weights given the conditions, cached with each variable's cumulative
+weights along its rank lattice (research.md R7, R21).
+
 Classes:
     EmpiricalBetaMetalogCopula: Metalog marginals joined by the empirical beta copula.
+    EmpiricalBetaConditionalMetalogCopula: An empirical beta model conditioned on a scenario.
     _RowTile: One fixed-size tile of a model's padded rows (private).
+    _ConditionLeaves: A scenario's cached leaves before the floor check (private).
 
 Functions:
     _is_json_int: Whether a parsed JSON value is an integer, not a bool (private).
@@ -26,6 +33,14 @@ Functions:
     _fold_row_tiles: Fold a step over fixed-size tiles of a model's rows (private).
     _logsumexp_update: One step of an online logsumexp over row tiles (private).
     _beta_quantile_logits: One variable's beta quantiles as logits (private).
+    _log_diff_exp: log(exp(big) - exp(small)) in log space (private).
+    _equal_log_weights: Each row's log weight given the EQUAL conditions (private).
+    _log_lattice_tails: Log beta tails at every rank-lattice point (private).
+    _log_beta_tails: Every row's log beta tails, one logit per variable (private).
+    _log_interval_masses: Each row's log beta mass on each interval (private).
+    _log_weights_without_own_mass: Row log weights without a variable's own mass (private).
+    _cumulative_lattice_weights: Cumulative row weights along each rank lattice (private).
+    _condition_leaves: Compute a scenario's cached leaves (private).
 
 See Also:
     metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
@@ -39,18 +54,20 @@ References:
 """
 
 from collections.abc import Callable, Sequence
-from typing import Any, NamedTuple
+from typing import Any, Final, NamedTuple
 
 import chex
 import jax
 import jax.numpy as jnp
 from flax import struct
 from jax import lax
+from jax.scipy.special import logsumexp
 from jax.typing import ArrayLike
 
-from metalog_jax.base.core import MetalogBase
+from metalog_jax.base.core import MetalogBase, _LogitScale
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula._lattice import (
+    _half_integer_ends,
     _log_beta,
     beta_cdf_window,
     gather_ranks,
@@ -59,12 +76,19 @@ from metalog_jax.copula._lattice import (
 from metalog_jax.copula._ranks import pad_rows, padded_row_count
 from metalog_jax.copula._special import betaincinv
 from metalog_jax.copula.base import (
+    ConditionalMetalogCopula,
     MetalogCopula,
     _check_json_keys,
     _stream_uniforms,
     _validate_stream_ids,
 )
-from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator, _Blocks
+from metalog_jax.copula.enums import (
+    ConditionMode,
+    CopulaFamily,
+    DependenceEstimator,
+    _Blocks,
+    _Floors,
+)
 from metalog_jax.utils import assert_condition
 
 # The number of dimensions of the (n, d) ranks matrix
@@ -72,6 +96,16 @@ _RANKS_NDIM = 2
 
 # The keys of the saved parameters block (contracts/json-format.md)
 _PARAMETER_KEYS = ("num_rows", "ranks", "row_stream_id")
+
+# An interval mass is a difference of lower tails while the upper end's lower
+# tail is at most this, and of upper tails while the lower end's upper tail is
+# (research.md R7): a tail no larger than 1/2 is the small side.
+_SMALL_SIDE: Final = 0.5
+
+_IMPROBABLE_INTERVALS = (
+    "the INTERVAL conditions have log probability {} given the EQUAL "
+    "conditions, below the limit {} (a probability of 1e-300)"
+)
 
 
 def _is_json_int(value: object) -> bool:
@@ -368,6 +402,428 @@ def _beta_quantile_logits(
     ranks, uniforms = column
     x, one_minus_x = betaincinv(ranks, num_rows + 1.0 - ranks, uniforms, 1.0 - uniforms)
     return jnp.log(x) - jnp.log(one_minus_x)
+
+
+def _log_diff_exp(big: jax.Array, small: jax.Array) -> jax.Array:
+    """Return log(exp(big) - exp(small)) for big >= small, in log space.
+
+    Args:
+        big: The larger log terms.
+        small: The smaller log terms, of the same shape.
+
+    Returns:
+        jax.Array: The log differences: -inf where the terms are equal (or
+        small is above big by rounding), and where both are -inf.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> big = jnp.log(jnp.array([0.5, 0.25, 0.0]))
+        >>> small = jnp.log(jnp.array([0.25, 0.25, 0.0]))
+        >>> [round(float(v), 12) for v in jnp.exp(_log_diff_exp(big, small))]
+        [0.25, 0.0, 0.0]
+    """
+    finite = jnp.isfinite(big)
+    shift = jnp.where(finite, big, 0.0)
+    # A rounding that puts small above big gives -inf, not a NaN
+    gap = jnp.where(finite, jnp.minimum(small - big, 0.0), -1.0)
+    return jnp.where(finite, shift + jnp.log(-jnp.expm1(gap)), -jnp.inf)
+
+
+def _equal_log_weights(
+    model: "EmpiricalBetaMetalogCopula", equal: jax.Array, value_logit: jax.Array
+) -> jax.Array:
+    """Return each row's log weight given the ``EQUAL`` conditions alone.
+
+    Row i's weight is 1/n times its beta densities at the ``EQUAL`` values:
+    the density kernel's row score s_i (research.md R6) restricted to the
+    ``EQUAL`` columns, (R_ij - 1) log u_j + (n - R_ij) log(1 - u_j) -
+    betaln(R_ij, n + 1 - R_ij), with log u_j and log(1 - u_j) exact from the
+    logit. The logits are capped at +-``_LogitScale.BOUND``, where an
+    ``EQUAL`` value inside the support already lies (research.md R7), so every
+    real row's weight is finite, however far in a tail the value is.
+
+    Args:
+        model: The empirical beta model.
+        equal: The (d,) mask of ``EQUAL`` variables.
+        value_logit: The (d,) logits of the ``EQUAL`` values; other entries are
+            ignored.
+
+    Returns:
+        jax.Array: The (n_pad,) log weights, log(1/n) plus the ``EQUAL``
+        terms; -inf on padded rows.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> model = EmpiricalBetaMetalogCopula.from_ranks(
+        ...     ranks=jnp.array([[1.0, 2.0], [2.0, 1.0]]),
+        ...     marginals=(logistic, logistic),
+        ...     variable_ids=[101, 205],
+        ...     row_stream_id=206,
+        ... )
+        >>> # Beta(1, 2) and Beta(2, 1) have densities 1 and 1 at u = 1/2
+        >>> weights = _equal_log_weights(
+        ...     model, jnp.array([True, False]), jnp.zeros(2)
+        ... )
+        >>> [round(float(w), 12) for w in jnp.exp(weights[:3])]
+        [0.5, 0.5, 0.0]
+    """
+    n = model.num_rows.astype(jnp.float64)
+    real = model.mask[:, None]
+    a = jnp.where(real, model.ranks, 1.0)
+    b = jnp.where(real, n + 1.0 - model.ranks, 1.0)
+    bound = _LogitScale.BOUND.value
+    t = jnp.where(equal, jnp.clip(value_logit, -bound, bound), 0.0)
+    terms = (
+        (a - 1.0) * jax.nn.log_sigmoid(t)
+        + (b - 1.0) * jax.nn.log_sigmoid(-t)
+        - _log_beta(a, b)
+    )
+    row_terms = jnp.sum(jnp.where(equal, terms, 0.0), axis=-1)
+    return jnp.where(model.mask, row_terms - jnp.log(n), -jnp.inf)
+
+
+def _log_lattice_tails(
+    t: jax.Array, num_rows: jax.Array, log_norm: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Return log I_u and log(1 - I_u) at every point of the rank lattice.
+
+    The chain of ``beta_cdf_window`` (research.md R21) summed in log space
+    over the whole lattice rather than a window: on each of the two chains,
+    log I_u at a point is the log of its own term, the terms above it and the
+    chain's top end, and log(1 - I_u) the log of the terms strictly below it
+    and the chain's bottom end. No term is dropped and nothing is subtracted,
+    so each tail keeps its relative accuracy however small it is, even at
+    ranks a window would read as exactly 0 or 1. The terms cost a few
+    nanoseconds each, so the whole lattice costs about as much as one
+    incomplete beta per row.
+
+    Args:
+        t: The query's logit, finite.
+        num_rows: The true row count n.
+        log_norm: The (2 n_pad,) constants from ``lattice_log_norm``.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The (2 n_pad,) log lower tails and log
+        upper tails at the lattice points a = 1 + j/2; entries past a = n are
+        padding.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.copula._lattice import lattice_log_norm
+        >>> log_lower, log_upper = _log_lattice_tails(
+        ...     jnp.array(0.0), jnp.array(2), lattice_log_norm(2, 64)
+        ... )
+        >>> # Beta(1, 2) and Beta(2, 1) have 3/4 and 1/4 below 1/2
+        >>> [round(float(v), 12) for v in jnp.exp(log_lower[jnp.array([0, 2])])]
+        [0.75, 0.25]
+        >>> [round(float(v), 12) for v in jnp.exp(log_upper[jnp.array([0, 2])])]
+        [0.25, 0.75]
+    """
+    num_padded_rows = log_norm.shape[0] // 2
+    n = jnp.asarray(num_rows, dtype=jnp.float64)
+    log_u = jax.nn.log_sigmoid(t)
+    log_v = jax.nn.log_sigmoid(-t)
+    a = 1.0 + 0.5 * jnp.arange(2 * num_padded_rows, dtype=jnp.float64)
+    exponent = a * log_u + (n - a) * log_v - log_norm
+    # Column 0 holds the integer chain, column 1 the half-integer chain
+    terms = jnp.where(a <= n, exponent, -jnp.inf).reshape(num_padded_rows, 2)
+    above = lax.cumlogsumexp(terms, axis=0, reverse=True)
+    below = jnp.concatenate(
+        [jnp.full((1, 2), -jnp.inf), lax.cumlogsumexp(terms, axis=0)[:-1]]
+    )
+    half_top, half_bottom = _half_integer_ends(n, t)
+    tops = jnp.stack([jnp.asarray(-jnp.inf), jnp.log(half_top)])
+    bottoms = jnp.stack([n * log_v, jnp.log(half_bottom)])
+    return (
+        jnp.logaddexp(above, tops).reshape(-1),
+        jnp.logaddexp(below, bottoms).reshape(-1),
+    )
+
+
+def _log_beta_tails(
+    model: "EmpiricalBetaMetalogCopula", t: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Return every row's log beta lower and upper tails, one logit per variable.
+
+    Variable j's tails come from ``_log_lattice_tails`` at t_j, one variable
+    at a time, and each row reads its pair log I_u(R_ij, n + 1 - R_ij) and
+    log(1 - I_u) at its rank's lattice index 2 (R_ij - 1). An infinite logit
+    gives the exact ends, log (0, 1) at -inf and log (1, 0) at +inf; the
+    chain runs at the logit capped to +-``_LogitScale.BOUND``.
+
+    Args:
+        model: The empirical beta model.
+        t: The (d,) logits; NaN isn't allowed.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The (n_pad, d) log lower tails and log
+        upper tails. Padded rows hold the first lattice point's.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> model = EmpiricalBetaMetalogCopula.from_ranks(
+        ...     ranks=jnp.array([[1.0, 2.0], [2.0, 1.0]]),
+        ...     marginals=(logistic, logistic),
+        ...     variable_ids=[101, 205],
+        ...     row_stream_id=206,
+        ... )
+        >>> log_lower, log_upper = _log_beta_tails(model, jnp.array([0.0, jnp.inf]))
+        >>> # Beta(1, 2) has 3/4 below 1/2; at +inf every tail is exact
+        >>> jnp.round(jnp.exp(log_lower[:2]), 12).tolist()
+        [[0.75, 1.0], [0.25, 1.0]]
+        >>> jnp.round(jnp.exp(log_upper[:2]), 12).tolist()
+        [[0.25, 0.0], [0.75, 0.0]]
+    """
+    bound = _LogitScale.BOUND.value
+    num_lattice_points = model.lattice_log_norm.shape[0]
+    index = jnp.round(2.0 * (model.ranks - 1.0)).astype(jnp.int32)
+    index = jnp.clip(index, 0, num_lattice_points - 1)
+
+    def column(arguments: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+        logit, rows = arguments
+        log_lower, log_upper = _log_lattice_tails(
+            jnp.clip(logit, -bound, bound), model.num_rows, model.lattice_log_norm
+        )
+        return log_lower[rows], log_upper[rows]
+
+    log_lower, log_upper = lax.map(column, (t, index.T))
+    low, high = (t == -jnp.inf), (t == jnp.inf)
+    log_lower = jnp.where(low, -jnp.inf, jnp.where(high, 0.0, log_lower.T))
+    log_upper = jnp.where(low, 0.0, jnp.where(high, -jnp.inf, log_upper.T))
+    return log_lower, log_upper
+
+
+def _log_interval_masses(
+    model: "EmpiricalBetaMetalogCopula",
+    interval: jax.Array,
+    lower_logit: jax.Array,
+    upper_logit: jax.Array,
+) -> jax.Array:
+    """Return each row's log beta mass on each ``INTERVAL`` variable's interval.
+
+    The mass of Beta(R_ij, n + 1 - R_ij) on (sigmoid(lower), sigmoid(upper)]
+    comes from one rank-lattice chain per bound (``_log_beta_tails``), on the
+    side that keeps precision (research.md R7): the difference of the two
+    lower tails while the upper end's lower tail is at most 1/2, the
+    difference of the two upper tails while the lower end's upper tail is,
+    and otherwise 1 minus both small tails. The differences are taken in log
+    space, so a mass of 1e-12 in either tail keeps its relative accuracy, and
+    so does every row's mass, however small. An interval from -inf to +inf
+    has mass 1 in every row.
+
+    Args:
+        model: The empirical beta model.
+        interval: The (d,) mask of ``INTERVAL`` variables.
+        lower_logit: The (d,) logits of the lower ends.
+        upper_logit: The (d,) logits of the upper ends.
+
+    Returns:
+        jax.Array: The (n_pad, d) log masses: 0 in the columns of other modes
+        and on padded rows, and -inf where a row has no mass in the interval.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> model = EmpiricalBetaMetalogCopula.from_ranks(
+        ...     ranks=jnp.array([[1.0, 2.0], [2.0, 1.0]]),
+        ...     marginals=(logistic, logistic),
+        ...     variable_ids=[101, 205],
+        ...     row_stream_id=206,
+        ... )
+        >>> masses = _log_interval_masses(
+        ...     model,
+        ...     jnp.array([True, False]),
+        ...     jnp.array([0.0, 0.0]),
+        ...     jnp.array([jnp.inf, 0.0]),
+        ... )
+        >>> # Beta(1, 2) and Beta(2, 1) put 1/4 and 3/4 above 1/2
+        >>> [round(float(m), 12) for m in jnp.exp(masses[:2, 0])]
+        [0.25, 0.75]
+    """
+    t = jnp.where(interval, jnp.stack([lower_logit, upper_logit]), 0.0)
+    log_below_lower, log_above_lower = _log_beta_tails(model, t[0])
+    log_below_upper, log_above_upper = _log_beta_tails(model, t[1])
+    lower_tails = _log_diff_exp(log_below_upper, log_below_lower)
+    upper_tails = _log_diff_exp(log_above_lower, log_above_upper)
+    small_tails = jnp.exp(log_below_lower) + jnp.exp(log_above_upper)
+    middle = jnp.log1p(-jnp.minimum(small_tails, 1.0))
+    log_small_side = jnp.log(_SMALL_SIDE)
+    masses = jnp.where(
+        log_below_upper <= log_small_side,
+        lower_tails,
+        jnp.where(log_above_lower <= log_small_side, upper_tails, middle),
+    )
+    return jnp.where(interval & model.mask[:, None], masses, 0.0)
+
+
+def _log_weights_without_own_mass(
+    log_equal_weights: jax.Array, log_masses: jax.Array
+) -> jax.Array:
+    """Return each row's log weight without each variable's own interval mass.
+
+    Entry (i, k) is the ``EQUAL`` weight of row i plus the log masses of the
+    ``INTERVAL`` variables other than k (research.md R7). A row with no mass
+    in some other variable's interval stays at -inf; the -inf masses are
+    counted, not subtracted, so no -inf - (-inf) makes a NaN.
+
+    Args:
+        log_equal_weights: The (n_pad,) ``EQUAL`` log weights.
+        log_masses: The (n_pad, d) log interval masses, 0 off ``INTERVAL``.
+
+    Returns:
+        jax.Array: The (n_pad, d) log weights.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> masses = jnp.log(jnp.array([[0.5, 0.0, 1.0]]))
+        >>> _log_weights_without_own_mass(jnp.zeros(1), masses).tolist()
+        [[-inf, -0.6931471805599453, -inf]]
+    """
+    empty = log_masses == -jnp.inf
+    finite = jnp.where(empty, 0.0, log_masses)
+    others_empty = jnp.sum(empty, axis=-1, keepdims=True) - empty
+    total = log_equal_weights[:, None] + jnp.sum(finite, axis=-1, keepdims=True)
+    return jnp.where(others_empty > 0, -jnp.inf, total - finite)
+
+
+def _cumulative_lattice_weights(
+    model: "EmpiricalBetaMetalogCopula", log_weights: jax.Array
+) -> jax.Array:
+    """Return each variable's cumulative row weight along its rank lattice.
+
+    Row i's weight for variable k, exp(``log_weights[i, k]``), goes to the
+    lattice index 2 (R_ik - 1) of its rank, and the weights are summed along
+    the lattice. Entry (k, j) is the total weight of the rows whose lattice
+    index in column k is below j, so entry (k, 0) is 0, entry (k, 2 n_pad) is
+    the column's total, and the weight at index j is entry j + 1 minus entry
+    j (research.md R21).
+
+    Args:
+        model: The empirical beta model.
+        log_weights: The (n_pad, d) log weights; -inf on padded rows.
+
+    Returns:
+        jax.Array: The (d, 2 n_pad + 1) cumulative weights.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> model = EmpiricalBetaMetalogCopula.from_ranks(
+        ...     ranks=jnp.array([[1.0, 2.0], [2.0, 1.0]]),
+        ...     marginals=(logistic, logistic),
+        ...     variable_ids=[101, 205],
+        ...     row_stream_id=206,
+        ... )
+        >>> weights = jnp.log(jnp.array([[0.25, 0.25], [0.75, 0.75]]))
+        >>> padded = jnp.full((64, 2), -jnp.inf).at[:2].set(weights)
+        >>> _cumulative_lattice_weights(model, padded)[:, :4].tolist()
+        [[0.0, 0.25, 0.25, 1.0], [0.0, 0.75, 0.75, 1.0]]
+    """
+    num_padded_rows, dim = model.ranks.shape
+    real = model.mask[:, None]
+    index = jnp.where(real, jnp.round(2.0 * (model.ranks - 1.0)), 0.0)
+    weights = jnp.where(real, jnp.exp(log_weights), 0.0)
+    columns = jnp.broadcast_to(jnp.arange(dim), index.shape)
+    lattice = jnp.zeros((dim, 2 * num_padded_rows))
+    lattice = lattice.at[columns, index.astype(jnp.int32)].add(weights)
+    return jnp.concatenate([jnp.zeros((dim, 1)), jnp.cumsum(lattice, axis=-1)], axis=-1)
+
+
+class _ConditionLeaves(NamedTuple):
+    """The cached leaves of an empirical beta scenario, before the floor check.
+
+    Attributes:
+        log_weights: The (n_pad,) log row weights given every condition.
+        log_normalizer: The logsumexp of ``log_weights``.
+        log_interval_probability: log P of the ``INTERVAL`` conditions given
+            the ``EQUAL`` ones; 0 with no ``INTERVAL`` variable.
+        lattice_weights: The (d, 2 n_pad + 1) cumulative conditional weights.
+    """
+
+    log_weights: jax.Array
+    log_normalizer: jax.Array
+    log_interval_probability: jax.Array
+    lattice_weights: jax.Array
+
+
+def _condition_leaves(
+    model: "EmpiricalBetaMetalogCopula",
+    modes: jax.Array,
+    lower_logit: jax.Array,
+    upper_logit: jax.Array,
+) -> _ConditionLeaves:
+    """Compute an empirical beta scenario's cached leaves (research.md R7, R21).
+
+    Row i's log weight is log(1/n), plus its beta log densities at the
+    ``EQUAL`` values, plus its log masses on the ``INTERVAL`` intervals. log P
+    is the logsumexp of these weights minus that of the ``EQUAL`` part alone.
+    Variable k's lattice weights leave out k's own interval mass and are
+    divided by the normalizer Z, so for an ``INTERVAL`` variable the weights
+    times the rows' masses on k's interval sum to 1, and for the other modes
+    the weights sum to 1. The modes enter only as masks, so every pattern of
+    modes, all ``FREE`` and all ``EQUAL`` included, runs the same code.
+
+    Args:
+        model: The empirical beta model.
+        modes: The (d,) integer ``ConditionMode`` values.
+        lower_logit: The (d,) logits of the ``EQUAL`` values and the
+            ``INTERVAL`` lower ends.
+        upper_logit: The (d,) logits of the ``INTERVAL`` upper ends.
+
+    Returns:
+        _ConditionLeaves: The leaves.
+    """
+    interval = modes == ConditionMode.INTERVAL
+    log_equal_weights = _equal_log_weights(
+        model, modes == ConditionMode.EQUAL, lower_logit
+    )
+    log_masses = _log_interval_masses(model, interval, lower_logit, upper_logit)
+    log_weights = log_equal_weights + jnp.sum(log_masses, axis=-1)
+    log_normalizer = logsumexp(log_weights)
+    log_probability = log_normalizer - logsumexp(log_equal_weights)
+    log_without_own = _log_weights_without_own_mass(log_equal_weights, log_masses)
+    return _ConditionLeaves(
+        log_weights=log_weights,
+        log_normalizer=log_normalizer,
+        log_interval_probability=jnp.where(jnp.any(interval), log_probability, 0.0),
+        lattice_weights=_cumulative_lattice_weights(
+            model, log_without_own - log_normalizer
+        ),
+    )
 
 
 @struct.dataclass
@@ -726,3 +1182,164 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         columns = (self.ranks[rows].T, uniforms[:, :-1].T)
         logits = lax.map(lambda column: _beta_quantile_logits(column, n), columns)
         return logits.T
+
+    def _condition_single(
+        self, modes: jax.Array, lower: jax.Array, upper: jax.Array
+    ) -> "EmpiricalBetaConditionalMetalogCopula":
+        """Build the scenario of one condition, after the family's floor check.
+
+        ``condition`` has checked the arrays' shapes and the rules every family
+        shares. The bounds become copula-scale logits through each marginal's
+        CDF logit, so a partly overlapping interval gets the logits of its
+        clipped version, and the cached leaves follow from them
+        (``_condition_leaves``). If any mode is ``INTERVAL``, the probability
+        of all the intervals together, given the ``EQUAL`` conditions, must be
+        at least 1e-300 (``_Floors.LOG_INTERVAL_PROBABILITY``, FR-025); a
+        condition with ``EQUAL`` and ``FREE`` modes alone is never rejected
+        here, however far in a tail its values are. The modes enter only as
+        masks, so the hook runs under ``jax.jit``, ``jax.vmap`` and
+        ``jax.eval_shape`` with the modes traced.
+
+        Args:
+            modes: The (d,) integer ``ConditionMode`` values.
+            lower: The (d,) float64 ``EQUAL`` values and ``INTERVAL`` lower
+                ends, as given.
+            upper: The (d,) float64 ``INTERVAL`` upper ends, as given.
+
+        Returns:
+            EmpiricalBetaConditionalMetalogCopula: The scenario, with
+            ``parent=self`` and the three arrays as given.
+
+        Raises:
+            ValueError: On a direct call, if the intervals' probability is
+                below 1e-300.
+            checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
+        """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
+        logits = self._marginal_logits(jnp.stack([lower, upper]))
+        leaves = _condition_leaves(self, modes, logits[0], logits[1])
+        floor = _Floors.LOG_INTERVAL_PROBABILITY.value
+        assert_condition(
+            ~jnp.any(modes == ConditionMode.INTERVAL)
+            | (leaves.log_interval_probability >= floor),
+            _IMPROBABLE_INTERVALS,
+            leaves.log_interval_probability,
+            floor,
+            error=ValueError,
+        )
+        return EmpiricalBetaConditionalMetalogCopula(
+            parent=self,
+            modes=modes,
+            lower=lower,
+            upper=upper,
+            lower_logit=logits[0],
+            upper_logit=logits[1],
+            **leaves._asdict(),
+        )
+
+
+@struct.dataclass
+class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
+    """An empirical beta model conditioned on a scenario.
+
+    Built by ``EmpiricalBetaMetalogCopula.condition``, never directly. Given
+    the conditions, the copula is still a mixture over the data's rows, with
+    new row weights: row i's weight is 1/n times its beta densities at the
+    ``EQUAL`` values times its beta masses on the ``INTERVAL`` intervals, and
+    each non-``EQUAL`` variable keeps row i's Beta(R_ij, n + 1 - R_ij),
+    truncated to its interval if it has one (research.md R7). Every result is
+    a closed form over these weights, with no sampling or approximation error
+    beyond floating point and a solver's stated residual (FR-023).
+
+    The cached leaves are computed once, by ``condition``, and never saved;
+    loading a saved scenario computes them again. The interval masses come
+    from rank-lattice chains on the small side of each bound, given as logits
+    (research.md R20, R21), so they keep their relative accuracy deep in
+    either tail.
+
+    Accuracy (FR-023): while the probability of the ``INTERVAL`` conditions,
+    given the ``EQUAL`` ones, is at least 1e-12, conditional quantiles at p
+    from 0.001 to 0.999 are within a relative 1e-8, and conditional CDFs
+    within 1e-10. Outside that range of p a quantile is still finite, inside
+    its interval and non-decreasing in p, kept inside the safe range of FR-019
+    (widened to take in its interval), with best-effort accuracy. Below 1e-12,
+    down to the 1e-300 limit, results stay valid (samples inside their
+    intervals, finite densities, CDFs in [0, 1] and non-decreasing) and
+    accuracy is best-effort. A condition below 1e-300 is rejected.
+
+    Attributes:
+        log_weights: The (n_pad,) log row weights given every condition:
+            log(1/n), plus the log beta densities at the ``EQUAL`` values,
+            plus the log masses on the ``INTERVAL`` intervals. Padded rows are
+            -inf. With every mode ``FREE`` it is log(1/n) on the real rows.
+        log_normalizer: log Z, the logsumexp of ``log_weights``.
+        log_interval_probability: log P of all ``INTERVAL`` conditions
+            together, given the ``EQUAL`` conditions; exactly 0 when no mode
+            is ``INTERVAL``.
+        lower_logit: The (d,) copula-scale logits of ``lower``: -inf at or
+            below the support. Read for the ``INTERVAL`` lower ends and the
+            ``EQUAL`` values.
+        upper_logit: The (d,) copula-scale logits of ``upper``: +inf at or
+            above the support. Read for the ``INTERVAL`` upper ends.
+        lattice_weights: The (d, 2 n_pad + 1) cumulative conditional weights
+            along each variable's rank lattice. Variable k's row weight is
+            exp(``log_weights`` - log Z) without k's own interval mass, at
+            lattice index 2 (R_ik - 1); entry (k, j) sums the weights of the
+            rows below index j, so entry (k, 0) is 0. The weights times the
+            rows' masses on k's interval sum to 1 for an ``INTERVAL``
+            variable, and the weights themselves sum to 1 otherwise. About
+            42 MB at n_pad = 131,072 and d = 20 (research.md R21).
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.copula.enums import ConditionMode
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> model = EmpiricalBetaMetalogCopula.from_ranks(
+        ...     ranks=jnp.array([[1.0, 2.0], [2.0, 1.0]]),
+        ...     marginals=(logistic, logistic),
+        ...     variable_ids=[101, 205],
+        ...     row_stream_id=206,
+        ... )
+        >>> scenario = model.condition(
+        ...     [ConditionMode.INTERVAL, ConditionMode.FREE],
+        ...     [0.0, 0.0],
+        ...     [jnp.inf, 0.0],
+        ... )
+        >>> # Half of the copula's mass lies above the median of variable 0
+        >>> round(float(jnp.exp(scenario.log_interval_probability)), 12)
+        0.5
+        >>> scenario.lattice_weights.shape
+        (2, 129)
+
+    See Also:
+        metalog_jax.copula.base.ConditionalMetalogCopula: The evaluators.
+
+    References:
+        Segers, J., Sibuya, M., & Tsukahara, H. (2017). The empirical beta
+        copula. Journal of Multivariate Analysis, 155, 35-51.
+        https://doi.org/10.1016/j.jmva.2016.11.010
+    """
+
+    log_weights: chex.Array
+    log_normalizer: chex.Array
+    log_interval_probability: chex.Array
+    lower_logit: chex.Array
+    upper_logit: chex.Array
+    lattice_weights: chex.Array
+
+    def _interval_logits(self) -> tuple[jax.Array, jax.Array]:
+        """Return the cached logits of the conditions' ends.
+
+        They are the base class's logits, computed once by ``condition``.
+
+        Returns:
+            tuple[jax.Array, jax.Array]: The (d,) lower and upper logits.
+        """
+        return self.lower_logit, self.upper_logit

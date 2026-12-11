@@ -8,7 +8,11 @@ per-model constants, and checks the ranks and stream IDs through
 these tests cover the constructor alone: the field values, the padding, and
 each check, on a direct call and under ``checkify.checkify(jax.jit(...))``.
 One more test covers the density kernel's row tiles where the tile size
-doesn't divide the padded row count, which the kernel tests don't reach.
+doesn't divide the padded row count, which the kernel tests don't reach. The
+last class checks the layout of a conditioned scenario's cached
+``log_weights`` and ``lattice_weights`` (data-model.md
+§ EmpiricalBetaConditionalMetalogCopula), which the conditional tests compare
+only after normalization or not at all.
 """
 
 import contextlib
@@ -25,7 +29,12 @@ from metalog_jax.base import MetalogBoundedness, MetalogFitMethod, MetalogParame
 from metalog_jax.copula._lattice import lattice_log_norm
 from metalog_jax.copula._ranks import padded_row_count
 from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
-from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator, _Blocks
+from metalog_jax.copula.enums import (
+    ConditionMode,
+    CopulaFamily,
+    DependenceEstimator,
+    _Blocks,
+)
 from metalog_jax.metalog import Metalog
 from tests.unit.copula import reference
 
@@ -254,6 +263,74 @@ class DensityRowTileTest(parameterized.TestCase):
         np.testing.assert_allclose(
             actual, reference.empirical_beta_logpdf(ranks, u), rtol=0.0, atol=1e-8
         )
+
+
+def _cumulative_by_rank(ranks, weights, num_padded_rows):
+    """Each column's cumulative weight along its rank lattice, in NumPy.
+
+    Args:
+        ranks: The (n, d) unpadded ranks.
+        weights: The (n, d) row weights per column.
+        num_padded_rows: The padded row count n_pad.
+
+    Returns:
+        The (d, 2 n_pad + 1) cumulative weights, entry (k, j) summing the rows
+        whose lattice index 2 (R - 1) is below j.
+    """
+    num_columns = ranks.shape[1]
+    lattice = np.zeros((num_columns, 2 * num_padded_rows))
+    index = np.round(2.0 * (ranks - 1.0)).astype(int)
+    for column in range(num_columns):
+        np.add.at(lattice[column], index[:, column], weights[:, column])
+    return np.concatenate([np.zeros((num_columns, 1)), lattice.cumsum(axis=1)], 1)
+
+
+class ConditionLeavesTest(absltest.TestCase):
+    """A scenario's cached row and lattice weights follow data-model.md."""
+
+    def test_all_free_weights_are_one_over_n(self):
+        """log_weights is log(1/n) on real rows, and each lattice sums to 1."""
+        model = _build()
+        free = [ConditionMode.FREE] * 2
+        scenario = model.condition(free, [0.0, 0.0], [0.0, 0.0])
+        n, n_pad = _RANKS.shape[0], model.num_padded_rows
+        np.testing.assert_allclose(scenario.log_weights[:n], -np.log(n), rtol=1e-15)
+        np.testing.assert_array_equal(scenario.log_weights[n:], -np.inf)
+        np.testing.assert_allclose(float(scenario.log_normalizer), 0.0, atol=1e-15)
+        self.assertEqual(float(scenario.log_interval_probability), 0.0)
+        np.testing.assert_allclose(
+            scenario.lattice_weights,
+            _cumulative_by_rank(_RANKS, np.full(_RANKS.shape, 1 / n), n_pad),
+            atol=1e-15,
+        )
+
+    def test_interval_lattice_leaves_out_its_own_mass(self):
+        """An INTERVAL column's weights omit its mass and pair with it to 1."""
+        model = _build()
+        # The logistic marginal's CDF logit is the value itself
+        lower = 0.5
+        scenario = model.condition(
+            [ConditionMode.INTERVAL, ConditionMode.FREE], [lower, 0.0], [np.inf, 0.0]
+        )
+        n = _RANKS.shape[0]
+        a, b = _RANKS[:, 0], n + 1 - _RANKS[:, 0]
+        masses = special.betainc(b, a, special.expit(-lower))
+        np.testing.assert_allclose(
+            float(scenario.log_interval_probability),
+            np.log(masses.mean()),
+            rtol=1e-12,
+        )
+        free_weights = masses / masses.sum()
+        own_weights = np.full(n, 1 / masses.sum())
+        expected = _cumulative_by_rank(
+            _RANKS, np.stack([own_weights, free_weights], 1), model.num_padded_rows
+        )
+        np.testing.assert_allclose(scenario.lattice_weights, expected, rtol=1e-12)
+        # The weight at lattice point a = 1 + j/2 times its mass sums to 1
+        point_weights = np.diff(np.asarray(scenario.lattice_weights[0]))[: 2 * n - 1]
+        points = 1.0 + 0.5 * np.arange(2 * n - 1)
+        point_masses = special.betainc(n + 1 - points, points, special.expit(-lower))
+        np.testing.assert_allclose(point_weights @ point_masses, 1.0, rtol=1e-12)
 
 
 if __name__ == "__main__":

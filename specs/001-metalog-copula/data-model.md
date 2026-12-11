@@ -93,12 +93,12 @@ Each family's subclass adds cached leaves. They're computed by `condition()`, re
 
 | Field | Kind | Type / shape | Meaning |
 |---|---|---|---|
-| `log_weights` | leaf | float64 `(n_pad,)` | Each row's log weight given the conditions: its `EQUAL` density terms plus its log interval masses (research.md R7). Padded rows are −∞. |
+| `log_weights` | leaf | float64 `(n_pad,)` | Each row's log weight given the conditions: log(1/n), plus its `EQUAL` density terms, plus its log interval masses (research.md R7). It includes log(1/n), so with every mode `FREE` it's log(1/n) on the real rows and log Z is 0. Padded rows are −∞. |
 | `log_normalizer` | leaf | float64 scalar | log Z, the logsumexp of `log_weights` |
 | `log_interval_probability` | leaf | float64 scalar | log P of all `INTERVAL` conditions together, given the `EQUAL` conditions. 0 when no mode is `INTERVAL`. |
 | `lower_logit` | leaf | float64 `(d,)` | Each `INTERVAL` variable's lower bound as a copula-scale logit. −∞ where the bound is at or below the support. Read only for `INTERVAL` variables. |
 | `upper_logit` | leaf | float64 `(d,)` | Each `INTERVAL` variable's upper bound as a copula-scale logit. +∞ where the bound is at or above the support. Read only for `INTERVAL` variables. |
-| `lattice_weights` | leaf | float64 `(d, 2·n_pad + 1)` | Each variable's cumulative conditional weight along its rank lattice, about 42 MB at n_pad = 131,072 and d = 20 (research.md R21) |
+| `lattice_weights` | leaf | float64 `(d, 2·n_pad + 1)` | Each variable's cumulative conditional weight along its rank lattice, about 42 MB at n_pad = 131,072 and d = 20 (research.md R21). Variable k's weight of row i is exp(`log_weights`_i − log Z) without k's own interval mass, placed at the lattice index 2(R_ik − 1). Entry (k, j) is the total weight of the rows below index j: entry (k, 0) is 0, and the weight at index j is entry j + 1 minus entry j. For an `INTERVAL` variable the weights times the rows' masses on its interval sum to 1; for the other modes the weights sum to 1. |
 
 **`StudentTConditionalMetalogCopula`** cached leaves:
 
