@@ -157,15 +157,23 @@ class _RankPadding(Enum):
 class _Blocks(Enum):
     """Block sizes that bound the memory of the copula's batched loops.
 
-    Work runs through fixed-size tiles, padded to a whole tile, so a point
-    evaluated alone gives the same result as the same point inside a batch.
+    Work runs through fixed-size tiles, so a point evaluated alone gives the
+    same result as the same point inside a batch. Query and row tiles aren't
+    padded: when the tile size doesn't divide the work, the last tile ends at
+    the last item, overlapping the one before, and only queries fewer than one
+    tile are padded to one tile by repeating the last. Tau pairs and special
+    function points are padded to a whole tile.
 
     Attributes:
         QUERY: Query points per tile of every evaluator and its marginal
             conversions.
-        ROW: Rank rows per tile of the empirical beta density; an online
-            logsumexp across row tiles keeps memory at O(QUERY x ROW).
-        CDF_QUERY: Query points per tile of the Student-t CDF.
+        ROW: Rank rows per tile of the empirical beta density and CDF. An
+            online logsumexp across row tiles keeps the density's memory at
+            O(QUERY x ROW); the CDF's row loop gathers each tile's factors
+            from the rank-lattice windows and adds their products to a
+            running sum.
+        CDF_QUERY: Query points per tile of every CDF evaluator, the
+            empirical beta and the Student-t CDFs alike.
         TAU_PAIRS: Variable pairs per tile of the Kendall tau-b computation.
         SPECIAL_FUNCTION: Points per tile of the inverse beta and gamma
             functions. Their work is elementwise, but XLA compiles a lone

@@ -45,7 +45,12 @@ from jax import lax
 from jax.typing import ArrayLike
 
 from metalog_jax.base.core import MetalogBase
-from metalog_jax.copula._lattice import _log_beta, lattice_log_norm
+from metalog_jax.copula._lattice import (
+    _log_beta,
+    beta_cdf_window,
+    gather_ranks,
+    lattice_log_norm,
+)
 from metalog_jax.copula._ranks import pad_rows, padded_row_count
 from metalog_jax.copula.base import MetalogCopula, _validate_stream_ids
 from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator, _Blocks
@@ -445,3 +450,54 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         init = (jnp.full(num_points, -jnp.inf), jnp.zeros(num_points))
         running_max, total = _fold_row_tiles(self, step, init)
         return running_max + jnp.log(total)
+
+    def _copula_cdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return the empirical beta copula CDF at sigmoid(t), one tile.
+
+        The copula CDF is the mean over rows of the product, over the d
+        variables, of I_u(R_ij, n + 1 - R_ij), the CDF of Beta(R_ij,
+        n + 1 - R_ij) at u_j (Segers, Sibuya & Tsukahara 2017, eq. 2.2;
+        research.md R6). Each query point and variable gets one rank-lattice
+        window, ``beta_cdf_window``, so the tile holds T x d windows of
+        WINDOW x sqrt(n_pad) points (research.md R21). The rows then run
+        through ``_fold_row_tiles``: each row gathers its d factors from the
+        windows by rank, multiplies them and adds the product, if the row is
+        live, to a running sum, which is divided by n at the end. The factors
+        are I_u itself, a sum of positive chain terms, so each keeps its
+        relative accuracy. Working memory is O(T x d x (``_Blocks.ROW`` +
+        WINDOW x sqrt(n_pad))), whatever the number of query points. Each
+        point's result depends only on its own logits.
+
+        Args:
+            t: The (T, d) logits of the uniforms, capped to
+                [-_LogitScale.BOUND, _LogitScale.BOUND].
+
+        Returns:
+            jax.Array: The (T,) copula CDF values.
+
+        References:
+            Segers, J., Sibuya, M., & Tsukahara, H. (2017). The empirical beta
+            copula. Journal of Multivariate Analysis, 155, 35-51, eq. (2.2).
+            https://doi.org/10.1016/j.jmva.2016.11.010
+        """
+        num_points, dim = t.shape
+        flat_windows = jax.vmap(beta_cdf_window, in_axes=(0, None, None))(
+            t.reshape(-1), self.num_rows, self.lattice_log_norm
+        )
+        windows = jax.tree.map(
+            lambda leaf: leaf.reshape(num_points, dim, *leaf.shape[1:]),
+            flat_windows,
+        )
+        # Maps a query's d windows and the (tile, d) ranks to the (d, tile) I_u
+        gather_column = jax.vmap(gather_ranks, in_axes=(0, 1))
+
+        def step(total: jax.Array, rows: _RowTile) -> jax.Array:
+            def row_sum(query_windows: Any) -> jax.Array:
+                factors, _ = gather_column(query_windows, rows.ranks)
+                products = jnp.prod(factors, axis=0)
+                return jnp.sum(jnp.where(rows.live, products, 0.0))
+
+            return total + jax.vmap(row_sum)(windows)
+
+        total = _fold_row_tiles(self, step, jnp.zeros(num_points))
+        return total / self.num_rows.astype(jnp.float64)
