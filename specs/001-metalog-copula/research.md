@@ -10,6 +10,7 @@ The Technical Context has no NEEDS CLARIFICATION items. The spec's clarification
 - **Changed after the consistency analysis (2026-12-10):** R6, R7, R16, R19, R20 and R21. They now state the range of p the conditional quantile tolerance covers, what working memory may grow with, that a batched fit is all or nothing, and that the marginal quantile step's compilation is a recorded exception.
 - **Changed after the second consistency analysis (2026-12-10):** R15, R16, R18, R19 and R22. They now state the load-time checks of saved ranks and mode values, the rest of the caller choices that may compile anew, query tiles for every evaluator, the benchmark harness files the copula phase touches, SC-008 as a comparison of measurements, and that padded against unpadded evaluation is held to a tolerance.
 - **Changed after the marginal logit-scale tests (2026-12-10):** R20. It now states where the round trip `_cdf_logit(_ppf_logit(t))` = t holds near a finite bound, and why it can't hold closer.
+- **Changed after the special-function implementation (2026-12-10):** R3 and R17. R3 now states the range of a that `gammaincinv` meets 1e-12 over, and R17 lists every tuning Enum member with its current value.
 - **Why R20 and R21 exist:** the spec now requires conditional accuracy deep in a tail (FR-023), and limits the time of the empirical beta joint CDF and of conditional quantiles (SC-011). The earlier design met neither. The measurements behind that are in "Measured costs" below.
 
 ## Codebase facts the design relies on
@@ -70,7 +71,7 @@ R21 and the change to R9 are the response.
 
 - **Decision:** a starting point from DiDonato & Morris (1986), then fixed Halley steps on `gammainc` with a bracket. The iteration counts are in `_InverseGamma`.
 - **Rationale:** Genz–Bretz (R12) needs one χ_ν radial variate per lattice point: s = √(2·P⁻¹(ν/2, w)). These depend only on the lattice and ν, not on the query, so they're computed once per call.
-- **Reference:** `scipy.special.gammaincinv`.
+- **Reference:** `scipy.special.gammaincinv`. Target relative error ≈ 1e-12 for a ∈ [0.25, 1e5] and p from 1e-300 to 1 − 1e-16. Above a = 1e5 it's out of range: the forward function P(a, x) needs about 9·√a terms near x = a, more than `_InverseGamma.FORWARD_TERMS` (3000) gives. Larger a would need more terms or Temme's uniform asymptotic expansion.
 
 ## R4. Exact Kendall's tau-b in O(n log n), vectorized (Knight 1966)
 
@@ -276,19 +277,20 @@ R21 and the change to R9 are the response.
 
 ## R17. Tuning Enums (all `@unique`, documented, read through `.value`)
 
-| Enum | Members (initial values; tuned and recorded in their PR) |
+| Enum | Members (current values; tuned and recorded in their PR) |
 |---|---|
 | `_RankPadding` | `MIN_ROWS = 64` |
-| `_Blocks` | `QUERY = 256`, `ROW = 4096`, `CDF_QUERY = 64`, `TAU_PAIRS = 32` |
+| `_Blocks` | `QUERY = 256`, `ROW = 4096`, `CDF_QUERY = 64`, `TAU_PAIRS = 32`, `SPECIAL_FUNCTION = 128` (points per tile of the inverse beta and gamma, so a lone point matches a batch to the last bit) |
 | `_RankLattice` | `WINDOW = 24` (window length = WINDOW × √n_pad lattice points, capped at the lattice) |
-| `_InverseBeta` | `HALLEY_STEPS = 12`, `BISECTION_FALLBACK = 64` |
-| `_InverseGamma` | `HALLEY_STEPS = 12`, `BISECTION_FALLBACK = 64` |
+| `_InverseBeta` | `HALLEY_STEPS = 8`, `BISECTION_FALLBACK = 64`, `CONVERGED_STEP = 1e-12` (largest last Halley step in log x that counts as converged), `CONTINUED_FRACTION_TERMS = 300` (terms of the forward I_x(a, b)), `ASYMPTOTIC_MIN_LARGE_SHAPE = 15.0` and `ASYMPTOTIC_MAX_SMALL_SHAPE = 1.0` (where x ≥ ½, one shape is at least 15 and the other at most 1, the forward function uses BGRAT, not the continued fraction), `ASYMPTOTIC_TERMS = 30` (BGRAT terms), `ASYMPTOTIC_GAMMA_TERMS = 80` (terms of the incomplete gamma inside BGRAT) |
+| `_InverseGamma` | `HALLEY_STEPS = 8`, `BISECTION_FALLBACK = 64`, `CONVERGED_STEP = 1e-12`, `FORWARD_TERMS = 3000` (terms of the forward P(a, x); about 9·√a are needed near x = a) |
+| `_StirlingSeries` | `MIN_ARGUMENT = 10.0` (from here up, log Γ uses the Stirling series; below, `lgamma`) |
 | `_ConditionalPpf` | `NEWTON_STEPS = 8` (bracketed, with a bisection step whenever Newton leaves the bracket) |
-| `_DfGrid` | `VALUES = (2, 2.5, …, 100)` |
+| `_DfGrid` | `VALUES = (2, 2.5, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 40, 50, 75, 100)` |
 | `_Higham` | `ITERATIONS = 100` |
 | `_Floors` | `EIGENVALUE = 1e-10`, `LOG_INTERVAL_PROBABILITY = log(1e-300)` |
 | `_UniformClamp` | `EPS = 2**-53` |
-| `_MvtCdf` | `POINTS`, `SHIFTS`, `SHIFT_SEED`, `ERROR_MULTIPLIER = 3.0` |
+| `_MvtCdf` | `POINTS = 2048` and `SHIFTS = 10` (placeholders until the PR 5 sweep, R12), `SHIFT_SEED = 0`, `ERROR_MULTIPLIER = 3.0` |
 
 ## R18. Performance and benchmarks
 
