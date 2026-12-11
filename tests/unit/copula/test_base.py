@@ -26,9 +26,19 @@ reduce to the marginals' own ``cdf`` and ``logpdf``, so the tests check the
 conversion between values, logits and uniforms, the support, the CDF's range,
 shapes, transforms, fixed-size query tiles and working memory (FR-015), and the
 sampler's clamp (FR-019), all without a fitted dependence.
+
+The saved-file envelope of contracts/json-format.md is tested through
+``_Serializable``, a subclass whose parameters block is one string, put in
+``_FAMILY_LOADERS`` for the test in place of the empirical beta family. The
+tests cover the round trip, the envelope's key, format, family, estimator, ID
+and marginal checks, the batched-model rejection, and the two parameters hooks
+that each family implements.
 """
 
 import contextlib
+import json
+import tempfile
+from pathlib import Path
 from unittest import mock
 
 import jax
@@ -44,8 +54,12 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
+from metalog_jax.copula import base as copula_base
 from metalog_jax.copula.base import (
     MetalogCopula,
+    _check_json_keys,
+    _FamilyLoader,
+    _load_family,
     _map_query_tiles,
     _stream_uniforms,
     _validate_stream_ids,
@@ -57,7 +71,7 @@ from metalog_jax.copula.enums import (
     _UniformClamp,
 )
 from metalog_jax.metalog import Metalog
-from metalog_jax.utils import JaxUniformDistributionParameters
+from metalog_jax.utils import HDRPRNGParameters, JaxUniformDistributionParameters
 
 _IDS = (101, 205, 330)
 
@@ -734,6 +748,11 @@ class StreamUniformsChecksTest(parameterized.TestCase):
         with self.assertRaises(AssertionError):
             _stream_uniforms(params, jnp.asarray(_IDS), size, max_draws=max_draws)
 
+    def test_hdr_parameters_raise_not_implemented_error(self):
+        """HDR sampling isn't built yet for copulas."""
+        with self.assertRaises(NotImplementedError):
+            _stream_uniforms(HDRPRNGParameters(), jnp.asarray(_IDS), _NUM_DRAWS)
+
     def test_size_equal_to_max_draws_is_allowed(self):
         """max_draws itself is an allowed size."""
         params = JaxUniformDistributionParameters(seed=_SEED)
@@ -753,6 +772,308 @@ class StreamUniformsChecksTest(parameterized.TestCase):
         second = draw(JaxUniformDistributionParameters(seed=2))
         self.assertLen(traces, 1)
         self.assertFalse(np.array_equal(first, second))
+
+
+# The envelope tests' family: a copula whose parameters block is one string
+_NOTE = "independent"
+_PARAMETER_KEYS = ("note",)
+
+
+@struct.dataclass
+class _Serializable(MetalogCopula):
+    """A concrete copula that implements the two parameters hooks."""
+
+    def _parameters_json(self):
+        """The parameters block: one note."""
+        return {"note": _NOTE}
+
+    @classmethod
+    def _from_parameters_json(cls, parameters, *, marginals, variable_ids):
+        """Check the block's keys and build the model."""
+        _check_json_keys("parameters", parameters, _PARAMETER_KEYS)
+        return cls(
+            marginals=marginals,
+            dim=len(marginals),
+            family=CopulaFamily.EMPIRICAL_BETA,
+            estimator=DependenceEstimator.EMPIRICAL_RANKS,
+            variable_ids=variable_ids,
+        )
+
+
+@struct.dataclass
+class _NotFinite(_Serializable):
+    """A copula whose parameters block holds a NaN."""
+
+    def _parameters_json(self):
+        """The parameters block: one NaN."""
+        return {"note": float("nan")}
+
+
+@struct.dataclass
+class _OtherMetalog(Metalog):
+    """A Metalog subclass that a file can't name."""
+
+
+def _serializable(model_class=_Serializable):
+    """A three-variable model of the envelope tests' family."""
+    return model_class(
+        marginals=tuple(_marginal(float(j)) for j in range(3)),
+        dim=3,
+        family=CopulaFamily.EMPIRICAL_BETA,
+        estimator=DependenceEstimator.EMPIRICAL_RANKS,
+        variable_ids=_IDS,
+    )
+
+
+def _serializable_loader():
+    """Patch _FAMILY_LOADERS so EMPIRICAL_BETA files load as _Serializable."""
+    loader = _FamilyLoader(
+        module=__name__,
+        name=_Serializable.__name__,
+        estimator=DependenceEstimator.EMPIRICAL_RANKS,
+    )
+    return mock.patch.dict(
+        copula_base._FAMILY_LOADERS, {CopulaFamily.EMPIRICAL_BETA: loader}
+    )
+
+
+class _EnvelopeTestCase(parameterized.TestCase):
+    """Saves the envelope tests' model, with its family's loader patched in."""
+
+    def setUp(self):
+        """Patch the loader and save the model."""
+        super().setUp()
+        self.enter_context(_serializable_loader())
+        self.text = _serializable().dumps()
+
+    def _edited(self, edit):
+        """The saved JSON after ``edit`` changes its parsed object in place.
+
+        Args:
+            edit: A function that takes the parsed object and edits it.
+
+        Returns:
+            str: The edited JSON.
+        """
+        payload = json.loads(self.text)
+        edit(payload)
+        return json.dumps(payload)
+
+
+class EnvelopeRoundTripTest(_EnvelopeTestCase):
+    """dumps writes the envelope, and loads and load rebuild the model."""
+
+    def _assert_same_model(self, loaded):
+        """The loaded model has the original's class, IDs and marginals."""
+        original = _serializable()
+        self.assertIsInstance(loaded, _Serializable)
+        np.testing.assert_array_equal(loaded.variable_ids, original.variable_ids)
+        self.assertEqual(loaded.variable_ids.dtype, jnp.int64)
+        for got, expected in zip(loaded.marginals, original.marginals, strict=True):
+            self.assertIs(type(got), Metalog)
+            np.testing.assert_array_equal(got.a, expected.a)
+            self.assertEqual(got.metalog_params, expected.metalog_params)
+
+    def test_dumps_writes_the_envelope(self):
+        """The envelope holds the format, the enums by value, IDs and marginals."""
+        payload = json.loads(self.text)
+        self.assertEqual(list(payload), list(copula_base._SERIALIZED_KEYS))
+        self.assertEqual(payload["format"], "metalog_jax.copula")
+        self.assertEqual(payload["format_version"], 1)
+        self.assertEqual((payload["family"], payload["estimator"]), (0, 0))
+        self.assertEqual(payload["variable_ids"], list(_IDS))
+        self.assertEqual(payload["parameters"], {"note": _NOTE})
+        expected = [
+            {"type": "Metalog", "model": json.loads(m.dumps())}
+            for m in _serializable().marginals
+        ]
+        self.assertEqual(payload["marginals"], expected)
+
+    def test_loads_rebuilds_the_model(self):
+        """MetalogCopula.loads dispatches to the family and rebuilds the model."""
+        self._assert_same_model(MetalogCopula.loads(self.text))
+
+    def test_loads_on_the_family_class(self):
+        """The family's own class can load its files too."""
+        self._assert_same_model(_Serializable.loads(self.text))
+
+    def test_save_writes_the_dumps_text_and_load_reads_it(self):
+        """The file holds exactly the dumps text, and load rebuilds the model."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.json"
+            _serializable().save(path)
+            self.assertEqual(path.read_text(encoding="utf-8"), self.text)
+            self._assert_same_model(MetalogCopula.load(path))
+
+
+class EnvelopeErrorTest(_EnvelopeTestCase):
+    """The envelope's checks raise ValueError, never KeyError."""
+
+    @parameterized.named_parameters(
+        *((key, key) for key in copula_base._SERIALIZED_KEYS)
+    )
+    def test_missing_key_raises_value_error(self, key):
+        """Each top-level key is required."""
+        with self.assertRaisesRegex(ValueError, "expects the keys"):
+            MetalogCopula.loads(self._edited(lambda p: p.pop(key)))
+
+    def test_unknown_key_raises_value_error(self):
+        """A top-level key the format doesn't define is rejected."""
+        with self.assertRaisesRegex(ValueError, "expects the keys"):
+            MetalogCopula.loads(self._edited(lambda p: p.update(data=[1.0])))
+
+    def test_json_that_isnt_an_object_raises_value_error(self):
+        """A file that isn't a JSON object is rejected."""
+        with self.assertRaisesRegex(ValueError, "JSON object"):
+            MetalogCopula.loads("[]")
+
+    @parameterized.named_parameters(
+        ("format", "format", "metalog_jax.other"),
+        ("version_2", "format_version", 2),
+        ("version_0", "format_version", 0),
+        ("version_bool", "format_version", True),
+        ("version_string", "format_version", "1"),
+    )
+    def test_unsupported_format_raises_value_error(self, key, value):
+        """An unknown format, or a version other than 1, is rejected."""
+        with self.assertRaisesRegex(ValueError, "^format"):
+            MetalogCopula.loads(self._edited(lambda p: p.update({key: value})))
+
+    @parameterized.named_parameters(
+        ("unknown_family", "family", 99),
+        ("unknown_estimator", "estimator", 99),
+        ("other_familys_estimator", "estimator", 1),
+    )
+    def test_bad_enum_value_raises_value_error(self, key, value):
+        """An unknown enum value, or another family's estimator, is rejected."""
+        with self.assertRaises(ValueError):
+            MetalogCopula.loads(self._edited(lambda p: p.update({key: value})))
+
+    def test_family_without_a_loader_raises_not_implemented_error(self):
+        """A family with no entry in _FAMILY_LOADERS can't load yet."""
+        text = self._edited(lambda p: p.update(family=1, estimator=1))
+        with self.assertRaisesRegex(NotImplementedError, "STUDENT_T"):
+            MetalogCopula.loads(text)
+
+    def test_loading_with_a_class_the_family_isnt_raises_value_error(self):
+        """A file of another class can't load through an unrelated class."""
+        with self.assertRaisesRegex(ValueError, "_Concrete.loads"):
+            _Concrete.loads(self.text)
+
+    @parameterized.named_parameters(
+        ("not_a_list", 101),
+        ("float", [101.0, 205, 330]),
+        ("bool", [True, 205, 330]),
+    )
+    def test_variable_ids_that_arent_integers_raise_value_error(self, ids):
+        """The variable IDs must be a list of integers."""
+        text = self._edited(lambda p: p.update(variable_ids=ids))
+        with self.assertRaisesRegex(ValueError, "list of integers"):
+            MetalogCopula.loads(text)
+
+    @parameterized.named_parameters(
+        ("repeated_id", [101, 205, 101]),
+        ("negative_id", [101, -1, 330]),
+    )
+    def test_bad_variable_ids_raise_the_fits_message(self, ids):
+        """Bad IDs fail with _validate_stream_ids's exact message."""
+        with self.assertRaises(ValueError) as expected:
+            _validate_stream_ids(jnp.asarray(ids, dtype=jnp.int64))
+        text = self._edited(lambda p: p.update(variable_ids=ids))
+        with self.assertRaisesWithLiteralMatch(ValueError, str(expected.exception)):
+            MetalogCopula.loads(text)
+
+    def test_marginals_that_arent_a_list_raise_value_error(self):
+        """The marginals must be a list."""
+        text = self._edited(lambda p: p.update(marginals={}))
+        with self.assertRaisesRegex(ValueError, "marginals must be a list"):
+            MetalogCopula.loads(text)
+
+    @parameterized.named_parameters(
+        ("missing_type", lambda entry: entry.pop("type"), "expects the keys"),
+        ("missing_model", lambda entry: entry.pop("model"), "expects the keys"),
+        ("unknown_key", lambda entry: entry.update(name="x"), "expects the keys"),
+        ("unknown_type", lambda entry: entry.update(type="Gamma"), "type must be"),
+        ("type_not_a_string", lambda entry: entry.update(type=[1]), "type must be"),
+        ("model_key", lambda entry: entry["model"].pop("a"), "model expects"),
+        ("model_not_an_object", lambda entry: entry.update(model=[]), "JSON object"),
+    )
+    def test_bad_marginal_entry_raises_value_error(self, edit, pattern):
+        """Each marginal entry needs its type tag and its metalog JSON."""
+        text = self._edited(lambda p: edit(p["marginals"][1]))
+        with self.assertRaisesRegex(ValueError, pattern):
+            MetalogCopula.loads(text)
+
+    def test_infeasible_marginal_fails_its_certificate(self):
+        """A marginal edited to a decreasing quantile is re-certified, and fails."""
+        text = self._edited(lambda p: p["marginals"][2]["model"].update(a=[0.0, -1.0]))
+        with self.assertRaisesRegex(checkify.JaxRuntimeError, "^marginal 2: "):
+            MetalogCopula.loads(text)
+
+    def test_parameters_that_arent_an_object_raise_value_error(self):
+        """The parameters block must be a JSON object."""
+        text = self._edited(lambda p: p.update(parameters=[]))
+        with self.assertRaisesRegex(ValueError, "parameters must be a JSON object"):
+            MetalogCopula.loads(text)
+
+    def test_family_hook_checks_its_parameters(self):
+        """The family's hook sees the block, and rejects an unknown key."""
+        text = self._edited(lambda p: p["parameters"].update(mask=[]))
+        with self.assertRaisesRegex(ValueError, "parameters expects the keys"):
+            MetalogCopula.loads(text)
+
+
+class DumpsErrorTest(parameterized.TestCase):
+    """dumps rejects what a file can't hold."""
+
+    def test_batched_model_raises_value_error(self):
+        """A model with a leading batch axis can't be serialized."""
+        batched = jax.tree.map(
+            lambda *xs: jnp.stack(xs), _serializable(), _serializable()
+        )
+        with self.assertRaisesRegex(ValueError, "batched"):
+            batched.dumps()
+
+    def test_unknown_marginal_class_raises_value_error(self):
+        """A marginal whose class loads can't rebuild is rejected."""
+        model = _serializable()
+        other = _OtherMetalog(
+            metalog_params=model.marginals[0].metalog_params, a=model.marginals[0].a
+        )
+        with self.assertRaisesRegex(ValueError, "_OtherMetalog"):
+            model.replace(marginals=(other, *model.marginals[1:])).dumps()
+
+    def test_non_finite_parameter_raises_value_error(self):
+        """Only standard JSON is written: a NaN is rejected."""
+        with self.assertRaises(ValueError):
+            _serializable(_NotFinite).dumps()
+
+
+class ParametersHooksTest(absltest.TestCase):
+    """The base class's two hooks raise until a family implements them."""
+
+    def test_parameters_json_raises_not_implemented_error(self):
+        """A family without a parameters block can't be saved."""
+        with self.assertRaisesRegex(NotImplementedError, "_Concrete"):
+            _model().dumps()
+
+    def test_from_parameters_json_raises_not_implemented_error(self):
+        """A family without a parameters block can't be loaded."""
+        model = _model()
+        with self.assertRaisesRegex(NotImplementedError, "_Concrete"):
+            _Concrete._from_parameters_json(
+                {}, marginals=model.marginals, variable_ids=model.variable_ids
+            )
+
+
+class FamilyLoaderTest(absltest.TestCase):
+    """_FAMILY_LOADERS finds a family's class without importing it up front."""
+
+    def test_empirical_beta_loads_as_its_model_class(self):
+        """The empirical beta entry imports its module and returns its class."""
+        model_class = _load_family(0, 0, MetalogCopula)
+        self.assertEqual(model_class.__name__, "EmpiricalBetaMetalogCopula")
+        self.assertTrue(issubclass(model_class, MetalogCopula))
 
 
 if __name__ == "__main__":

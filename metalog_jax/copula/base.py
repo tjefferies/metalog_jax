@@ -10,7 +10,8 @@ dependence parameters.
 
 The stream IDs are checked by one function, ``_validate_stream_ids``, which
 ``fit_copula`` and ``loads`` both call, so a bad call and a hand-edited file fail
-with the same ``ValueError``.
+with the same ``ValueError``. On load the envelope checks the variable IDs, and
+a family with a row stream checks its row stream ID in its parameters hook.
 
 The marginals and the copula exchange logits, t = logit(u), so both tails keep
 their precision (research.md R20). A value reaches the copula through its
@@ -19,6 +20,15 @@ marginal's quantile at a logit. Each family supplies three logit-scale kernels,
 and the evaluators run them, with the marginal conversions, through fixed-size
 query tiles (``_map_query_tiles``), so no temporary grows with the number of
 points (FR-015).
+
+A model saves as the JSON of contracts/json-format.md § Joint model. The
+envelope here writes and checks what every family shares: the format name and
+version, the family and estimator, the variable IDs, and each marginal as its
+own metalog JSON with a type tag. Each family writes and reads its own
+``parameters`` block through two hooks, ``_parameters_json`` and
+``_from_parameters_json``. ``MetalogCopula.loads`` finds the family's class in
+``_FAMILY_LOADERS``, which names its module, imported only when a file of that
+family loads, so this module never imports a family module.
 
 Classes:
     MetalogCopula: Abstract joint model of metalog marginals and a copula.
@@ -37,6 +47,13 @@ Functions:
     _sample_logits: A family's sample logits, clamped by FR-019 (private).
     _sample_values: Clamped sample logits through each marginal (private).
     _sample_uniforms: Clamped sample logits as uniforms (private).
+    _is_json_int: Whether a parsed JSON value is an integer, not a bool (private).
+    _check_json_keys: Check a parsed JSON object's keys, raising ValueError.
+    _check_format: Check a file's format name and version (private).
+    _load_family: The family's model class, after the estimator check (private).
+    _load_variable_ids: Parse and check a file's variable IDs (private).
+    _marginal_json: One marginal's saved entry, its type tag and JSON (private).
+    _load_marginal: Rebuild and re-certify one saved marginal (private).
 
 Every family's sampler draws its uniforms from ``_stream_uniforms``: variable j
 from the stream of its ID, never of its column, so reordering or adding
@@ -59,9 +76,12 @@ References:
 """
 
 import functools
+import importlib
+import json
 import math
 from collections.abc import Callable, Sequence
-from typing import Any
+from pathlib import Path
+from typing import Any, NamedTuple
 
 import chex
 import jax
@@ -69,6 +89,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import struct
 from jax import lax
+from jax.experimental import checkify
 from jax.typing import ArrayLike
 
 from metalog_jax.base.core import MetalogBase, _jax_uniforms, _LogitScale
@@ -79,6 +100,7 @@ from metalog_jax.copula.enums import (
     _Blocks,
     _UniformClamp,
 )
+from metalog_jax.metalog import Metalog, SPTMetalog
 from metalog_jax.utils import (
     DEFAULT_MAX_NUMBER_RV_DRAWS,
     HDRPRNGParameters,
@@ -88,6 +110,59 @@ from metalog_jax.utils import (
 
 # The fewest variables a copula joins
 _MIN_DIM = 2
+
+# The saved-file format of a joint model (contracts/json-format.md)
+_FORMAT_NAME = "metalog_jax.copula"
+# The newest format_version this release writes. It reads every version from 1
+# up to this one (Principle VII).
+_FORMAT_VERSION = 1
+
+# The keys a saved joint model holds, in the order dumps writes them
+_SERIALIZED_KEYS = (
+    "format",
+    "format_version",
+    "family",
+    "estimator",
+    "variable_ids",
+    "marginals",
+    "parameters",
+)
+# The keys of each saved marginal entry
+_MARGINAL_ENTRY_KEYS = ("type", "model")
+# The keys MetalogBase.dumps writes, so each entry's model holds
+_MARGINAL_MODEL_KEYS = ("a", "metalog_params")
+# The marginal classes a file may hold, by their type tag, the class name
+_MARGINAL_TYPES: dict[str, type[MetalogBase]] = {
+    cls.__name__: cls for cls in (Metalog, SPTMetalog)
+}
+
+
+class _FamilyLoader(NamedTuple):
+    """Where ``MetalogCopula.loads`` finds a family's model class.
+
+    Attributes:
+        module: The module that defines the class, imported on first use.
+        name: The class's name in that module.
+        estimator: The one dependence estimator the family accepts.
+    """
+
+    module: str
+    name: str
+    estimator: DependenceEstimator
+
+
+# Each family that loads, by its saved family value. A new family joins with
+# one entry here, naming its module, and implements the two parameters hooks of
+# MetalogCopula. The module is imported only when a file of that family loads,
+# so this module imports no family module, and loads works when only this
+# module was imported.
+_FAMILY_LOADERS: dict[CopulaFamily, _FamilyLoader] = {
+    CopulaFamily.EMPIRICAL_BETA: _FamilyLoader(
+        module="metalog_jax.copula.empirical_beta",
+        name="EmpiricalBetaMetalogCopula",
+        estimator=DependenceEstimator.EMPIRICAL_RANKS,
+    ),
+}
 
 
 def _validate_stream_ids(
@@ -449,6 +524,200 @@ def _sample_uniforms(
     return jnp.clip(jax.nn.sigmoid(_sample_logits(model, rv_params)), eps, 1.0 - eps)
 
 
+def _is_json_int(value: object) -> bool:
+    """Whether a parsed JSON value is an integer; ``true`` and ``false`` aren't.
+
+    Args:
+        value: The value from ``json.loads``.
+
+    Returns:
+        bool: True for an int other than a bool.
+    """
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_json_keys(where: str, found: object, keys: tuple[str, ...]) -> dict:
+    """Check that a parsed JSON value is an object with exactly the given keys.
+
+    Like ``_check_serialized_keys`` for a marginal's ``metalog_params``, a
+    missing or unknown key raises ``ValueError``, never ``KeyError``. Each
+    family's ``_from_parameters_json`` checks its ``parameters`` block with it.
+
+    Args:
+        where: The value's place in the file, for the message, such as
+            ``"parameters"``.
+        found: The parsed value.
+        keys: The keys it must hold, no more and no fewer.
+
+    Returns:
+        dict: ``found``, once checked.
+
+    Raises:
+        ValueError: If ``found`` isn't a dict, or its keys aren't ``keys``.
+
+    Example:
+        >>> _check_json_keys("parameters", {"df": 4.0}, ("df",))
+        {'df': 4.0}
+        >>> _check_json_keys("parameters", {"df": 4.0, "mask": []}, ("df",))
+        Traceback (most recent call last):
+            ...
+        ValueError: parameters expects the keys ['df'], but got ['df', 'mask']
+    """
+    if not isinstance(found, dict):
+        raise ValueError(
+            f"{where} expects a JSON object with the keys {list(keys)}, "
+            f"but got {type(found).__name__}"
+        )
+    if set(found) != set(keys):
+        raise ValueError(
+            f"{where} expects the keys {list(keys)}, but got {sorted(found)}"
+        )
+    return found
+
+
+def _check_format(name: object, version: object) -> None:
+    """Check a saved model's format name and version.
+
+    Args:
+        name: The file's ``format``.
+        version: The file's ``format_version``.
+
+    Raises:
+        ValueError: If the name isn't ``_FORMAT_NAME``, or the version isn't an
+            integer from 1 to ``_FORMAT_VERSION``.
+    """
+    if name != _FORMAT_NAME:
+        raise ValueError(f"format must be {_FORMAT_NAME!r}, got {name!r}")
+    supported = (
+        isinstance(version, int)
+        and not isinstance(version, bool)
+        and 1 <= version <= _FORMAT_VERSION
+    )
+    if not supported:
+        raise ValueError(
+            f"format_version must be an integer from 1 to {_FORMAT_VERSION}, "
+            f"got {version!r}; a newer version needs a newer metalog_jax"
+        )
+
+
+def _load_family(
+    family_value: object, estimator_value: object, base: type["MetalogCopula"]
+) -> type["MetalogCopula"]:
+    """Return the saved family's model class, after checking its estimator.
+
+    The class is found in ``_FAMILY_LOADERS``, and its module is imported here,
+    on first use, so ``metalog_jax.copula.base`` imports no family module.
+
+    Args:
+        family_value: The file's ``family``, a ``CopulaFamily`` value.
+        estimator_value: The file's ``estimator``, a ``DependenceEstimator``
+            value.
+        base: The class ``loads`` was called on; the family's class must be it
+            or a subclass of it.
+
+    Returns:
+        type[MetalogCopula]: The family's model class.
+
+    Raises:
+        ValueError: If either value isn't one of its enum's, the estimator isn't
+            the family's, or the family's class isn't a subclass of ``base``.
+        NotImplementedError: If the family has no loader yet.
+    """
+    family = CopulaFamily.from_value(family_value)
+    estimator = DependenceEstimator.from_value(estimator_value)
+    loader = _FAMILY_LOADERS.get(family)
+    if loader is None:
+        raise NotImplementedError(f"loads doesn't read {family.name} models yet")
+    if estimator != loader.estimator:
+        raise ValueError(
+            f"A {family.name} model needs the estimator {loader.estimator.name}, "
+            f"got {estimator.name}"
+        )
+    model_class = getattr(importlib.import_module(loader.module), loader.name)
+    if not issubclass(model_class, base):
+        raise ValueError(
+            f"The file holds a {model_class.__name__}, which {base.__name__}.loads "
+            "can't return; load it with MetalogCopula.loads"
+        )
+    return model_class
+
+
+def _load_variable_ids(saved: object) -> jax.Array:
+    """Parse a file's variable IDs and check them as ``fit_copula`` does.
+
+    Args:
+        saved: The file's ``variable_ids``.
+
+    Returns:
+        jax.Array: The (d,) int64 IDs.
+
+    Raises:
+        ValueError: If ``saved`` isn't a list of integers, or the IDs fail
+            ``_validate_stream_ids``, with the fit's message.
+    """
+    if not isinstance(saved, list) or not all(_is_json_int(i) for i in saved):
+        raise ValueError(f"variable_ids must be a list of integers, got {saved!r}")
+    ids = jnp.asarray(saved, dtype=jnp.int64)
+    _validate_stream_ids(ids)
+    return ids
+
+
+def _marginal_json(marginal: MetalogBase) -> dict:
+    """Return one marginal's saved entry: its type tag and its own JSON.
+
+    Args:
+        marginal: A fitted ``Metalog`` or ``SPTMetalog``.
+
+    Returns:
+        dict: ``{"type": class name, "model": json.loads(marginal.dumps())}``.
+
+    Raises:
+        ValueError: If the marginal's class isn't one ``loads`` can rebuild.
+    """
+    name = type(marginal).__name__
+    if _MARGINAL_TYPES.get(name) is not type(marginal):
+        raise ValueError(
+            f"dumps saves only {list(_MARGINAL_TYPES)} marginals, got {name}"
+        )
+    return {"type": name, "model": json.loads(marginal.dumps())}
+
+
+def _load_marginal(index: int, entry: object) -> MetalogBase:
+    """Rebuild one saved marginal, then re-certify it as ``fit_copula`` does.
+
+    The model is rebuilt by ``Metalog.loads`` or ``SPTMetalog.loads``, as its
+    type tag says, and must pass ``assert_fitted``, the feasibility certificate
+    ``fit_copula`` checks on a supplied marginal.
+
+    Args:
+        index: The marginal's position, for the messages.
+        entry: The saved ``{"type", "model"}`` entry.
+
+    Returns:
+        MetalogBase: The marginal.
+
+    Raises:
+        ValueError: If the entry's keys, its type tag or its model's keys are
+            wrong, or the model's parameters fail to load.
+        checkify.JaxRuntimeError: If the marginal fails its certificate, with
+            its position in the message.
+    """
+    where = f"marginals[{index}]"
+    entry = _check_json_keys(where, entry, _MARGINAL_ENTRY_KEYS)
+    type_name = entry["type"]
+    if not isinstance(type_name, str) or type_name not in _MARGINAL_TYPES:
+        raise ValueError(
+            f"{where} type must be one of {list(_MARGINAL_TYPES)}, got {type_name!r}"
+        )
+    model = _check_json_keys(f"{where} model", entry["model"], _MARGINAL_MODEL_KEYS)
+    marginal = _MARGINAL_TYPES[type_name].loads(json.dumps(model))
+    try:
+        marginal.assert_fitted()
+    except checkify.JaxRuntimeError as exc:
+        raise checkify.JaxRuntimeError(f"marginal {index}: {exc}") from exc
+    return marginal
+
+
 @struct.dataclass
 class MetalogCopula:
     """Abstract joint distribution of metalog marginals joined by a copula.
@@ -635,6 +904,59 @@ class MetalogCopula:
             NotImplementedError: Always, in the base class.
         """
         raise NotImplementedError(f"{type(self).__name__} has no sampling kernel")
+
+    # The parameters block of the saved file: each family overrides these two.
+
+    def _parameters_json(self) -> dict:
+        """Return the family's ``parameters`` block, as JSON-ready values.
+
+        Every family overrides this hook, and ``dumps`` writes what it returns
+        as the file's ``parameters`` (contracts/json-format.md). It holds only
+        Python ints, floats, bools, lists and dicts, with no NaN or infinity,
+        and no tuning constant (FR-028). ``dumps`` has already rejected a
+        batched model, so the leaves are one model's.
+
+        Returns:
+            dict: The family's parameters block.
+
+        Raises:
+            NotImplementedError: Always, in the base class.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no parameters block")
+
+    @classmethod
+    def _from_parameters_json(
+        cls,
+        parameters: dict,
+        *,
+        marginals: tuple[MetalogBase, ...],
+        variable_ids: jax.Array,
+    ) -> "MetalogCopula":
+        """Check a saved ``parameters`` block and build the family's model.
+
+        Every family overrides this hook, and ``loads`` calls it on the family's
+        class last, after it has checked the envelope. The hook checks the
+        block's keys with ``_check_json_keys``, so a missing or unknown key
+        raises ``ValueError``, then the block's values and shapes, and builds
+        the model through the constructor the fit uses, so a hand-edited file
+        fails as a bad fit would (FR-026). A family with a row stream checks
+        its ``row_stream_id`` with ``_validate_stream_ids(variable_ids,
+        row_stream_id)``, which gives ``fit_copula``'s exact messages.
+
+        Args:
+            parameters: The file's ``parameters`` object, a dict whose keys are
+                unchecked.
+            marginals: The d marginals, rebuilt and re-certified.
+            variable_ids: The (d,) int64 IDs, already checked to be distinct
+                and non-negative.
+
+        Returns:
+            MetalogCopula: The family's model.
+
+        Raises:
+            NotImplementedError: Always, in the base class.
+        """
+        raise NotImplementedError(f"{cls.__name__} has no parameters block")
 
     # The plumbing between values, logits and uniforms (research.md R20)
 
@@ -935,3 +1257,148 @@ class MetalogCopula:
             jax.Array: The (size, d) uniforms.
         """
         return _sample_uniforms(self, rv_params)
+
+    # Saving and loading (contracts/json-format.md)
+
+    def dumps(self) -> str:
+        """Serialize the model to the JSON of contracts/json-format.md.
+
+        The file holds the format name and version, the family and estimator by
+        integer value, the variable IDs, each marginal as ``{"type": class
+        name, "model": json.loads(marginal.dumps())}``, and the family's
+        ``parameters`` block. It holds no raw data and no tuning constant, and
+        only standard JSON tokens.
+
+        A batched model, such as one from ``jax.vmap(fit_copula)``, has a
+        leading batch axis on every leaf; it is detected by ``variable_ids``
+        having a shape other than (d,), and rejected.
+
+        Returns:
+            str: The JSON.
+
+        Raises:
+            ValueError: If the model is batched, a marginal isn't a ``Metalog``
+                or ``SPTMetalog``, or a saved value is NaN or infinite.
+        """
+        shape = jnp.shape(self.variable_ids)
+        if shape != (self.dim,):
+            raise ValueError(
+                f"dumps saves one model, but variable_ids has shape {shape}, not "
+                f"({self.dim},): a batched model can't be serialized; save each "
+                "model of the batch on its own"
+            )
+        payload = {
+            "format": _FORMAT_NAME,
+            "format_version": _FORMAT_VERSION,
+            "family": int(self.family),
+            "estimator": int(self.estimator),
+            "variable_ids": [int(i) for i in np.asarray(self.variable_ids)],
+            "marginals": [_marginal_json(m) for m in self.marginals],
+            "parameters": self._parameters_json(),
+        }
+        return json.dumps(payload, allow_nan=False)
+
+    @classmethod
+    def loads(cls, json_string: str) -> "MetalogCopula":
+        """Load a model from the JSON that ``dumps`` writes.
+
+        Call it on ``MetalogCopula``: it reads the saved ``family`` and returns
+        that family's model. Called on a family's class, it also checks that the
+        file holds that family. Loading follows contracts/json-format.md
+        § Loading rules, in this order:
+
+        1. The top-level keys must be exactly those ``dumps`` writes, the
+           format ``"metalog_jax.copula"``, and the version 1 to 1.
+        2. The family and estimator must be enum values, and the estimator the
+           family's.
+        3. The variable IDs are checked by ``_validate_stream_ids``, which
+           ``fit_copula`` calls, so a bad ID gives the fit's ``ValueError``
+           (FR-018, FR-026).
+        4. Each marginal is rebuilt by ``Metalog.loads`` or ``SPTMetalog.loads``,
+           as its type tag says, and re-certified by its ``assert_fitted``, as
+           ``fit_copula`` certifies a supplied marginal.
+        5. The family checks its ``parameters`` block and builds the model
+           (its row stream ID, if it has one, through ``_validate_stream_ids``).
+
+        "Identical" outputs after a reload means bit-for-bit, on the same
+        backend, platform and library versions (FR-007). A file loaded by a
+        later release, whose tuning constants may differ, gives outputs within
+        the documented tolerances instead (FR-028).
+
+        Args:
+            json_string: The JSON that ``dumps`` wrote.
+
+        Returns:
+            MetalogCopula: The model, an instance of the saved family's class.
+
+        Raises:
+            ValueError: If the JSON is malformed, a key is missing or unknown,
+                the format or version is unsupported, an enum value is
+                unknown, an ID check fails, or the family's block is invalid.
+            NotImplementedError: If the saved family can't be loaded yet.
+            checkify.JaxRuntimeError: If a marginal fails its certificate.
+
+        Example:
+            >>> import numpy as np
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.copula.fit import fit_copula
+            >>> data = np.random.default_rng(0).standard_normal((200, 2))
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.Feasible,
+            ...     lower_bound=0.0, upper_bound=0.0, num_terms=3
+            ... )
+            >>> model = fit_copula(data, params, [101, 205])
+            >>> loaded = MetalogCopula.loads(model.dumps())
+            >>> type(loaded).__name__, loaded.variable_ids.tolist()
+            ('EmpiricalBetaMetalogCopula', [101, 205])
+            >>> bool(np.array_equal(loaded.cdf(data[:5]), model.cdf(data[:5])))
+            True
+        """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
+        payload = _check_json_keys(
+            "A saved copula model", json.loads(json_string), _SERIALIZED_KEYS
+        )
+        _check_format(payload["format"], payload["format_version"])
+        model_class = _load_family(payload["family"], payload["estimator"], cls)
+        variable_ids = _load_variable_ids(payload["variable_ids"])
+        saved_marginals = payload["marginals"]
+        if not isinstance(saved_marginals, list):
+            raise ValueError(f"marginals must be a list, got {saved_marginals!r}")
+        marginals = tuple(
+            _load_marginal(index, entry) for index, entry in enumerate(saved_marginals)
+        )
+        parameters = payload["parameters"]
+        if not isinstance(parameters, dict):
+            raise ValueError(f"parameters must be a JSON object, got {parameters!r}")
+        return model_class._from_parameters_json(
+            parameters, marginals=marginals, variable_ids=variable_ids
+        )
+
+    def save(self, path: Path) -> None:
+        """Save the model to a JSON file: exactly the text ``dumps`` returns.
+
+        Args:
+            path: The file to write, UTF-8.
+
+        Raises:
+            ValueError: As ``dumps`` does.
+        """  # noqa: DOC502 -- dumps raises it
+        Path(path).write_text(self.dumps(), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> "MetalogCopula":
+        """Load a model from a file that ``save`` wrote, as ``loads`` does.
+
+        Args:
+            path: The file to read, UTF-8.
+
+        Returns:
+            MetalogCopula: The model, an instance of the saved family's class.
+
+        Raises:
+            ValueError: As ``loads`` does.
+            NotImplementedError: As ``loads`` does.
+            checkify.JaxRuntimeError: As ``loads`` does.
+        """  # noqa: DOC502 -- loads raises these
+        return cls.loads(Path(path).read_text(encoding="utf-8"))
