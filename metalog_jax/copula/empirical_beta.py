@@ -22,6 +22,7 @@ Functions:
     _log_beta_norm: Each row's sum of betaln(R, n + 1 - R) over its columns (private).
     _fold_row_tiles: Fold a step over fixed-size tiles of a model's rows (private).
     _logsumexp_update: One step of an online logsumexp over row tiles (private).
+    _beta_quantile_logits: One variable's beta quantiles as logits (private).
 
 See Also:
     metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
@@ -45,6 +46,7 @@ from jax import lax
 from jax.typing import ArrayLike
 
 from metalog_jax.base.core import MetalogBase
+from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula._lattice import (
     _log_beta,
     beta_cdf_window,
@@ -52,7 +54,12 @@ from metalog_jax.copula._lattice import (
     lattice_log_norm,
 )
 from metalog_jax.copula._ranks import pad_rows, padded_row_count
-from metalog_jax.copula.base import MetalogCopula, _validate_stream_ids
+from metalog_jax.copula._special import betaincinv
+from metalog_jax.copula.base import (
+    MetalogCopula,
+    _stream_uniforms,
+    _validate_stream_ids,
+)
 from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator, _Blocks
 from metalog_jax.utils import assert_condition
 
@@ -263,6 +270,36 @@ def _logsumexp_update(
     shift = jnp.where(jnp.isfinite(new_max), new_max, 0.0)
     scaled = jnp.sum(jnp.exp(scores - shift[:, None]), axis=-1)
     return new_max, total * jnp.exp(running_max - shift) + scaled
+
+
+def _beta_quantile_logits(
+    column: tuple[jax.Array, jax.Array], num_rows: jax.Array
+) -> jax.Array:
+    """Return one variable's Beta(R, n + 1 - R) quantiles at u, as logits.
+
+    The two-sided ``betaincinv`` gives x and 1 - x, each to full relative
+    precision, so the logit log(x) - log(1 - x) keeps its precision in both
+    tails. q = 1 - u is exact where it is the smaller of u and q, as
+    ``betaincinv`` asks: u is at least 1/2 there, so the subtraction is exact.
+
+    Args:
+        column: The variable's (size,) ranks R of the chosen rows and its
+            (size,) uniforms u.
+        num_rows: The true row count n.
+
+    Returns:
+        jax.Array: The (size,) logits.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> # Beta(1, 2) has median 1 - 1/sqrt(2), whose logit is -asinh(1)
+        >>> column = (jnp.array([1.0, 2.0]), jnp.array([0.5, 0.5]))
+        >>> [round(float(t), 12) for t in _beta_quantile_logits(column, 2)]
+        [-0.88137358702, 0.88137358702]
+    """
+    ranks, uniforms = column
+    x, one_minus_x = betaincinv(ranks, num_rows + 1.0 - ranks, uniforms, 1.0 - uniforms)
+    return jnp.log(x) - jnp.log(one_minus_x)
 
 
 @struct.dataclass
@@ -501,3 +538,59 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
 
         total = _fold_row_tiles(self, step, jnp.zeros(num_points))
         return total / self.num_rows.astype(jnp.float64)
+
+    def _copula_sample_logits(
+        self, rv_params: MetalogRandomVariableParameters
+    ) -> jax.Array:
+        """Return the logits of ``rv_params.size`` empirical beta copula samples.
+
+        Each sample picks row i = min(floor(u_row n), n - 1) with u_row from
+        the stream of ``row_stream_id``; real rows come first, so the row is a
+        real one. Variable j's value is then the Beta(R_ij, n + 1 - R_ij)
+        quantile at u_j, from variable j's own stream, which samples the
+        mixture of Segers, Sibuya & Tsukahara (2017), eq. (2.3), by inverse
+        transform (research.md R6, R14). The quantile comes from the two-sided
+        ``betaincinv`` as the pair (x, 1 - x), and the logit is
+        log(x) - log(1 - x); ``rvs`` and ``copula_rvs`` clamp it (FR-019).
+
+        Variable j's sample depends only on the row choice, its own rank, its
+        own uniform and, in ``rvs``, its own marginal: nothing sums over the
+        variables. The columns go through ``lax.map`` one at a time, so each
+        column's arithmetic runs in the same compiled kernel on the same
+        shapes whatever d is and wherever the column sits. So, for one seed
+        and one backend, reordering the variables (same data, IDs and row
+        stream ID) permutes the samples' columns bit for bit, and adding a
+        variable with ``row_stream_id`` given leaves the other columns bit for
+        bit the same (FR-018). Adding a variable without it can move the
+        default row stream ID, and so every row choice. The guarantee covers
+        the joint model's sampling, not a conditioned scenario's, whose row
+        weights are summed in column order.
+
+        Args:
+            rv_params: The sampling parameters; ``size`` is static.
+
+        Returns:
+            jax.Array: The (size, d) logits of the copula samples.
+
+        Raises:
+            NotImplementedError: If ``rv_params.prng_params`` is
+                ``HDRPRNGParameters``.
+            chex.AssertionError: If ``size`` isn't positive or exceeds
+                ``max_draws``.
+
+        References:
+            Segers, J., Sibuya, M., & Tsukahara, H. (2017). The empirical beta
+            copula. Journal of Multivariate Analysis, 155, 35-51, eq. (2.3).
+            https://doi.org/10.1016/j.jmva.2016.11.010
+        """  # noqa: DOC502 -- _stream_uniforms raises these
+        uniforms = _stream_uniforms(
+            rv_params.prng_params,
+            jnp.append(self.variable_ids, self.row_stream_id),
+            rv_params.size,
+            max_draws=rv_params.max_draws,
+        )
+        n = self.num_rows.astype(jnp.float64)
+        rows = jnp.minimum(jnp.floor(uniforms[:, -1] * n), n - 1.0).astype(jnp.int64)
+        columns = (self.ranks[rows].T, uniforms[:, :-1].T)
+        logits = lax.map(lambda column: _beta_quantile_logits(column, n), columns)
+        return logits.T
