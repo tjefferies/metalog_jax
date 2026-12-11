@@ -18,6 +18,9 @@ Classes:
     _RowTile: One fixed-size tile of a model's padded rows (private).
 
 Functions:
+    _is_json_int: Whether a parsed JSON value is an integer, not a bool (private).
+    _is_json_number: Whether a parsed JSON value is a number, not a bool (private).
+    _check_saved_ranks_shape: Check saved ranks are num_rows rows of d numbers (private).
     _validate_ranks: Check that unpadded ranks are average ranks (private).
     _log_beta_norm: Each row's sum of betaln(R, n + 1 - R) over its columns (private).
     _fold_row_tiles: Fold a step over fixed-size tiles of a model's rows (private).
@@ -57,6 +60,7 @@ from metalog_jax.copula._ranks import pad_rows, padded_row_count
 from metalog_jax.copula._special import betaincinv
 from metalog_jax.copula.base import (
     MetalogCopula,
+    _check_json_keys,
     _stream_uniforms,
     _validate_stream_ids,
 )
@@ -65,6 +69,70 @@ from metalog_jax.utils import assert_condition
 
 # The number of dimensions of the (n, d) ranks matrix
 _RANKS_NDIM = 2
+
+# The keys of the saved parameters block (contracts/json-format.md)
+_PARAMETER_KEYS = ("num_rows", "ranks", "row_stream_id")
+
+
+def _is_json_int(value: object) -> bool:
+    """Return whether a parsed JSON value is an integer, not a bool.
+
+    Args:
+        value: The parsed value.
+
+    Returns:
+        bool: True if ``value`` is an int and not a bool.
+    """
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_json_number(value: object) -> bool:
+    """Return whether a parsed JSON value is a number, not a bool.
+
+    Args:
+        value: The parsed value.
+
+    Returns:
+        bool: True if ``value`` is an int or a float and not a bool.
+    """
+    return isinstance(value, float) or _is_json_int(value)
+
+
+def _check_saved_ranks_shape(ranks: object, num_rows: object, dim: int) -> None:
+    """Check that saved ranks are ``num_rows`` lists of ``dim`` numbers.
+
+    ``loads`` runs this before ``jnp.asarray``, so a ragged, short or long
+    block raises a clear ``ValueError`` and never becomes an array of the
+    wrong shape. The values themselves are checked later by ``from_ranks``.
+
+    Args:
+        ranks: The parsed ``ranks`` value of a saved file.
+        num_rows: The parsed ``num_rows`` value of the same file.
+        dim: The number of variables d, from the file's marginals.
+
+    Raises:
+        ValueError: If ``num_rows`` isn't a positive integer, or ``ranks``
+            isn't a list of ``num_rows`` lists of ``dim`` numbers each.
+
+    Example:
+        >>> _check_saved_ranks_shape([[1.0, 2.0], [2.0, 1.0]], 2, 2)  # No error
+        >>> _check_saved_ranks_shape([[1.0, 2.0], [2.0]], 2, 2)
+        Traceback (most recent call last):
+            ...
+        ValueError: ranks must be num_rows = 2 rows of d = 2 numbers each
+    """
+    if not _is_json_int(num_rows) or num_rows < 1:
+        raise ValueError(f"num_rows must be a positive integer, got {num_rows!r}")
+    rows_ok = isinstance(ranks, list) and len(ranks) == num_rows
+    if not rows_ok or not all(
+        isinstance(row, list)
+        and len(row) == dim
+        and all(_is_json_number(value) for value in row)
+        for row in ranks
+    ):
+        raise ValueError(
+            f"ranks must be num_rows = {num_rows} rows of d = {dim} numbers each"
+        )
 
 
 def _validate_ranks(ranks: jax.Array) -> None:
@@ -447,6 +515,70 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
             log_beta_norm=_log_beta_norm(padded, mask, n),
             lattice_log_norm=lattice_log_norm(n, num_padded_rows),
             row_stream_id=jnp.asarray(row_stream_id, dtype=jnp.int64),
+        )
+
+    def _parameters_json(self) -> dict:
+        """Return the ``EMPIRICAL_BETA`` parameters block, as JSON-ready values.
+
+        The block holds the true row count, the n unpadded rows of ranks in the
+        data's row order, and the row stream ID (contracts/json-format.md).
+        Ranks don't reveal the data's values, so no data value is saved. The
+        padded row count, the mask, ``log_beta_norm`` and ``lattice_log_norm``
+        all follow from the ranks and the current row padding, so they're
+        rebuilt at load rather than saved, and a later change to the padding
+        never breaks a file (FR-028).
+
+        Returns:
+            dict: ``num_rows`` and ``row_stream_id`` as ints, and ``ranks`` as
+            n lists of d floats.
+        """
+        num_rows = int(self.num_rows)
+        return {
+            "num_rows": num_rows,
+            "ranks": self.ranks[:num_rows].tolist(),
+            "row_stream_id": int(self.row_stream_id),
+        }
+
+    @classmethod
+    def _from_parameters_json(
+        cls,
+        parameters: dict,
+        *,
+        marginals: tuple[MetalogBase, ...],
+        variable_ids: jax.Array,
+    ) -> "EmpiricalBetaMetalogCopula":
+        """Check a saved ``EMPIRICAL_BETA`` parameters block and build the model.
+
+        The block must hold exactly ``num_rows``, ``ranks`` and
+        ``row_stream_id``, and ``ranks`` must be ``num_rows`` rows of d
+        numbers. The model is then built through ``from_ranks``, as a fit is,
+        which checks the ranks' values and the row stream ID again and rebuilds
+        the padding, the mask and the per-model constants (FR-026, FR-028).
+
+        Args:
+            parameters: The file's ``parameters`` object, a dict whose keys are
+                unchecked.
+            marginals: The d marginals, rebuilt and re-certified.
+            variable_ids: The (d,) int64 IDs, already checked to be distinct
+                and non-negative.
+
+        Returns:
+            EmpiricalBetaMetalogCopula: The model.
+
+        Raises:
+            ValueError: If the block's keys are wrong, ``num_rows`` isn't a
+                positive integer, ``ranks`` has the wrong shape, or a rank or
+                the row stream ID fails ``from_ranks``'s checks.
+        """  # noqa: DOC502 -- the helpers and from_ranks raise these
+        parameters = _check_json_keys("parameters", parameters, _PARAMETER_KEYS)
+        _check_saved_ranks_shape(
+            parameters["ranks"], parameters["num_rows"], len(marginals)
+        )
+        return cls.from_ranks(
+            ranks=jnp.asarray(parameters["ranks"], dtype=jnp.float64),
+            marginals=marginals,
+            variable_ids=variable_ids,
+            row_stream_id=parameters["row_stream_id"],
         )
 
     def _copula_logpdf_logits(self, t: jax.Array) -> jax.Array:

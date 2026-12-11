@@ -155,6 +155,68 @@ class ValidationTest(parameterized.TestCase):
             model.replace(estimator=DependenceEstimator.KENDALL_TAU_B)
 
 
+def _block(**overrides):
+    """A saved parameters block of the tied ranks, with some entries replaced."""
+    block = {
+        "num_rows": _RANKS.shape[0],
+        "ranks": _RANKS.tolist(),
+        "row_stream_id": _ROW_STREAM_ID,
+    }
+    block.update(overrides)
+    return block
+
+
+def _from_block(block):
+    """Build a model from a saved parameters block and two logistic marginals."""
+    return EmpiricalBetaMetalogCopula._from_parameters_json(
+        block,
+        marginals=(_logistic(), _logistic()),
+        variable_ids=jnp.asarray(_IDS, dtype=jnp.int64),
+    )
+
+
+class ParametersBlockTest(parameterized.TestCase):
+    """The saved parameters block holds plain values and is checked on load."""
+
+    def test_block_holds_plain_unpadded_values(self):
+        """The block is n rows of Python floats and two Python ints."""
+        block = _build()._parameters_json()
+        self.assertEqual(block, _block())
+        self.assertIs(type(block["num_rows"]), int)
+        self.assertIs(type(block["row_stream_id"]), int)
+        self.assertIs(type(block["ranks"][0][0]), float)
+
+    def test_block_rebuilds_the_same_model(self):
+        """Loading the block rebuilds the padded ranks and the constants."""
+        expected = _build()
+        model = _from_block(expected._parameters_json())
+        self.assertEqual(model.num_padded_rows, expected.num_padded_rows)
+        for name in ("ranks", "mask", "num_rows", "log_beta_norm", "lattice_log_norm"):
+            np.testing.assert_array_equal(
+                getattr(model, name), getattr(expected, name), err_msg=name
+            )
+
+    @parameterized.named_parameters(
+        ("num_rows_zero", {"num_rows": 0, "ranks": []}, "positive integer"),
+        ("num_rows_bool", {"num_rows": True}, "positive integer"),
+        ("num_rows_float", {"num_rows": 5.0}, "positive integer"),
+        ("ranks_not_a_list", {"ranks": {"0": [1.0, 5.0]}}, "rows of d"),
+        ("row_not_a_list", {"ranks": [1.0, 2.5, 2.5, 4.0, 5.0]}, "rows of d"),
+        ("value_a_string", {"ranks": [["1", 5.0], *_RANKS[1:].tolist()]}, "rows of d"),
+        ("value_a_bool", {"ranks": [[True, 5.0], *_RANKS[1:].tolist()]}, "rows of d"),
+    )
+    def test_malformed_block_raises_value_error(self, overrides, message):
+        """A bad row count or a malformed ranks list raises ValueError."""
+        with self.assertRaisesRegex(ValueError, message):
+            _from_block(_block(**overrides))
+
+    def test_integer_ranks_load(self):
+        """Whole-number ranks written as JSON integers load as floats."""
+        ranks = [[1, 3], [2, 1], [3, 2]]
+        model = _from_block(_block(num_rows=3, ranks=ranks))
+        np.testing.assert_array_equal(model.ranks[:3], np.asarray(ranks, float))
+
+
 @contextlib.contextmanager
 def _row_tile(rows):
     """Patch ``_Blocks.ROW``, with JAX's caches cleared on entry and exit.
