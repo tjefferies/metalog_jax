@@ -188,6 +188,14 @@ Empirical Beta Copula
    :no-undoc-members:
    :show-inheritance:
 
+Student-t Copula
+~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula.student_t
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 Fitting
 ~~~~~~~
 
