@@ -73,7 +73,7 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
-from metalog_jax.base.core import _LogitScale
+from metalog_jax.base.core import _hdr_uniforms, _LogitScale
 from metalog_jax.copula import base as copula_base
 from metalog_jax.copula.base import (
     MetalogCopula,
@@ -92,7 +92,11 @@ from metalog_jax.copula.enums import (
     _UniformClamp,
 )
 from metalog_jax.metalog import Metalog
-from metalog_jax.utils import HDRPRNGParameters, JaxUniformDistributionParameters
+from metalog_jax.utils import (
+    HDRPRNGParameters,
+    JaxUniformDistributionParameters,
+    hdrprng,
+)
 
 _IDS = (101, 205, 330)
 
@@ -769,11 +773,6 @@ class StreamUniformsChecksTest(parameterized.TestCase):
         with self.assertRaises(AssertionError):
             _stream_uniforms(params, jnp.asarray(_IDS), size, max_draws=max_draws)
 
-    def test_hdr_parameters_raise_not_implemented_error(self):
-        """HDR sampling isn't built yet for copulas."""
-        with self.assertRaises(NotImplementedError):
-            _stream_uniforms(HDRPRNGParameters(), jnp.asarray(_IDS), _NUM_DRAWS)
-
     def test_size_equal_to_max_draws_is_allowed(self):
         """max_draws itself is an allowed size."""
         params = JaxUniformDistributionParameters(seed=_SEED)
@@ -791,6 +790,121 @@ class StreamUniformsChecksTest(parameterized.TestCase):
 
         first = draw(JaxUniformDistributionParameters(seed=1))
         second = draw(JaxUniformDistributionParameters(seed=2))
+        self.assertLen(traces, 1)
+        self.assertFalse(np.array_equal(first, second))
+
+
+# The HDR coordinates the HDR stream tests draw at, away from the defaults
+_HDR = HDRPRNGParameters(trial=7, variable=999, entity=3, time=11, agent=2)
+# A batch of each HDR coordinate, for the jax.vmap tests
+_HDR_BATCH = (1, 40, 7, 1_000)
+
+
+class HdrStreamUniformsTest(parameterized.TestCase):
+    """With HDR parameters, each column is the hdrprng stream of its ID."""
+
+    def test_each_column_is_the_public_stream_of_its_id(self):
+        """Draw i of column k is hdrprng at trial + i and variable ids[k]."""
+        uniforms = _stream_uniforms(_HDR, jnp.asarray(_IDS), _NUM_DRAWS)
+        expected = [
+            [
+                float(hdrprng(_HDR.replace(trial=_HDR.trial + i, variable=stream_id)))
+                for stream_id in _IDS
+            ]
+            for i in range(_NUM_DRAWS)
+        ]
+        self.assertEqual(uniforms.dtype, jnp.float64)
+        np.testing.assert_array_equal(uniforms, np.asarray(expected))
+
+    def test_each_column_is_the_marginal_stream_of_its_id(self):
+        """A column is what MetalogBase.rvs draws at that HDR variable."""
+        uniforms = _stream_uniforms(_HDR, jnp.asarray(_IDS), _NUM_DRAWS)
+        for column, stream_id in enumerate(_IDS):
+            alone = _hdr_uniforms(_HDR.replace(variable=stream_id), _NUM_DRAWS)
+            np.testing.assert_array_equal(uniforms[:, column], alone)
+
+    def test_the_variable_coordinate_given_is_ignored(self):
+        """The IDs replace the variable coordinate of the parameters."""
+        ids = jnp.asarray(_IDS)
+        first = _stream_uniforms(_HDR, ids, _NUM_DRAWS)
+        second = _stream_uniforms(_HDR.replace(variable=0), ids, _NUM_DRAWS)
+        np.testing.assert_array_equal(first, second)
+
+    def test_a_column_depends_only_on_its_own_id(self):
+        """Reordering the IDs, or adding one, changes no other column."""
+        uniforms = _stream_uniforms(_HDR, jnp.asarray(_IDS), _NUM_DRAWS)
+        reordered = _stream_uniforms(_HDR, jnp.asarray(_IDS[::-1]), _NUM_DRAWS)
+        added = _stream_uniforms(_HDR, jnp.asarray((400, *_IDS)), _NUM_DRAWS)
+        np.testing.assert_array_equal(reordered[:, ::-1], uniforms)
+        np.testing.assert_array_equal(added[:, 1:], uniforms)
+
+    def test_a_later_trial_continues_the_stream(self):
+        """Starting at trial + n gives the draws from n on."""
+        ids = jnp.asarray(_IDS)
+        skipped = 20
+        whole = _stream_uniforms(_HDR, ids, _NUM_DRAWS)
+        later = _HDR.replace(trial=_HDR.trial + skipped)
+        tail = _stream_uniforms(later, ids, _NUM_DRAWS - skipped)
+        np.testing.assert_array_equal(tail, whole[skipped:])
+
+    def test_the_id_dtype_doesnt_change_the_draws(self):
+        """int32 IDs, int64 IDs and a tuple of ints give the same bits."""
+        expected = _stream_uniforms(_HDR, jnp.asarray(_IDS, jnp.int64), _NUM_DRAWS)
+        for ids in (jnp.asarray(_IDS, jnp.int32), _IDS):
+            np.testing.assert_array_equal(
+                _stream_uniforms(_HDR, ids, _NUM_DRAWS), expected
+            )
+
+    def test_the_draws_lie_inside_the_clamp(self):
+        """Every uniform is in [EPS, 1 - EPS]."""
+        eps = _UniformClamp.EPS.value
+        uniforms = _stream_uniforms(_HDR, jnp.asarray(_IDS), _NUM_DRAWS)
+        self.assertTrue(bool(jnp.all((uniforms >= eps) & (uniforms <= 1.0 - eps))))
+
+    def test_a_draw_outside_the_clamp_is_clamped(self):
+        """HDR draws of 0 and 1 come back as EPS and 1 - EPS."""
+        eps = _UniformClamp.EPS.value
+        ends = jnp.asarray([0.0, 1.0])
+        with mock.patch.object(
+            copula_base, "_hdr_uniforms", lambda prng_params, size: ends
+        ):
+            uniforms = _stream_uniforms(_HDR, jnp.asarray(_IDS), ends.size)
+        np.testing.assert_array_equal(uniforms[:, 0], [eps, 1.0 - eps])
+
+    @parameterized.named_parameters(
+        ("zero_size", 0, 10),
+        ("size_above_max_draws", 11, 10),
+    )
+    def test_bad_size_raises(self, size, max_draws):
+        """A size that isn't positive, or exceeds max_draws, is rejected."""
+        with self.assertRaises(AssertionError):
+            _stream_uniforms(_HDR, jnp.asarray(_IDS), size, max_draws=max_draws)
+
+    @parameterized.parameters("trial", "entity", "time", "agent")
+    def test_vmap_over_a_coordinate_is_each_value_alone(self, coordinate):
+        """jax.vmap over an HDR coordinate gives each value's draws, bit for bit."""
+        ids = jnp.asarray(_IDS)
+
+        def draw(value):
+            params = _HDR.replace(**{coordinate: value})
+            return _stream_uniforms(params, ids, _NUM_DRAWS)
+
+        batched = jax.vmap(draw)(jnp.asarray(_HDR_BATCH))
+        self.assertEqual(batched.shape, (len(_HDR_BATCH), _NUM_DRAWS, len(_IDS)))
+        for row, value in zip(batched, _HDR_BATCH, strict=True):
+            np.testing.assert_array_equal(row, draw(value))
+
+    def test_new_coordinates_reuse_the_jitted_trace(self):
+        """Under jax.jit the coordinates are traced, so new ones don't retrace."""
+        traces = []
+
+        @jax.jit
+        def draw(params):
+            traces.append(None)
+            return _stream_uniforms(params, jnp.asarray(_IDS), _NUM_DRAWS)
+
+        first = draw(_HDR)
+        second = draw(_HDR.replace(trial=_HDR.trial + 1, entity=8))
         self.assertLen(traces, 1)
         self.assertFalse(np.array_equal(first, second))
 

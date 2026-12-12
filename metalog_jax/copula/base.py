@@ -53,6 +53,8 @@ Classes:
 Functions:
     _validate_stream_ids: Check the variable IDs and the row stream ID (private).
     _check_sizes: Check a copula's static sizes against its dimension (private).
+    _jax_stream_draws: jax.random uniforms of each ID's stream (private).
+    _hdr_stream_draws: HDR uniforms of each ID's stream (private).
     _stream_uniforms: Clamped uniforms from the stream of each ID (private).
     _map_query_tiles: Run a kernel over fixed-size tiles of the queries (private).
     _uniform_logits: Logits of uniforms, -inf at or below 0, +inf at or above 1.
@@ -119,7 +121,12 @@ from jax import lax
 from jax.experimental import checkify
 from jax.typing import ArrayLike
 
-from metalog_jax.base.core import MetalogBase, _jax_uniforms, _LogitScale
+from metalog_jax.base.core import (
+    MetalogBase,
+    _hdr_uniforms,
+    _jax_uniforms,
+    _LogitScale,
+)
 from metalog_jax.base.enums import MetalogBoundedness
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula.enums import (
@@ -307,6 +314,50 @@ def _validate_stream_ids(
     )
 
 
+def _jax_stream_draws(
+    prng_params: JaxUniformDistributionParameters, stream_ids: chex.Array, size: int
+) -> jax.Array:
+    """Draw each ID's jax.random stream, one row per ID.
+
+    Row k is what ``MetalogBase.rvs`` draws from the key
+    ``fold_in(PRNGKey(seed), stream_ids[k])``.
+
+    Args:
+        prng_params: The jax.random parameters. The seed is a leaf.
+        stream_ids: The (k,) integer stream IDs, each in [0, 2**31 - 1].
+        size: The number of draws per stream. Static.
+
+    Returns:
+        jax.Array: The (k, size) float64 uniforms in (0, 1).
+    """
+    key = jax.random.PRNGKey(prng_params.seed)
+    keys = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(key, stream_ids)
+    return jax.vmap(functools.partial(_jax_uniforms, size=size))(keys)
+
+
+def _hdr_stream_draws(
+    prng_params: HDRPRNGParameters, stream_ids: chex.Array, size: int
+) -> jax.Array:
+    """Draw each ID's HDR stream, one row per ID.
+
+    Row k is what ``MetalogBase.rvs`` draws with the HDR ``variable`` coordinate
+    set to ``stream_ids[k]``: draw i is ``hdrprng`` at trial ``trial + i``, with
+    the entity, time and agent as given. The ``variable`` of ``prng_params`` is
+    replaced, so it has no effect.
+
+    Args:
+        prng_params: The HDR parameters. Every coordinate is a leaf.
+        stream_ids: The (k,) integer stream IDs.
+        size: The number of draws per stream. Static.
+
+    Returns:
+        jax.Array: The (k, size) float64 uniforms in (0, 1).
+    """
+    return jax.vmap(
+        lambda stream_id: _hdr_uniforms(prng_params.replace(variable=stream_id), size)
+    )(jnp.asarray(stream_ids))
+
+
 def _stream_uniforms(
     prng_params: JaxUniformDistributionParameters | HDRPRNGParameters,
     stream_ids: chex.Array,
@@ -316,16 +367,25 @@ def _stream_uniforms(
 ) -> jax.Array:
     """Draw clamped uniforms from the random stream of each ID.
 
-    Column k is the stream of ``stream_ids[k]``: the uniforms ``MetalogBase.rvs``
-    draws, from the key ``fold_in(PRNGKey(seed), stream_ids[k])``, clamped to
-    [``_UniformClamp.EPS``, 1 - EPS] (research.md R14, FR-019). A column depends
-    only on its own ID, not on its position or on the other IDs. The seed is a
-    leaf, so a new seed doesn't compile anew. Each family's sampling kernel calls
-    this with ``variable_ids`` (and, for the empirical beta family, the row
-    stream ID appended) and passes ``rv_params.max_draws``.
+    Column k is the stream of ``stream_ids[k]``, the uniforms ``MetalogBase.rvs``
+    draws, clamped to [``_UniformClamp.EPS``, 1 - EPS] (research.md R14, FR-019).
+    The stream depends on the type of ``prng_params``:
+
+    - ``JaxUniformDistributionParameters``: the key
+      ``fold_in(PRNGKey(seed), stream_ids[k])``.
+    - ``HDRPRNGParameters``: the HDR ``variable`` coordinate ``stream_ids[k]``,
+      draw i at trial ``trial + i``, so column k is the public ``hdrprng`` stream
+      of that ID. The ``variable`` given in ``prng_params`` is ignored.
+
+    A column depends only on its own ID, not on its position or on the other
+    IDs. The seed and the HDR coordinates are leaves, so new ones don't compile
+    anew, and ``jax.vmap`` over them gives each one's draws alone; a new type of
+    ``prng_params`` does compile anew. Each family's sampling kernel calls this
+    with ``variable_ids`` (and, for the empirical beta family, the row stream ID
+    appended) and passes ``rv_params.max_draws``.
 
     Args:
-        prng_params: The PRNG parameters. HDR sampling isn't built yet.
+        prng_params: The PRNG parameters, jax.random or HDR.
         stream_ids: The (k,) integer stream IDs, each in [0, 2**31 - 1].
         size: The number of draws per stream. Static.
         max_draws: The most draws allowed, ``rv_params.max_draws``. Static.
@@ -334,7 +394,6 @@ def _stream_uniforms(
         jax.Array: The (size, k) float64 uniforms in [EPS, 1 - EPS].
 
     Raises:
-        NotImplementedError: If ``prng_params`` is ``HDRPRNGParameters``.
         chex.AssertionError: If ``size`` isn't positive or exceeds ``max_draws``.
 
     Example:
@@ -347,16 +406,26 @@ def _stream_uniforms(
         >>> swapped = _stream_uniforms(params, jnp.asarray([205, 101]), 4)
         >>> bool(jnp.all(swapped[:, ::-1] == u))
         True
-    """  # noqa: DOC503 -- chex raises the AssertionError
-    if isinstance(prng_params, HDRPRNGParameters):
-        raise NotImplementedError("HDR sampling isn't built yet for copulas")
+
+        With HDR parameters, each column is the ``hdrprng`` stream of its ID:
+
+        >>> from metalog_jax.utils import HDRPRNGParameters, hdrprng
+        >>> hdr = HDRPRNGParameters(trial=1, entity=3)
+        >>> u = _stream_uniforms(hdr, jnp.asarray([101, 205]), 4)
+        >>> u.shape, str(u.dtype)
+        ((4, 2), 'float64')
+        >>> bool(u[2, 1] == hdrprng(hdr.replace(trial=3, variable=205)))
+        True
+    """  # noqa: DOC502 -- chex raises the AssertionError
     chex.assert_scalar_positive(size)
     chex.assert_scalar_non_negative(max_draws - size)
-    key = jax.random.PRNGKey(prng_params.seed)
-    keys = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(key, stream_ids)
-    draws = jax.vmap(functools.partial(_jax_uniforms, size=size))(keys)
+    draw = (
+        _hdr_stream_draws
+        if isinstance(prng_params, HDRPRNGParameters)
+        else _jax_stream_draws
+    )
     eps = _UniformClamp.EPS.value
-    return jnp.clip(draws.T, eps, 1.0 - eps)
+    return jnp.clip(draw(prng_params, stream_ids, size).T, eps, 1.0 - eps)
 
 
 def _check_sizes(dim: int, num_marginals: int | None, ids_shape: tuple) -> None:
