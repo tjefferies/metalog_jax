@@ -47,8 +47,16 @@ with ``condition()``'s error; and the reload after ``_Higham.ITERATIONS``,
 ``_DfGrid.VALUES`` and ``_Blocks.QUERY`` change, and after
 ``_Floors.EIGENVALUE`` goes down, the only way it may move (FR-028). The
 Student-t module is imported when a test runs, so these cases fail on their
-own while it is missing. The Student-t CDFs aren't compared here: they are
-numerical, with their own tolerance, and are checked in their own tests.
+own while it is missing.
+
+The Student-t joint CDFs (``cdf``, ``copula_cdf`` and the two
+``_with_error`` methods, FR-024 and FR-024a) are numerical: a lattice
+integration with a fixed seed, of the model's ``df`` and ``correlation``. A
+reloaded model holds both bit for bit, so its CDFs and their error estimates
+are identical too, and the round trips assert that. A reload after the
+integration's own settings change (``_MvtCdf`` and ``_Blocks.LATTICE_QUERIES``)
+integrates on another lattice, and is held to the CDF's accuracy, an absolute
+1e-4.
 
 Tuning Enums are patched by setting a member's ``_value_``, which is what
 ``.value`` reads, with JAX's caches cleared around each patch.
@@ -94,6 +102,7 @@ from metalog_jax.copula.enums import (
     _DfGrid,
     _Floors,
     _Higham,
+    _MvtCdf,
     _RankLattice,
     _RankPadding,
 )
@@ -1080,9 +1089,15 @@ _FIT_KINDS = (_PROFILE_LIKELIHOOD, _FIXED, _PROJECTED)
 # singular (its smallest eigenvalue about -1e-16), below the 1e-10 floor.
 _REVERSED_BLOCK = 60
 
-# The Student-t CDFs are numerical and tested on their own, so these are the
-# evaluators compared here
+# The closed-form evaluators. The joint CDFs are numerical and cost a compile
+# of several seconds, so they are compared apart from these, once per case
+# rather than once per evaluator (see ``_student_t_cdfs``).
 _STUDENT_T_EVALUATORS = ("copula_logpdf", "copula_pdf", "logpdf", "pdf")
+# Each CDF and the method that returns it with its error estimate (FR-024a)
+_STUDENT_T_CDFS = {
+    "copula_cdf": "copula_cdf_with_error",
+    "cdf": "cdf_with_error",
+}
 
 # contracts/python-api.md § Tolerances, for a reload after a tuning Enum
 # changed (FR-028), which isn't bit-for-bit (research.md R22):
@@ -1094,6 +1109,14 @@ _STUDENT_T_TOLERANCES = {
     "copula_pdf": {"atol": 0.0, "rtol": 1e-8},
     "pdf": {"atol": 0.0, "rtol": 1e-8},
 }
+# contracts/python-api.md § Tolerances, "Student-t cdf and copula_cdf,
+# 2 <= d <= 20": absolute 1e-4 (FR-024), for a reload after the integration's
+# settings changed. The saved and the reloaded model then integrate the same
+# parameters on different lattices, each to that accuracy. The error estimates
+# are held to the same value: each is between 0 and the 1e-4 a query stops at.
+# Measured here, the probabilities move by up to 1.5e-5 and the estimates by
+# up to 2.4e-5.
+_STUDENT_T_CDF_TOLERANCE = {"atol": 1e-4, "rtol": 0.0}
 # contracts/python-api.md § Tolerances, "Student-t EQUAL conditional cdf, ppf
 # and logpdf": cdf absolute 1e-10, ppf relative 1e-8, logpdf absolute 1e-8 on
 # the log density, and pdf a relative 1e-8, what that means for the density.
@@ -1113,6 +1136,15 @@ _COARSE_DF_GRID = (3.0, 30.0)
 _SMALL_QUERY_BLOCK = 8
 # The eigenvalue floor may only go down (FR-028)
 _LOWER_EIGENVALUE_FLOOR = 1e-12
+# Settings of the joint CDF's integration a later release might choose. None
+# is read on load, and each changes the lattice a query is integrated on or
+# when it stops: stages that end at 2,048, 3,072, 4,096, ... points, a query
+# that stops after two stages within the error target instead of three, and
+# tiles of four queries, which run two opening stages together instead of
+# three.
+_LARGE_FIRST_STAGE = 2048
+_ONE_CONFIRMING_STAGE = 1
+_SMALL_LATTICE_TILE = 4
 
 # The cached leaves of data-model.md StudentTConditionalMetalogCopula,
 # recomputed on load and never written. The conditional df isn't checked as
@@ -1275,6 +1307,48 @@ def _student_t_outputs(model, data):
     return _outputs(model, data, evaluators=_STUDENT_T_EVALUATORS)
 
 
+def _student_t_cdfs(model, data):
+    """The Student-t joint CDFs and their error estimates at the fixed points.
+
+    The points are those of ``_outputs``: uniforms for the copula CDF, and the
+    data's first rows for the joint one.
+
+    Args:
+        model: The Student-t model.
+        data: The (n, d) data the model was fitted to.
+
+    Returns:
+        dict: Each name of ``_STUDENT_T_CDFS`` mapped to a (2, T) NumPy array:
+            the probabilities, then their error estimates.
+    """
+    rng = np.random.default_rng(_SEED + 1)
+    uniforms = jnp.asarray(rng.uniform(0.01, 0.99, (_NUM_POINTS, len(_IDS))))
+    points = {"copula_cdf": uniforms, "cdf": jnp.asarray(data[:_NUM_POINTS])}
+    results = {}
+    for name, with_error in _STUDENT_T_CDFS.items():
+        probability = np.asarray(getattr(model, name)(points[name]))
+        estimates = np.asarray(getattr(model, with_error)(points[name]))
+        # The plain method returns the _with_error method's probability
+        np.testing.assert_array_equal(probability, estimates[0], err_msg=name)
+        results[name] = estimates
+    return results
+
+
+@contextlib.contextmanager
+def _patched_cdf_tuning():
+    """Patch the joint CDF's stages, stopping rule and query tile together.
+
+    Yields:
+        None: While the patches are in place.
+    """
+    with (
+        _patched_value(_MvtCdf.FIRST_STAGE_POINTS, _LARGE_FIRST_STAGE),
+        _patched_value(_MvtCdf.CONFIRMING_STAGES, _ONE_CONFIRMING_STAGE),
+        _patched_value(_Blocks.LATTICE_QUERIES, _SMALL_LATTICE_TILE),
+    ):
+        yield
+
+
 @contextlib.contextmanager
 def _patched_fit_tuning():
     """Patch the Higham iterations, the df grid and the query tile together.
@@ -1341,8 +1415,17 @@ class StudentTRoundTripTest(parameterized.TestCase):
             _student_t_outputs(loaded, data), _student_t_outputs(model, data)
         )
 
+    @parameterized.named_parameters(*((kind, kind) for kind in _FIT_KINDS))
+    def test_dumps_then_loads_gives_identical_cdfs(self, kind):
+        """Each joint CDF and its error estimate is bit-for-bit after a reload."""
+        data, model = _student_t_fit(kind)
+        loaded = MetalogCopula.loads(model.dumps())
+        _assert_outputs_identical(
+            _student_t_cdfs(loaded, data), _student_t_cdfs(model, data)
+        )
+
     def test_save_then_load_gives_identical_outputs(self):
-        """Every compared evaluator and sampler is bit-for-bit after save and load."""
+        """Every evaluator, CDF and sampler is bit-for-bit after save and load."""
         data, model = _student_t_fit(_PROFILE_LIKELIHOOD)
         with _temporary_path() as path:
             model.save(path)
@@ -1350,6 +1433,9 @@ class StudentTRoundTripTest(parameterized.TestCase):
         self.assertIsInstance(loaded, _student_t().StudentTMetalogCopula)
         _assert_outputs_identical(
             _student_t_outputs(loaded, data), _student_t_outputs(model, data)
+        )
+        _assert_outputs_identical(
+            _student_t_cdfs(loaded, data), _student_t_cdfs(model, data)
         )
 
     @parameterized.named_parameters(*((kind, kind) for kind in _FIT_KINDS))
@@ -1517,6 +1603,18 @@ class StudentTTuningChangeTest(_StudentTModelTestCase):
             loaded = MetalogCopula.loads(self.text)
             actual = _student_t_outputs(loaded, self.data)[method]
         np.testing.assert_allclose(actual, expected, **_STUDENT_T_TOLERANCES[method])
+
+    def test_reload_under_new_cdf_tuning_matches(self):
+        """New stages, stopping rule and tile: the CDFs agree to their accuracy."""
+        expected = _student_t_cdfs(self.model, self.data)
+        with _patched_cdf_tuning():
+            loaded = MetalogCopula.loads(self.text)
+            actual = _student_t_cdfs(loaded, self.data)
+        _assert_same_parameters(loaded, self.model)
+        for name, value in expected.items():
+            np.testing.assert_allclose(
+                actual[name], value, err_msg=name, **_STUDENT_T_CDF_TOLERANCE
+            )
 
     @parameterized.named_parameters(*((kind, kind) for kind in _FIT_KINDS))
     def test_reload_under_new_fit_tuning_keeps_the_parameters(self, kind):
