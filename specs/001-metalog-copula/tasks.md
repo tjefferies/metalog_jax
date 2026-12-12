@@ -228,7 +228,7 @@ Single-package library: `metalog_jax/copula/` for code, `tests/unit/copula/`, `t
 
 ### Implementation for User Story 5
 
-- [ ] T084 [US5] Extend the T028 uniform provider in `metalog_jax/copula/base.py` with HDR: `_hdr_uniforms(prng_params.replace(variable=id), size)`, clamped by `_UniformClamp.EPS`, dispatching on the type of `MetalogRandomVariableParameters.prng_params`, with the HDR coordinates leaves, and removing T028's `NotImplementedError`. Docs: an HDR doctest
+- [X] T084 [US5] Extend the T028 uniform provider in `metalog_jax/copula/base.py` with HDR: `_hdr_uniforms(prng_params.replace(variable=id), size)`, clamped by `_UniformClamp.EPS`, dispatching on the type of `MetalogRandomVariableParameters.prng_params`, with the HDR coordinates leaves, and removing T028's `NotImplementedError`. Docs: an HDR doctest
 - [ ] T085 [US5] Confirm every `rvs` and `copula_rvs` in `metalog_jax/copula/empirical_beta.py` and `metalog_jax/copula/student_t.py`, joint and conditional, draws only through the provider and passes T081; route any that don't (a reduction that breaks seed-batch equality goes through a fixed-size tile, R22). Update their docstrings and doctests to show both PRNGs and the stream rules of contracts/python-api.md § Sampling streams
 
 - [ ] T086 [US5] Run `benchmarks/cpu/run.sh` on `development` and on the branch for PR 6, because sampling changed; record the hardware and both sets of numbers in the PR body, never in commits; apply the SC-008 rule to the existing phases; check `rvs` and conditional `rvs` for both families against SC-011 again
