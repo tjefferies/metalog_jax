@@ -179,6 +179,13 @@ class _Blocks(Enum):
             functions. Their work is elementwise, but XLA compiles a lone
             scalar differently from an array, and the last bits can differ, so
             a point goes through a tile of this size even when alone.
+        LATTICE_POINTS: The most lattice points per block of the multivariate
+            t CDF's integration. A block is evaluated under every shift at
+            once, each point with its antithetic partner, so a query's working
+            memory is a few arrays of 2 x ``_MvtCdf.SHIFTS`` x this many
+            points x d float64 values, whatever ``_MvtCdf.POINTS`` is. Blocks
+            of fewer than about 32,768 evaluations run on one thread on a
+            CPU.
     """
 
     QUERY = 256
@@ -186,6 +193,7 @@ class _Blocks(Enum):
     CDF_QUERY = 64
     TAU_PAIRS = 32
     SPECIAL_FUNCTION = 128
+    LATTICE_POINTS = 2048
 
 
 @unique

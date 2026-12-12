@@ -13,6 +13,7 @@ The Technical Context has no NEEDS CLARIFICATION items. The spec's clarification
 - **Changed after the special-function implementation (2026-12-10):** R3 and R17. R3 now states the range of a that `gammaincinv` meets 1e-12 over, and R17 lists every tuning Enum member with its current value.
 - **Changed after the empirical beta reference (2026-12-11):** R6 and R19. They now state that the copula's margins are exactly uniform for data without ties only.
 - **Changed after the conditional sampling tests (2026-12-11):** R7 and R20. For an `INTERVAL` variable the clamp on copula-scale logits now widens to take in the interval, capped at ±`_LogitScale.BOUND`, so a tail interval past ±logit(EPS) keeps its samples and quantiles inside it (spec clarification, session 2026-12-11).
+- **Changed after the multivariate t CDF implementation (2026-12-12):** R12 and R17. R12 now states how `mvt_cdf` is built, what it costs at the placeholder lattice size and at the size the test grid needs, and that the scipy reference is set by `maxpts` and a seed. R17 lists `_Blocks.LATTICE_POINTS`.
 - **Why R20 and R21 exist:** the spec now requires conditional accuracy deep in a tail (FR-023), and limits the time of the empirical beta joint CDF and of conditional quantiles (SC-011). The earlier design met neither. The measurements behind that are in "Measured costs" below.
 
 ## Codebase facts the design relies on
@@ -214,7 +215,19 @@ R21 and the change to R9 are the response.
 - **Decision:**
   - **Radial decomposition:** P(X ≤ b) = E_s[Φ_P(s·b/√ν)], where s ~ χ_ν is generated as s = √(2·P⁻¹(ν/2, w₀)) (R3).
   - **The MVN part:** the inner multivariate normal probability uses Genz's (1992) separation of variables with the Cholesky factor, plus Genz–Bretz variable reordering by expected interval width (a traced permutation per query). It needs `ndtr` and `ndtri` only.
-  - **The lattice:** a rank-1 Richtmyer lattice (generators √pᵢ mod 1), with `_MvtCdf.POINTS` points and antithetic pairs, randomized by `_MvtCdf.SHIFTS` shifts from the fixed key `_MvtCdf.SHIFT_SEED`. That makes it deterministic (FR-024).
+  - **The lattice:** a rank-1 Richtmyer lattice (generators √pᵢ, the square roots of the first d primes, so any d has one), with `_MvtCdf.POINTS` points and antithetic pairs, randomized by `_MvtCdf.SHIFTS` shifts from the fixed key `_MvtCdf.SHIFT_SEED`. That makes it deterministic (FR-024). Each coordinate is folded by the tent map |2x − 1| before use, as in Genz's own code, which makes the integrand periodic; the antithetic partner of x is 1 − x.
+  - **As built (`mvt_cdf(df, correlation, upper)` in `_special.py`):**
+    - It takes the correlation matrix, not its Cholesky factor, because each query gets its own order: a Cholesky factorization that picks, at each step, the variable least likely to be under its limit given the ones before it at their truncated means. Conditional variances are floored at the float64 spacing, so a singular matrix gives its limit (the comonotone test).
+    - The first lattice coordinate gives the radial factor s/√ν, computed once per call for every point, partner and shift: 16 × POINTS × SHIFTS bytes, the only memory that grows with the lattice. The other d − 1 coordinates are generated block by block.
+    - Queries run one at a time (`lax.map`), each over blocks of at most `_Blocks.LATTICE_POINTS` point indices. A block is evaluated under every shift at once, so it holds 2 × SHIFTS × its length evaluations, and a query's working memory is a few arrays of that many × d float64 values. A query's result therefore doesn't depend on the other queries in the call, and working memory doesn't grow with their number.
+    - The block size is also what sets the speed on a CPU: XLA spreads an elementwise step over several threads only from about 32,768 elements up. Measured on the reference laptop at d = 20: about 770 ns per evaluation in blocks of 2,048 evaluations, about 280 ns in blocks of 40,960.
+    - Limits of ±∞ are allowed. Uniforms are clamped to [`_UniformClamp.EPS`, 1 − `_UniformClamp.EPS`], so no normal variate is infinite.
+    - The Enum values are read when a shape is first compiled; a test that patches them clears JAX's caches first.
+  - **Measured with the kernel as built (reference laptop, 2026-12-12; throwaway timings, not benchmark results):**
+    - At the placeholder size (2,048 points × 10 shifts), 1,000 queries at d = 20 take about 13 s, 1.8 s of it the radial factors. On the test grid, 35 of the 52 cases miss 1e-4 in the error estimate or against scipy.
+    - With 10 shifts, 11 grid cases still miss at 8,192 points and 5 at 32,768, all five on the error estimate alone, at d = 10 and 20. At 65,536 points none does: the largest error estimate is 7.7e-5 and the largest error against scipy 3.4e-5, both at d = 20.
+    - At 65,536 × 10, 1,000 queries at d = 20 take about 420 s: 367 s of integration (about 280 ns per evaluation) and 56 s of radial factors. `gammaincinv` costs about 43 µs a point at any shape parameter, because its forward function always runs `_InverseGamma.FORWARD_TERMS` terms; an early exit there would cut the radial factors to a few seconds.
+    - Queries drawn at random (each limit a t quantile of a uniform on [0.05, 0.99], ρ = 0.95, ν = 4) are easier than the grid: at the placeholder size their largest error estimate at d = 20 is 8.8e-5.
   - **Result:** p is the mean over shifts. The error is `_MvtCdf.ERROR_MULTIPLIER` (3) × the standard error across shifts, returned by `cdf_with_error` (FR-024a).
   - **Sizing:** POINTS and SHIFTS are set in PR 5 by a sweep, so that the error estimate and the error against scipy are ≤ 1e-4 for d ∈ {2, 3, 5, 10, 20}, |ρ| up to 0.95, and ν ∈ {2, 4, 10, 50}.
   - **Above d = 20 (FR-024):** the same lattice runs, with generators for as many dimensions as asked. The result is returned and deterministic, and its accuracy is best-effort. The `cdf` docstring says so, and points to `cdf_with_error`. A test at d = 25 checks that the result is finite, in [0, 1] and repeatable, and that the error estimate comes back. It doesn't check 1e-4.
@@ -223,7 +236,7 @@ R21 and the change to R9 are the response.
 - **Rationale:** the radial transform moves every expensive inverse (χ) out of the per-query loop. The per-query cost is N × d `ndtr`/`ndtri` evaluations.
 - **Reference:**
   - for d = 2 and integer ν, the Dunnett & Sobel (1954) closed form;
-  - otherwise `scipy.stats.multivariate_t(...).cdf` with `maxpts` raised and `abseps=1e-6`, with a tolerance comment noting the reference's own error;
+  - otherwise `scipy.stats.multivariate_t(...).cdf` with `maxpts` raised and a fixed `random_state` (it has no `abseps` argument; only the normal's CDF does), with a tolerance comment noting the reference's own error;
   - the comonotone limit ρ → 1, which tends to the univariate t CDF at min(b).
 - **Risk:** SC-011's 1,000 t CDFs at d = 20 in 10 s. PR 5 measures it. If it's missed, raise the accuracy per point by reordering and antithetics before growing POINTS, and record the measured trade-off in the PR.
 
@@ -298,7 +311,7 @@ R21 and the change to R9 are the response.
 | Enum | Members (current values; tuned and recorded in their PR) |
 |---|---|
 | `_RankPadding` | `MIN_ROWS = 64` |
-| `_Blocks` | `QUERY = 256`, `ROW = 4096`, `CDF_QUERY = 64`, `TAU_PAIRS = 32`, `SPECIAL_FUNCTION = 128` (points per tile of the inverse beta and gamma, so a lone point matches a batch to the last bit) |
+| `_Blocks` | `QUERY = 256`, `ROW = 4096`, `CDF_QUERY = 64`, `TAU_PAIRS = 32`, `SPECIAL_FUNCTION = 128` (points per tile of the inverse beta and gamma, so a lone point matches a batch to the last bit), `LATTICE_POINTS = 2048` (the most lattice points per block of the multivariate t CDF, R12) |
 | `_RankLattice` | `WINDOW = 24` (window length = WINDOW × √n_pad lattice points, capped at the lattice) |
 | `_InverseBeta` | `HALLEY_STEPS = 8`, `BISECTION_FALLBACK = 64`, `CONVERGED_STEP = 1e-12` (largest last Halley step in log x that counts as converged), `CONTINUED_FRACTION_TERMS = 300` (terms of the forward I_x(a, b)), `ASYMPTOTIC_MIN_LARGE_SHAPE = 15.0` and `ASYMPTOTIC_MAX_SMALL_SHAPE = 1.0` (where x ≥ ½, one shape is at least 15 and the other at most 1, the forward function uses BGRAT, not the continued fraction), `ASYMPTOTIC_TERMS = 30` (BGRAT terms), `ASYMPTOTIC_GAMMA_TERMS = 80` (terms of the incomplete gamma inside BGRAT) |
 | `_InverseGamma` | `HALLEY_STEPS = 8`, `BISECTION_FALLBACK = 64`, `CONVERGED_STEP = 1e-12`, `FORWARD_TERMS = 3000` (terms of the forward P(a, x); about 9·√a are needed near x = a) |

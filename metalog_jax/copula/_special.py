@@ -20,6 +20,13 @@ rounds a probability near 1. They use a form of the incomplete beta function
 specialized to the t's second shape parameter 1/2 (``_t_beta_tail``), and the
 quantile starts from Hill's (1970) approximation (research.md R9).
 
+The multivariate Student-t CDF (``mvt_cdf``) is a randomized lattice rule
+(Genz & Bretz 2002): a chi variate from ``gammaincinv`` scales the limits of a
+multivariate normal probability, which Genz's (1992) separation of variables
+integrates over a Richtmyer (1951) lattice. The shifts come from a fixed key,
+so it is deterministic, and it returns an error estimate with the CDF
+(research.md R12).
+
 Functions:
     betaincinv: Two-sided inverse of the regularized incomplete beta function.
     gammaincinv: Inverse of the regularized lower incomplete gamma function.
@@ -27,9 +34,11 @@ Functions:
     t_cdf_logit: Logit of the Student-t CDF, accurate in both tails.
     t_ppf: Student-t quantile function, through the inverse incomplete beta.
     t_ppf_logit: Student-t quantile function at a logit, accurate in both tails.
+    mvt_cdf: Multivariate Student-t CDF with an error estimate, by a lattice rule.
 
 See Also:
-    metalog_jax.copula.enums: ``_InverseBeta``, ``_InverseGamma`` and ``_InverseT`` iteration settings.
+    metalog_jax.copula.enums: ``_InverseBeta``, ``_InverseGamma`` and ``_InverseT`` iteration settings, ``_MvtCdf`` lattice settings.
+    scipy.stats.multivariate_t: The reference the multivariate t CDF's tests compare against.
     scipy.special.betaincinv: The reference the tests compare against.
     scipy.special.gammaincinv: The reference the tests compare against.
     scipy.stats.t: The reference the t functions' tests compare against.
@@ -51,6 +60,18 @@ References:
     DiDonato, A. R., & Morris, A. H. (1992). Algorithm 708: Significant digit
     computation of the incomplete beta function ratios. ACM Transactions on
     Mathematical Software, 18(3), 360-373. https://doi.org/10.1145/131766.131776
+    Genz, A. (1992). Numerical computation of multivariate normal
+    probabilities. Journal of Computational and Graphical Statistics, 1(2),
+    141-149. https://doi.org/10.1080/10618600.1992.10477010
+    Genz, A., & Bretz, F. (2002). Comparison of methods for the computation of
+    multivariate t probabilities. Journal of Computational and Graphical
+    Statistics, 11(4), 950-971. https://doi.org/10.1198/106186002394
+    Genz, A., & Bretz, F. (2009). Computation of Multivariate Normal and t
+    Probabilities. Lecture Notes in Statistics, 195. Springer.
+    https://doi.org/10.1007/978-3-642-01689-9
+    Richtmyer, R. D. (1951). The evaluation of definite integrals, and a
+    quasi-Monte-Carlo method based on the properties of algebraic numbers.
+    Report LA-1342, Los Alamos Scientific Laboratory.
 """
 
 import math
@@ -61,14 +82,17 @@ import chex
 import jax
 import jax.numpy as jnp
 from jax import lax
-from jax.scipy.special import ndtri
+from jax.scipy.special import log_ndtr, ndtr, ndtri
+from jax.scipy.stats import norm
 
 from metalog_jax.copula.enums import (
     _Blocks,
     _InverseBeta,
     _InverseGamma,
     _InverseT,
+    _MvtCdf,
     _StirlingSeries,
+    _UniformClamp,
 )
 
 # Bernoulli numbers B_2, B_4, ..., B_16. The Stirling series for log Gamma(z) is
@@ -93,6 +117,7 @@ _HUGE: Final = float(jnp.finfo(jnp.float64).max)
 _LOG_TINY: Final = math.log(_TINY)
 _HALF_LOG_PI: Final = 0.5 * math.log(math.pi)  # log Gamma(1/2)
 _LOG_EPS: Final = math.log(_EPS)
+_FIRST_PRIME: Final = 2
 
 
 # A function of the unknown z that returns the residual f(z), the log of its
@@ -1633,3 +1658,372 @@ def t_ppf_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
     """
     (quantile,) = _map_tiles(_t_ppf_logit_tile, _t_arguments(df, logit), (1.0, -1.0))
     return quantile
+
+
+class _Lattice(NamedTuple):
+    """A randomized Richtmyer lattice, with its points cut into blocks.
+
+    A block is a run of at most ``_Blocks.LATTICE_POINTS`` point indices. It
+    is evaluated under every shift at once, each point with its antithetic
+    partner, so a block holds 2 x ``_MvtCdf.SHIFTS`` x its length evaluations.
+
+    Attributes:
+        generators: The lattice's generating vector, shape (d,).
+        shifts: The random shifts, shape (shifts, d).
+        indices: Each block's point indices, shape (blocks, length).
+        weights: 1 for a point index below ``_MvtCdf.POINTS``, 0 for the
+            padding of the last block, shape (blocks, length).
+    """
+
+    generators: chex.Array
+    shifts: chex.Array
+    indices: chex.Array
+    weights: chex.Array
+
+
+class _Ordered(NamedTuple):
+    """One query in integration order, scaled by its conditional deviations.
+
+    Attributes:
+        limits: The upper limits over the diagonal of the Cholesky factor,
+            shape (d,).
+        factor: The Cholesky factor of the reordered correlation matrix, each
+            row over its diagonal entry, shape (d, d).
+    """
+
+    limits: chex.Array
+    factor: chex.Array
+
+
+class _Pivoting(NamedTuple):
+    """The state of the reordering Cholesky factorization of one query.
+
+    Rows are in the caller's variable order and columns in integration order.
+
+    Attributes:
+        factor: The columns of the Cholesky factor found so far, shape (d, d).
+        variance: Each variable's variance given the variables chosen so far.
+        mean: Each variable's mean given the chosen variables at their
+            expected values.
+        remaining: Whether each variable is still to be chosen.
+    """
+
+    factor: chex.Array
+    variance: chex.Array
+    mean: chex.Array
+    remaining: chex.Array
+
+
+def _first_primes(count: int) -> list[int]:
+    """Lists the first primes, by trial division.
+
+    Args:
+        count: How many primes.
+
+    Returns:
+        The primes in increasing order.
+    """
+    primes: list[int] = []
+    candidate = _FIRST_PRIME
+    while len(primes) < count:
+        if all(candidate % prime for prime in primes):
+            primes.append(candidate)
+        candidate += 1
+    return primes
+
+
+def _richtmyer_lattice(dim: int) -> _Lattice:
+    """Builds the randomized lattice of the multivariate t CDF.
+
+    The generators are the square roots of the first ``dim`` primes
+    (Richtmyer 1951), so there is a lattice for any dimension. The shifts are
+    uniform draws from the fixed key ``_MvtCdf.SHIFT_SEED``, so the lattice is
+    the same on every call. The points are cut into the fewest blocks of at
+    most ``_Blocks.LATTICE_POINTS``, all of one length.
+
+    Args:
+        dim: The number of variables d: one coordinate for the radial variate
+            and one for each variable but the last.
+
+    Returns:
+        The lattice, in blocks.
+    """
+    points = _MvtCdf.POINTS.value
+    blocks = -(-points // _Blocks.LATTICE_POINTS.value)
+    length = -(-points // blocks)
+    key = jax.random.PRNGKey(_MvtCdf.SHIFT_SEED.value)
+    indices = jnp.arange(blocks * length, dtype=jnp.float64).reshape(blocks, length)
+    return _Lattice(
+        jnp.sqrt(jnp.asarray(_first_primes(dim), dtype=jnp.float64)),
+        jax.random.uniform(key, (_MvtCdf.SHIFTS.value, dim), dtype=jnp.float64),
+        indices,
+        (indices < points).astype(jnp.float64),
+    )
+
+
+def _lattice_pairs(
+    generators: chex.Array, shifts: chex.Array, indices: chex.Array
+) -> chex.Array:
+    """Evaluates a block's shifted lattice points and their antithetic partners.
+
+    Each coordinate is the fractional part of index x generator + shift,
+    folded by the tent map |2 x - 1|, which makes the integrand periodic
+    (Genz & Bretz 2002). The partner of a point x is 1 - x.
+
+    Args:
+        generators: The generators of the coordinates wanted, shape (k,).
+        shifts: Their shifts, shape (shifts, k).
+        indices: The block's point indices, shape (length,).
+
+    Returns:
+        The coordinates, shape (k, 2 x shifts x length): shift by shift, a
+        shift's points and then their partners, clamped to
+        [``_UniformClamp.EPS``, 1 - ``_UniformClamp.EPS``].
+    """
+    raw = indices * generators[:, None, None] + shifts.T[:, :, None]
+    folded = jnp.abs(2.0 * jnp.mod(raw, 1.0) - 1.0)
+    pairs = jnp.concatenate([folded, 1.0 - folded], axis=-1)
+    clamp = _UniformClamp.EPS.value
+    points = pairs.reshape(generators.shape[0], 2 * shifts.shape[0] * indices.shape[0])
+    return jnp.clip(points, clamp, 1.0 - clamp)
+
+
+def _radial_variates(df: chex.Array, lattice: _Lattice) -> chex.Array:
+    """Evaluates s / sqrt(df) at every lattice point, for s chi with df.
+
+    A multivariate t variate is a normal one over s / sqrt(df). The chi
+    quantile at the lattice's first coordinate w is sqrt(2 P^-1(df / 2, w))
+    (research.md R3). It depends on the lattice and df only, not on the
+    query, so one call computes it once.
+
+    Args:
+        df: The degrees of freedom, a scalar.
+        lattice: The lattice.
+
+    Returns:
+        The radial factors, shape (blocks, 2 x shifts x length).
+    """
+    uniforms = jax.vmap(
+        lambda indices: _lattice_pairs(
+            lattice.generators[:1], lattice.shifts[:, :1], indices
+        )[0]
+    )(lattice.indices)
+    return jnp.sqrt(2.0 * gammaincinv(0.5 * df, uniforms) / df)
+
+
+def _pivot_step(
+    correlation: chex.Array, upper: chex.Array, state: _Pivoting, column: chex.Array
+) -> tuple[_Pivoting, chex.Array]:
+    """Chooses the next variable of the integration order.
+
+    The variable with the smallest probability of being under its limit,
+    given the variables already chosen at their expected values, goes next
+    (Genz & Bretz 2002), and its column of the Cholesky factor is computed.
+    Conditional variances are floored at the float64 spacing, so a singular
+    correlation matrix gives its limit, not a division by zero.
+
+    Args:
+        correlation: The correlation matrix, shape (d, d).
+        upper: The upper limits, shape (d,).
+        state: The factorization so far.
+        column: The index of the column to fill.
+
+    Returns:
+        The updated state and the index of the chosen variable.
+    """
+    deviation = jnp.sqrt(jnp.maximum(state.variance, _EPS))
+    scaled = (upper - state.mean) / deviation
+    chosen = jnp.argmin(jnp.where(state.remaining, ndtr(scaled), jnp.inf))
+    remaining = state.remaining & (jnp.arange(upper.shape[0]) != chosen)
+    entries = (
+        correlation[:, chosen] - state.factor @ state.factor[chosen]
+    ) / deviation[chosen]
+    entries = jnp.where(remaining, entries, 0.0).at[chosen].set(deviation[chosen])
+    # The mean of a standard normal variate truncated above at the limit; a
+    # limit of -inf has no mean, and any order gives its probability, zero.
+    limit = scaled[chosen]
+    expected = jnp.where(
+        limit > -jnp.inf, -jnp.exp(norm.logpdf(limit) - log_ndtr(limit)), 0.0
+    )
+    return (
+        _Pivoting(
+            state.factor.at[:, column].set(entries),
+            state.variance - entries**2,
+            state.mean + entries * expected,
+            remaining,
+        ),
+        chosen,
+    )
+
+
+def _reorder(correlation: chex.Array, upper: chex.Array) -> _Ordered:
+    """Orders one query's variables and factors its correlation matrix.
+
+    Args:
+        correlation: The correlation matrix, shape (d, d).
+        upper: The upper limits, shape (d,).
+
+    Returns:
+        The limits and the Cholesky factor in integration order, each row
+        over the factor's diagonal entry.
+    """
+    dim = upper.shape[0]
+    start = _Pivoting(
+        jnp.zeros_like(correlation),
+        jnp.diagonal(correlation),
+        jnp.zeros_like(upper),
+        jnp.ones(dim, dtype=bool),
+    )
+    state, order = lax.scan(
+        lambda state, column: _pivot_step(correlation, upper, state, column),
+        start,
+        jnp.arange(dim),
+    )
+    factor = state.factor[order]
+    diagonal = jnp.diagonal(factor)
+    return _Ordered(upper[order] / diagonal, factor / diagonal[:, None])
+
+
+def _separated_integrand(
+    ordered: _Ordered, radial: chex.Array, uniforms: chex.Array
+) -> chex.Array:
+    """Evaluates the separated integrand at one block of lattice points.
+
+    Genz's (1992) separation of variables: given the radial factor r and the
+    normal variates y_1, ..., y_(i-1) of the variables before it, variable i
+    is under its limit with probability e_i = Phi(r b_i - sum_j l_ij y_j), in
+    the scaled limits and factor of ``_Ordered``; y_i is the quantile at
+    w_i e_i, and the integrand is the product of the e_i.
+
+    Args:
+        ordered: The query in integration order.
+        radial: The block's radial factors, shape (points,).
+        uniforms: The block's lattice coordinates for every variable but the
+            last, shape (d - 1, points).
+
+    Returns:
+        The integrand at each point, shape (points,).
+    """
+    dim = ordered.limits.shape[0]
+    clamp = _UniformClamp.EPS.value
+
+    def step(
+        carry: tuple[chex.Array, chex.Array, chex.Array],
+        inputs: tuple[chex.Array, chex.Array, chex.Array, chex.Array],
+    ) -> tuple[tuple[chex.Array, chex.Array, chex.Array], None]:
+        mean, probability, product = carry
+        uniform, column, limit, variable = inputs
+        variate = ndtri(jnp.clip(uniform * probability, clamp, 1.0 - clamp))
+        mean = mean + variate[:, None] * column
+        probability = ndtr(radial * limit - mean[:, variable])
+        return (mean, probability, product * probability), None
+
+    first = ndtr(radial * ordered.limits[0])
+    start = (jnp.zeros((radial.shape[0], dim)), first, first)
+    inputs = (
+        uniforms,
+        ordered.factor.T[:-1],
+        ordered.limits[1:],
+        jnp.arange(1, dim),
+    )
+    (_, _, product), _ = lax.scan(step, start, inputs)
+    return product
+
+
+def _mvt_cdf_point(
+    lattice: _Lattice, radial: chex.Array, correlation: chex.Array, upper: chex.Array
+) -> tuple[chex.Array, chex.Array]:
+    """Integrates the multivariate t CDF at one query point.
+
+    Args:
+        lattice: The lattice.
+        radial: The radial factors, shape (blocks, 2 x shifts x length).
+        correlation: The correlation matrix, shape (d, d).
+        upper: The upper limits, shape (d,).
+
+    Returns:
+        The CDF and its error estimate, both scalars.
+    """
+    ordered = _reorder(correlation, upper)
+    shifts = _MvtCdf.SHIFTS.value
+
+    def shift_sums(block: tuple[chex.Array, chex.Array, chex.Array]) -> chex.Array:
+        indices, weights, block_radial = block
+        uniforms = _lattice_pairs(
+            lattice.generators[1:], lattice.shifts[:, 1:], indices
+        )
+        integrand = _separated_integrand(ordered, block_radial, uniforms)
+        return jnp.sum(integrand.reshape(shifts, -1) * jnp.tile(weights, 2), axis=1)
+
+    sums = lax.map(shift_sums, (lattice.indices, lattice.weights, radial))
+    estimates = jnp.sum(sums, axis=0) / (2 * _MvtCdf.POINTS.value)
+    standard_error = jnp.std(estimates, ddof=1) / math.sqrt(shifts)
+    return jnp.mean(estimates), _MvtCdf.ERROR_MULTIPLIER.value * standard_error
+
+
+@jax.jit
+def mvt_cdf(
+    df: chex.Array, correlation: chex.Array, upper: chex.Array
+) -> tuple[chex.Array, chex.Array]:
+    """Evaluates the multivariate Student-t CDF with an error estimate.
+
+    Returns P(X_1 <= b_1, ..., X_d <= b_d) for X multivariate t with ``df``
+    degrees of freedom and the given correlation matrix (research.md R12).
+    X is a normal vector over s / sqrt(df) with s chi distributed, so the CDF
+    is the mean over s of a multivariate normal probability (Genz & Bretz
+    2002). That probability is integrated by Genz's (1992) separation of
+    variables, after each query's variables are reordered so the ones least
+    likely to be under their limits come first.
+
+    The integral runs over a rank-1 Richtmyer (1951) lattice of
+    ``_MvtCdf.POINTS`` points, each with its antithetic partner, under
+    ``_MvtCdf.SHIFTS`` random shifts drawn from the fixed key
+    ``_MvtCdf.SHIFT_SEED``. The CDF is the mean over the shifts, and the
+    error estimate is ``_MvtCdf.ERROR_MULTIPLIER`` times their standard
+    error. The lattice has generators for any d; the accuracy the lattice is
+    sized for holds for d up to 20.
+
+    Nothing is random between calls, and each query is integrated on its own
+    through blocks of at most ``_Blocks.LATTICE_POINTS`` lattice points, so a query
+    gives bit-for-bit the same result alone as in a batch, on one backend
+    (research.md R22), and working memory doesn't grow with the number of
+    queries. The chi quantiles, one per lattice point, are computed once per
+    call. Reverse-mode gradients aren't supported.
+
+    Args:
+        df: The degrees of freedom, a positive float64 scalar.
+        correlation: The correlation matrix, shape (d, d).
+        upper: The upper limits b on the t scale, shape (m, d).
+
+    Returns:
+        The pair (p, error), each of shape (m,): the CDF at each query and
+        its error estimate.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> p, error = mvt_cdf(jnp.array(4.0), jnp.eye(2), jnp.zeros((1, 2)))
+        >>> print(round(float(p[0]), 3), bool(error[0] < 1e-3))
+        0.25 True
+
+    References:
+        Genz, A. (1992). Numerical computation of multivariate normal
+        probabilities. Journal of Computational and Graphical Statistics,
+        1(2), 141-149. https://doi.org/10.1080/10618600.1992.10477010
+        Genz, A., & Bretz, F. (2002). Comparison of methods for the
+        computation of multivariate t probabilities. Journal of Computational
+        and Graphical Statistics, 11(4), 950-971.
+        https://doi.org/10.1198/106186002394
+        Genz, A., & Bretz, F. (2009). Computation of Multivariate Normal and
+        t Probabilities. Lecture Notes in Statistics, 195. Springer.
+        https://doi.org/10.1007/978-3-642-01689-9
+        Richtmyer, R. D. (1951). The evaluation of definite integrals, and a
+        quasi-Monte-Carlo method based on the properties of algebraic
+        numbers. Report LA-1342, Los Alamos Scientific Laboratory.
+    """
+    df, correlation = _t_arguments(df, correlation)
+    upper = jnp.asarray(upper, dtype=jnp.float64)
+    lattice = _richtmyer_lattice(upper.shape[-1])
+    radial = _radial_variates(df, lattice)
+    return lax.map(
+        lambda limits: _mvt_cdf_point(lattice, radial, correlation, limits), upper
+    )

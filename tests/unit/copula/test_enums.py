@@ -59,7 +59,7 @@ _PUBLIC_ENUMS = (
 
 _TUNING_ENUMS = (
     ("rank_padding", _RankPadding, ("MIN_ROWS",)),
-    ("blocks", _Blocks, ("QUERY", "ROW", "CDF_QUERY", "TAU_PAIRS")),
+    ("blocks", _Blocks, ("QUERY", "ROW", "CDF_QUERY", "TAU_PAIRS", "LATTICE_POINTS")),
     ("rank_lattice", _RankLattice, ("WINDOW",)),
     ("inverse_beta", _InverseBeta, ("HALLEY_STEPS", "BISECTION_FALLBACK")),
     ("inverse_gamma", _InverseGamma, ("HALLEY_STEPS", "BISECTION_FALLBACK")),
