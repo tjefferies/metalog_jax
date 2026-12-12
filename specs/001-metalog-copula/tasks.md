@@ -224,7 +224,7 @@ Single-package library: `metalog_jax/copula/` for code, `tests/unit/copula/`, `t
 - [X] T080 [US5] Starting PR 6 per the PR mapping: add HDR tests to `tests/unit/copula/test_sampling.py`, replacing T020's `NotImplementedError` case: variable j uses HDR `variable = variable_ids[j]` and draw i uses trial `trial + i`; the empirical beta row choice uses `row_stream_id`; identical draws on repeat; the uniform streams of IDs 101, 205 and 330 identical when ID 400 is added; identical samples from HDR and jax.random given identical uniforms, for both families, joint and conditional (FR-017); conditional sampling keys non-`EQUAL` variables by ID, and an `EQUAL` variable draws nothing; an empirical beta model and a t model of the same IDs draw from the same streams; with the columns reordered, empirical beta `rvs` under HDR identical with the columns permuted, and a conditioned scenario's uniform streams identical for both families, with its samples not compared (FR-018)
 - [X] T081 [US5] Add seed-batch tests to `tests/unit/copula/test_sampling.py` (FR-016, R22): `jax.vmap` of `rvs` and `copula_rvs` over a batch of seeds, and over the HDR `trial` and the other HDR coordinates, with `size` static, is identical to sampling each alone, for both families
 - [ ] T082 [P] [US5] Add to `tests/property/test_copula_properties.py` (R19): each variable's uniform stream is unchanged when another variable is added; reordering the variables permutes an empirical beta model's sample columns bit for bit, and leaves both families' uniform streams unchanged
-- [ ] T083 [P] [US5] Add quickstart.md scenario 7 to `tests/integration/test_copula.py`
+- [X] T083 [P] [US5] Add quickstart.md scenario 7 to `tests/integration/test_copula.py`
 
 ### Implementation for User Story 5
 
