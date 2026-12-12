@@ -295,8 +295,9 @@ class _InverseGamma(Enum):
             left, for any point it leaves unconverged.
         CONVERGED_STEP: A last Halley step in log x at most this size counts
             as converged; a point with a larger one gets the bisection steps.
-        FORWARD_TERMS: Terms of the series or continued fraction of the
-            forward function P(a, x). Near x = a both need about 9 sqrt(a)
+        FORWARD_TERMS: The most terms of the series or continued fraction of
+            the forward function P(a, x); a tile of points stops sooner, once
+            all of them have settled. Near x = a both need about 9 sqrt(a)
             terms: at a = 1e5, 2000 leave a relative error near 1e-12 and 3000
             reach rounding. Larger a needs more.
     """

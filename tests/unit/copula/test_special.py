@@ -202,6 +202,27 @@ _GAMMA_CASES = (
     },
 )
 
+# A wide grid for gammaincinv: shape parameters across the R3 range, and
+# probabilities from the deep lower tail to the top of the range. Its points
+# need very different numbers of forward-function terms (a few at small a,
+# thousands near the median at a = 1e5), and the grid fills several
+# special-function tiles, so slow and fast points share tiles.
+_GAMMA_WIDE_SHAPES = np.logspace(np.log10(0.25), 5.0, 29)
+_GAMMA_WIDE_PROBABILITIES = np.concatenate(
+    [
+        (1e-300, 1e-200, 1e-100, 1e-30, 1e-16, 1e-8, 1e-3),
+        np.linspace(0.05, 0.95, 7),
+        (1 - 1e-3, 1 - 1e-8, 1 - 1e-12, 1 - 1e-16),
+    ]
+)
+
+# Quantiles below this are left out of the wide grid: near the smallest normal
+# float64 neither scipy nor a float64 result resolves them.
+_GAMMA_WIDE_MIN_QUANTILE = 1e-290
+
+# Every this-many-th point of the wide grid is solved alone.
+_GAMMA_WIDE_ALONE_STRIDE = 7
+
 # The gamma round trip runs only where p <= 0.9. Above that the quantile's
 # sensitivity to p, p / (x * pdf(x)), grows without bound (about 4e8 at
 # p = 1 - 1e-10 with a = 1), so rounding p to float64 alone moves x by more
@@ -279,6 +300,22 @@ def _all_gamma_arguments():
     p = [np.asarray(c["probability"], dtype=np.float64) for c in _GAMMA_CASES]
     a = [np.full_like(pc, c["a"]) for pc, c in zip(p, _GAMMA_CASES, strict=True)]
     return np.concatenate(a), np.concatenate(p)
+
+
+def _wide_gamma_arguments():
+    """Builds the wide gamma grid, with scipy's quantiles.
+
+    Returns:
+        The arrays (a, p, x) over every pair of ``_GAMMA_WIDE_SHAPES`` and
+        ``_GAMMA_WIDE_PROBABILITIES`` whose quantile x, from
+        ``scipy.special.gammaincinv``, is at least
+        ``_GAMMA_WIDE_MIN_QUANTILE``.
+    """
+    a, p = np.meshgrid(_GAMMA_WIDE_SHAPES, _GAMMA_WIDE_PROBABILITIES, indexing="ij")
+    a, p = a.reshape(-1), p.reshape(-1)
+    x = special.gammaincinv(a, p)
+    keep = x >= _GAMMA_WIDE_MIN_QUANTILE
+    return a[keep], p[keep], x[keep]
 
 
 class BetaincinvTest(parameterized.TestCase):
@@ -469,6 +506,32 @@ class GammaincinvTest(parameterized.TestCase):
         batched = gammaincinv(a, p)
 
         for index in range(a.size):
+            with self.subTest(index=index):
+                np.testing.assert_array_equal(
+                    gammaincinv(a[index], p[index]), batched[index]
+                )
+
+    def test_matches_scipy_across_a_wide_grid(self):
+        """The quantiles match scipy where points need few terms or thousands."""
+        a, p, expected = _wide_gamma_arguments()
+
+        x = gammaincinv(a, p)
+
+        # R1 and R3 target relative error; see _SCIPY_RTOL.
+        np.testing.assert_allclose(x, expected, rtol=_SCIPY_RTOL, atol=0)
+
+    def test_single_point_is_identical_to_its_entry_in_a_mixed_batch(self):
+        """A point alone is bit-for-bit its entry among slower and faster points.
+
+        The forward function stops a tile once all its points have settled, so
+        a point's neighbours set how many steps its tile runs. They must not
+        change its result.
+        """
+        a, p, _ = _wide_gamma_arguments()
+
+        batched = gammaincinv(a, p)
+
+        for index in range(0, a.size, _GAMMA_WIDE_ALONE_STRIDE):
             with self.subTest(index=index):
                 np.testing.assert_array_equal(
                     gammaincinv(a[index], p[index]), batched[index]

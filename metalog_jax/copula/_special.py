@@ -343,48 +343,79 @@ def _log_gamma_prefactor(a: chex.Array, x: chex.Array) -> chex.Array:
     )
 
 
-def _gamma_series(a: chex.Array, x: chex.Array, terms: int) -> chex.Array:
+def _gamma_series(
+    a: chex.Array, x: chex.Array, terms: int, active: chex.Array
+) -> chex.Array:
     """Sums the power series of P(a, x) Gamma(a + 1) e^x / x^a (DLMF section 8.7).
 
     The sum is 1 + x / (a + 1) + x^2 / ((a + 1)(a + 2)) + ...
 
+    A point stops taking terms at the first one that leaves its sum unchanged,
+    and the loop ends when every point of the tile has stopped, or after
+    ``terms`` terms. Below x = a + 1 the terms decrease, so every later term
+    would leave the sum unchanged too: the result is bit-for-bit the sum of
+    all ``terms`` terms. A point's sum depends only on its own terms, so it is
+    the same alone as in a batch (research.md R22).
+
     Args:
         a: Shape parameters.
-        x: Points, best below a + 1.
-        terms: Terms after the first.
+        x: Points below a + 1.
+        terms: The most terms after the first.
+        active: Which points to evaluate; the others return 1 at once.
 
     Returns:
         The series, elementwise.
     """
 
-    def body(index, state):
-        term, total = state
+    def keep_going(state):
+        index, _, _, running = state
+        return (index < terms) & jnp.any(running)
+
+    def body(state):
+        index, term, total, running = state
         term = term * x / (a + index + 1.0)
-        return term, total + term
+        grown = jnp.where(running, total + term, total)
+        # A sum that isn't finite has nothing left to settle; it stops too.
+        return index + 1, term, grown, running & (jnp.abs(grown - total) > 0.0)
 
     ones = jnp.ones_like(x)
-    _, total = lax.fori_loop(0, terms, body, (ones, ones))
+    start = (jnp.zeros((), dtype=jnp.int32), ones, ones, active)
+    _, _, total, _ = lax.while_loop(keep_going, body, start)
     return total
 
 
-def _gamma_continued_fraction(a: chex.Array, x: chex.Array, terms: int) -> chex.Array:
+def _gamma_continued_fraction(
+    a: chex.Array, x: chex.Array, terms: int, active: chex.Array
+) -> chex.Array:
     """Evaluates the continued fraction of Q(a, x) e^x Gamma(a) / x^a.
 
     Legendre's continued fraction (DLMF section 8.9) in its even contraction,
     1 / (x + 1 - a - 1 (1 - a) / (x + 3 - a - ...)), evaluated by the
     modified Lentz algorithm.
 
+    A point stops taking partial fractions at the first step whose factor is
+    within one ulp of 1 (``_settled``), and the loop ends when every point of
+    the tile has stopped, or after ``terms`` steps. A point's value depends
+    only on its own steps, so it is the same alone as in a batch (research.md
+    R22).
+
     Args:
         a: Shape parameters.
-        x: Points, best at or above a + 1.
-        terms: Partial fractions after the first.
+        x: Points at or above a + 1.
+        terms: The most partial fractions after the first.
+        active: Which points to evaluate; the others return their first
+            partial fraction at once.
 
     Returns:
         The continued fraction, elementwise.
     """
 
-    def body(index, state):
-        c, d, value = state
+    def keep_going(state):
+        index, _, _, _, running = state
+        return (index < terms) & jnp.any(running)
+
+    def body(state):
+        index, c, d, value, running = state
         n = index + 1.0
         numerator = -n * (n - a)
         denominator = x + 2.0 * n + 1.0 - a
@@ -392,11 +423,21 @@ def _gamma_continued_fraction(a: chex.Array, x: chex.Array, terms: int) -> chex.
         d = 1.0 / jnp.where(jnp.abs(d) < _TINY, _TINY, d)
         c = denominator + numerator / c
         c = jnp.where(jnp.abs(c) < _TINY, _TINY, c)
-        return c, d, value * _settled(c * d)
+        factor = _settled(c * d)
+        value = jnp.where(running, value * factor, value)
+        # A factor that isn't finite has nothing left to settle; it stops too.
+        return index + 1, c, d, value, running & (jnp.abs(factor - 1.0) > 0.0)
 
     first = x + 1.0 - a
     d = 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
-    _, _, value = lax.fori_loop(0, terms, body, (jnp.full_like(x, 1.0 / _TINY), d, d))
+    start = (
+        jnp.zeros((), dtype=jnp.int32),
+        jnp.full_like(x, 1.0 / _TINY),
+        d,
+        d,
+        active,
+    )
+    _, _, _, value, _ = lax.while_loop(keep_going, body, start)
     return value
 
 
@@ -431,12 +472,13 @@ def _gammainc_pair(
     continued fraction gives Q and P = 1 - Q. Each is accurate to full relative
     precision on the side it computes, the smaller one. Both come divided by
     exp(log_unit), so a value near 1e-300 is never formed (XLA's CPU backend
-    flushes subnormal floats to 0).
+    flushes subnormal floats to 0). Each point takes terms on its own side
+    only, and only until they settle.
 
     Args:
         a: Shape parameters.
         x: Positive points.
-        terms: Terms of the series and of the continued fraction.
+        terms: The most terms of the series and of the continued fraction.
         log_unit: The log of the unit the results are divided by.
 
     Returns:
@@ -444,8 +486,8 @@ def _gammainc_pair(
     """
     log_prefactor = _log_gamma_prefactor(a, x)
     use_series = x < a + 1.0
-    lower = _gamma_series(a, x, terms) / a
-    upper = _gamma_continued_fraction(a, x, terms)
+    lower = _gamma_series(a, x, terms, use_series) / a
+    upper = _gamma_continued_fraction(a, x, terms, ~use_series)
     scaled = jnp.exp(log_prefactor - log_unit) * jnp.where(use_series, lower, upper)
     p, q = _complements(use_series, scaled, log_unit)
     return p, q, log_prefactor
@@ -1234,10 +1276,15 @@ def gammaincinv(a: chex.Array, p: chex.Array) -> chex.Array:
     sized for a up to 1e5, where the accuracy target, about 1e-12 relative
     against ``scipy.special.gammaincinv``, holds.
 
-    Every step is elementwise with fixed iteration counts, so the function
-    works under ``jax.jit`` and ``jax.vmap``, and a point gives bit-for-bit the
-    same result alone as in a batch, on one backend (research.md R22).
-    Quantiles below the smallest normal float64 are not resolved.
+    The solver's steps are elementwise with fixed counts. The forward
+    function's series and continued fraction stop once every point of a tile
+    has settled, each point at its own last term, so a point costs the terms
+    it needs and not ``_InverseGamma.FORWARD_TERMS``. The function works under
+    ``jax.jit`` and ``jax.vmap``, and a point gives bit-for-bit the same result
+    alone as in a batch, on one backend (research.md R22). Forward-mode
+    derivatives work; reverse-mode ones don't, because the forward function's
+    loops are ``lax.while_loop``. Quantiles below the smallest normal float64
+    are not resolved.
 
     Args:
         a: Shape parameters, positive, float64.
