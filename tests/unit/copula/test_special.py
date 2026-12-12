@@ -35,13 +35,27 @@ checked against 60-digit mpmath to within 2e-13. Points where scipy itself
 fails are left out: ``scipy.stats.t.ppf`` caps its result near 4.7e153 at
 df = 0.5, so that case stops at a logit of 100, and returns infinity at
 df = 2.5 for a probability of sigmoid(-600), so that case stops at 300.
+
+The multivariate t CDF (research.md R12) is ``mvt_cdf(df, correlation,
+upper)``: the degrees of freedom first, as the t functions take them, then the
+(d, d) correlation matrix and the (m, d) upper limits on the t scale. It
+returns the pair (p, error), each of shape (m,): the probability that every
+variable is at most its limit, and an error estimate, ``_MvtCdf.ERROR_MULTIPLIER``
+standard errors across the lattice's shifts. It is checked against Dunnett &
+Sobel's (1954) closed form at two dimensions, against
+``scipy.stats.multivariate_t.cdf`` at 2 to 20 dimensions, in the comonotone
+limit, and for identical results on repeated calls.
 """
+
+import functools
+import itertools
 
 import jax
 import numpy as np
 from absl.testing import absltest, parameterized
 from scipy import special, stats
 
+from metalog_jax.copula import _special
 from metalog_jax.copula._special import (
     betaincinv,
     gammaincinv,
@@ -50,6 +64,7 @@ from metalog_jax.copula._special import (
     t_ppf,
     t_ppf_logit,
 )
+from tests.unit.copula import reference
 
 # research.md R1 sets the solver's target at a relative error of about 1e-12
 # over a, b in [0.5, 1e5] and p from 1e-300 to 1 - 1e-16. R3 names the same
@@ -894,6 +909,328 @@ class StudentTTest(parameterized.TestCase):
                 np.testing.assert_array_equal(
                     function(df[index], value[index]), batched[index]
                 )
+
+
+# research.md R12 sets the multivariate t CDF's target: an absolute error of at
+# most 1e-4 for 2 to 20 dimensions, correlations up to 0.95 in size and 2 to 50
+# degrees of freedom. The same number bounds the error estimate the function
+# returns. Against Dunnett & Sobel's closed form the whole tolerance belongs to
+# the function. Against scipy it also covers the reference's own error: scipy
+# integrates with a randomized lattice too. At the sizes of
+# _MVT_REFERENCE_MAXPTS its own error estimate (three standard errors) is at
+# most about 4e-5 over the cases below, the worst where every limit is at its 0.9
+# quantile and the variables alternate in sign, and the values used here are
+# within 1.1e-5 of a lattice 16 times larger for every case with correlations
+# of 0.95 and df of 2 or 4. That leaves the function about 9e-5.
+_MVT_ATOL = 1e-4
+
+_MVT_DF = (2, 4, 10, 50)
+
+# The closed-form grid: every pair of these limits, from the lower tail to the
+# upper, under each correlation.
+_BIVARIATE_RHO = (-0.95, -0.5, 0.0, 0.5, 0.95)
+_BIVARIATE_LIMITS = (-3.0, -1.0, 0.0, 0.5, 2.0, 6.0)
+
+# The scipy grid's correlation matrices have one size of correlation, rho,
+# between every pair. With "alternating" the variables alternate in sign, so
+# neighbours correlate at -rho; at two dimensions that is the plain negative
+# correlation.
+_MVT_STRUCTURES = (
+    {"label": "positive_0_5", "rho": 0.5, "alternating": False},
+    {"label": "positive_0_95", "rho": 0.95, "alternating": False},
+    {"label": "alternating_0_95", "rho": 0.95, "alternating": True},
+)
+
+# Dimensions with every degrees of freedom under every structure.
+_MVT_FULL_DIMS = (2, 3, 5, 10)
+
+# At 20 dimensions the scipy reference costs seconds per point, so the grid
+# keeps one structure per degrees of freedom: every df, each structure at least
+# once.
+_MVT_LARGE_DIM = 20
+_MVT_LARGE_DIM_STRUCTURES = (
+    (2, "alternating_0_95"),
+    (4, "positive_0_95"),
+    (10, "positive_0_5"),
+    (50, "alternating_0_95"),
+)
+
+# Each case's upper limits are t quantiles of these uniforms, the scale a
+# copula CDF is asked on: every variable at its median (an orthant
+# probability), a ramp from 0.6 to 0.99 across the variables, and every
+# variable at 0.9.
+_MVT_MEDIAN = 0.5
+_MVT_RAMP = (0.6, 0.99)
+_MVT_UPPER = 0.9
+
+# scipy's maxpts by dimension, raised from its default of 1000 per dimension
+# until the reference's error is well inside _MVT_ATOL (see there).
+# scipy.stats.multivariate_t.cdf has no abseps argument (only the normal's CDF
+# does), so the lattice size is the one accuracy setting, and the seed makes
+# the reference repeatable.
+_MVT_REFERENCE_MAXPTS = {
+    2: 200_000,
+    3: 400_000,
+    5: 400_000,
+    10: 1_000_000,
+    20: 2_000_000,
+}
+_MVT_REFERENCE_SEED = 0
+
+# The comonotone limit: as every correlation tends to 1 the variables become
+# one variable, and the CDF tends to the univariate t CDF at the smallest
+# limit. At 1 - _COMONOTONE_GAP the difference of two variables is
+# sqrt(2 * gap) = 1.4e-4 times a t variate, and the limits are at least
+# _COMONOTONE_SPACING apart, so the CDF is within 1e-7 of its limit even at
+# df = 2: far inside _MVT_ATOL.
+_COMONOTONE_GAP = 1e-8
+_COMONOTONE_SPACING = 1.0
+_COMONOTONE_SHIFTS = (-2.0, -0.5, 1.0)
+_COMONOTONE_CASES = tuple(
+    {"testcase_name": f"d{dim}_df{df}", "dim": dim, "df": df}
+    for dim, df in itertools.product((2, 5), (2, 50))
+)
+
+# The case the repeated-call check runs twice.
+_REPEATED_CASE = {"dim": 5, "df": 4, "rho": 0.5, "alternating": True}
+
+
+def _mvt_cdf(df, correlation, upper):
+    """Calls mvt_cdf and returns its two results as NumPy arrays.
+
+    The function is looked up on the module at call time, so this file's
+    other tests don't depend on it.
+
+    Args:
+        df: The degrees of freedom, a scalar.
+        correlation: The correlation matrix, shape (d, d).
+        upper: The upper limits, shape (m, d).
+
+    Returns:
+        The arrays (p, error), each of shape (m,): the CDF at each point and
+        its error estimate.
+    """
+    p, error = _special.mvt_cdf(df, correlation, upper)
+    return np.asarray(p), np.asarray(error)
+
+
+def _one_size_correlation(dim, rho, *, alternating):
+    """Builds a correlation matrix whose off-diagonal entries all have size rho.
+
+    Args:
+        dim: The number of variables d.
+        rho: The size of every correlation, in [0, 1).
+        alternating: Whether the variables alternate in sign, which makes the
+            correlation of variables i and j equal to rho * (-1)^(i + j).
+
+    Returns:
+        The (d, d) correlation matrix.
+    """
+    signs = (-1.0) ** np.arange(dim) if alternating else np.ones(dim)
+    correlation = rho * np.outer(signs, signs)
+    np.fill_diagonal(correlation, 1.0)
+    return correlation
+
+
+def _mvt_grid_upper(dim, df):
+    """Builds the scipy grid's upper limits for one dimension and df.
+
+    Args:
+        dim: The number of variables d.
+        df: The degrees of freedom.
+
+    Returns:
+        The (3, d) limits: t quantiles of the median, ramp and upper uniforms.
+    """
+    uniforms = np.stack(
+        [
+            np.full(dim, _MVT_MEDIAN),
+            np.linspace(*_MVT_RAMP, dim),
+            np.full(dim, _MVT_UPPER),
+        ]
+    )
+    return stats.t.ppf(uniforms, df)
+
+
+def _mvt_grid_cases():
+    """Lists the scipy grid as named parameters.
+
+    Returns:
+        A tuple of cases, each with dim, df, rho and alternating: every
+        structure and df at the dimensions of _MVT_FULL_DIMS, then the
+        20-dimensional cases of _MVT_LARGE_DIM_STRUCTURES.
+    """
+    structures = {structure["label"]: structure for structure in _MVT_STRUCTURES}
+    full = itertools.product(_MVT_FULL_DIMS, _MVT_DF, _MVT_STRUCTURES)
+    large = (
+        (_MVT_LARGE_DIM, df, structures[label])
+        for df, label in _MVT_LARGE_DIM_STRUCTURES
+    )
+    return tuple(
+        {
+            "testcase_name": f"d{dim}_df{df}_{structure['label']}",
+            "dim": dim,
+            "df": df,
+            "rho": structure["rho"],
+            "alternating": structure["alternating"],
+        }
+        for dim, df, structure in itertools.chain(full, large)
+    )
+
+
+_MVT_GRID_CASES = _mvt_grid_cases()
+
+
+@functools.cache
+def _mvt_grid_result(dim, df, rho, alternating):
+    """Evaluates mvt_cdf on one scipy grid case, once per test run.
+
+    Args:
+        dim: The number of variables d.
+        df: The degrees of freedom.
+        rho: The size of every correlation.
+        alternating: Whether the variables alternate in sign.
+
+    Returns:
+        The arrays (p, error), each of shape (3,).
+    """
+    correlation = _one_size_correlation(dim, rho, alternating=alternating)
+    return _mvt_cdf(df, correlation, _mvt_grid_upper(dim, df))
+
+
+def _scipy_mvt_cdf(dim, df, rho, alternating):
+    """Evaluates scipy's multivariate t CDF on one scipy grid case.
+
+    Args:
+        dim: The number of variables d.
+        df: The degrees of freedom.
+        rho: The size of every correlation.
+        alternating: Whether the variables alternate in sign.
+
+    Returns:
+        The reference CDF at the case's three points, shape (3,).
+    """
+    return stats.multivariate_t.cdf(
+        _mvt_grid_upper(dim, df),
+        shape=_one_size_correlation(dim, rho, alternating=alternating),
+        df=df,
+        maxpts=_MVT_REFERENCE_MAXPTS[dim],
+        random_state=_MVT_REFERENCE_SEED,
+    )
+
+
+def _comonotone_upper(dim):
+    """Builds upper limits whose smallest entry isn't the first variable's.
+
+    Args:
+        dim: The number of variables d.
+
+    Returns:
+        The (m, d) limits: one row per shift of _COMONOTONE_SHIFTS, each row
+        spaced _COMONOTONE_SPACING apart and rotated by one variable.
+    """
+    row = np.roll(_COMONOTONE_SPACING * np.arange(dim), 1)
+    return np.asarray(_COMONOTONE_SHIFTS)[:, None] + row
+
+
+class MvtCdfTest(parameterized.TestCase):
+    """Tests the multivariate t CDF against closed forms and scipy."""
+
+    @parameterized.named_parameters(
+        {"testcase_name": f"df{df}_rho{rho}", "df": df, "rho": rho}
+        for df, rho in itertools.product(_MVT_DF, _BIVARIATE_RHO)
+    )
+    def test_matches_dunnett_sobel_at_two_dimensions(self, df, rho):
+        """The bivariate CDF matches Dunnett & Sobel's closed form.
+
+        Args:
+            df: The degrees of freedom, an integer as the closed form needs.
+            rho: The correlation.
+        """
+        upper = np.array(list(itertools.product(_BIVARIATE_LIMITS, repeat=2)))
+        correlation = _one_size_correlation(2, abs(rho), alternating=rho < 0)
+
+        p, _ = _mvt_cdf(df, correlation, upper)
+
+        # R12 target absolute error against an exact reference; see _MVT_ATOL.
+        np.testing.assert_allclose(
+            p, reference.dunnett_sobel_cdf(upper, rho, df), rtol=0, atol=_MVT_ATOL
+        )
+
+    @parameterized.named_parameters(*_MVT_GRID_CASES)
+    def test_matches_scipy(self, dim, df, rho, alternating):
+        """The CDF matches scipy.stats.multivariate_t.cdf on a raised lattice.
+
+        Args:
+            dim: The number of variables d.
+            df: The degrees of freedom.
+            rho: The size of every correlation.
+            alternating: Whether the variables alternate in sign.
+        """
+        expected = _scipy_mvt_cdf(dim, df, rho, alternating)
+
+        p, _ = _mvt_grid_result(dim, df, rho, alternating)
+
+        # R12 target absolute error, which here includes scipy's own
+        # integration error; see _MVT_ATOL.
+        np.testing.assert_allclose(p, expected, rtol=0, atol=_MVT_ATOL)
+
+    @parameterized.named_parameters(*_MVT_GRID_CASES)
+    def test_error_estimate_is_within_the_target(self, dim, df, rho, alternating):
+        """Each point's error estimate is a number from 0 to the R12 target.
+
+        Args:
+            dim: The number of variables d.
+            df: The degrees of freedom.
+            rho: The size of every correlation.
+            alternating: Whether the variables alternate in sign.
+        """
+        p, error = _mvt_grid_result(dim, df, rho, alternating)
+
+        self.assertEqual(error.shape, p.shape)
+        self.assertGreaterEqual(error.min(), 0.0)
+        # R12 sizes the lattice so the estimate stays within the target; see
+        # _MVT_ATOL.
+        self.assertLessEqual(error.max(), _MVT_ATOL)
+
+    @parameterized.named_parameters(*_COMONOTONE_CASES)
+    def test_tends_to_the_univariate_cdf_in_the_comonotone_limit(self, dim, df):
+        """With correlations near 1 the CDF is the t CDF at the smallest limit.
+
+        Args:
+            dim: The number of variables d.
+            df: The degrees of freedom.
+        """
+        upper = _comonotone_upper(dim)
+        correlation = _one_size_correlation(
+            dim, 1.0 - _COMONOTONE_GAP, alternating=False
+        )
+
+        p, _ = _mvt_cdf(df, correlation, upper)
+
+        # R12 target absolute error; the distance from the limit is far
+        # smaller, see _COMONOTONE_GAP.
+        np.testing.assert_allclose(
+            p, stats.t.cdf(upper.min(axis=-1), df), rtol=0, atol=_MVT_ATOL
+        )
+
+    def test_repeated_calls_give_identical_results(self):
+        """A second call returns bit-for-bit the same CDF and error estimate.
+
+        The lattice's shifts come from a fixed key, so nothing varies between
+        calls (research.md R12, R22).
+        """
+        dim, df = _REPEATED_CASE["dim"], _REPEATED_CASE["df"]
+        correlation = _one_size_correlation(
+            dim, _REPEATED_CASE["rho"], alternating=_REPEATED_CASE["alternating"]
+        )
+        upper = _mvt_grid_upper(dim, df)
+
+        first_p, first_error = _mvt_cdf(df, correlation, upper)
+        second_p, second_error = _mvt_cdf(df, correlation, upper)
+
+        np.testing.assert_array_equal(second_p, first_p)
+        np.testing.assert_array_equal(second_error, first_error)
 
 
 if __name__ == "__main__":
