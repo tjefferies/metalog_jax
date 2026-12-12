@@ -973,7 +973,12 @@ class EnvelopeErrorTest(_EnvelopeTestCase):
     def test_family_without_a_loader_raises_not_implemented_error(self):
         """A family with no entry in _FAMILY_LOADERS can't load yet."""
         text = self._edited(lambda p: p.update(family=1, estimator=1))
-        with self.assertRaisesRegex(NotImplementedError, "STUDENT_T"):
+        loaders = dict(copula_base._FAMILY_LOADERS)
+        del loaders[CopulaFamily.STUDENT_T]
+        with (
+            mock.patch.dict(copula_base._FAMILY_LOADERS, loaders, clear=True),
+            self.assertRaisesRegex(NotImplementedError, "STUDENT_T"),
+        ):
             MetalogCopula.loads(text)
 
     def test_loading_with_a_class_the_family_isnt_raises_value_error(self):

@@ -236,6 +236,11 @@ _FAMILY_LOADERS: dict[CopulaFamily, _FamilyLoader] = {
         name="EmpiricalBetaMetalogCopula",
         estimator=DependenceEstimator.EMPIRICAL_RANKS,
     ),
+    CopulaFamily.STUDENT_T: _FamilyLoader(
+        module="metalog_jax.copula.student_t",
+        name="StudentTMetalogCopula",
+        estimator=DependenceEstimator.KENDALL_TAU_B,
+    ),
 }
 
 
