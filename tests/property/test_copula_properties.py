@@ -26,6 +26,18 @@ Conditioned scenarios (US3) add three more:
   unconditional model and its marginals (FR-021);
 - a batch of conditions matches the conditions taken one at a time (FR-022).
 
+Sampling streams (US5) add two, under HDR sampling with drawn coordinates:
+
+- each variable's uniform stream is unchanged when another variable is added,
+  and with the row stream ID kept so are an empirical beta model's samples of
+  the other variables (FR-017);
+- reordering the variables leaves both families' uniform streams unchanged, and
+  permutes an empirical beta model's sample columns bit for bit (FR-018).
+
+A stream isn't an output, so these record every call of the uniform provider,
+``metalog_jax.copula.base._stream_uniforms``, and compare what it returned with
+the public ``hdrprng`` at the stream's ID.
+
 Conditions come from ``strategies.copula_conditions()``, whose levels sit on the
 copula scale and are mapped onto each variable's scale by its fitted marginal.
 Each family's conditions use only the modes it accepts
@@ -43,6 +55,8 @@ A failure shrinks to a minimal counterexample; pin it with ``@example`` and, if 
 a real bug, add a regression test in tests/unit/copula or tests/integration.
 """
 
+import contextlib
+import importlib
 import itertools
 from unittest import mock
 
@@ -66,10 +80,16 @@ from metalog_jax.copula.enums import (
     CopulaFamily,
     DegreesOfFreedomMethod,
     _RankPadding,
+    _UniformClamp,
 )
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.metalog import Metalog
-from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
+from metalog_jax.utils import (
+    DEFAULT_Y,
+    HDRPRNGParameters,
+    JaxUniformDistributionParameters,
+    hdrprng,
+)
 from tests.property import strategies
 
 # A fifth of the profile's examples, as tests/property/test_properties.py gives
@@ -166,6 +186,30 @@ _EXAMPLES_RUN = itertools.count(1)
 
 # The number K of conditions in a batch; one size bounds compilation
 _NUM_CONDITIONS = 3
+
+# Stream comparisons are bit for bit, and a moved stream moves every draw, so a
+# few draws show it. One fixed size, so the samplers compile once per (n_pad, d).
+_NUM_STREAM_DRAWS = 64
+
+# Each family's joint and copula-scale samplers; both draw the same streams
+_SAMPLERS = ("rvs", "copula_rvs")
+
+# The modules that hold the uniform provider under its own name
+_PROVIDER_MODULES = ("base", "empirical_beta", "student_t")
+
+# HDR coordinates away from their defaults, so a coordinate the provider dropped
+# or reset would move every stream. ``variable`` is absent: the provider sets it
+# to each stream's ID. The range is the one strategies.hdr_streams() draws from,
+# and trial starts at 1, the least HDRPRNGParameters accepts.
+_MAX_HDR_COORDINATE = 1_000_000
+_HDR_COORDINATES = st.fixed_dictionaries(
+    {
+        "trial": st.integers(1, _MAX_HDR_COORDINATE),
+        "entity": st.integers(0, _MAX_HDR_COORDINATE),
+        "time": st.integers(0, _MAX_HDR_COORDINATE),
+        "agent": st.integers(0, _MAX_HDR_COORDINATE),
+    }
+)
 
 # Strictly increasing maps of the real line. Applied to a column they change its
 # values but not its ranks, so they leave the empirical beta copula unchanged.
@@ -491,6 +535,172 @@ def _inside_support(column, marginal):
     if strategies.uses_upper(marginal.boundedness):
         inside &= column <= float(marginal.upper_bound)
     return bool(np.all(inside))
+
+
+def _fit_columns(dataset, entries, columns, family, row_stream_id=None):
+    """Fit a copula to some of the dataset's columns, in the order given.
+
+    Each column keeps its own data, marginal entry and variable ID, so the fit
+    is the dataset's with variables left out or reordered.
+
+    Args:
+        dataset: The CopulaDataset.
+        entries: The dataset's marginal entries, one per column.
+        columns: The dataset's column indices to fit, in the model's order.
+        family: The CopulaFamily to fit.
+        row_stream_id: The empirical beta row stream ID, or None for the
+            default, one above the largest variable ID fitted.
+
+    Returns:
+        MetalogCopula: The fitted model.
+    """
+    columns = list(columns)
+    return fit_copula(
+        jnp.asarray(dataset.data[:, columns]),
+        [entries[j] for j in columns],
+        [dataset.variable_ids[j] for j in columns],
+        family=family,
+        row_stream_id=row_stream_id,
+    )
+
+
+def _stream_ids(model):
+    """The IDs of every stream a model's samplers draw.
+
+    Args:
+        model: A fitted copula.
+
+    Returns:
+        list[int]: The variable IDs, then the row stream ID if the family has
+            one.
+    """
+    ids = [int(stream_id) for stream_id in model.variable_ids]
+    if model.family == CopulaFamily.EMPIRICAL_BETA:
+        ids.append(int(model.row_stream_id))
+    return ids
+
+
+def _hdr_rv_params(coordinates):
+    """HDR sampling parameters for _NUM_STREAM_DRAWS draws.
+
+    Args:
+        coordinates: The HDR trial, entity, time and agent, by name.
+
+    Returns:
+        MetalogRandomVariableParameters: The sampling parameters.
+    """
+    return MetalogRandomVariableParameters(
+        prng_params=HDRPRNGParameters(**coordinates), size=_NUM_STREAM_DRAWS
+    )
+
+
+def _hdr_stream(coordinates, stream_id):
+    """The clamped HDR stream of one ID, computed from its definition.
+
+    Draw i is the public ``hdrprng`` at trial ``trial + i`` and variable
+    ``stream_id``, clamped to [EPS, 1 - EPS] (contracts/python-api.md
+    § Sampling streams).
+
+    Args:
+        coordinates: The HDR trial, entity, time and agent, by name.
+        stream_id: The stream's ID, the HDR ``variable`` coordinate.
+
+    Returns:
+        np.ndarray: The (_NUM_STREAM_DRAWS,) clamped uniforms.
+    """
+    first = HDRPRNGParameters(**coordinates).replace(variable=stream_id)
+
+    def draw(trial):
+        return hdrprng(first.replace(trial=trial))
+
+    trials = first.trial + jnp.arange(_NUM_STREAM_DRAWS)
+    eps = _UniformClamp.EPS.value
+    return np.clip(np.asarray(jax.vmap(draw)(trials)), eps, 1.0 - eps)
+
+
+@contextlib.contextmanager
+def _recorded_streams():
+    """Record every stream the samplers draw, keyed by its ID.
+
+    Wraps the uniform provider wherever a family module holds it, so each call
+    records its IDs and the uniforms it returns. The recording goes through
+    ``jax.debug.callback``, so it works under the samplers' ``jax.jit``, whose
+    cached traces would skip the wrapper: the caches are cleared on entry, and
+    on exit so no trace of the wrapper outlives the context.
+
+    Yields:
+        dict[int, np.ndarray]: Filled with each drawn stream's (size,) uniforms
+            by ID. A stream drawn twice must give identical uniforms both times.
+    """
+    streams = {}
+    modules = [
+        importlib.import_module(f"metalog_jax.copula.{name}")
+        for name in _PROVIDER_MODULES
+    ]
+    provider = modules[0]._stream_uniforms
+
+    def store(stream_ids, uniforms):
+        for stream_id, column in zip(
+            np.asarray(stream_ids).tolist(), np.asarray(uniforms).T, strict=True
+        ):
+            if stream_id in streams:
+                np.testing.assert_array_equal(column, streams[stream_id])
+            streams[stream_id] = column
+
+    def record(prng_params, stream_ids, size, **options):
+        uniforms = provider(prng_params, stream_ids, size, **options)
+        jax.debug.callback(store, stream_ids, uniforms)
+        return uniforms
+
+    with contextlib.ExitStack() as stack:
+        stack.callback(jax.clear_caches)
+        for module in modules:
+            stack.enter_context(mock.patch.object(module, "_stream_uniforms", record))
+        jax.clear_caches()
+        yield streams
+
+
+def _sampled_with_streams(streams, sample):
+    """One sampling call's samples and the streams it draws.
+
+    Args:
+        streams: The dict ``_recorded_streams`` yielded; emptied first.
+        sample: A function of no arguments that samples.
+
+    Returns:
+        tuple[np.ndarray, dict[int, np.ndarray]]: The samples, and each drawn
+            stream's (size,) uniforms by ID.
+    """
+    streams.clear()
+    samples = np.asarray(jax.block_until_ready(sample()))
+    jax.effects_barrier()
+    return samples, dict(streams)
+
+
+def _assert_streams_are_hdr(drawn, coordinates):
+    """Each recorded stream is the HDR stream of its ID, bit for bit.
+
+    Args:
+        drawn: Recorded uniforms by ID.
+        coordinates: The HDR trial, entity, time and agent, by name.
+    """
+    for stream_id, uniforms in drawn.items():
+        np.testing.assert_array_equal(
+            uniforms, _hdr_stream(coordinates, stream_id), err_msg=f"ID {stream_id}"
+        )
+
+
+def _assert_streams_kept(actual, expected):
+    """Every expected stream was drawn again with identical uniforms.
+
+    Args:
+        actual: Recorded uniforms by ID; it may hold other IDs too.
+        expected: Recorded uniforms by ID.
+    """
+    for stream_id, uniforms in expected.items():
+        np.testing.assert_array_equal(
+            actual[stream_id], uniforms, err_msg=f"ID {stream_id}"
+        )
 
 
 class _BoundedCompileCacheTestCase(parameterized.TestCase):
@@ -832,6 +1042,106 @@ class ConditionalInvariantsTest(_BoundedCompileCacheTestCase):
                     batched_outputs[name][k],
                     outputs[name](single),
                     err_msg=f"{message}, {name}",
+                )
+
+
+class StreamInvariantsTest(_BoundedCompileCacheTestCase):
+    """A variable's HDR stream depends on its ID alone (US5, FR-016 to FR-018)."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Record the streams every sampler draws, for the life of the class."""
+        super().setUpClass()
+        cls.streams = cls.enterClassContext(_recorded_streams())
+
+    @FEW
+    @given(
+        dataset=strategies.copula_datasets(dim=max(strategies.COPULA_DIMS)),
+        methods=_METHODS,
+        family=strategies.copula_families(),
+        coordinates=_HDR_COORDINATES,
+        data=st.data(),
+    )
+    def test_adding_a_variable_leaves_the_other_streams_unchanged(
+        self, dataset, methods, family, coordinates, data
+    ):
+        """The other IDs draw the same HDR streams with a variable added (FR-017).
+
+        The variable is added at a drawn position, and its ID may be the
+        largest. That would move an empirical beta model's default row stream
+        ID, one above the largest variable ID, so both fits are given one drawn
+        row stream ID. With the row choices kept, the other variables' samples
+        are identical too: each comes from its own ranks, uniform and marginal
+        (R6, R14). A Student-t model's samples aren't compared, because its
+        dependence is refitted.
+        """
+        dim = len(dataset.boundedness)
+        added = data.draw(st.integers(0, dim - 1), label="added column")
+        others = [j for j in range(dim) if j != added]
+        row_stream_id = None
+        if family == CopulaFamily.EMPIRICAL_BETA:
+            unused = set(strategies.COPULA_VARIABLE_IDS) - set(dataset.variable_ids)
+            row_stream_id = data.draw(
+                st.sampled_from(sorted(unused)), label="row stream ID"
+            )
+        entries = _certified_entries(dataset.data, dataset, methods)
+        before = _fit_columns(dataset, entries, others, family, row_stream_id)
+        after = _fit_columns(dataset, entries, range(dim), family, row_stream_id)
+        rv_params = _hdr_rv_params(coordinates)
+        for method in _SAMPLERS:
+            samples, drawn = _sampled_with_streams(
+                self.streams, lambda m=method: getattr(before, m)(rv_params)
+            )
+            extended, drawn_extended = _sampled_with_streams(
+                self.streams, lambda m=method: getattr(after, m)(rv_params)
+            )
+            self.assertCountEqual(drawn, _stream_ids(before), msg=method)
+            self.assertCountEqual(drawn_extended, _stream_ids(after), msg=method)
+            _assert_streams_are_hdr(drawn, coordinates)
+            _assert_streams_kept(drawn_extended, drawn)
+            if family == CopulaFamily.EMPIRICAL_BETA:
+                np.testing.assert_array_equal(
+                    extended[:, others], samples, err_msg=method
+                )
+
+    @FEW
+    @given(
+        dataset=strategies.copula_datasets(),
+        methods=_METHODS,
+        family=strategies.copula_families(),
+        coordinates=_HDR_COORDINATES,
+        data=st.data(),
+    )
+    def test_reordering_the_variables_keeps_streams_and_permutes_samples(
+        self, dataset, methods, family, coordinates, data
+    ):
+        """Same data, IDs and row stream ID, columns reordered (FR-018).
+
+        Both families draw the same HDR streams, by ID. An empirical beta
+        model's samples are identical too, with the columns reordered. A
+        Student-t model's samples aren't compared: its sampling construction
+        depends on variable order, so they may change (R14).
+        """
+        dim = len(dataset.boundedness)
+        permutation = data.draw(st.permutations(range(dim)), label="permutation")
+        entries = _certified_entries(dataset.data, dataset, methods)
+        model = _fit_columns(dataset, entries, range(dim), family)
+        reordered = _fit_columns(dataset, entries, permutation, family)
+        rv_params = _hdr_rv_params(coordinates)
+        for method in _SAMPLERS:
+            samples, drawn = _sampled_with_streams(
+                self.streams, lambda m=method: getattr(model, m)(rv_params)
+            )
+            moved, drawn_moved = _sampled_with_streams(
+                self.streams, lambda m=method: getattr(reordered, m)(rv_params)
+            )
+            self.assertCountEqual(drawn, _stream_ids(model), msg=method)
+            self.assertCountEqual(drawn_moved, drawn, msg=method)
+            _assert_streams_are_hdr(drawn, coordinates)
+            _assert_streams_kept(drawn_moved, drawn)
+            if family == CopulaFamily.EMPIRICAL_BETA:
+                np.testing.assert_array_equal(
+                    moved, samples[:, permutation], err_msg=method
                 )
 
 
