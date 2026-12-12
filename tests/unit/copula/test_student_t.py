@@ -262,6 +262,12 @@ _CLOSED_FORM_REFERENCE_ERROR = 1e-7
 # the size of the estimate to the error it reports.
 _ERROR_BOUND_FACTOR = 2.0
 
+# The edge cases' model, as (d, dependence, nu). The base class's kernel and
+# copula_cdf integrate the same limits over the same lattice; they differ only
+# in the rounding of a logit computed here against one computed by the library.
+_EDGE_CASE = (2, 0.95, 2)
+_KERNEL_ATOL = 1e-12
+
 # FR-024 above d = 20: the result is returned and repeatable, and its accuracy
 # is best-effort, so the d = 25 checks don't compare it with anything.
 _BEST_EFFORT_CASE = (25, 0.5, 4)
@@ -1571,6 +1577,60 @@ class CdfDeterminismTest(parameterized.TestCase):
         again_p, again_error = _evaluate_with_error(model, method, points)
         np.testing.assert_array_equal(again_p, p)
         np.testing.assert_array_equal(again_error, error)
+
+
+class CdfEdgeTest(parameterized.TestCase):
+    """The CDFs at the edges of the unit cube and of the supports, at d = 2."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Build the d = 2 model the tests share."""
+        super().setUpClass()
+        cls.model = _cdf_model(*_EDGE_CASE)
+
+    @parameterized.named_parameters(("at_zero", 0.0), ("below_zero", -1.0))
+    def test_uniform_at_or_below_zero_gives_exactly_zero(self, low):
+        """C(u) and its error estimate are exactly 0 when a uniform is 0."""
+        p, error = _evaluate_with_error(
+            self.model, "copula_cdf_with_error", np.array([low, _CDF_UPPER])
+        )
+        self.assertEqual(p, 0.0)
+        self.assertEqual(error, 0.0)
+
+    @parameterized.named_parameters(("at_one", 1.0), ("above_one", 2.0))
+    def test_uniform_at_or_above_one_drops_out(self, high):
+        """C(u, 1) = u, the other variable's uniform."""
+        p = _evaluate(self.model, "copula_cdf", np.array([_CDF_UPPER, high]))
+        np.testing.assert_allclose(p, _CDF_UPPER, rtol=0, atol=_CDF_ATOL)
+
+    def test_every_uniform_at_one_gives_one(self):
+        """C(1, 1) = 1."""
+        self.assertEqual(_evaluate(self.model, "copula_cdf", np.ones(2)), 1.0)
+
+    @parameterized.named_parameters(*((method, method) for method in _CDFS_WITH_ERROR))
+    def test_nan_input_gives_nan(self, method):
+        """A point with a NaN has a NaN probability and a NaN error estimate."""
+        p, error = _evaluate_with_error(self.model, method, np.array([0.5, np.nan]))
+        self.assertTrue(np.isnan(p))
+        self.assertTrue(np.isnan(error))
+
+    def test_value_below_a_support_gives_exactly_zero(self):
+        """F(x) = 0 when a value lies below its marginal's support."""
+        below = np.array([_SUPPORTS[0][0] - 1.0, 0.0])
+        p, error = _evaluate_with_error(self.model, "cdf_with_error", below)
+        self.assertEqual(p, 0.0)
+        self.assertEqual(error, 0.0)
+
+    def test_base_class_kernel_gives_the_copula_cdf(self):
+        """The family's CDF kernel, on a tile of logits, is ``copula_cdf``."""
+        u = _copula_points(_Blocks.CDF_QUERY.value, 2)
+        logits = jnp.asarray(np.log(u) - np.log1p(-u))
+        np.testing.assert_allclose(
+            np.asarray(self.model._copula_cdf_logits(logits)),
+            _evaluate(self.model, "copula_cdf", u),
+            rtol=0,
+            atol=_KERNEL_ATOL,
+        )
 
 
 class TransformTest(parameterized.TestCase):

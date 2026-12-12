@@ -36,6 +36,7 @@ Functions:
     t_ppf: Student-t quantile function, through the inverse incomplete beta.
     t_ppf_logit: Student-t quantile function at a logit, accurate in both tails.
     mvt_cdf: Multivariate Student-t CDF with an error estimate, by a lattice rule.
+    mvt_cdf_mapped: ``mvt_cdf`` at upper limits computed from points tile by tile.
 
 See Also:
     metalog_jax.copula.enums: ``_InverseBeta``, ``_InverseGamma`` and ``_InverseT`` iteration settings, ``_MvtCdf`` lattice and stopping settings.
@@ -2334,27 +2335,33 @@ def _mvt_stages(df: chex.Array, correlation: chex.Array) -> _Stages:
 
 
 def _map_lattice_queries(
-    stages: _Stages, upper: chex.Array
+    stages: _Stages,
+    points: chex.Array,
+    to_limits: Callable[[chex.Array], chex.Array],
 ) -> tuple[chex.Array, chex.Array]:
     """Integrates the multivariate t CDF at every query, a tile at a time.
 
     Tiles hold ``_Blocks.LATTICE_QUERIES`` queries. When that doesn't divide
     the queries, the last tile ends at the last query, overlapping the one
     before, and fewer queries than one tile are padded to one by repeating
-    the last (research.md R22). Each tile's results are written into the
-    results in place, so no working memory grows with the number of queries.
+    the last (research.md R22). Each tile's points become its upper limits
+    inside the tile, and its results are written into the results in place,
+    so no working memory grows with the number of queries, whatever the
+    points' scale.
 
     Args:
         stages: The call's stages.
-        upper: The upper limits, shape (m, d).
+        points: The queries, shape (m, d), on the scale ``to_limits`` reads.
+        to_limits: Maps a (tile, d) block of points to its upper limits on
+            the t scale, point by point.
 
     Returns:
         The pair (p, error), each of shape (m,).
     """
-    count = upper.shape[0]
+    count = points.shape[0]
     tile = _Blocks.LATTICE_QUERIES.value
     widths = ((0, max(0, tile - count)), (0, 0))
-    padded = jnp.pad(upper, widths, mode="edge" if count else "constant")
+    padded = jnp.pad(points, widths, mode="edge" if count else "constant")
     size = padded.shape[0]
     pairs = 2 * stages.lattice.shifts.shape[0]
     empty = _RadialCache(
@@ -2371,7 +2378,7 @@ def _map_lattice_queries(
         cache, p, error = carry
         start = jnp.minimum(index * tile, size - tile)
         is_query = start + jnp.arange(tile) < count
-        limits = lax.dynamic_slice_in_dim(padded, start, tile)
+        limits = to_limits(lax.dynamic_slice_in_dim(padded, start, tile))
         cache, progress = _integrate_tile(stages, cache, limits, is_query)
         return (
             cache,
@@ -2382,6 +2389,45 @@ def _map_lattice_queries(
     results = (empty, jnp.zeros(size), jnp.zeros(size))
     _, p, error = lax.fori_loop(0, -(-size // tile), run_tile, results)
     return p[:count], error[:count]
+
+
+def mvt_cdf_mapped(
+    df: chex.Array,
+    correlation: chex.Array,
+    points: chex.Array,
+    to_limits: Callable[[chex.Array], chex.Array],
+) -> tuple[chex.Array, chex.Array]:
+    """Evaluates ``mvt_cdf`` at upper limits computed from points tile by tile.
+
+    ``mvt_cdf`` with one more step: each tile of ``_Blocks.LATTICE_QUERIES``
+    points goes through ``to_limits`` inside the tile's own evaluation. A
+    caller whose queries are on another scale, such as a copula's uniforms,
+    then never holds the (m, d) limits, so its working memory doesn't grow
+    with the number of queries either. Call it from compiled code:
+    ``to_limits`` is traced once, on a (tile, d) block.
+
+    Args:
+        df: The degrees of freedom, a positive float64 scalar.
+        correlation: The correlation matrix, shape (d, d).
+        points: The queries, shape (m, d), in float64.
+        to_limits: Maps a (tile, d) block of points to its upper limits on
+            the t scale. It must work point by point, giving a point the same
+            bits whatever else is in its block.
+
+    Returns:
+        The pair (p, error), each of shape (m,), as ``mvt_cdf`` returns.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> points = jnp.full((1, 2), 0.5)
+        >>> p, error = mvt_cdf_mapped(
+        ...     jnp.array(4.0), jnp.eye(2), points, lambda u: t_ppf(4.0, u)
+        ... )
+        >>> print(round(float(p[0]), 3), bool(error[0] <= 1e-4))
+        0.25 True
+    """
+    df, correlation = _t_arguments(df, correlation)
+    return _map_lattice_queries(_mvt_stages(df, correlation), points, to_limits)
 
 
 @jax.jit
@@ -2464,6 +2510,5 @@ def mvt_cdf(
         quasi-Monte-Carlo method based on the properties of algebraic
         numbers. Report LA-1342, Los Alamos Scientific Laboratory.
     """
-    df, correlation = _t_arguments(df, correlation)
-    stages = _mvt_stages(df, correlation)
-    return _map_lattice_queries(stages, jnp.asarray(upper, dtype=jnp.float64))
+    limits = jnp.asarray(upper, dtype=jnp.float64)
+    return mvt_cdf_mapped(df, correlation, limits, lambda block: block)

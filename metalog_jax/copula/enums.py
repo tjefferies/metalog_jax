@@ -172,8 +172,9 @@ class _Blocks(Enum):
             O(QUERY x ROW); the CDF's row loop gathers each tile's factors
             from the rank-lattice windows and adds their products to a
             running sum.
-        CDF_QUERY: Query points per tile of every CDF evaluator, the
-            empirical beta and the Student-t CDFs alike.
+        CDF_QUERY: Query points per tile of the empirical beta CDFs and of
+            both families' conditional CDFs and quantiles. The Student-t joint
+            and copula CDFs run in tiles of LATTICE_QUERIES.
         TAU_PAIRS: Variable pairs per tile of the Kendall tau-b computation.
         SPECIAL_FUNCTION: Points per tile of the inverse beta and gamma
             functions. Their work is elementwise, but XLA compiles a lone

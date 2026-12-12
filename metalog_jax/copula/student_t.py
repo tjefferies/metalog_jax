@@ -17,6 +17,11 @@ Nadarajah 2004, section 1.11), cached by ``StudentTConditionalMetalogCopula``
 as masked leaves of fixed shape (research.md R11). The family has no
 ``INTERVAL`` mode: it is rejected, pointing to the empirical beta family.
 
+The joint CDF has no closed form. It is the multivariate t CDF at the t
+quantiles of the uniforms, integrated numerically by ``mvt_cdf`` (Genz & Bretz
+2009) to an absolute 1e-4 for 2 <= d <= 20, with an error estimate that
+``cdf_with_error`` and ``copula_cdf_with_error`` return (research.md R12).
+
 Classes:
     StudentTMetalogCopula: Metalog marginals joined by the Student-t copula.
     StudentTConditionalMetalogCopula: A Student-t model conditioned on ``EQUAL`` values.
@@ -32,6 +37,9 @@ Functions:
     _copula_log_density: The t copula log density at t quantiles (private).
     _df_profile: The profile log likelihood of every grid nu (private).
     _profile_df: nu-hat, the argmax of the profile likelihood (private).
+    _limits_from_logits: The t-scale upper limits of a block of logits (private).
+    _uniforms_to_logits: The logits of a block of uniforms (private).
+    _cdf_with_error: The CDF and its error estimate at (..., d) points (private).
     _sequential_t_variates: The t variates z of the sequential construction (private).
     _conditional_t: The t law of the free variables given the EQUAL ones (private).
     _reject_intervals: Reject every INTERVAL mode, at condition and at load (private).
@@ -46,6 +54,9 @@ References:
     Demarta, S., & McNeil, A. J. (2005). The t copula and related copulas.
     International Statistical Review, 73(1), 111-129.
     https://doi.org/10.1111/j.1751-5823.2005.tb00254.x
+    Genz, A., & Bretz, F. (2009). Computation of Multivariate Normal and t
+    Probabilities. Lecture Notes in Statistics, 195. Springer.
+    https://doi.org/10.1007/978-3-642-01689-9
     Higham, N. J. (2002). Computing the nearest correlation matrix: a problem
     from finance. IMA Journal of Numerical Analysis, 22(3), 329-343.
     https://doi.org/10.1093/imanum/22.3.329
@@ -57,7 +68,8 @@ References:
     https://doi.org/10.1007/978-3-642-59365-9_8
 """
 
-from collections.abc import Sequence
+import functools
+from collections.abc import Callable, Sequence
 from typing import Final, NamedTuple
 
 import chex
@@ -71,7 +83,14 @@ from jax.typing import ArrayLike
 
 from metalog_jax.base.core import MetalogBase, _LogitScale
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
-from metalog_jax.copula._special import t_cdf, t_cdf_logit, t_ppf, t_ppf_logit
+from metalog_jax.copula._special import (
+    mvt_cdf,
+    mvt_cdf_mapped,
+    t_cdf,
+    t_cdf_logit,
+    t_ppf,
+    t_ppf_logit,
+)
 from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
@@ -80,6 +99,7 @@ from metalog_jax.copula.base import (
     _is_json_int,
     _is_json_number,
     _stream_uniforms,
+    _uniform_logits,
     _validate_stream_ids,
 )
 from metalog_jax.copula.enums import (
@@ -799,6 +819,89 @@ def _check_saved_scalars(df: object, df_method: object, projected: object) -> No
         raise ValueError(f"projected must be true or false, got {projected!r}")
 
 
+def _limits_from_logits(df: jax.Array, t: jax.Array) -> jax.Array:
+    """Return the t-scale upper limits b = t_nu^-1(sigmoid(t)) of a block of logits.
+
+    A finite logit, capped to [-_LogitScale.BOUND, _LogitScale.BOUND], goes
+    through ``t_ppf_logit``, which reads the smaller tail from the logit, so
+    neither tail rounds to 1. An infinite logit is its own limit: -inf (u = 0)
+    makes the CDF exactly 0, and +inf (u = 1) drops the variable from the
+    integral. A NaN logit stays NaN, and so do its point's results.
+
+    Args:
+        df: The degrees of freedom nu, a scalar.
+        t: The (T, d) logits of the uniforms, possibly infinite or NaN.
+
+    Returns:
+        jax.Array: The (T, d) upper limits.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> t = jnp.array([[-jnp.inf, 0.0, jnp.inf]])
+        >>> _limits_from_logits(jnp.array(4.0), t).tolist()
+        [[-inf, 0.0, inf]]
+    """
+    bound = _LogitScale.BOUND.value
+    is_finite = jnp.isfinite(t)
+    capped = jnp.clip(jnp.where(is_finite, t, 0.0), -bound, bound)
+    return jnp.where(is_finite, t_ppf_logit(df, capped), t)
+
+
+def _uniforms_to_logits(model: "StudentTMetalogCopula", u: jax.Array) -> jax.Array:
+    """Return the logits of a block of uniforms, whatever the model is.
+
+    The copula-scale counterpart of ``MetalogCopula._marginal_logits``, with
+    its signature, so ``_cdf_with_error`` takes either.
+
+    Args:
+        model: The Student-t model, unused.
+        u: The (T, d) uniforms.
+
+    Returns:
+        jax.Array: The (T, d) logits, -inf at or below 0 and +inf at or above 1.
+    """
+    del model
+    return _uniform_logits(u)
+
+
+@functools.partial(jax.jit, static_argnames=("to_logits",))
+def _cdf_with_error(
+    model: "StudentTMetalogCopula",
+    points: jax.Array,
+    to_logits: Callable[["StudentTMetalogCopula", jax.Array], jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Return the CDF and its error estimate at (..., d) points.
+
+    All four CDF methods run through here, compiled. The points go to
+    ``mvt_cdf_mapped`` in one call, which runs them in tiles of
+    ``_Blocks.LATTICE_QUERIES``: inside a tile each point goes to its logits
+    (``to_logits``), then to its t quantiles, and the tile is integrated. So
+    no temporary grows with the number of points (FR-015), the chi quantiles
+    of the lattice are shared by every point of the call, and a point goes
+    through the same compiled steps, on a tile of the same shape, alone as
+    in a batch (research.md R22).
+
+    Args:
+        model: The Student-t model.
+        points: The (..., d) query points, in float64.
+        to_logits: Maps the model and a (tile, d) block of points to the
+            logits of its uniforms: ``MetalogCopula._marginal_logits`` for
+            values, ``_uniforms_to_logits`` for uniforms.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The (...) CDF values, in [0, 1], and the
+        (...) error estimates, at least 0; both NaN where a point has a NaN.
+    """
+
+    def to_limits(block: jax.Array) -> jax.Array:
+        return _limits_from_logits(model.df, to_logits(model, block))
+
+    flat = points.reshape(-1, points.shape[-1])
+    p, error = mvt_cdf_mapped(model.df, model.correlation, flat, to_limits)
+    shape = points.shape[:-1]
+    return p.reshape(shape), error.reshape(shape)
+
+
 @struct.dataclass
 class StudentTMetalogCopula(MetalogCopula):
     """Metalog marginals joined by the Student-t copula.
@@ -820,9 +923,11 @@ class StudentTMetalogCopula(MetalogCopula):
     ``condition`` takes ``EQUAL`` and ``FREE`` modes and returns a
     ``StudentTConditionalMetalogCopula``; any ``INTERVAL`` mode is rejected.
 
-    The joint CDFs aren't built yet: ``cdf``, ``copula_cdf``,
-    ``cdf_with_error`` and ``copula_cdf_with_error`` raise
-    ``NotImplementedError``.
+    ``cdf`` and ``copula_cdf`` are numerical: the multivariate t CDF at the t
+    quantiles of the uniforms, integrated by ``mvt_cdf`` (Genz & Bretz 2009).
+    They are within an absolute 1e-4 for 2 <= d <= 20 and best-effort above
+    d = 20; ``cdf_with_error`` and ``copula_cdf_with_error`` return each
+    probability with its integration error estimate (research.md R12).
 
     Attributes:
         correlation: The (d, d) float64 correlation matrix P: symmetric, unit
@@ -866,6 +971,9 @@ class StudentTMetalogCopula(MetalogCopula):
         Demarta, S., & McNeil, A. J. (2005). The t copula and related copulas.
         International Statistical Review, 73(1), 111-129.
         https://doi.org/10.1111/j.1751-5823.2005.tb00254.x
+        Genz, A., & Bretz, F. (2009). Computation of Multivariate Normal and t
+        Probabilities. Lecture Notes in Statistics, 195. Springer.
+        https://doi.org/10.1007/978-3-642-01689-9
     """
 
     correlation: chex.Array
@@ -1127,6 +1235,32 @@ class StudentTMetalogCopula(MetalogCopula):
         quantiles = t_ppf_logit(self.df, t)
         return _copula_log_density(quantiles, self.cholesky, self.df)
 
+    def _copula_cdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return the Student-t copula CDF at sigmoid(t), one tile.
+
+        C(u) is the multivariate t CDF with correlation P and nu degrees of
+        freedom at the upper limits b_j = t_nu^-1(u_j) (Demarta & McNeil
+        2005), integrated by ``mvt_cdf`` (Genz & Bretz 2009, research.md
+        R12). This is the family's kernel for the base class's evaluators.
+        The model's own ``cdf`` and ``copula_cdf`` don't run it: they return
+        the probabilities of ``cdf_with_error`` and
+        ``copula_cdf_with_error``, so the two can't differ.
+
+        Args:
+            t: The (T, d) logits of the uniforms, in
+                [-_LogitScale.BOUND, _LogitScale.BOUND].
+
+        Returns:
+            jax.Array: The (T,) copula CDF values.
+
+        References:
+            Genz, A., & Bretz, F. (2009). Computation of Multivariate Normal
+            and t Probabilities. Lecture Notes in Statistics, 195. Springer.
+            https://doi.org/10.1007/978-3-642-01689-9
+        """
+        p, _ = mvt_cdf(self.df, self.correlation, t_ppf_logit(self.df, t))
+        return p
+
     def _copula_sample_logits(
         self, rv_params: MetalogRandomVariableParameters
     ) -> jax.Array:
@@ -1220,43 +1354,193 @@ class StudentTMetalogCopula(MetalogCopula):
             parent=self, modes=modes, lower=lower, upper=upper, **law._asdict()
         )
 
-    def cdf_with_error(self, x: ArrayLike) -> tuple[jax.Array, jax.Array]:
-        """Return the joint CDF at values x and its integration error estimate.
+    def cdf(self, x: ArrayLike) -> jax.Array:
+        """Return the joint CDF at values x, ``C(F_1(x_1), ..., F_d(x_d))``.
 
-        Not built yet.
+        The CDF has no closed form: it is integrated numerically (Genz &
+        Bretz 2009), as ``cdf_with_error`` describes. For 2 <= d <= 20 the
+        result is within an absolute 1e-4 of the true value. Above d = 20 the
+        accuracy is best-effort: use ``cdf_with_error``, which returns each
+        probability's error estimate. The result is deterministic at every d,
+        and a point gives the same bits alone as in a batch (research.md
+        R22). This is the probability ``cdf_with_error`` returns, bit for
+        bit. A new shape of x compiles anew (FR-012).
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
 
         Returns:
-            tuple[jax.Array, jax.Array]: The (...) CDF values and the (...)
-            error estimates.
+            jax.Array: The (...) CDF values, in [0, 1]; NaN where a value is
+            NaN.
 
         Raises:
-            NotImplementedError: Always, until the Student-t CDF is built.
-        """
-        raise NotImplementedError(
-            f"{type(self).__name__}.cdf_with_error isn't built yet"
-        )
+            ValueError: If the last axis of x isn't ``dim``.
+            NotFittedError: If a marginal has no coefficients.
+            checkify.JaxRuntimeError: If a marginal's fit is infeasible.
 
-    def copula_cdf_with_error(self, u: ArrayLike) -> tuple[jax.Array, jax.Array]:
-        """Return the copula CDF at uniforms u and its integration error estimate.
+        Example:
+            >>> import jax.numpy as jnp
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.metalog import Metalog
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.OLS,
+            ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+            ... )
+            >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+            >>> model = StudentTMetalogCopula.from_correlation(
+            ...     correlation=jnp.eye(2),
+            ...     df=4.0,
+            ...     df_method=DegreesOfFreedomMethod.FIXED,
+            ...     projected=False,
+            ...     marginals=(logistic, logistic),
+            ...     variable_ids=[101, 205],
+            ... )
+            >>> print(round(float(model.cdf(jnp.zeros(2))), 3))
+            0.25
 
-        Not built yet.
+        References:
+            Genz, A., & Bretz, F. (2009). Computation of Multivariate Normal
+            and t Probabilities. Lecture Notes in Statistics, 195. Springer.
+            https://doi.org/10.1007/978-3-642-01689-9
+        """  # noqa: DOC502 -- cdf_with_error's checks raise these
+        return self.cdf_with_error(x)[0]
+
+    def copula_cdf(self, u: ArrayLike) -> jax.Array:
+        """Return the copula CDF at uniforms u.
+
+        A coordinate at 1 (or above) drops out, and a coordinate at 0 (or
+        below) gives 0, as the CDF's definition says. The CDF is integrated
+        numerically (Genz & Bretz 2009), as ``copula_cdf_with_error``
+        describes: within an absolute 1e-4 of the true value for
+        2 <= d <= 20, and best-effort above d = 20, where
+        ``copula_cdf_with_error`` returns each probability's error estimate.
+        The result is deterministic at every d, and a point gives the same
+        bits alone as in a batch (research.md R22). This is the probability
+        ``copula_cdf_with_error`` returns, bit for bit. A new shape of u
+        compiles anew (FR-012).
 
         Args:
             u: The (..., d) uniforms, in [0, 1].
 
         Returns:
-            tuple[jax.Array, jax.Array]: The (...) CDF values and the (...)
-            error estimates.
+            jax.Array: The (...) copula CDF values, in [0, 1]; NaN where a
+            uniform is NaN.
 
         Raises:
-            NotImplementedError: Always, until the Student-t CDF is built.
-        """
-        raise NotImplementedError(
-            f"{type(self).__name__}.copula_cdf_with_error isn't built yet"
-        )
+            ValueError: If the last axis of u isn't ``dim``.
+
+        References:
+            Genz, A., & Bretz, F. (2009). Computation of Multivariate Normal
+            and t Probabilities. Lecture Notes in Statistics, 195. Springer.
+            https://doi.org/10.1007/978-3-642-01689-9
+        """  # noqa: DOC502 -- copula_cdf_with_error's check raises it
+        return self.copula_cdf_with_error(u)[0]
+
+    def cdf_with_error(self, x: ArrayLike) -> tuple[jax.Array, jax.Array]:
+        """Return the joint CDF at values x and its integration error estimate.
+
+        Each value goes to the copula as its marginal's CDF logit, and each
+        logit to its t quantile b_j = t_nu^-1(u_j). The CDF is then the
+        multivariate t CDF with correlation P and nu degrees of freedom at
+        b, integrated by ``mvt_cdf`` over a randomly shifted lattice with
+        fixed shifts (Genz & Bretz 2009, research.md R12). Each point's
+        lattice grows until its error estimate has stayed at or below 1e-4,
+        up to a largest lattice, so the run time depends on the points.
+
+        ``err`` is three times the standard error across the lattice's
+        shifts: a statistical bound on the integration error, not a
+        guaranteed one. For 2 <= d <= 20 it is at most 1e-4 except at a point
+        that reached the largest lattice. Above d = 20 the accuracy is
+        best-effort and ``err`` says what was reached.
+
+        Below a marginal's support u is 0, so ``p`` and ``err`` are exactly
+        0; above it u is 1 and the variable drops out. The points run in
+        tiles of ``_Blocks.LATTICE_QUERIES``, the integration's own: each
+        tile's conversions and its integration happen together, so working
+        memory doesn't grow with the number of points (FR-015), and a point
+        gives the same bits of ``p`` and ``err`` alone as in a batch
+        (research.md R22). The lattice's chi quantiles are shared by all the
+        points of a call, so one call with every point is faster than a call
+        per point. A new shape of x compiles anew (FR-012). Reverse-mode
+        gradients aren't supported.
+
+        Args:
+            x: The (..., d) values, each column on its variable's scale.
+
+        Returns:
+            tuple[jax.Array, jax.Array]: ``(p, err)``, each of shape (...):
+            the CDF values, in [0, 1] and identical to ``cdf(x)``, and their
+            error estimates, at least 0. Both are NaN where a value is NaN.
+
+        Raises:
+            ValueError: If the last axis of x isn't ``dim``.
+            NotFittedError: If a marginal has no coefficients.
+            checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+
+        Example:
+            >>> import jax.numpy as jnp
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.metalog import Metalog
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.OLS,
+            ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+            ... )
+            >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+            >>> model = StudentTMetalogCopula.from_correlation(
+            ...     correlation=jnp.eye(2),
+            ...     df=4.0,
+            ...     df_method=DegreesOfFreedomMethod.FIXED,
+            ...     projected=False,
+            ...     marginals=(logistic, logistic),
+            ...     variable_ids=[101, 205],
+            ... )
+            >>> p, err = model.cdf_with_error(jnp.zeros(2))
+            >>> print(round(float(p), 3), bool(err <= 1e-4))
+            0.25 True
+
+        References:
+            Genz, A., & Bretz, F. (2009). Computation of Multivariate Normal
+            and t Probabilities. Lecture Notes in Statistics, 195. Springer.
+            https://doi.org/10.1007/978-3-642-01689-9
+        """  # noqa: DOC502 -- _points and _assert_marginals_fitted raise these
+        points = self._points(x)
+        self._assert_marginals_fitted()
+        return _cdf_with_error(self, points, MetalogCopula._marginal_logits)
+
+    def copula_cdf_with_error(self, u: ArrayLike) -> tuple[jax.Array, jax.Array]:
+        """Return the copula CDF at uniforms u and its integration error estimate.
+
+        ``C(u) = t_{nu,P}(t_nu^-1(u_1), ..., t_nu^-1(u_d))``, integrated as
+        ``cdf_with_error`` describes (Genz & Bretz 2009). u is converted to
+        logits at the edge, so its tail precision is that of the u given
+        (research.md R20). A coordinate at 1 (or above) drops out, and a
+        coordinate at 0 (or below) gives ``p`` and ``err`` of exactly 0. Runs
+        in tiles of ``_Blocks.LATTICE_QUERIES`` points (FR-015), and a point
+        gives the same bits of ``p`` and ``err`` alone as in a batch
+        (research.md R22). A new shape of u compiles anew (FR-012).
+
+        Args:
+            u: The (..., d) uniforms, in [0, 1].
+
+        Returns:
+            tuple[jax.Array, jax.Array]: ``(p, err)``, each of shape (...):
+            the copula CDF values, in [0, 1] and identical to
+            ``copula_cdf(u)``, and their error estimates, at least 0. Both
+            are NaN where a uniform is NaN.
+
+        Raises:
+            ValueError: If the last axis of u isn't ``dim``.
+
+        References:
+            Genz, A., & Bretz, F. (2009). Computation of Multivariate Normal
+            and t Probabilities. Lecture Notes in Statistics, 195. Springer.
+            https://doi.org/10.1007/978-3-642-01689-9
+        """  # noqa: DOC502 -- _points raises it
+        return _cdf_with_error(self, self._points(u), _uniforms_to_logits)
 
 
 @struct.dataclass
