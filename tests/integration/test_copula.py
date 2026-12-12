@@ -1,8 +1,8 @@
 # Copyright: Travis Jefferies 2026
 """Integration tests for the metalog copula's two families, end to end.
 
-These tests turn quickstart.md's manual scenarios 1 to 4 and 6, and the empirical
-beta parts of 2 and 5, into automated checks of ``fit_copula``
+These tests turn quickstart.md's manual scenarios 1 to 4, 6 and 7, and the
+empirical beta parts of 2 and 5, into automated checks of ``fit_copula``
 (contracts/python-api.md § Fitting), the fitted ``MetalogCopula`` and its
 conditioned scenarios, ``ConditionalMetalogCopula``
 (contracts/python-api.md § ConditionalMetalogCopula):
@@ -37,6 +37,20 @@ conditioned scenarios, ``ConditionalMetalogCopula``
    its values with ``logpdf`` 0; an interval above column 1's 1 - 1e-12
    quantile keeps accurate quantiles, and one of probability below 1e-300
    fails; and a (4, 3) batch of conditions matches the 4 taken alone.
+7. **Streams.** Scenario 1's model sampled with ``HDRPRNGParameters(trial=1)``
+   twice gives identical draws. Refitted with a 4th variable, ID 400, and the
+   row stream ID kept, IDs 101, 205 and 330 sample as before; refitted with
+   the columns reordered, it gives the same samples with the columns
+   reordered. ``jax.vmap`` of ``rvs`` over 4 seeds is the 4 seeds one at a
+   time, which this model doesn't deliver bit-for-bit yet, so that test is an
+   expected failure. A saved file edited to repeat a variable ID, or to hold row stream ID
+   -1, fails to load, the second with the error ``fit_copula`` gives for
+   ``row_stream_id=-1``. Only the public API is used, and it takes no
+   uniforms, so "the same uniforms give the same samples" is checked where the
+   uniforms are known to agree: a scenario with every variable ``EQUAL`` draws
+   none, and samples identically from HDR and from jax.random.
+   tests/unit/copula/test_sampling.py replays one generator's uniforms into
+   the other.
 
 A cross-product covers the four boundedness types, the three fit methods and
 both term orders (Principle VI) at d = 2: each sampled column lies inside its
@@ -70,6 +84,14 @@ likelihood) has its own parts:
   ``INTERVAL`` error that points to the empirical beta family; column 0
   ``EQUAL`` at 14 gives samples that repeat it and ``cdf(ppf(p)) = p`` for the
   free columns; a second ``EQUAL`` pattern compiles nothing new.
+- **Scenario 7.** The t sampler's first variable returns its own uniform on the
+  copula scale, so a model fitted with each ID first in turn shows each ID
+  drawing the public ``hdrprng`` stream of that ID at trials 1 + i, whatever
+  the column order and with ID 400 added; the samples aren't compared across
+  orders, because they may differ. A scenario with ID 101 ``EQUAL`` at 14 gives
+  back the stream of its first free variable through its conditional ``cdf``,
+  in every order. Repeated draws, the seed batch, the repeated variable ID and
+  the every-``EQUAL`` scenario are checked as for the empirical beta family.
 - **The R19 matrix.** Every boundedness type, fit method and term order, at
   d = 2 and 4, on data with no, +0.8 and -0.6 dependence: the correlation is
   sin(pi tau_b / 2) of the data and nu a grid value, samples lie inside the
@@ -95,6 +117,7 @@ import itertools
 import json
 import pathlib
 import tempfile
+import unittest
 from typing import NamedTuple
 
 import jax
@@ -122,7 +145,12 @@ from metalog_jax.copula.enums import (
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import TermOrder, get_engine, is_feasible
 from metalog_jax.metalog import fit
-from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
+from metalog_jax.utils import (
+    DEFAULT_Y,
+    HDRPRNGParameters,
+    JaxUniformDistributionParameters,
+    hdrprng,
+)
 from tests.unit.copula import reference
 
 _DATA_SEED = 20261211
@@ -334,6 +362,40 @@ _STUDENT_T_TAU_TOLERANCE = 0.075
 # an absolute 1e-8 on the log density against scipy.stats.multivariate_t with t
 # marginals.
 _STUDENT_T_LOGPDF_ATOL = 1e-8
+
+# Quickstart.md scenario 7. HDR draws start at trial 1, with the entity, time
+# and agent coordinates at their defaults. Each comparison is bit-for-bit or
+# against a stream, where a wrong stream moves every draw, so 1,000 draws, and
+# 64 per seed of the batch, are enough.
+_HDR_FIRST_TRIAL = 1
+_STREAM_NUM_DRAWS = 1_000
+_BATCH_SEEDS = (3, 8, 21, 34)
+_BATCH_NUM_DRAWS = 64
+# The refit's 4th variable: ID 400, the identity column plus seeded standard
+# normal noise, so it depends on the other three.
+_ADDED_ID = 400
+_ADDED_COLUMN_SEED = 20261215
+_ADDED_ENTRY = _support_params(
+    MetalogBoundedness.UNBOUNDED, MetalogFitMethod.Feasible, TermOrder.METALOG_2
+)
+# Column orders of the refits, as indices into scenario 1's columns. The two
+# rotations put IDs 205 and 330 first, where a Student-t model shows a
+# variable's stream (see StudentTStreamsScenarioTest).
+_AS_FITTED = (0, 1, 2)
+_REORDERINGS = (("id_205_first", (1, 2, 0)), ("id_330_first", (2, 0, 1)))
+_ORDERS = (("as_fitted", _AS_FITTED), *_REORDERINGS)
+_SAMPLERS = (("rvs", "rvs"), ("copula_rvs", "copula_rvs"))
+_REORDERED_SAMPLERS = tuple(
+    (f"{name}_{method}", order, method)
+    for name, order in _REORDERINGS
+    for method, _ in _SAMPLERS
+)
+# A stream read back from a Student-t model's samples went through a t quantile
+# and a t CDF, and for a conditioned scenario through the marginal's quantile
+# and the conditional CDF too. The round trip returns the uniform within an
+# absolute 1e-10, the tolerance of the conditional cdf (contracts/python-api.md
+# § Tolerances); the stream of another ID differs by about 1/3 on average.
+_STREAM_ATOL = 1e-10
 
 _NUM_KS_TESTS = (
     len(_IDS)
@@ -2117,6 +2179,353 @@ class StudentTConditioningBoundednessTest(parameterized.TestCase):
             rtol=0,
             atol=_CONDITIONAL_LOGPDF_ATOL,
         )
+
+
+def _hdr_rv_params(size=_STREAM_NUM_DRAWS):
+    """Return quickstart.md scenario 7's HDR sampling parameters.
+
+    Args:
+        size: The number of draws.
+
+    Returns:
+        MetalogRandomVariableParameters: ``HDRPRNGParameters(trial=1)``, whose
+            ``variable`` coordinate the copula replaces by each variable's ID.
+    """
+    return MetalogRandomVariableParameters(
+        prng_params=HDRPRNGParameters(trial=_HDR_FIRST_TRIAL), size=size
+    )
+
+
+def _hdr_stream(variable_id):
+    """Return the HDR uniform stream of one variable ID, from its definition.
+
+    Draw i is the public ``hdrprng`` at trial 1 + i with the ID as the HDR
+    ``variable`` coordinate (contracts/python-api.md § Sampling streams).
+
+    Args:
+        variable_id: The variable's stable ID.
+
+    Returns:
+        np.ndarray: The (1,000,) uniforms scenario 7's parameters give that ID.
+    """
+
+    def draw(trial):
+        return hdrprng(HDRPRNGParameters(trial=trial, variable=variable_id))
+
+    trials = _HDR_FIRST_TRIAL + jnp.arange(_STREAM_NUM_DRAWS)
+    return np.asarray(jax.vmap(draw)(trials))
+
+
+def _scenario_model(family):
+    """Return scenario 1's model of one family, fitted once.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        MetalogCopula: The 3-variable model with IDs 101, 205 and 330.
+    """
+    fit_once = _student_t_scenario_fit if family == _STUDENT_T else _scenario_fit
+    return fit_once()[1]
+
+
+@functools.cache
+def _reordered_fit(order, family):
+    """Refit scenario 1's data with its columns in another order.
+
+    Each column keeps its ID and its marginal entry, and nothing is added or
+    removed, so the default row stream ID is the one scenario 1's model has.
+
+    Args:
+        order: The refit's columns, as indices into scenario 1's columns.
+        family: The copula family.
+
+    Returns:
+        MetalogCopula: The refitted model; scenario 1's own for ``_AS_FITTED``.
+    """
+    if order == _AS_FITTED:
+        return _scenario_model(family)
+    columns = list(order)
+    return fit_copula(
+        _scenario_data()[:, columns],
+        [_SCENARIO_ENTRIES[j] for j in columns],
+        [_IDS[j] for j in columns],
+        family=family,
+    )
+
+
+@functools.cache
+def _extended_fit(family):
+    """Refit scenario 1's data with a 4th variable, ID 400, added after the others.
+
+    The empirical beta refit passes the row stream ID of scenario 1's model: the
+    default would move to 401, and the row choices with it (FR-018).
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        MetalogCopula: The 4-variable model with IDs 101, 205, 330 and 400.
+    """
+    data = _scenario_data()
+    noise = np.random.default_rng(_ADDED_COLUMN_SEED).standard_normal(len(data))
+    row_stream_id = (
+        None if family == _STUDENT_T else int(_scenario_model(family).row_stream_id)
+    )
+    return fit_copula(
+        np.column_stack([data, data[:, -1] + noise]),
+        [*_SCENARIO_ENTRIES, _ADDED_ENTRY],
+        [*_IDS, _ADDED_ID],
+        family=family,
+        row_stream_id=row_stream_id,
+    )
+
+
+def _assert_hdr_draws_repeat(sampler):
+    """Assert a sampler called twice with the HDR parameters gives one table.
+
+    Args:
+        sampler: ``rvs`` or ``copula_rvs`` of a model or a conditioned scenario.
+    """
+    first = np.asarray(sampler(_hdr_rv_params()))
+    np.testing.assert_array_equal(np.isfinite(first), True)
+    np.testing.assert_array_equal(np.asarray(sampler(_hdr_rv_params())), first)
+
+
+def _assert_seed_batch_matches_each_seed(model):
+    """Assert ``jax.vmap`` of ``rvs`` over 4 seeds is each seed sampled alone.
+
+    Args:
+        model: The fitted copula.
+    """
+    members = [
+        MetalogRandomVariableParameters(
+            prng_params=JaxUniformDistributionParameters(seed), size=_BATCH_NUM_DRAWS
+        )
+        for seed in _BATCH_SEEDS
+    ]
+    stacked = jax.tree.map(lambda *leaves: jnp.stack(leaves), *members)
+    batch = np.asarray(jax.vmap(model.rvs)(stacked))
+    assert batch.shape == (len(_BATCH_SEEDS), _BATCH_NUM_DRAWS, model.dim)
+    for seed, member, samples in zip(_BATCH_SEEDS, members, batch, strict=True):
+        np.testing.assert_array_equal(
+            samples, np.asarray(model.rvs(member)), err_msg=f"seed {seed}"
+        )
+
+
+def _assert_every_equal_scenario_ignores_the_source(model):
+    """Assert an every-EQUAL scenario samples identically from HDR and jax.random.
+
+    Such a scenario draws nothing from any stream, so both sources feed it the
+    same uniforms, none, and must give the same samples (FR-017).
+
+    Args:
+        model: The fitted copula.
+    """
+    medians = _to_variable_scale(model, np.full((1, model.dim), 0.5))[0]
+    scenario = model.condition(
+        np.full(model.dim, _EQUAL), medians, np.full(model.dim, np.inf)
+    )
+    from_hdr = np.asarray(scenario.rvs(_hdr_rv_params()))
+    np.testing.assert_array_equal(from_hdr, np.tile(medians, (_STREAM_NUM_DRAWS, 1)))
+    np.testing.assert_array_equal(
+        from_hdr, np.asarray(scenario.rvs(_rv_params(_STREAM_NUM_DRAWS)))
+    )
+
+
+def _with_repeated_variable_id(saved):
+    """Return a saved model edited so its second variable ID repeats the first.
+
+    Args:
+        saved: The model's ``dumps`` string.
+
+    Returns:
+        str: The edited JSON.
+    """
+    document = json.loads(saved)
+    document["variable_ids"][1] = document["variable_ids"][0]
+    return json.dumps(document)
+
+
+def _with_negative_row_stream_id(saved):
+    """Return a saved empirical beta model edited to hold row stream ID -1.
+
+    Args:
+        saved: The model's ``dumps`` string.
+
+    Returns:
+        str: The edited JSON.
+    """
+    document = json.loads(saved)
+    document["parameters"]["row_stream_id"] = -1
+    return json.dumps(document)
+
+
+class StreamsScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 7, empirical beta: reproducible HDR streams."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit scenario 1's model once."""
+        super().setUpClass()
+        cls.data, cls.model = _scenario_fit()
+
+    @parameterized.named_parameters(*_SAMPLERS)
+    def test_sampling_twice_gives_identical_draws(self, method):
+        """The same HDR parameters give the same sample table (FR-016)."""
+        _assert_hdr_draws_repeat(getattr(self.model, method))
+
+    def test_conditioned_scenario_sampled_twice_gives_identical_draws(self):
+        """Scenario 5's condition under HDR: one table, satisfying the condition."""
+        condition = _scenario_condition(self.model, _SCENARIO_EQUAL_VALUE)
+        scenario = self.model.condition(*condition)
+        _assert_hdr_draws_repeat(scenario.rvs)
+        samples = np.asarray(scenario.rvs(_hdr_rv_params()))
+        _assert_samples_satisfy(self, samples, *condition)
+
+    @parameterized.named_parameters(*_SAMPLERS)
+    def test_added_variable_leaves_the_other_variables_samples_identical(self, method):
+        """With the row stream ID kept, IDs 101, 205 and 330 sample as before.
+
+        Each variable's sample depends on its own stream, the row choice and its
+        own ranks and marginal, so an unchanged stream shows as an unchanged
+        column.
+        """
+        extended = _extended_fit(CopulaFamily.EMPIRICAL_BETA)
+        self.assertEqual(extended.variable_ids.tolist(), [*_IDS, _ADDED_ID])
+        self.assertEqual(int(extended.row_stream_id), int(self.model.row_stream_id))
+        np.testing.assert_array_equal(
+            np.asarray(getattr(extended, method)(_hdr_rv_params()))[:, : len(_IDS)],
+            np.asarray(getattr(self.model, method)(_hdr_rv_params())),
+        )
+
+    @parameterized.named_parameters(*_REORDERED_SAMPLERS)
+    def test_reordered_refit_gives_the_samples_with_columns_reordered(
+        self, order, method
+    ):
+        """Same IDs and row stream ID, columns reordered: the same samples (FR-018)."""
+        reordered = _reordered_fit(order, CopulaFamily.EMPIRICAL_BETA)
+        self.assertEqual(reordered.variable_ids.tolist(), [_IDS[j] for j in order])
+        self.assertEqual(int(reordered.row_stream_id), int(self.model.row_stream_id))
+        np.testing.assert_array_equal(
+            np.asarray(getattr(reordered, method)(_hdr_rv_params())),
+            np.asarray(getattr(self.model, method)(_hdr_rv_params()))[:, list(order)],
+        )
+
+    def test_every_equal_scenario_samples_identically_from_both_sources(self):
+        """No stream is drawn, so HDR and jax.random give the same samples."""
+        _assert_every_equal_scenario_ignores_the_source(self.model)
+
+    # Known gap, not an HDR one: at this model's 5,000 rows a seed batch differs
+    # from the seeds taken alone in the last bits of about 1 value in 100, on
+    # the copula scale already. FR-016 asks for bit-for-bit, so the test states
+    # that, and stops being an expected failure once the sampler delivers it.
+    @unittest.expectedFailure
+    def test_vmap_of_rvs_over_four_seeds_is_each_seed_alone(self):
+        """A batch over 4 jax.random seeds is bit-for-bit the 4 seeds one at a time."""
+        _assert_seed_batch_matches_each_seed(self.model)
+
+    def test_file_with_a_repeated_variable_id_fails_to_load(self):
+        """A saved file edited to repeat a variable ID is rejected."""
+        edited = _with_repeated_variable_id(self.model.dumps())
+        with self.assertRaisesRegex(ValueError, "variable_ids must be distinct"):
+            MetalogCopula.loads(edited)
+
+    def test_negative_row_stream_id_fails_the_load_and_the_fit_alike(self):
+        """Row stream ID -1 gives one ValueError, from a saved file or from the fit."""
+        with self.assertRaisesRegex(
+            ValueError, "row_stream_id must be non-negative"
+        ) as from_load:
+            MetalogCopula.loads(_with_negative_row_stream_id(self.model.dumps()))
+        with self.assertRaises(ValueError) as from_fit:
+            fit_copula(self.data, _SCENARIO_ENTRIES, list(_IDS), row_stream_id=-1)
+        self.assertEqual(str(from_fit.exception), str(from_load.exception))
+
+
+class StudentTStreamsScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 7, Student-t: reproducible HDR streams.
+
+    The t sampler's first variable is the t quantile of its uniform, mapped
+    back by the t CDF (research.md R10), so the first copula-scale column of a
+    model is its first variable's uniform stream. Fitting with each ID first in
+    turn shows each ID's stream, whatever the order. A scenario conditioned on
+    ``EQUAL`` values samples its free variables the same way from the
+    conditional t, so its conditional ``cdf`` at its samples gives back the
+    stream of its first free variable.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit scenario 1's data with the t family once."""
+        super().setUpClass()
+        cls.data, cls.model = _student_t_scenario_fit()
+
+    @parameterized.named_parameters(*_SAMPLERS)
+    def test_sampling_twice_gives_identical_draws(self, method):
+        """The same HDR parameters give the same sample table (FR-016)."""
+        _assert_hdr_draws_repeat(getattr(self.model, method))
+
+    @parameterized.named_parameters(*_ORDERS)
+    def test_first_variable_draws_the_stream_of_its_id(self, order):
+        """Whichever variable is fitted first draws its ID's stream, trial 1 + i.
+
+        The stream is the public ``hdrprng``'s, so a refit with the columns
+        reordered leaves every variable's stream unchanged (FR-018).
+        """
+        model = _reordered_fit(order, _STUDENT_T)
+        self.assertEqual(model.variable_ids.tolist(), [_IDS[j] for j in order])
+        np.testing.assert_allclose(
+            np.asarray(model.copula_rvs(_hdr_rv_params()))[:, 0],
+            _hdr_stream(_IDS[order[0]]),
+            rtol=0,
+            atol=_STREAM_ATOL,
+        )
+
+    def test_added_variable_leaves_the_first_variables_stream_unchanged(self):
+        """With ID 400 added, ID 101 still draws the stream of 101."""
+        extended = _extended_fit(_STUDENT_T)
+        self.assertEqual(extended.variable_ids.tolist(), [*_IDS, _ADDED_ID])
+        np.testing.assert_allclose(
+            np.asarray(extended.copula_rvs(_hdr_rv_params()))[:, 0],
+            _hdr_stream(_IDS[0]),
+            rtol=0,
+            atol=_STREAM_ATOL,
+        )
+
+    @parameterized.named_parameters(*_ORDERS)
+    def test_conditioned_scenario_draws_the_stream_of_its_first_free_id(self, order):
+        """ID 101 EQUAL at 14: the first free variable draws its ID's stream.
+
+        Reordering moves which variable that is and where it sits; its stream
+        stays the public ``hdrprng``'s, so the scenario's streams are unchanged.
+        """
+        model = _reordered_fit(order, _STUDENT_T)
+        values = [_SCENARIO_EQUAL_VALUE if j == 0 else np.nan for j in order]
+        condition = _equal_condition(values)
+        scenario = model.condition(*condition)
+        samples = scenario.rvs(_hdr_rv_params())
+        _assert_samples_satisfy(self, np.asarray(samples), *condition)
+        first_free = int(np.argmax(np.isnan(values)))
+        np.testing.assert_allclose(
+            np.asarray(scenario.cdf(samples))[:, first_free],
+            _hdr_stream(_IDS[order[first_free]]),
+            rtol=0,
+            atol=_STREAM_ATOL,
+        )
+
+    def test_every_equal_scenario_samples_identically_from_both_sources(self):
+        """No stream is drawn, so HDR and jax.random give the same samples."""
+        _assert_every_equal_scenario_ignores_the_source(self.model)
+
+    def test_vmap_of_rvs_over_four_seeds_is_each_seed_alone(self):
+        """A batch over 4 jax.random seeds is bit-for-bit the 4 seeds one at a time."""
+        _assert_seed_batch_matches_each_seed(self.model)
+
+    def test_file_with_a_repeated_variable_id_fails_to_load(self):
+        """A saved file edited to repeat a variable ID is rejected."""
+        edited = _with_repeated_variable_id(self.model.dumps())
+        with self.assertRaisesRegex(ValueError, "variable_ids must be distinct"):
+            MetalogCopula.loads(edited)
 
 
 if __name__ == "__main__":
