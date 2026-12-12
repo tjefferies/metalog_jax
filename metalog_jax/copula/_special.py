@@ -16,18 +16,21 @@ precision.
 
 The Student-t CDF and quantile function are built on the beta relation, each
 evaluated on its small side and each with a logit-scale form, so neither tail
-rounds a probability near 1.
+rounds a probability near 1. They use a form of the incomplete beta function
+specialized to the t's second shape parameter 1/2 (``_t_beta_tail``), and the
+quantile starts from Hill's (1970) approximation (research.md R9).
 
 Functions:
     betaincinv: Two-sided inverse of the regularized incomplete beta function.
     gammaincinv: Inverse of the regularized lower incomplete gamma function.
     t_cdf: Student-t CDF, through the beta relation on the small side.
     t_cdf_logit: Logit of the Student-t CDF, accurate in both tails.
-    t_ppf: Student-t quantile function, through ``betaincinv``.
+    t_ppf: Student-t quantile function, through the inverse incomplete beta.
     t_ppf_logit: Student-t quantile function at a logit, accurate in both tails.
 
 See Also:
-    metalog_jax.copula.enums: ``_InverseBeta`` and ``_InverseGamma`` iteration settings.
+    metalog_jax.copula.enums: ``_InverseBeta``, ``_InverseGamma`` and ``_InverseT``
+        iteration settings.
     scipy.special.betaincinv: The reference the tests compare against.
     scipy.special.gammaincinv: The reference the tests compare against.
     scipy.stats.t: The reference the t functions' tests compare against.
@@ -44,13 +47,15 @@ References:
     DiDonato, A. R., & Morris, A. H. (1986). Computation of the incomplete gamma
     function ratios and their inverse. ACM Transactions on Mathematical
     Software, 12(4), 377-393. https://doi.org/10.1145/22721.23109
+    Hill, G. W. (1970). Algorithm 396: Student's t-quantiles. Communications
+    of the ACM, 13(10), 619-620. https://doi.org/10.1145/355598.355600
     DiDonato, A. R., & Morris, A. H. (1992). Algorithm 708: Significant digit
     computation of the incomplete beta function ratios. ACM Transactions on
     Mathematical Software, 18(3), 360-373. https://doi.org/10.1145/131766.131776
 """
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Final, NamedTuple
 
 import chex
@@ -63,6 +68,7 @@ from metalog_jax.copula.enums import (
     _Blocks,
     _InverseBeta,
     _InverseGamma,
+    _InverseT,
     _StirlingSeries,
 )
 
@@ -87,6 +93,8 @@ _EPS: Final = float(jnp.finfo(jnp.float64).eps)
 _HUGE: Final = float(jnp.finfo(jnp.float64).max)
 _LOG_TINY: Final = math.log(_TINY)
 _HALF_LOG_PI: Final = 0.5 * math.log(math.pi)  # log Gamma(1/2)
+_LOG_EPS: Final = math.log(_EPS)
+
 
 # A function of the unknown z that returns the residual f(z), the log of its
 # slope log f'(z) and the ratio f''(z) / f'(z), for one Halley step. The
@@ -94,6 +102,13 @@ _HALF_LOG_PI: Final = 0.5 * math.log(math.pi)  # log Gamma(1/2)
 # The slope is passed as a log because a slope built as exp(L) / z lets XLA
 # rewrite f / slope as f * z / exp(L), and f * z underflows near 1e-300.
 _Residual = Callable[[chex.Array], tuple[chex.Array, chex.Array, chex.Array]]
+
+# A function of (a, b, x, 1 - x, log_unit) that returns I_x(a, b) over
+# exp(log_unit) for x below (a + 1) / (a + b + 2): _beta_tail, or the
+# Student-t's _t_beta_tail.
+_Tail = Callable[
+    [chex.Array, chex.Array, chex.Array, chex.Array, chex.Array], chex.Array
+]
 
 
 class _Bracket(NamedTuple):
@@ -418,15 +433,18 @@ def _bgrat_coefficients(b: chex.Array) -> list[chex.Array]:
     p_0 = 1, and p_n = (b - 1) / (2n + 1)! + (1/n) sum_{m=1}^{n-1}
     (m b - n) p_(n-m) / (2m + 1)! (DiDonato & Morris 1992, eq. 9.3).
 
+    It takes a float as well as an array, so the coefficients of a fixed b
+    can be computed once, at import.
+
     Args:
         b: The small shape parameter.
 
     Returns:
         p_0 through p_(N-1), N = ``_InverseBeta.ASYMPTOTIC_TERMS``.
     """
-    coefficients = [jnp.ones_like(b)]
+    coefficients = [b * 0.0 + 1.0]
     for n in range(1, _InverseBeta.ASYMPTOTIC_TERMS.value):
-        total = jnp.zeros_like(b)
+        total = b * 0.0
         for m in range(1, n):
             inverse_factorial = 1.0 / float(math.factorial(2 * m + 1))
             total = total + (m * b - n) * coefficients[n - m] * inverse_factorial
@@ -436,7 +454,13 @@ def _bgrat_coefficients(b: chex.Array) -> list[chex.Array]:
 
 
 def _bgrat(
-    a: chex.Array, b: chex.Array, x: chex.Array, y: chex.Array, log_unit: chex.Array
+    a: chex.Array,
+    b: chex.Array,
+    x: chex.Array,
+    y: chex.Array,
+    log_unit: chex.Array,
+    *,
+    coefficients: Sequence[chex.Numeric] | None = None,
 ) -> chex.Array:
     """Returns I_x(a, b) for large a and small b by DiDonato & Morris's BGRAT.
 
@@ -452,10 +476,14 @@ def _bgrat(
         x: Points in [1/2, 1).
         y: 1 - x.
         log_unit: The log of the unit the result is divided by.
+        coefficients: The p_n of b, when b is fixed and they were computed
+            once; by default they are computed from b.
 
     Returns:
         I_x(a, b) over the unit, elementwise.
     """
+    if coefficients is None:
+        coefficients = _bgrat_coefficients(b)
     t = a + 0.5 * (b - 1.0)
     log_x, _ = _log_pair(x, y)
     u = -t * log_x
@@ -477,7 +505,7 @@ def _bgrat(
     four_t_squared = 4.0 * t * t
     power = jnp.ones_like(x)
     total = j
-    for n, coefficient in enumerate(_bgrat_coefficients(b)[1:]):
+    for n, coefficient in enumerate(coefficients[1:]):
         b2n = b + 2.0 * n
         j = (b2n * (b2n + 1.0) * j + (u + b2n + 1.0) * power * h) / four_t_squared
         power = power * log_x_squared
@@ -518,8 +546,107 @@ def _beta_tail(
     return jnp.where(use_asymptotic, asymptotic, continued)
 
 
-def _betainc_pair(
+def _settling_continued_fraction(
+    a: chex.Array, b: chex.Array, x: chex.Array, active: chex.Array
+) -> chex.Array:
+    """Evaluates ``_beta_continued_fraction``, stopping each point once it settles.
+
+    The terms are those of ``_beta_continued_fraction``. A point stops taking
+    them at the first step whose two factors are both within one ulp of 1
+    (``_settled``), and the loop ends when every point of the tile has
+    stopped, or after ``_InverseBeta.CONTINUED_FRACTION_TERMS`` steps. A
+    point's value depends only on its own terms, so it is the same alone as
+    in a batch (research.md R22), and a tile whose points converge quickly
+    doesn't pay for the slowest point anywhere else.
+
+    Args:
+        a: First shape parameter.
+        b: Second shape parameter.
+        x: Points below (a + 1) / (a + b + 2).
+        active: Which points to evaluate; the others return 1 at once.
+
+    Returns:
+        The continued fraction, elementwise.
+    """
+
+    def keep_going(state):
+        index, _, _, _, running = state
+        return (index < _InverseBeta.CONTINUED_FRACTION_TERMS.value) & jnp.any(running)
+
+    def body(state):
+        index, c, d, value, running = state
+        m = index + 1.0
+        two_m = 2.0 * m
+        even = m * (b - m) * x / ((a + two_m - 1.0) * (a + two_m))
+        c, d, even_factor = _lentz_update(even, c, d)
+        odd = -(a + m) * (a + b + m) * x / ((a + two_m) * (a + two_m + 1.0))
+        c, d, odd_factor = _lentz_update(odd, c, d)
+        value = jnp.where(running, value * even_factor * odd_factor, value)
+        settled = (even_factor == 1.0) & (odd_factor == 1.0)
+        return index + 1, c, d, value, running & ~settled
+
+    first = 1.0 - (a + b) * x / (a + 1.0)
+    d = 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
+    start = (jnp.zeros((), dtype=jnp.int32), jnp.ones_like(x), d, d, active)
+    _, _, _, value, _ = lax.while_loop(keep_going, body, start)
+    return value
+
+
+# BGRAT's coefficients at the Student-t's b = 1/2, computed once
+_HALF_BGRAT_COEFFICIENTS: Final = tuple(_bgrat_coefficients(0.5))
+
+
+def _t_beta_tail(
     a: chex.Array, b: chex.Array, x: chex.Array, y: chex.Array, log_unit: chex.Array
+) -> chex.Array:
+    """Returns I_x(a, b) for the Student-t's shapes, without the general path's cost.
+
+    The Student-t CDF needs I_x(df / 2, 1/2) and its mirror I_y(1/2, df / 2)
+    only (research.md R9). The method is ``_beta_tail``'s: the continued
+    fraction, or BGRAT where a is at least
+    ``_InverseBeta.ASYMPTOTIC_MIN_LARGE_SHAPE``, b at most
+    ``_InverseBeta.ASYMPTOTIC_MAX_SMALL_SHAPE`` and x at least 1/2, so b is
+    1/2 there. Three things make it cheaper: each point stops taking
+    continued-fraction terms once they settle
+    (``_settling_continued_fraction``), and BGRAT's points take none; BGRAT
+    uses the coefficients of b = 1/2, computed once; and BGRAT runs only in a
+    tile that has a point needing it. Each point's result is its own, as in a
+    batch.
+
+    Args:
+        a: First shape parameter: df / 2, or 1/2 on the mirrored side.
+        b: Second shape parameter: 1/2, or df / 2 on the mirrored side.
+        x: Points below (a + 1) / (a + b + 2).
+        y: 1 - x.
+        log_unit: The log of the unit the result is divided by.
+
+    Returns:
+        I_x(a, b) over the unit, elementwise.
+    """
+    use_asymptotic = (
+        (a >= _InverseBeta.ASYMPTOTIC_MIN_LARGE_SHAPE.value)
+        & (b <= _InverseBeta.ASYMPTOTIC_MAX_SMALL_SHAPE.value)
+        & (x >= y)
+    )
+    prefactor = jnp.exp(_log_beta_prefactor(a, b, x, y) - log_unit)
+    fraction = _settling_continued_fraction(a, b, x, ~use_asymptotic)
+    continued = prefactor * fraction / a
+    asymptotic = lax.cond(
+        jnp.any(use_asymptotic),
+        lambda: _bgrat(a, b, x, y, log_unit, coefficients=_HALF_BGRAT_COEFFICIENTS),
+        lambda: jnp.zeros_like(x),
+    )
+    return jnp.where(use_asymptotic, asymptotic, continued)
+
+
+def _betainc_pair(
+    a: chex.Array,
+    b: chex.Array,
+    x: chex.Array,
+    y: chex.Array,
+    log_unit: chex.Array,
+    *,
+    tail: _Tail = _beta_tail,
 ) -> tuple[chex.Array, chex.Array]:
     """Returns I_x(a, b) and I_y(b, a) = 1 - I_x(a, b) in a given unit.
 
@@ -534,12 +661,14 @@ def _betainc_pair(
         x: Points in (0, 1).
         y: 1 - x.
         log_unit: The log of the unit the results are divided by.
+        tail: The function that computes the direct side; ``_beta_tail`` by
+            default, ``_t_beta_tail`` for the Student-t's b = 1/2.
 
     Returns:
         I_x(a, b) and I_y(b, a) over the unit, elementwise.
     """
     direct = x < (a + 1.0) / (a + b + 2.0)
-    scaled = _beta_tail(
+    scaled = tail(
         jnp.where(direct, a, b),
         jnp.where(direct, b, a),
         jnp.where(direct, x, y),
@@ -755,7 +884,14 @@ class _BetaSide(NamedTuple):
     lower: chex.Array
 
 
-def _beta_side(a: chex.Array, b: chex.Array, p: chex.Array, q: chex.Array) -> _BetaSide:
+def _beta_side(
+    a: chex.Array,
+    b: chex.Array,
+    p: chex.Array,
+    q: chex.Array,
+    *,
+    tail: _Tail = _beta_tail,
+) -> _BetaSide:
     """Chooses the side of the beta quantile to solve on (research.md R1).
 
     x is at most 1/2 exactly when p <= I_1/2(a, b). That comparison is made on
@@ -767,12 +903,13 @@ def _beta_side(a: chex.Array, b: chex.Array, p: chex.Array, q: chex.Array) -> _B
         b: Second shape parameter.
         p: Probabilities.
         q: 1 - p.
+        tail: The forward function's direct side, as ``_betainc_pair`` takes it.
 
     Returns:
         The side to solve on.
     """
     half = jnp.full_like(p, 0.5)
-    half_ab, half_ba = _betainc_pair(a, b, half, half, jnp.zeros_like(p))
+    half_ab, half_ba = _betainc_pair(a, b, half, half, jnp.zeros_like(p), tail=tail)
     lower = jnp.where(p <= q, p <= half_ab, q >= half_ba)
     return _BetaSide(
         jnp.where(lower, a, b),
@@ -783,11 +920,12 @@ def _beta_side(a: chex.Array, b: chex.Array, p: chex.Array, q: chex.Array) -> _B
     )
 
 
-def _beta_residual(side: _BetaSide) -> _Residual:
+def _beta_residual(side: _BetaSide, *, tail: _Tail = _beta_tail) -> _Residual:
     """Builds the residual of the beta quantile on one side.
 
     Args:
         side: The side to solve on.
+        tail: The forward function's direct side, as ``_betainc_pair`` takes it.
 
     Returns:
         A function of z that returns the log residual against the smaller of r
@@ -798,7 +936,9 @@ def _beta_residual(side: _BetaSide) -> _Residual:
 
     def residual(z):
         one_minus_z = 1.0 - z
-        lower, upper = _betainc_pair(side.alpha, side.beta, z, one_minus_z, log_target)
+        lower, upper = _betainc_pair(
+            side.alpha, side.beta, z, one_minus_z, log_target, tail=tail
+        )
         log_density = (
             _log_beta_prefactor(side.alpha, side.beta, z, one_minus_z)
             - jnp.log(z)
@@ -1133,7 +1273,10 @@ def _t_beta_pair(df: chex.Array, t: chex.Array) -> tuple[chex.Array, chex.Array]
     """
     magnitude = jnp.abs(t)
     near = magnitude * magnitude <= df
-    s = jnp.where(near, magnitude * magnitude / df, 1.0)
+    # s is formed with 1 / df, not by dividing by df: under vmap with df
+    # unbatched XLA can rewrite that division into this product, so writing it
+    # so keeps a point's result the same in a batch (research.md R22).
+    s = jnp.where(near, magnitude * magnitude * (1.0 / df), 1.0)
     r = jnp.where(near, 1.0, df / magnitude / magnitude)
     x = jnp.where(near, 1.0 / (1.0 + s), r / (1.0 + r))
     y = jnp.where(near, s / (1.0 + s), 1.0 / (1.0 + r))
@@ -1142,6 +1285,9 @@ def _t_beta_pair(df: chex.Array, t: chex.Array) -> tuple[chex.Array, chex.Array]
 
 def _t_small_side(df: chex.Array, t: chex.Array) -> chex.Array:
     """Returns the small-side probability F(-|t|) = I_x(df / 2, 1/2) / 2.
+
+    The incomplete beta function is the Student-t's own, ``_t_beta_tail``
+    (research.md R9).
 
     Args:
         df: Degrees of freedom.
@@ -1152,7 +1298,7 @@ def _t_small_side(df: chex.Array, t: chex.Array) -> chex.Array:
     """
     x, y = _t_beta_pair(df, t)
     probability, _ = _betainc_pair(
-        0.5 * df, jnp.full_like(df, 0.5), x, y, jnp.zeros_like(df)
+        0.5 * df, jnp.full_like(df, 0.5), x, y, jnp.zeros_like(df), tail=_t_beta_tail
     )
     return 0.5 * probability
 
@@ -1185,11 +1331,113 @@ def _t_cdf_logit_tile(df: chex.Array, t: chex.Array) -> tuple[chex.Array]:
     return (jnp.sign(t) * (jnp.log1p(-small) - jnp.log(small)),)
 
 
+def _hill_t_start(df: chex.Array, two_tail: chex.Array) -> chex.Array:
+    """Returns Hill's (1970) approximation to log(t^2 / df) at a tail probability.
+
+    Algorithm 396 as R's ``qt`` states it: past the tail probability P0(df) an
+    inverse Cornish-Fisher expansion about the normal quantile, and below it an
+    expansion in y = (d P)^(2 / df), taken on the log scale so a deep tail
+    doesn't underflow; at df = 2 the quantile is exact. It is defined for
+    df > 1/2 and is only a starting point. It returns log(t^2 / df), not |t|:
+    the beta relation needs t^2 / df, and squaring a square root can round
+    differently from one fusion of the kernel to another.
+
+    Args:
+        df: Degrees of freedom.
+        two_tail: Twice the small-side probability, in (0, 1].
+
+    Returns:
+        The approximate log(t^2 / df), elementwise.
+
+    References:
+        Hill, G. W. (1970). Algorithm 396: Student's t-quantiles.
+        Communications of the ACM, 13(10), 619-620.
+        https://doi.org/10.1145/355598.355600
+    """
+    # Every division of a point's value by a function of df alone is written
+    # as a product with that function's reciprocal: under vmap with df
+    # unbatched XLA can rewrite such a division into that product, and the
+    # start, and so the root, would round differently from the unbatched call.
+    a = 1.0 / (df - 0.5)
+    b = 48.0 / (a * a)
+    inverse_b = a * a / 48.0
+    c = ((20700.0 * a / b - 98.0) * a - 16.0) * a + 96.36
+    d = ((94.5 / (b + c) - 3.0) / b + 1.0) * jnp.sqrt(a * math.pi / 2.0) * df
+    log_y = 2.0 / df * (jnp.log(d) + jnp.log(two_tail))
+    y = jnp.exp(log_y)
+
+    normal = ndtri(0.5 * two_tail)
+    squared = normal * normal
+    c = c + jnp.where(df < 5.0, 0.3 * (df - 4.5) * (normal + 0.6), 0.0)
+    c = (((0.05 * d * normal - 5.0) * normal - 7.0) * normal - 2.0) * normal + b + c
+    expansion = (
+        (
+            (((0.4 * squared + 6.3) * squared + 36.0) * squared + 94.5) / c
+            - squared
+            - 3.0
+        )
+        * inverse_b
+        + 1.0
+    ) * normal
+    about_normal = jnp.log(jnp.expm1(a * expansion * expansion))
+
+    small = (
+        (
+            1.0 / (((df + 6.0) / (df * y) - 0.089 * d - 0.822) * (df + 2.0) * 3.0)
+            + 0.5 / (df + 4.0)
+        )
+        * y
+        - 1.0
+    ) * ((df + 1.0) / (df + 2.0)) + 1.0 / y
+    in_tail = jnp.where(log_y < _LOG_EPS, -log_y, jnp.log(small))
+    use_normal = ((df < 2.1) & (two_tail > 0.5)) | (y > 0.05 + a)
+    exact_two = jnp.log(1.0 / (two_tail * (1.0 - 0.5 * two_tail)) - 2.0) - math.log(2.0)
+    return jnp.where(df == 2.0, exact_two, jnp.where(use_normal, about_normal, in_tail))
+
+
+def _t_inverse_beta(
+    df: chex.Array, two_tail: chex.Array
+) -> tuple[chex.Array, chex.Array]:
+    """Returns (x, 1 - x) with I_x(df / 2, 1/2) = two_tail, from Hill's start.
+
+    ``_betaincinv_tile``'s solve, on the side ``_beta_side`` picks, started from
+    Hill's t^2 / df mapped to x = 1 / (1 + t^2 / df) and run for
+    ``_InverseT.HALLEY_STEPS`` steps (research.md R9). At or below
+    ``_InverseT.MIN_HILL_DF`` the start is AS 109's.
+
+    Args:
+        df: Degrees of freedom.
+        two_tail: Twice the small-side probability, in (0, 1).
+
+    Returns:
+        x and 1 - x.
+    """
+    side = _beta_side(
+        0.5 * df, jnp.full_like(df, 0.5), two_tail, 1.0 - two_tail, tail=_t_beta_tail
+    )
+    hill = df > _InverseT.MIN_HILL_DF.value
+    log_ratio = _hill_t_start(jnp.where(hill, df, 2.0), two_tail)
+    # min(x, 1 - x) from min(t^2 / df, df / t^2), so neither side overflows
+    ratio = jnp.exp(-jnp.abs(log_ratio))
+    smaller = ratio / (1.0 + ratio)
+    x = jnp.where(log_ratio > 0.0, smaller, 1.0 - smaller)
+    from_hill = jnp.clip(jnp.where(side.lower, x, 1.0 - x), _TINY, 0.5)
+    start = jnp.where(hill, from_hill, _beta_start(side))
+    steps = _Steps(
+        _InverseT.HALLEY_STEPS.value,
+        _InverseBeta.BISECTION_FALLBACK.value,
+        _InverseBeta.CONVERGED_STEP.value,
+    )
+    z = _solve(_beta_residual(side, tail=_t_beta_tail), start, 0.5, steps)
+    return jnp.where(side.lower, z, 1.0 - z), jnp.where(side.lower, 1.0 - z, z)
+
+
 def _t_quantile(df: chex.Array, tail: chex.Array, upper: chex.Array) -> chex.Array:
     """Returns the t quantile from its small-side probability.
 
-    With (x, 1 - x) = I^-1(2 tail; df / 2, 1/2) from the two-sided
-    ``betaincinv``, |t| = sqrt(df) sqrt(1 - x) / sqrt(x), which can't
+    With (x, 1 - x) = I^-1(2 tail; df / 2, 1/2) from ``betaincinv``'s solve,
+    started from Hill's approximation (``_t_inverse_beta``),
+    |t| = sqrt(df) sqrt(1 - x) / sqrt(x), which can't
     overflow. Where the leading term of I_x near 0, x^a / (a B(a, 1/2)),
     puts x below the smallest normal float64, which ``betaincinv`` can't
     resolve, x is taken from that term on the log scale; the terms it drops
@@ -1206,16 +1454,14 @@ def _t_quantile(df: chex.Array, tail: chex.Array, upper: chex.Array) -> chex.Arr
     a = 0.5 * df
     median = tail >= 0.5
     two_tail = jnp.where(median, 0.5, 2.0 * tail)
-    x, one_minus_x = _betaincinv_tile(
-        a, jnp.full_like(df, 0.5), two_tail, 1.0 - two_tail
-    )
+    x, one_minus_x = _t_inverse_beta(df, two_tail)
     log_leading_x = (
         jnp.log(two_tail)
         + jnp.log(a)
         + lax.lgamma(a)
         + _HALF_LOG_PI
         - lax.lgamma(a + 0.5)
-    ) / a
+    ) * (1.0 / a)  # not "/ a", for vmap with df unbatched, as in _t_beta_pair
     root_df = jnp.sqrt(df)
     magnitude = jnp.where(
         log_leading_x < _LOG_TINY,
@@ -1272,14 +1518,14 @@ def t_cdf(df: chex.Array, x: chex.Array) -> chex.Array:
 
     For x <= 0, F(x) = I_(df / (df + x^2))(df / 2, 1/2) / 2 (Abramowitz &
     Stegun 26.7.1), and F(x) = 1 - F(-x) for x > 0. The small side ``F(-|x|)`` is
-    always the one evaluated, with this module's own incomplete beta function,
-    so the lower tail keeps full relative precision down to the smallest
+    always the one evaluated, with this module's own incomplete beta function
+    in the form specialized to b = 1/2 (``_t_beta_tail``), so the lower tail keeps full relative precision down to the smallest
     normal float64, at df up to 1e6 (research.md R2). In the upper tail F(x)
     rounds toward 1; ``t_cdf_logit`` keeps that tail's precision.
 
-    Every step is elementwise with fixed iteration counts, so a point gives
-    bit-for-bit the same result alone as in a batch, under ``jax.jit`` and
-    ``jax.vmap`` alike (research.md R22).
+    Every step is elementwise, and a point stops its continued fraction by its
+    own terms alone, so a point gives bit-for-bit the same result alone as in a
+    batch, under ``jax.jit`` and ``jax.vmap`` alike (research.md R22).
 
     Args:
         df: Degrees of freedom, positive, float64.
@@ -1333,8 +1579,8 @@ def t_cdf_logit(df: chex.Array, x: chex.Array) -> chex.Array:
 def t_ppf(df: chex.Array, p: chex.Array) -> chex.Array:
     """Evaluates the Student-t quantile function.
 
-    For p <= 1/2, x = I^-1(2p; df / 2, 1/2) through ``betaincinv`` and
-    t = -sqrt(df (1 - x) / x), formed so that it can't overflow; for p > 1/2
+    For p <= 1/2, x = I^-1(2p; df / 2, 1/2) through ``betaincinv``'s solve,
+    started from Hill's (1970) approximation, and t = -sqrt(df (1 - x) / x), formed so that it can't overflow; for p > 1/2
     the result is mirrored, with 1 - p, which is exact there, as the tail
     (research.md R2). The accuracy target of ``betaincinv`` carries over, for
     df from 0.5 to 1e6. A tail probability below about 1e-16 can't be passed

@@ -250,6 +250,29 @@ class _InverseBeta(Enum):
 
 
 @unique
+class _InverseT(Enum):
+    """Settings of the Student-t quantile's solve from Hill's starting point.
+
+    Hill's (1970) approximation starts close enough to the root that fewer
+    bracketed Halley steps than ``_InverseBeta.HALLEY_STEPS`` reach it
+    (research.md R9). Sized on the reference laptop over the profile
+    likelihood's grid and rank lattice at n = 100,000: the first step was at
+    most 6e-5 in log x and the second at most 2e-14, below
+    ``_InverseBeta.CONVERGED_STEP``. A point the steps leave unconverged
+    still gets ``_InverseBeta.BISECTION_FALLBACK`` bisection steps, so the
+    accuracy doesn't depend on the start.
+
+    Attributes:
+        HALLEY_STEPS: Bracketed Halley steps from Hill's starting point.
+        MIN_HILL_DF: At or below this many degrees of freedom Hill's
+            approximation isn't used, and AS 109's starting point is.
+    """
+
+    HALLEY_STEPS = 2
+    MIN_HILL_DF = 1.0
+
+
+@unique
 class _InverseGamma(Enum):
     """Iteration counts of the inverse regularized lower incomplete gamma function.
 

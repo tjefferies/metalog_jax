@@ -49,6 +49,15 @@ _FIT_STREAM, _QUERY_STREAM = 0, 1
 # The conditional lines' scenario: variable 0 EQUAL at this quantile of its marginal,
 # variable 1 in the INTERVAL above this one, and the rest FREE (research.md R18)
 _EQUAL_PROBABILITY, _INTERVAL_PROBABILITY = 0.5, 0.9
+# Each family's bound variables, from variable 0 on: the mode and the quantile of the
+# marginal its lower end is at. The Student-t takes no INTERVAL (research.md R18).
+_BOUND_VARIABLES = {
+    CopulaFamily.EMPIRICAL_BETA: (
+        (ConditionMode.EQUAL, _EQUAL_PROBABILITY),
+        (ConditionMode.INTERVAL, _INTERVAL_PROBABILITY),
+    ),
+    CopulaFamily.STUDENT_T: ((ConditionMode.EQUAL, _EQUAL_PROBABILITY),),
+}
 
 
 class CompileClock:
@@ -352,28 +361,34 @@ def _copula_marginal(num_terms: int) -> MetalogParameters:
 
 
 def copula_condition(
-    marginals: list[MetalogBase],
+    marginals: list[MetalogBase], *, family: CopulaFamily
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """The scenario the conditional lines condition on, as ``condition``'s arguments.
 
-    Variable 0 is ``EQUAL`` to its marginal's median, variable 1 is in the
-    ``INTERVAL`` from its marginal's 90th percentile to +inf, and every other variable
-    is ``FREE``. At d = 2 no variable is ``FREE``.
+    For the empirical beta copula, variable 0 is ``EQUAL`` to its marginal's median,
+    variable 1 is in the ``INTERVAL`` from its marginal's 90th percentile to +inf,
+    and every other variable is ``FREE``; at d = 2 no variable is ``FREE``. The
+    Student-t copula rejects intervals, so for it variable 0 is ``EQUAL`` to its
+    marginal's median and every other variable is ``FREE``.
 
     Args:
         marginals: The model's d fitted marginals, d >= 2.
+        family: The model's family.
 
     Returns:
         tuple: The (d,) modes, lower ends and upper ends.
     """
-    free = len(marginals) - 2
-    modes = [ConditionMode.EQUAL, ConditionMode.INTERVAL] + [ConditionMode.FREE] * free
+    bound = _BOUND_VARIABLES[family]
+    free = len(marginals) - len(bound)
+    modes = [mode for mode, _ in bound] + [ConditionMode.FREE] * free
     lower = jnp.concatenate(
         [
             jnp.stack(
                 [
-                    marginals[0].ppf(jnp.asarray(_EQUAL_PROBABILITY)),
-                    marginals[1].ppf(jnp.asarray(_INTERVAL_PROBABILITY)),
+                    marginal.ppf(jnp.asarray(probability))
+                    for marginal, (_, probability) in zip(
+                        marginals, bound, strict=False
+                    )
                 ]
             ),
             jnp.full(free, -jnp.inf),
@@ -416,7 +431,7 @@ def _prepare_condition(model: MetalogCopula, spec: dict, plan: dict):
     """``condition`` jitted inside checkify, so that it compiles once."""
     del spec, plan
     jitted = jax.jit(checkify.checkify(_condition))
-    arguments = copula_condition(model.marginals)
+    arguments = copula_condition(model.marginals, family=model.family)
 
     def condition_once():
         err, scenario = jitted(model, *arguments)
@@ -446,14 +461,14 @@ def _prepare_cdf(model: MetalogCopula, spec: dict, plan: dict):
 
 def _prepare_conditional_rvs(model: MetalogCopula, spec: dict, plan: dict):
     """The scenario's ``rvs`` of ``points`` draws."""
-    scenario = model.condition(*copula_condition(model.marginals))
+    scenario = model.condition(*copula_condition(model.marginals, family=model.family))
     rv = _sampling(spec, plan)
     return lambda: scenario.rvs(rv), scenario
 
 
 def _prepare_conditional_ppf(model: MetalogCopula, spec: dict, plan: dict):
     """The scenario's ``ppf`` on a (``points``, d) array of probabilities."""
-    scenario = model.condition(*copula_condition(model.marginals))
+    scenario = model.condition(*copula_condition(model.marginals, family=model.family))
     p = _probabilities(spec, plan)
     return lambda: scenario.ppf(p), (scenario, p)
 
@@ -512,7 +527,7 @@ def measure_copula(spec: dict, plan: dict, clock: CompileClock) -> dict:
 
     The operations: ``fit``, ``rvs`` of ``points`` draws, ``logpdf`` at ``points``
     values, ``cdf`` at ``points`` values, ``condition`` on the scenario of
-    ``copula_condition``, and that scenario's ``conditional_rvs`` of ``points`` draws
+    ``copula_condition`` for the model's family, and that scenario's ``conditional_rvs`` of ``points`` draws
     and ``conditional_ppf`` on a (``points``, d) array of probabilities. The values
     are a second sample from the data's distribution, so they lie inside every
     marginal's support.

@@ -23,6 +23,14 @@ from metalog_jax.copula.fit import fit_copula
 
 PLAN = json.loads(run.PACKAGE_DIR.joinpath("plan.json").read_text())
 CPU_PLAN = json.loads((run.REPO_DIR / "benchmarks/cpu/plan.json").read_text())
+# The copula tests' marginal entry: unbounded, Feasible, 5 terms
+_MARGINAL = MetalogParameters(
+    boundedness=MetalogBoundedness.UNBOUNDED,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    method=MetalogFitMethod.Feasible,
+    num_terms=5,
+)
 
 
 class ConfigTest(absltest.TestCase):
@@ -351,9 +359,11 @@ class CopulaPhaseTest(absltest.TestCase):
         )
         self.assertEqual(gpu["rows"], [1000, 10000, 100000])
         self.assertEqual(gpu["dims"], [2, 5, 20])
-        self.assertEqual(list(gpu["methods"]), ["empirical_beta"])
+        self.assertEqual(list(gpu["methods"]), ["empirical_beta", "student_t"])
+        self.assertAlmostEqual(sum(gpu["methods"].values()), 1.0)
+        self.assertEqual(list(gpu["operations"]), list(gpu["methods"]))
         self.assertEqual(
-            list(gpu["operations"]),
+            list(gpu["operations"]["empirical_beta"]),
             [
                 "fit",
                 "rvs",
@@ -364,7 +374,19 @@ class CopulaPhaseTest(absltest.TestCase):
                 "conditional_ppf",
             ],
         )
-        self.assertAlmostEqual(sum(gpu["operations"].values()), 1.0)
+        self.assertEqual(
+            list(gpu["operations"]["student_t"]),
+            [
+                "fit",
+                "rvs",
+                "logpdf",
+                "condition",
+                "conditional_rvs",
+                "conditional_ppf",
+            ],
+        )
+        for shares in gpu["operations"].values():
+            self.assertAlmostEqual(sum(shares.values()), 1.0)
         self.assertEqual(
             gpu["points"],
             {
@@ -402,7 +424,7 @@ class CopulaPhaseTest(absltest.TestCase):
         expected = [
             (family, operation, n, d)
             for family in phase["methods"]
-            for operation in phase["operations"]
+            for operation in phase["operations"][family]
             for n, d in grid
         ]
         self.assertEqual(
@@ -436,7 +458,7 @@ class CopulaPhaseTest(absltest.TestCase):
         phase = {
             "name": "copula",
             "methods": {"empirical_beta": 1.0},
-            "operations": {"fit": 1.0},
+            "operations": {"empirical_beta": {"fit": 1.0}},
             "points": {},
             "rows": [1000, 100000],
             "dims": [2, 5],
@@ -475,25 +497,31 @@ class CopulaMeasurementTest(parameterized.TestCase):
     """measure.py times each copula operation by the harness's protocol."""
 
     @parameterized.named_parameters(
-        ("fit", "fit", None),
-        ("rvs", "rvs", 64),
-        ("logpdf", "logpdf", 64),
-        ("cdf", "cdf", 8),
-        ("condition", "condition", None),
-        ("conditional_rvs", "conditional_rvs", 64),
-        ("conditional_ppf", "conditional_ppf", 8),
+        ("fit", "empirical_beta", "fit", None),
+        ("rvs", "empirical_beta", "rvs", 64),
+        ("logpdf", "empirical_beta", "logpdf", 64),
+        ("cdf", "empirical_beta", "cdf", 8),
+        ("condition", "empirical_beta", "condition", None),
+        ("conditional_rvs", "empirical_beta", "conditional_rvs", 64),
+        ("conditional_ppf", "empirical_beta", "conditional_ppf", 8),
+        ("t_fit", "student_t", "fit", None),
+        ("t_rvs", "student_t", "rvs", 64),
+        ("t_logpdf", "student_t", "logpdf", 64),
+        ("t_condition", "student_t", "condition", None),
+        ("t_conditional_rvs", "student_t", "conditional_rvs", 64),
+        ("t_conditional_ppf", "student_t", "conditional_ppf", 8),
     )
-    def test_each_operation_is_timed(self, operation, points):
+    def test_each_operation_is_timed(self, method, operation, points):
         """Every operation gives a first time and the fastest steady time."""
         plan = {**PLAN, "repetitions": 2, "repetition_budget_s": 30}
-        spec = {"phase": "copula", "kind": "copula", "method": "empirical_beta"}
+        spec = {"phase": "copula", "kind": "copula", "method": method}
         spec |= {"operation": operation, "N": 200, "D": 2, "K": 5, "B": 1}
         spec |= {"points": points, "correlation": 0.5}
         clock = measure.CompileClock()
         record = measure.MEASUREMENTS["copula"](spec, plan, clock)
         self.assertEqual(
             (record["mode"], record["operation"], record["method"]),
-            (operation, operation, "empirical_beta"),
+            (operation, operation, method),
         )
         self.assertEqual(
             (record["N"], record["D"], record["K"], record["B"]), (200, 2, 5, 1)
@@ -505,19 +533,14 @@ class CopulaMeasurementTest(parameterized.TestCase):
 
     def test_the_condition_of_the_conditional_lines(self):
         """Variable 0 EQUAL at its median, 1 above its 90th percentile, the rest FREE."""
-        marginal = MetalogParameters(
-            boundedness=MetalogBoundedness.UNBOUNDED,
-            lower_bound=0.0,
-            upper_bound=0.0,
-            method=MetalogFitMethod.Feasible,
-            num_terms=5,
-        )
         data = correlated(59, 0, 500, 4, 0.5)
         model = fit_copula(
-            data, marginal, jnp.arange(4), family=CopulaFamily.EMPIRICAL_BETA
+            data, _MARGINAL, jnp.arange(4), family=CopulaFamily.EMPIRICAL_BETA
         )
         marginals = model.marginals
-        modes, lower, upper = measure.copula_condition(marginals)
+        modes, lower, upper = measure.copula_condition(
+            marginals, family=CopulaFamily.EMPIRICAL_BETA
+        )
         np.testing.assert_array_equal(modes, [1, 2, 0, 0])
         np.testing.assert_allclose(
             lower[:2],
@@ -525,6 +548,21 @@ class CopulaMeasurementTest(parameterized.TestCase):
         )
         np.testing.assert_array_equal(lower[2:], -np.inf)
         np.testing.assert_array_equal(upper[1:], np.inf)
+
+    def test_the_student_t_condition_has_no_interval(self):
+        """Variable 0 EQUAL at its median and the rest FREE: the t takes no INTERVAL."""
+        data = correlated(59, 0, 500, 4, 0.5)
+        model = fit_copula(
+            data, _MARGINAL, jnp.arange(4), family=CopulaFamily.STUDENT_T, df=5.0
+        )
+        marginals = model.marginals
+        modes, lower, upper = measure.copula_condition(
+            marginals, family=CopulaFamily.STUDENT_T
+        )
+        np.testing.assert_array_equal(modes, [1, 0, 0, 0])
+        np.testing.assert_allclose(lower[0], marginals[0].ppf(jnp.asarray(0.5)))
+        np.testing.assert_array_equal(lower[1:], -np.inf)
+        np.testing.assert_array_equal(upper, np.inf)
 
 
 class DataTest(absltest.TestCase):

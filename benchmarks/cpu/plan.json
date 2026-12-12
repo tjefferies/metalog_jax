@@ -52,15 +52,25 @@
     {
       "name": "copula",
       "share": 0.22,
-      "methods": {"empirical_beta": 1.0},
+      "methods": {"empirical_beta": 0.5, "student_t": 0.5},
       "operations": {
-        "fit": 0.4,
-        "rvs": 0.1,
-        "logpdf": 0.1,
-        "cdf": 0.1,
-        "condition": 0.05,
-        "conditional_rvs": 0.1,
-        "conditional_ppf": 0.15
+        "empirical_beta": {
+          "fit": 0.4,
+          "rvs": 0.1,
+          "logpdf": 0.1,
+          "cdf": 0.1,
+          "condition": 0.05,
+          "conditional_rvs": 0.1,
+          "conditional_ppf": 0.15
+        },
+        "student_t": {
+          "fit": 0.35,
+          "rvs": 0.15,
+          "logpdf": 0.15,
+          "condition": 0.05,
+          "conditional_rvs": 0.15,
+          "conditional_ppf": 0.15
+        }
       },
       "points": {
         "rvs": 10000,

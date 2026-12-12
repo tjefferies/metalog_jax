@@ -489,8 +489,9 @@ def _df_profile(
     with q = t_nu^-1(u) at the pseudo-observations u = R / (n + 1) and P held
     at the correlation estimate (research.md R9). The t quantiles are solved
     once per lattice point, on half the lattice, and gathered to the n x d
-    cells; the grid is vmapped. Padded rows contribute nothing. Working memory
-    is O(G n_pad d) for G grid values.
+    cells; ``lax.map`` runs the grid's densities one nu at a time, so their
+    working memory is O(n_pad d), not O(G n_pad d) for G grid values. Padded
+    rows contribute nothing.
 
     Args:
         ranks: The (n_pad, d) average ranks, as ``_ranks.average_ranks``
@@ -534,7 +535,7 @@ def _df_profile(
         rows = _copula_log_density(cells, cholesky, df)
         return jnp.sum(jnp.where(real[:, 0], rows, 0.0))
 
-    return jax.vmap(log_likelihood)(df_grid, half_quantiles)
+    return lax.map(lambda pair: log_likelihood(*pair), (df_grid, half_quantiles))
 
 
 def _profile_df(

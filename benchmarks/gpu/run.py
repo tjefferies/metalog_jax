@@ -378,11 +378,12 @@ class Runner:
     def run_copula(self, phase: dict) -> None:
         """Time each family's operations on one dataset, at growing rows and variables.
 
-        Each family gets its share of the phase, and each operation its share of the
-        family's.
+        Each family gets its share of the phase, and each of the family's operations
+        its share of the family's.
         """
         for family, family_end in self._deadlines(phase["methods"], self.until(phase)):
-            for operation, until in self._deadlines(phase["operations"], family_end):
+            operations = phase["operations"][family]
+            for operation, until in self._deadlines(operations, family_end):
                 self._run_copula_operation(phase, family, operation, until)
 
     def _run_copula_operation(

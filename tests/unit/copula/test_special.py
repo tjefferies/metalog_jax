@@ -667,6 +667,29 @@ _T_FUNCTIONS = (
     },
 )
 
+# The unbatched-df vmap check: a few degrees of freedom, each with a (rows,
+# points) batch of random values drawn from a fixed seed. Enough points that a
+# start or a forward value that rounds differently under vmap shows up.
+_UNBATCHED_DF = (2.5, 3.0, 7.3, 40.0)
+_UNBATCHED_SHAPE = (3, 1024)
+_UNBATCHED_SEED = 71
+
+
+def _unbatched_values(name, rng):
+    """Draws a batch of the named t function's second argument.
+
+    Args:
+        name: The function's test case name.
+        rng: The NumPy random generator.
+
+    Returns:
+        A float64 array of shape _UNBATCHED_SHAPE: probabilities in (0, 1) for
+        the quantile, logits for the logit quantile, points for the CDFs.
+    """
+    if name == "t_ppf":
+        return rng.uniform(size=_UNBATCHED_SHAPE)
+    return rng.standard_t(3.0, size=_UNBATCHED_SHAPE) * 3.0
+
 
 class StudentTTest(parameterized.TestCase):
     """Tests the Student-t CDF and quantile against scipy.stats.t."""
@@ -824,6 +847,33 @@ class StudentTTest(parameterized.TestCase):
         mapped = jax.vmap(function)(df, value)
 
         np.testing.assert_array_equal(mapped, eager)
+
+    @parameterized.named_parameters(*_T_FUNCTIONS)
+    def test_vmap_with_unbatched_df_is_identical_to_each_row(self, function, arguments):
+        """Mapped over rows of values with df held fixed, each row is its own call.
+
+        Under ``jax.vmap(function, in_axes=(None, 0))`` XLA can rewrite a
+        division by a function of df alone into a product with its reciprocal,
+        which rounds differently; the start and the forward function avoid
+        such divisions, so the result is bit-for-bit the unbatched one.
+
+        Args:
+            function: The t function under test.
+            arguments: Builds the function's grid (unused here).
+        """
+        del arguments
+        rng = np.random.default_rng(_UNBATCHED_SEED)
+        name = function.__name__
+        for df_value in _UNBATCHED_DF:
+            values = _unbatched_values(name, rng)
+            df = np.full(_UNBATCHED_SHAPE[1], df_value)
+
+            mapped = jax.vmap(function, in_axes=(None, 0))(df, values)
+
+            with self.subTest(df=df_value):
+                np.testing.assert_array_equal(
+                    mapped, np.stack([function(df, row) for row in values])
+                )
 
     @parameterized.named_parameters(*_T_FUNCTIONS)
     def test_single_point_is_identical_to_the_same_point_in_a_batch(
