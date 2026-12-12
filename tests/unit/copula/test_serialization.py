@@ -1114,8 +1114,8 @@ _STUDENT_T_TOLERANCES = {
 # settings changed. The saved and the reloaded model then integrate the same
 # parameters on different lattices, each to that accuracy. The error estimates
 # are held to the same value: each is between 0 and the 1e-4 a query stops at.
-# Measured here, the probabilities move by up to 1.5e-5 and the estimates by
-# up to 2.4e-5.
+# Measured here, the probabilities move by up to 6.6e-5 and the estimates by
+# up to 3.8e-5.
 _STUDENT_T_CDF_TOLERANCE = {"atol": 1e-4, "rtol": 0.0}
 # contracts/python-api.md § Tolerances, "Student-t EQUAL conditional cdf, ppf
 # and logpdf": cdf absolute 1e-10, ppf relative 1e-8, logpdf absolute 1e-8 on
@@ -1139,11 +1139,11 @@ _LOWER_EIGENVALUE_FLOOR = 1e-12
 # Settings of the joint CDF's integration a later release might choose. None
 # is read on load, and each changes the lattice a query is integrated on or
 # when it stops: stages that end at 2,048, 3,072, 4,096, ... points, a query
-# that stops after two stages within the error target instead of three, and
-# tiles of four queries, which run two opening stages together instead of
-# three.
+# that stops after three stages within the error target instead of two, and
+# tiles of four queries, which run three opening stages together where tiles
+# of eight run two.
 _LARGE_FIRST_STAGE = 2048
-_ONE_CONFIRMING_STAGE = 1
+_TWO_CONFIRMING_STAGES = 2
 _SMALL_LATTICE_TILE = 4
 
 # The cached leaves of data-model.md StudentTConditionalMetalogCopula,
@@ -1343,7 +1343,7 @@ def _patched_cdf_tuning():
     """
     with (
         _patched_value(_MvtCdf.FIRST_STAGE_POINTS, _LARGE_FIRST_STAGE),
-        _patched_value(_MvtCdf.CONFIRMING_STAGES, _ONE_CONFIRMING_STAGE),
+        _patched_value(_MvtCdf.CONFIRMING_STAGES, _TWO_CONFIRMING_STAGES),
         _patched_value(_Blocks.LATTICE_QUERIES, _SMALL_LATTICE_TILE),
     ):
         yield

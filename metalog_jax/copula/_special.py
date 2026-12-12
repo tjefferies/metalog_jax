@@ -2462,7 +2462,7 @@ def mvt_cdf(
     ``_MvtCdf.MAX_POINTS`` points and returns its estimates there, so its
     error estimate can be above the target; check it where that matters. The
     run time therefore depends on the queries: one in a smooth region costs
-    the opening stages, and one that needs the whole lattice costs about 60
+    the opening stages, and one that needs the whole lattice costs about 85
     times as much. The lattice has generators for any d; the target and the
     largest lattice were chosen for d up to 20, and above that more queries
     stop at the largest lattice.

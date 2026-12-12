@@ -1078,21 +1078,21 @@ _REPEATED_CASE = {"dim": 5, "df": 4, "rho": 0.5, "alternating": True}
 # at correlations of 0.95 and two degrees of freedom, where the scipy grid's
 # points need lattices of very different sizes. Its easy query is the grid's
 # point with every variable at its median, which stops at the first stage a
-# query may stop at: 2,048 points. Its hard query is the grid's point with
+# query may stop at: 1,536 points. Its hard query is the grid's point with
 # every variable at its 0.9 quantile, which runs on for several stages more.
 _STOPPING_CASE = {"dim": 5, "df": 2, "rho": 0.95, "alternating": True}
 
 # The alone-against-batch check's queries: two tiles and part of a third, so
 # the last tile overlaps the one before. They are the stopping case's two
 # queries, then the case's grid points in turn, each moved by an offset from
-# _BATCH_OFFSETS so that no two are equal. About half of them stop at the
-# first stage a query may stop at, and the rest later.
+# _BATCH_OFFSETS so that no two are equal. Seven of them stop at the first
+# stage a query may stop at, and the rest later.
 _BATCH_QUERIES = 2 * _Blocks.LATTICE_QUERIES.value + 3
 _BATCH_OFFSETS = (-0.5, 0.5)
 
 # A lattice size far below what the hard query needs, to force it to stop at
-# the largest lattice: the opening stages every query runs end at 2,048
-# points, so this leaves two more stages.
+# the largest lattice: the opening stages every query runs end at 1,536
+# points, so this leaves three more stages.
 _SMALL_MAX_POINTS = 4096
 
 # Working memory is measured at d = 2 on compiled code only: nothing at these

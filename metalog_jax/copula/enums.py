@@ -194,8 +194,9 @@ class _Blocks(Enum):
         LATTICE_QUERIES: Queries per tile of the multivariate t CDF. A tile's
             opening stages are evaluated for all of its queries at once; its
             later stages one query at a time. Measured on 1,000 queries at
-            d = 20 (see ``_MvtCdf``): 13.1 s with tiles of 4, 11.0 s with 8
-            and 18.8 s with 16.
+            d = 20 (see ``_MvtCdf``) when a query stopped after three stages
+            in a row: 13.1 s with tiles of 4, 11.0 s with 8 and 18.8 s with
+            16.
     """
 
     QUERY = 256
@@ -458,13 +459,12 @@ class _MvtCdf(Enum):
     tried with 10 shifts, 35 cases miss at 2,048 points, 11 at 8,192, 5 at
     32,768 and none at 65,536, where the 1,000 queries take about 420 s.
     With stages, as set here, all 52 cases pass, with a largest error
-    estimate of 9.1e-5 and a largest error against scipy of 5.8e-5, and the
-    1,000 queries take 11.0 s.
+    estimate of 9.3e-5 and a largest error against scipy of 6.9e-5, and the
+    1,000 queries take 8.1 s.
 
-    Members need distinct values: an Enum treats 3 and 3.0 as one value, so
-    the number of stages in a row, 3, is held as the 2 that confirm the
-    first, and ERROR_MULTIPLIER stays a float. No other member may equal
-    SHIFT_SEED's 0 either.
+    Members need distinct values, and an Enum treats 3 and 3.0 as one value:
+    ERROR_MULTIPLIER stays a float, and no integer member may be 3. No other
+    member may equal SHIFT_SEED's 0 either.
 
     Attributes:
         FIRST_STAGE_POINTS: Lattice points per shift at the end of the first
@@ -491,10 +491,14 @@ class _MvtCdf(Enum):
             query runs. An estimate from 10 shifts is noisy, and stopping at
             the first small one (0 here) picks out the stages where it
             happens to be low: 6 grid cases then miss, with errors against
-            scipy up to 1.3e-4, in 5.3 s for the 1,000 queries. With 1 the
-            grid passes (largest estimate 9.3e-5, largest error 6.9e-5) in
-            8.1 s; 2 was chosen for the wider margin against scipy, at
-            11.0 s.
+            scipy up to 1.3e-4, in 5.3 s for the 1,000 queries. With 1, two
+            stages in a row, the grid passes (largest estimate 9.3e-5,
+            largest error 6.9e-5) in 8.1 s. With 2 it passes with a slightly
+            wider margin (9.1e-5 and 5.8e-5) in 11.0 s, and on 256 harder
+            queries (correlations of 0.95 in size that decay with distance,
+            d = 5 and 20, 3 and 30 degrees of freedom) the largest error
+            against scipy is 7.9e-5 with 1 and 8.6e-5 with 2, so 1 was
+            chosen for the time.
         SHIFTS: Random shifts of the lattice. The CDF is the mean over the
             shifts, and their spread gives the error estimate.
         SHIFT_SEED: The seed of the fixed PRNG key the shifts are drawn from.
@@ -506,7 +510,7 @@ class _MvtCdf(Enum):
     STAGE_GROWTH = (1.5, 2.0)
     MAX_POINTS = 131072
     ERROR_TARGET = 1e-4
-    CONFIRMING_STAGES = 2
+    CONFIRMING_STAGES = 1
     SHIFTS = 10
     SHIFT_SEED = 0
     ERROR_MULTIPLIER = 3.0
