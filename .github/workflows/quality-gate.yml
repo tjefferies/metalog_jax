@@ -243,7 +243,7 @@ jobs:
       - name: Run tests with coverage
         if: matrix.python-version == env.COVERAGE_PYTHON
         run: |
-          uv run pytest tests/ --durations=30 \
+          uv run pytest tests/ -n auto --dist loadfile --durations=30 \
             --cov=metalog_jax \
             --cov-report=term \
             --cov-report=xml:coverage.xml \
@@ -257,7 +257,7 @@ jobs:
 
       - name: Run tests
         if: matrix.python-version != env.COVERAGE_PYTHON
-        run: uv run pytest tests/ --durations=30
+        run: uv run pytest tests/ -n auto --dist loadfile --durations=30
 
       - name: Upload coverage to Codecov
         if: matrix.python-version == env.COVERAGE_PYTHON

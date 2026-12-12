@@ -59,7 +59,7 @@ make test-quick     # about 3 minutes on a laptop CPU
 |---|---|
 | `dev` | marimo, for the example apps |
 | `lint` | ruff, ty, interrogate, pydoclint, zizmor |
-| `test` | pytest, pytest-cov, absl-py, hypothesis, coverage, radon, xenon, plus scipy and scikit-learn as reference implementations |
+| `test` | pytest, pytest-cov, pytest-xdist, absl-py, hypothesis, coverage, radon, xenon, plus scipy and scikit-learn as reference implementations |
 | `security` | bandit, semgrep |
 | `license` | pip-licenses |
 | `docs` | sphinx, nbsphinx, ipykernel, kaleido and friends |
@@ -148,9 +148,12 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
 make test-quick                                                    # whole suite, no coverage
 uv run pytest tests/unit/test_base.py -k MetalogQuantileAliasTest  # one test class
 make test                                                          # branch coverage, fails under 95%
+make test TEST_WORKERS=4                                           # more worker processes (default 2; 0 runs in one process)
 make doctest                                                       # docstring examples
 make lowest-deps                                                   # lowest allowed versions, Python 3.11
 ```
+
+`make test`, `make test-quick` and `make lowest-deps` run the suite on `TEST_WORKERS` worker processes with [pytest-xdist](https://pytest-xdist.readthedocs.io/), keeping each file's tests on one worker (`--dist loadfile`). The default of 2 suits a laptop with 8 GB, because each worker holds its own JAX compilations; CI uses one worker per core.
 
 Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` and CI measure the same thing. CI runs the suite on every Python version the `pyproject.toml` classifiers list (3.11 to 3.14), and again with the lowest versions `pyproject.toml` allows for direct dependencies. To support a new Python version, add its classifier: the test matrix reads the list from there.
 

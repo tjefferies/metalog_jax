@@ -3,7 +3,8 @@
 # ╠══════════════════════════════════════════════════════════════════════════════╣
 # ║ One entry point for humans, agents and CI. Every target runs through         ║
 # ║ `uv run --locked`, so a local run uses the versions GitHub Actions uses.     ║
-# ║ Override any setting on the command line: `make test TESTS=tests/unit`.      ║
+# ║ Override any setting on the command line: `make test TESTS=tests/unit`,      ║
+# ║ `make test TEST_WORKERS=4`.                                                  ║
 # ║                                                                              ║
 # ║ The gate has three tiers, each including the one before it:                  ║
 # ║   check-fast    after every change                                           ║
@@ -29,6 +30,15 @@ COPULA := $(PACKAGE)/copula
 PYTHON_MIN := $(shell sed -n 's/^requires-python *= *">= *\([0-9.]*\).*/\1/p' pyproject.toml)
 # The dependency group that holds pytest and the test tools
 TEST_GROUP := test
+# Worker processes for the test suite (pytest-xdist). Each worker is its own
+# process with its own JAX compilations, and one test file can reach 1-2 GB, so
+# the default suits an 8 GB laptop; raise it where there is more memory
+# (`make test TEST_WORKERS=4`, or `auto` for one per core). 0 runs the suite in
+# a single process, without workers.
+TEST_WORKERS := 2
+# A file's tests stay on one worker: test files cache fitted models at module
+# level, and some patch settings and clear JAX's caches for their own tests.
+XDIST_FLAGS = -n $(TEST_WORKERS) --dist loadfile
 BUILD_DIR := build
 DIST_DIR := dist
 
@@ -148,8 +158,8 @@ xenon: ## Fail when complexity exceeds the budget (block B, module A, average A)
 COPULA_COVERAGE = $(RUN) coverage report --include='$(COPULA)/*' \
 	--fail-under=$(COPULA_COVERAGE_MIN)
 
-test: ## Tests with branch coverage; fails under the floor in pyproject.toml or the copula's.
-	$(RUN) pytest $(TESTS)/ \
+test: ## Tests with branch coverage, on TEST_WORKERS processes; fails under the floor in pyproject.toml or the copula's.
+	$(RUN) pytest $(TESTS)/ $(XDIST_FLAGS) \
 		--cov=$(PACKAGE) \
 		--cov-report=term \
 		--cov-report=xml:coverage.xml \
@@ -159,8 +169,8 @@ test: ## Tests with branch coverage; fails under the floor in pyproject.toml or 
 copula-coverage: ## The copula's own branch coverage, from the last coverage run's data.
 	$(COPULA_COVERAGE)
 
-test-quick: ## Tests without coverage (faster iteration).
-	$(RUN) pytest $(TESTS)/
+test-quick: ## Tests without coverage (faster iteration), on TEST_WORKERS processes.
+	$(RUN) pytest $(TESTS)/ $(XDIST_FLAGS)
 
 doctest: ## Run the examples in docstrings.
 	$(RUN) pytest --doctest-modules $(PACKAGE)/
@@ -287,7 +297,7 @@ semgrep-registry: ## SAST with the public registry rulesets.
 
 lowest-deps: ## Tests against the lowest allowed versions on the oldest Python.
 	uv run --isolated --resolution lowest-direct --python $(PYTHON_MIN) \
-		--group $(TEST_GROUP) pytest $(TESTS)/
+		--group $(TEST_GROUP) pytest $(TESTS)/ $(XDIST_FLAGS)
 
 zizmor-online: ## Workflow audit including online checks (needs GH_TOKEN).
 	$(RUN) zizmor .github/

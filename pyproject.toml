@@ -85,6 +85,7 @@ test = [
     "pytest>=8.4.2",
     "pytest-cov>=7.0.0",
     "pytest-sugar>=1.1.1",
+    "pytest-xdist>=3.9.0",
     "radon>=6.0.1",
     "scikit-learn>=1.7.2",
     "scipy>=1.16.3",
