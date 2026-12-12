@@ -34,6 +34,7 @@ tolerance on fitted marginal coefficients, as contracts/python-api.md
 
 import functools
 import itertools
+import json
 
 import jax
 import jax.numpy as jnp
@@ -55,6 +56,7 @@ from metalog_jax.copula._ranks import (
     pad_rows,
     padded_row_count,
 )
+from metalog_jax.copula.base import MetalogCopula
 from metalog_jax.copula.enums import (
     CopulaFamily,
     DegreesOfFreedomMethod,
@@ -1144,6 +1146,87 @@ class StudentTRaisesTest(parameterized.TestCase):
             family=_STUDENT_T,
         )
         self.assertRegex(error.get(), r"column 1\b")
+
+
+class ModelInvariantsTest(parameterized.TestCase):
+    """A model that breaks a static invariant can't be built or rebuilt."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit a d = 2 model with a fixed nu."""
+        super().setUpClass()
+        cls.model = _model(2, 0.8, _FIXED_DF)
+
+    def _from_correlation(self, correlation, df):
+        """Build a model on the fitted marginals from a correlation and a nu.
+
+        Args:
+            correlation: The correlation matrix to build from.
+            df: The degrees of freedom to build with.
+
+        Returns:
+            StudentTMetalogCopula: The model, when the inputs are valid.
+        """
+        return StudentTMetalogCopula.from_correlation(
+            correlation=correlation,
+            df=df,
+            df_method=DegreesOfFreedomMethod.FIXED,
+            projected=False,
+            marginals=self.model.marginals,
+            variable_ids=_IDS[:2],
+        )
+
+    def test_family_and_estimator_are_fixed(self):
+        """Replacing the family or the estimator raises ValueError."""
+        with self.assertRaisesRegex(ValueError, "family must be STUDENT_T"):
+            self.model.replace(family=CopulaFamily.EMPIRICAL_BETA)
+        with self.assertRaisesRegex(ValueError, "estimator must be KENDALL_TAU_B"):
+            self.model.replace(estimator=DependenceEstimator.EMPIRICAL_RANKS)
+
+    def test_df_method_must_be_an_enum_member(self):
+        """A df_method given by its integer value raises ValueError."""
+        with self.assertRaisesRegex(ValueError, "df_method must be a"):
+            self.model.replace(df_method=DegreesOfFreedomMethod.FIXED.value)
+
+    @parameterized.named_parameters(
+        ("correlation", "correlation"), ("cholesky", "cholesky")
+    )
+    def test_matrix_leaf_of_another_dimension_raises_value_error(self, name):
+        """A (3, 3) correlation or Cholesky factor on a d = 2 model is rejected."""
+        with self.assertRaisesRegex(ValueError, rf"{name} must be a \(2, 2\) matrix"):
+            self.model.replace(**{name: jnp.eye(3)})
+
+    @parameterized.named_parameters(
+        ("another_dimension", np.eye(3)),
+        ("a_vector", np.ones(2)),
+    )
+    def test_from_correlation_rejects_a_correlation_that_is_not_d_by_d(self, matrix):
+        """from_correlation raises ValueError unless the correlation is (d, d)."""
+        with self.assertRaisesRegex(ValueError, r"correlation must be a \(2, 2\)"):
+            self._from_correlation(matrix, _FIXED_DF)
+
+    def test_from_correlation_rejects_a_df_that_is_not_a_scalar(self):
+        """from_correlation raises ValueError for a vector of nu values."""
+        with self.assertRaisesRegex(ValueError, "df must be a scalar"):
+            self._from_correlation(self.model.correlation, [_FIXED_DF, _FIXED_DF])
+
+
+class SavedScalarTypesTest(parameterized.TestCase):
+    """A saved df, df_method or projected of the wrong JSON type fails to load."""
+
+    @parameterized.named_parameters(
+        ("df_as_a_string", "df", "4.0", "df must be a number"),
+        ("df_as_a_bool", "df", True, "df must be a number"),
+        ("df_method_as_a_float", "df_method", 0.5, "df_method must be an integer"),
+        ("df_method_as_a_bool", "df_method", True, "df_method must be an integer"),
+        ("projected_as_an_integer", "projected", 0, "projected must be true or false"),
+    )
+    def test_wrong_json_type_raises_value_error(self, key, value, message):
+        """Loading names the parameter whose JSON type is wrong."""
+        payload = json.loads(_model(2, 0.8, _FIXED_DF).dumps())
+        payload["parameters"][key] = value
+        with self.assertRaisesRegex(ValueError, message):
+            MetalogCopula.loads(json.dumps(payload))
 
 
 class CdfNotImplementedTest(parameterized.TestCase):

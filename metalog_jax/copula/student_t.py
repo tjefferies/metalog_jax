@@ -19,33 +19,24 @@ as masked leaves of fixed shape (research.md R11). The family has no
 
 Classes:
     StudentTMetalogCopula: Metalog marginals joined by the Student-t copula.
-    StudentTConditionalMetalogCopula: A Student-t model conditioned on
-        ``EQUAL`` values.
+    StudentTConditionalMetalogCopula: A Student-t model conditioned on ``EQUAL`` values.
 
 Functions:
     _check_square: Check that a matrix's last two axes are (d, d) (private).
     _correlation_from_tau: rho = sin(pi tau_b / 2) (private).
-    _is_valid_correlation: The positive definiteness check that fit and load
-        share (private).
+    _is_valid_correlation: The positive definiteness check that fit and load share (private).
     _higham_projection: Higham's nearest correlation matrix (private).
-    _floor_eigenvalues: Raise eigenvalues to the floor, keep a unit diagonal
-        (private).
-    _estimate_correlation: The tau_b matrix to the stored correlation and
-        ``projected`` (private).
-    _multivariate_t_log_density: A centered multivariate t log density
-        (private).
+    _floor_eigenvalues: Raise eigenvalues to the floor, keep a unit diagonal (private).
+    _estimate_correlation: The tau_b matrix to the stored correlation and ``projected`` (private).
+    _multivariate_t_log_density: A centered multivariate t log density (private).
     _copula_log_density: The t copula log density at t quantiles (private).
     _df_profile: The profile log likelihood of every grid nu (private).
     _profile_df: nu-hat, the argmax of the profile likelihood (private).
-    _sequential_t_variates: The t variates z of the sequential construction
-        (private).
-    _conditional_t: The t law of the free variables given the EQUAL ones
-        (private).
-    _reject_intervals: Reject every INTERVAL mode, at condition and at load
-        (private).
+    _sequential_t_variates: The t variates z of the sequential construction (private).
+    _conditional_t: The t law of the free variables given the EQUAL ones (private).
+    _reject_intervals: Reject every INTERVAL mode, at condition and at load (private).
     _check_saved_correlation: Check a saved correlation's shape (private).
-    _check_saved_scalars: Check a saved df, df_method and projected's types
-        (private).
+    _check_saved_scalars: Check a saved df, df_method and projected's types (private).
 
 See Also:
     metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
@@ -1345,8 +1336,7 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
 
     See Also:
         metalog_jax.copula.base.ConditionalMetalogCopula: The evaluators.
-        metalog_jax.copula.empirical_beta.EmpiricalBetaConditionalMetalogCopula:
-            The family that conditions on intervals.
+        metalog_jax.copula.empirical_beta.EmpiricalBetaConditionalMetalogCopula: The family that conditions on intervals.
 
     References:
         Kotz, S., & Nadarajah, S. (2004). Multivariate t Distributions and

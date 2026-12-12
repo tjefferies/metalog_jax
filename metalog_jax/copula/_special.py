@@ -29,8 +29,7 @@ Functions:
     t_ppf_logit: Student-t quantile function at a logit, accurate in both tails.
 
 See Also:
-    metalog_jax.copula.enums: ``_InverseBeta``, ``_InverseGamma`` and ``_InverseT``
-        iteration settings.
+    metalog_jax.copula.enums: ``_InverseBeta``, ``_InverseGamma`` and ``_InverseT`` iteration settings.
     scipy.special.betaincinv: The reference the tests compare against.
     scipy.special.gammaincinv: The reference the tests compare against.
     scipy.stats.t: The reference the t functions' tests compare against.
