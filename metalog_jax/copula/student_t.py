@@ -28,6 +28,8 @@ Functions:
     _copula_log_density: The t copula log density at t quantiles (private).
     _df_profile: The profile log likelihood of every grid nu (private).
     _profile_df: nu-hat, the argmax of the profile likelihood (private).
+    _sequential_t_variates: The t variates z of the sequential construction
+        (private).
 
 See Also:
     metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
@@ -40,6 +42,9 @@ References:
     Higham, N. J. (2002). Computing the nearest correlation matrix: a problem
     from finance. IMA Journal of Numerical Analysis, 22(3), 329-343.
     https://doi.org/10.1093/imanum/22.3.329
+    Kotz, S., & Nadarajah, S. (2004). Multivariate t Distributions and Their
+    Applications. Cambridge University Press.
+    https://doi.org/10.1017/CBO9780511550683
     Lindskog, F., McNeil, A., & Schmock, U. (2003). Kendall's tau for
     elliptical distributions. In Credit Risk (pp. 149-156). Physica-Verlag.
     https://doi.org/10.1007/978-3-642-59365-9_8
@@ -58,8 +63,13 @@ from jax.scipy.special import gammaln
 from jax.typing import ArrayLike
 
 from metalog_jax.base.core import MetalogBase
-from metalog_jax.copula._special import t_ppf
-from metalog_jax.copula.base import MetalogCopula, _validate_stream_ids
+from metalog_jax.base.parameters import MetalogRandomVariableParameters
+from metalog_jax.copula._special import t_cdf_logit, t_ppf, t_ppf_logit
+from metalog_jax.copula.base import (
+    MetalogCopula,
+    _stream_uniforms,
+    _validate_stream_ids,
+)
 from metalog_jax.copula.enums import (
     CopulaFamily,
     DegreesOfFreedomMethod,
@@ -485,6 +495,52 @@ def _profile_df(
     return df_grid[jnp.argmax(profile)], profile
 
 
+def _sequential_t_variates(uniforms: jax.Array, df: chex.Numeric) -> jax.Array:
+    """Return the variates z of the sequential construction from d uniforms.
+
+    Variable k (0-based) takes w_k = t_(nu+k)^-1(u_k) and is scaled by
+    sqrt((nu + S_(k-1)) / (nu + k)), with S_(k-1) the sum of z_i^2 over the
+    variables before it (research.md R10). Then z is a standard d-variate t
+    with nu degrees of freedom: z_k given z_1, ..., z_(k-1) is a t with nu + k
+    degrees of freedom scaled by sqrt((nu + S_(k-1)) / (nu + k)) (Kotz &
+    Nadarajah 2004, section 1.11). The quantiles don't depend on the earlier
+    variables, so all d are solved in one call. The scales follow from
+    nu + S_k = (nu + S_(k-1)) (1 + w_k^2 / (nu + k)), summed as logs with
+    log1p of the square computed as a logaddexp, so no square overflows.
+
+    Args:
+        uniforms: The (size, d) uniforms, column k variable k's, in (0, 1).
+        df: The degrees of freedom nu, a scalar.
+
+    Returns:
+        jax.Array: The (size, d) float64 variates z.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> # The first variate is t_nu^-1(u_1); at u = 1/2 every variate is 0.
+        >>> u = jnp.array([[0.75, 0.5]])
+        >>> _sequential_t_variates(u, 1.0).round(12).tolist()
+        [[1.0, 0.0]]
+
+    References:
+        Kotz, S., & Nadarajah, S. (2004). Multivariate t Distributions and
+        Their Applications, section 1.11. Cambridge University Press.
+        https://doi.org/10.1017/CBO9780511550683
+    """
+    dim = uniforms.shape[-1]
+    column_df = df + jnp.arange(dim, dtype=jnp.float64)
+    quantiles = t_ppf(column_df, uniforms)
+    log_growth = jnp.logaddexp(
+        0.0, 2 * jnp.log(jnp.abs(quantiles)) - jnp.log(column_df)
+    )
+    log_before = jnp.log(df) + jnp.cumsum(log_growth, axis=-1)
+    log_before = jnp.concatenate(
+        [jnp.full_like(log_before[..., :1], jnp.log(df)), log_before[..., :-1]],
+        axis=-1,
+    )
+    return jnp.exp((log_before - jnp.log(column_df)) / 2) * quantiles
+
+
 @struct.dataclass
 class StudentTMetalogCopula(MetalogCopula):
     """Metalog marginals joined by the Student-t copula.
@@ -496,6 +552,12 @@ class StudentTMetalogCopula(MetalogCopula):
     (``df_method`` ``FIXED``) or chosen by profile likelihood
     (``PROFILE_LIKELIHOOD``). Build a model with ``fit_copula`` or ``loads``,
     which both call ``from_correlation``.
+
+    ``rvs`` and ``copula_rvs`` draw by the sequential exact construction
+    (research.md R10), one uniform per variable from its ID's stream.
+    Reordering the variables (same data and IDs) keeps every variable's
+    uniform stream but may change the samples, because the construction
+    depends on variable order (FR-018).
 
     The joint CDFs aren't built yet: ``cdf``, ``copula_cdf``,
     ``cdf_with_error`` and ``copula_cdf_with_error`` raise
@@ -660,6 +722,82 @@ class StudentTMetalogCopula(MetalogCopula):
             df_method=DegreesOfFreedomMethod(df_method),
             projected=jnp.asarray(projected, dtype=jnp.bool_),
         )
+
+    def _copula_logpdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return the Student-t copula log density at sigmoid(t), one tile.
+
+        Each logit goes to its t quantile q = t_nu^-1(sigmoid(t)) through
+        ``t_ppf_logit``, which reads the smaller tail from the logit, so
+        neither tail rounds to 1. The log density is then
+        ``_copula_log_density``: log t_(nu,P)(q) - sum_j log t_nu(q_j), with
+        the quadratic form from a triangular solve with the cached Cholesky
+        factor and log|P| from its diagonal, so P is never inverted
+        (Demarta & McNeil 2005). ``MetalogCopula`` runs this on one
+        ``_Blocks.QUERY`` tile at a time, so working memory is O(T d + d^2),
+        whatever the number of points (FR-015). Each point's result depends
+        only on its own logits.
+
+        Args:
+            t: The (T, d) finite logits of the uniforms.
+
+        Returns:
+            jax.Array: The (T,) copula log densities.
+
+        References:
+            Demarta, S., & McNeil, A. J. (2005). The t copula and related
+            copulas. International Statistical Review, 73(1), 111-129.
+            https://doi.org/10.1111/j.1751-5823.2005.tb00254.x
+        """
+        quantiles = t_ppf_logit(self.df, t)
+        return _copula_log_density(quantiles, self.cholesky, self.df)
+
+    def _copula_sample_logits(
+        self, rv_params: MetalogRandomVariableParameters
+    ) -> jax.Array:
+        """Return the logits of ``rv_params.size`` Student-t copula samples.
+
+        The sequential exact construction (research.md R10): with u_k from
+        the stream of ``variable_ids[k]``, exactly d uniforms per draw and no
+        mixing variable, ``_sequential_t_variates`` gives a standard d-variate
+        t vector z, X = L z with the cached Cholesky factor L of P, and
+        sample j's copula uniform is t_nu(X_j), returned as its logit from
+        ``t_cdf_logit`` so the upper tail doesn't round (research.md R20);
+        ``rvs`` and ``copula_rvs`` clamp it (FR-019) and ``rvs`` passes it to
+        the marginal's quantile at the logit.
+
+        Reordering the variables (same data and IDs) keeps every variable's
+        uniform stream, but may change the samples: z_k depends on the
+        variables before it and, through its nu + k degrees of freedom, on
+        its position (FR-018).
+
+        Args:
+            rv_params: The sampling parameters; ``size`` is static.
+
+        Returns:
+            jax.Array: The (size, d) logits of the copula samples.
+
+        Raises:
+            NotImplementedError: If ``rv_params.prng_params`` is
+                ``HDRPRNGParameters``.
+            chex.AssertionError: If ``size`` isn't positive or exceeds
+                ``max_draws``.
+
+        References:
+            Demarta, S., & McNeil, A. J. (2005). The t copula and related
+            copulas. International Statistical Review, 73(1), 111-129.
+            https://doi.org/10.1111/j.1751-5823.2005.tb00254.x
+            Kotz, S., & Nadarajah, S. (2004). Multivariate t Distributions and
+            Their Applications, section 1.11. Cambridge University Press.
+            https://doi.org/10.1017/CBO9780511550683
+        """  # noqa: DOC502 -- _stream_uniforms raises these
+        uniforms = _stream_uniforms(
+            rv_params.prng_params,
+            self.variable_ids,
+            rv_params.size,
+            max_draws=rv_params.max_draws,
+        )
+        variates = _sequential_t_variates(uniforms, self.df)
+        return t_cdf_logit(self.df, variates @ self.cholesky.T)
 
     def cdf_with_error(self, x: ArrayLike) -> tuple[jax.Array, jax.Array]:
         """Return the joint CDF at values x and its integration error estimate.
