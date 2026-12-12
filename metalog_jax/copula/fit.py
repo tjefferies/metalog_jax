@@ -6,7 +6,9 @@ copula from the sample's ranks (Sklar 1959). Each column's marginal comes from
 its entry (data-model.md § Marginal entry): settings to fit it from that column
 alone, or an already-fitted metalog used unchanged (research.md R13). The
 empirical beta copula (Segers, Sibuya & Tsukahara 2017) is fitted from the
-columns' average ranks.
+columns' average ranks, and the Student-t copula (Demarta & McNeil 2005) from
+the pairwise Kendall tau-b (Knight 1966), with its degrees of freedom given or
+chosen by profile likelihood.
 
 Every value check goes through ``assert_condition``, so a bad call raises an
 ordinary exception, and under ``jax.jit`` (inside ``checkify.checkify``) or
@@ -15,13 +17,14 @@ ordinary exception, and under ``jax.jit`` (inside ``checkify.checkify``) or
 Functions:
     fit_copula: Fit metalog marginals and a copula to an (n, d) sample.
     _supported_family: Check the family and the data's shape (private).
+    _check_family_options: Check df and row_stream_id suit the family (private).
     _column_entries: One marginal entry per column (private).
     _check_row_counts: Check there are enough rows for the ranks and fits (private).
     _fitted_terms: The number of terms an entry fits, or 0 if supplied (private).
     _naming_column: Add the column to a checkify error's message (private).
     _column_marginal: Check one column and fit or certify its marginal (private).
     _assert_inside_support: Check a column lies in a marginal's support (private).
-    _average_ranks: The data's average ranks, ranked over padded rows (private).
+    _student_t_model: The Student-t model of the padded data (private).
 
 Example:
     >>> import numpy as np
@@ -40,6 +43,7 @@ Example:
 
 See Also:
     metalog_jax.copula.empirical_beta: The empirical beta model this fit builds.
+    metalog_jax.copula.student_t: The Student-t model this fit builds.
     metalog_jax.metalog.fit: The fit each MetalogParameters column runs.
     metalog_jax.metalog.fit_spt_metalog: The fit each SPT column runs.
 
@@ -52,6 +56,12 @@ References:
     Segers, J., Sibuya, M., & Tsukahara, H. (2017). The empirical beta copula.
     Journal of Multivariate Analysis, 155, 35-51.
     https://doi.org/10.1016/j.jmva.2016.11.010
+    Demarta, S., & McNeil, A. J. (2005). The t copula and related copulas.
+    International Statistical Review, 73(1), 111-129.
+    https://doi.org/10.1111/j.1751-5823.2005.tb00254.x
+    Knight, W. R. (1966). A computer method for calculating Kendall's tau with
+    ungrouped data. Journal of the American Statistical Association, 61(314),
+    436-439. https://doi.org/10.1080/01621459.1966.10480879
 """
 
 import contextlib
@@ -70,10 +80,20 @@ from metalog_jax.base import (
     SPTMetalogParameters,
 )
 from metalog_jax.base.core import MetalogBase
-from metalog_jax.copula._ranks import average_ranks, pad_rows, padded_row_count
+from metalog_jax.copula._ranks import (
+    average_ranks,
+    kendall_tau_b,
+    pad_rows,
+    padded_row_count,
+)
 from metalog_jax.copula.base import _check_sizes, _validate_stream_ids
 from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
-from metalog_jax.copula.enums import CopulaFamily
+from metalog_jax.copula.enums import CopulaFamily, DegreesOfFreedomMethod
+from metalog_jax.copula.student_t import (
+    StudentTMetalogCopula,
+    _estimate_correlation,
+    _profile_df,
+)
 from metalog_jax.metalog import SPTMetalog, fit, fit_spt_metalog
 from metalog_jax.utils import DEFAULT_Y, assert_condition
 
@@ -103,7 +123,7 @@ def fit_copula(
     family: CopulaFamily = CopulaFamily.EMPIRICAL_BETA,
     df: float | None = None,
     row_stream_id: chex.Numeric | None = None,
-) -> EmpiricalBetaMetalogCopula:
+) -> EmpiricalBetaMetalogCopula | StudentTMetalogCopula:
     """Fit metalog marginals and a copula to an (n, d) sample.
 
     Each column's marginal follows its entry (data-model.md § Marginal entry).
@@ -119,6 +139,15 @@ def fit_copula(
     The empirical beta copula is fitted from each column's average ranks, as
     ``scipy.stats.rankdata(method="average")`` gives them, so tied data fit
     deterministically. The model stores ``DependenceEstimator.EMPIRICAL_RANKS``.
+
+    The Student-t copula's correlation matrix comes from the exact Kendall
+    tau-b of every pair of columns (Knight 1966) as rho = sin(pi tau_b / 2),
+    repaired by Higham's projection when it isn't positive definite, which the
+    model records in ``projected`` (research.md R8). A given ``df`` is stored as
+    it is (``DegreesOfFreedomMethod.FIXED``); with ``df=None`` nu is the value
+    on ``_DfGrid.VALUES`` of largest profile likelihood with the correlation
+    held fixed (``PROFILE_LIKELIHOOD``, research.md R9). The model stores
+    ``DependenceEstimator.KENDALL_TAU_B``.
 
     Before anything is fitted the data must be finite, and before a column's
     marginal is fitted or certified the column must not be constant (every row
@@ -138,7 +167,8 @@ def fit_copula(
     n. These choices may compile anew: d, the family, each column's entry kind
     (``MetalogParameters``, ``SPTMetalogParameters`` or a fitted metalog), each
     marginal's bounds type, number of terms, fit method and term order, and
-    whether ``df`` or ``row_stream_id`` is given.
+    whether ``df`` or ``row_stream_id`` is given. A new value of ``df`` doesn't
+    compile anew.
 
     Args:
         data: The (n, d) finite sample, d >= 2. A (B, n, d) batch isn't
@@ -147,26 +177,29 @@ def fit_copula(
             sequence of entries, one per column.
         variable_ids: The d distinct non-negative stream IDs, as a list, a tuple
             or an integer array. Stored as an int64 (d,) array.
-        family: The copula family. Only ``CopulaFamily.EMPIRICAL_BETA`` is
-            fitted so far. Static under ``jax.jit``.
-        df: Student-t degrees of freedom; must be None for the empirical beta
-            family.
-        row_stream_id: The stream ID of the empirical beta row choice,
+        family: The copula family, ``CopulaFamily.EMPIRICAL_BETA`` or
+            ``CopulaFamily.STUDENT_T``. Static under ``jax.jit``.
+        df: Student-t only: a fixed nu > 0, or None to choose nu by profile
+            likelihood. Must be None for the empirical beta family.
+        row_stream_id: Empirical beta only: the stream ID of the row choice,
             non-negative and equal to no variable ID. Defaults to
-            max(variable_ids) + 1.
+            max(variable_ids) + 1. Must be None for the Student-t family.
 
     Returns:
-        EmpiricalBetaMetalogCopula: The fitted model.
+        EmpiricalBetaMetalogCopula | StudentTMetalogCopula: The fitted model of
+        ``family``.
 
     Raises:
-        NotImplementedError: If ``family`` is ``STUDENT_T`` or ``data`` is a
-            (B, n, d) batch, both not supported yet.
+        NotImplementedError: If ``data`` is a (B, n, d) batch, not supported
+            yet.
         ValueError: If ``data.ndim`` isn't 2, d < 2, the number of entries or
-            IDs isn't d, ``df`` is given, n < 2 or a fitted column has fewer
-            rows than its number of terms (naming the column); or, on a direct
-            call, if an ID or ``row_stream_id`` fails ``_validate_stream_ids``,
-            the data aren't finite, or a column is constant or lies outside a
-            supplied marginal's support (naming the column).
+            IDs isn't d, ``df`` is given for the empirical beta family,
+            ``row_stream_id`` is given for the Student-t family, n < 2 or a
+            fitted column has fewer rows than its number of terms (naming the
+            column); or, on a direct call, if an ID or ``row_stream_id`` fails
+            ``_validate_stream_ids``, ``df`` <= 0, the data aren't finite, or a
+            column is constant or lies outside a supplied marginal's support
+            (naming the column).
         checkify.JaxRuntimeError: If a marginal fails its feasibility
             certificate (naming the column on a direct call), or under
             ``jax.vmap`` if a value check fails.
@@ -189,6 +222,17 @@ def fit_copula(
         >>> model.variable_ids.tolist(), int(model.row_stream_id)
         ([0, 1], 2)
 
+        The Student-t copula, with nu chosen by profile likelihood:
+
+        >>> from metalog_jax.copula.enums import CopulaFamily, _DfGrid
+        >>> model = fit_copula(data, params, (0, 1), family=CopulaFamily.STUDENT_T)
+        >>> model.family.name, model.estimator.name, model.df_method.name
+        ('STUDENT_T', 'KENDALL_TAU_B', 'PROFILE_LIKELIHOOD')
+        >>> model.correlation.shape, bool(model.projected)
+        ((2, 2), False)
+        >>> float(model.df) in _DfGrid.VALUES.value
+        True
+
     References:
         Sklar, A. (1959). Fonctions de répartition à n dimensions et leurs
         marges. Publications de l'Institut de Statistique de l'Université de
@@ -198,20 +242,26 @@ def fit_copula(
         Segers, J., Sibuya, M., & Tsukahara, H. (2017). The empirical beta
         copula. Journal of Multivariate Analysis, 155, 35-51.
         https://doi.org/10.1016/j.jmva.2016.11.010
+        Demarta, S., & McNeil, A. J. (2005). The t copula and related copulas.
+        International Statistical Review, 73(1), 111-129.
+        https://doi.org/10.1111/j.1751-5823.2005.tb00254.x
+        Knight, W. R. (1966). A computer method for calculating Kendall's tau
+        with ungrouped data. Journal of the American Statistical Association,
+        61(314), 436-439. https://doi.org/10.1080/01621459.1966.10480879
     """  # noqa: DOC502, DOC503 -- helpers and the marginal fits raise most of these
     data = jnp.asarray(data)
-    _supported_family(data, family)
+    family = _supported_family(data, family)
     num_rows, dim = data.shape
     entries = _column_entries(marginals, dim)
     ids = jnp.asarray(variable_ids, dtype=jnp.int64)
     _check_sizes(dim, len(entries), ())
     if ids.shape != (dim,):
         raise ValueError(f"variable_ids must hold d = {dim} IDs, got shape {ids.shape}")
-    if df is not None:
-        raise ValueError(f"df is for the Student-t family only, got df={df!r}")
+    _check_family_options(family, df, row_stream_id)
     _check_row_counts(num_rows, entries)
+    student_t = family is CopulaFamily.STUDENT_T
     row = jnp.max(ids) + 1 if row_stream_id is None else row_stream_id
-    _validate_stream_ids(ids, row)
+    _validate_stream_ids(ids, None if student_t else row)
     assert_condition(
         jnp.all(jnp.isfinite(data)), "data must be finite", error=ValueError
     )
@@ -219,32 +269,66 @@ def fit_copula(
         _column_marginal(data[:, column], entry, column)
         for column, entry in enumerate(entries)
     )
+    # One padded shape per power-of-two band of n, so the copula's rank code
+    # compiles once per band (research.md R5)
+    padded, _ = pad_rows(data, padded_row_count(num_rows))
+    if student_t:
+        return _student_t_model(padded, num_rows, df, fitted, ids)
     return EmpiricalBetaMetalogCopula.from_ranks(
-        ranks=_average_ranks(data),
+        ranks=average_ranks(padded, num_rows)[:num_rows],
         marginals=fitted,
         variable_ids=ids,
         row_stream_id=row,
     )
 
 
-def _supported_family(data: jax.Array, family: CopulaFamily) -> None:
+def _supported_family(data: jax.Array, family: CopulaFamily) -> CopulaFamily:
     """Check the family and the data's shape, which are static.
 
     Args:
         data: The data array.
-        family: The copula family.
+        family: The copula family, as a member or its integer value.
+
+    Returns:
+        CopulaFamily: The family as a member.
 
     Raises:
-        NotImplementedError: If ``family`` isn't ``EMPIRICAL_BETA``, or ``data``
-            is a (B, n, d) batch.
-        ValueError: If ``data`` isn't an (n, d) matrix.
+        NotImplementedError: If ``data`` is a (B, n, d) batch.
+        ValueError: If ``family`` isn't a ``CopulaFamily``, or ``data`` isn't an
+            (n, d) matrix.
     """
-    if CopulaFamily(family) is not CopulaFamily.EMPIRICAL_BETA:
-        raise NotImplementedError(f"fit_copula doesn't fit {family!r} yet")
+    family = CopulaFamily(family)
     if data.ndim == _BATCHED_NDIM:
         raise NotImplementedError("fit_copula doesn't fit (B, n, d) batches yet")
     if data.ndim != _DATA_NDIM:
         raise ValueError(f"data must be an (n, d) matrix, got shape {data.shape}")
+    return family
+
+
+def _check_family_options(
+    family: CopulaFamily, df: chex.Numeric | None, row_stream_id: chex.Numeric | None
+) -> None:
+    """Check that ``df`` and ``row_stream_id`` are given only for their family.
+
+    Whether each is given is static, so this runs when the call is traced. The
+    value of ``df`` is checked by ``StudentTMetalogCopula.from_correlation``.
+
+    Args:
+        family: The copula family.
+        df: The Student-t degrees of freedom, or None.
+        row_stream_id: The empirical beta row stream ID, or None.
+
+    Raises:
+        ValueError: If ``df`` is given for the empirical beta family, or
+            ``row_stream_id`` for the Student-t family.
+    """
+    if family is CopulaFamily.EMPIRICAL_BETA and df is not None:
+        raise ValueError(f"df is for the Student-t family only, got df={df!r}")
+    if family is CopulaFamily.STUDENT_T and row_stream_id is not None:
+        raise ValueError(
+            "row_stream_id is for the empirical beta family only, got "
+            f"row_stream_id={row_stream_id!r}"
+        )
 
 
 def _column_entries(
@@ -390,19 +474,43 @@ def _assert_inside_support(
     )
 
 
-def _average_ranks(data: jax.Array) -> jax.Array:
-    """Return the data's average ranks, ranked over a padded copy.
+def _student_t_model(
+    padded: jax.Array,
+    num_rows: int,
+    df: chex.Numeric | None,
+    marginals: tuple[MetalogBase, ...],
+    variable_ids: jax.Array,
+) -> StudentTMetalogCopula:
+    """Fit the Student-t copula to padded data and join it to the marginals.
 
-    The rows are padded to ``padded_row_count(n)``, read from
-    ``_RankPadding.MIN_ROWS`` at call time, so the rank kernel's shape is one
-    per power-of-two band of n.
+    The correlation comes from the tau-b matrix (research.md R8). A constant
+    column would make it NaN, so the caller rejects constant columns first.
+    With ``df`` None, nu is the profile-likelihood choice (research.md R9).
 
     Args:
-        data: The (n, d) data.
+        padded: The (n_pad, d) padded data, real rows first.
+        num_rows: The true row count n.
+        df: A fixed nu, or None to choose it by profile likelihood.
+        marginals: The d fitted marginals, in column order.
+        variable_ids: The (d,) int64 stream IDs.
 
     Returns:
-        jax.Array: The (n, d) float64 average ranks, unpadded.
-    """
-    num_rows = data.shape[0]
-    padded, _ = pad_rows(data, padded_row_count(num_rows))
-    return average_ranks(padded, num_rows)[:num_rows]
+        StudentTMetalogCopula: The fitted model.
+
+    Raises:
+        ValueError: On a direct call, if ``df`` <= 0.
+        checkify.JaxRuntimeError: Under ``jax.vmap``, for the same value.
+    """  # noqa: DOC502 -- from_correlation raises these through assert_condition
+    correlation, projected = _estimate_correlation(kendall_tau_b(padded, num_rows))
+    df_method = DegreesOfFreedomMethod.FIXED
+    if df is None:
+        df_method = DegreesOfFreedomMethod.PROFILE_LIKELIHOOD
+        df, _ = _profile_df(average_ranks(padded, num_rows), num_rows, correlation)
+    return StudentTMetalogCopula.from_correlation(
+        correlation=correlation,
+        df=df,
+        df_method=df_method,
+        projected=projected,
+        marginals=marginals,
+        variable_ids=variable_ids,
+    )
