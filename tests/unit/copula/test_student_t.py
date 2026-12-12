@@ -49,6 +49,7 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
+from metalog_jax.copula._ranks import kendall_tau_b, pad_rows, padded_row_count
 from metalog_jax.copula.enums import (
     CopulaFamily,
     DegreesOfFreedomMethod,
@@ -58,7 +59,12 @@ from metalog_jax.copula.enums import (
     _Higham,
 )
 from metalog_jax.copula.fit import fit_copula
-from metalog_jax.copula.student_t import StudentTMetalogCopula
+from metalog_jax.copula.student_t import (
+    StudentTMetalogCopula,
+    _correlation_from_tau,
+    _estimate_correlation,
+    _is_valid_correlation,
+)
 from metalog_jax.metalog import fit
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
 from tests.unit.copula import reference
@@ -126,6 +132,27 @@ _NOT_POSITIVE_DEFINITE = np.array(
     [[0, 4, 0, 0], [1, 2, 3, 4], [4, 1, 1, 1], [3, 3, 4, 2], [2, 0, 2, 3]],
     dtype=np.float64,
 )
+
+# Correlation matrices the estimate must repair, as tau_b matrices: every pair
+# at -0.6 at d = 4 is indefinite (eigenvalue -0.8); a matrix of ones and the
+# correlation of three columns with x_3 = x_1 + x_2 are singular, smallest
+# eigenvalue 0 up to rounding, below the floor.
+_SINGULAR_THIRD = 1.0 / np.sqrt(2.0)
+_REPAIRED_RHO = {
+    "indefinite": 1.6 * np.eye(4) - 0.6,
+    "ones": np.ones((3, 3)),
+    "sum_of_two": np.array(
+        [
+            [1.0, 0.0, _SINGULAR_THIRD],
+            [0.0, 1.0, _SINGULAR_THIRD],
+            [_SINGULAR_THIRD, _SINGULAR_THIRD, 1.0],
+        ]
+    ),
+}
+
+# A positive definite matrix whose smallest eigenvalue, 1 - rho = 1e-11, is
+# below the 1e-10 floor by far more than rounding
+_BELOW_FLOOR_RHO = 1.0 - 1e-11
 
 # Recovering nu: 5,000 rows of a d = 3 t copula with nu = 5 (research.md R9).
 # Over six seeds the reference profile's argmax was 5 each time, with the
@@ -622,6 +649,125 @@ class CorrelationTest(parameterized.TestCase):
         np.testing.assert_allclose(
             cholesky @ cholesky.T, correlation, atol=_CHOLESKY_ATOL
         )
+
+
+class CorrelationEstimateTest(parameterized.TestCase):
+    """The estimate's functions directly: rho, the floor check and the repair.
+
+    fit_copula and loads both go through these (research.md R8), so they are
+    held to the reference here without a fit.
+    """
+
+    @staticmethod
+    def _tau(data):
+        """Exact tau_b of data padded past their rows, as a fit computes it.
+
+        Args:
+            data: The (n, d) data.
+
+        Returns:
+            jax.Array: The (d, d) tau_b matrix.
+        """
+        num_rows = data.shape[0]
+        padded, _ = pad_rows(data, 2 * padded_row_count(num_rows))
+        return kendall_tau_b(padded, num_rows)
+
+    @staticmethod
+    def _repaired_reference(rho):
+        """The NumPy reference repair: 100 Higham steps, then the floor.
+
+        The reference's ``tolerance`` of 0 stops only when an iterate repeats
+        exactly, so it runs the same ``_Higham.ITERATIONS`` steps as the library.
+
+        Args:
+            rho: The (d, d) matrix to repair.
+
+        Returns:
+            np.ndarray: The (d, d) repaired matrix.
+        """
+        projected = reference.higham_nearest_correlation(
+            rho, iterations=_Higham.ITERATIONS.value, tolerance=0.0
+        )
+        return reference.floor_eigenvalues(projected, _Floors.EIGENVALUE.value)
+
+    @parameterized.named_parameters(("tie_free", False), ("tied", True))
+    def test_rho_is_the_sine_of_scipy_tau_b(self, ties):
+        """The sine of pi tau_b / 2 agrees with scipy's tau-b, ties included."""
+        u = _t_copula_uniforms(_dependence_matrix(4, -0.6), _TRUE_DF, _NUM_ROWS)
+        data = stats.norm.ppf(u)
+        if ties:
+            data = np.round(data * 2.0) / 2.0
+        rho = _correlation_from_tau(self._tau(data))
+        np.testing.assert_allclose(rho, _implied_correlation(data), atol=_RHO_ATOL)
+        np.testing.assert_array_equal(np.diag(rho), 1.0)
+
+    def test_positive_definite_estimate_is_left_alone(self):
+        """A valid rho is returned bit for bit, with projected False."""
+        u = _t_copula_uniforms(_dependence_matrix(4, 0.8), _TRUE_DF, _NUM_ROWS)
+        tau = self._tau(stats.norm.ppf(u))
+        correlation, projected = _estimate_correlation(tau)
+        self.assertFalse(bool(projected))
+        np.testing.assert_array_equal(correlation, _correlation_from_tau(tau))
+
+    def test_non_positive_definite_data_are_repaired_as_the_reference(self):
+        """Data whose rho is indefinite give the reference's repaired matrix."""
+        rho = _implied_correlation(_NOT_POSITIVE_DEFINITE)
+        self.assertLess(np.linalg.eigvalsh(rho).min(), 0.0)
+        correlation, projected = _estimate_correlation(
+            self._tau(_NOT_POSITIVE_DEFINITE)
+        )
+        self.assertTrue(bool(projected))
+        np.testing.assert_allclose(
+            correlation, self._repaired_reference(rho), atol=_HIGHAM_ATOL
+        )
+
+    @parameterized.named_parameters(*_REPAIRED_RHO.items())
+    def test_repaired_matrix_matches_the_reference_and_passes_the_check(self, rho):
+        """Every repaired matrix is the reference's, and passes the floor check."""
+        tau = 2.0 / np.pi * np.arcsin(rho)
+        correlation, projected = _estimate_correlation(tau)
+        self.assertTrue(bool(projected))
+        np.testing.assert_allclose(
+            correlation, self._repaired_reference(rho), atol=_HIGHAM_ATOL
+        )
+        correlation = np.asarray(correlation)
+        np.testing.assert_array_equal(correlation, correlation.T)
+        np.testing.assert_array_equal(np.diag(correlation), 1.0)
+        self.assertTrue(bool(_is_valid_correlation(correlation)))
+
+    def test_floor_check_accepts_a_positive_definite_correlation(self):
+        """A symmetric, unit-diagonal matrix well above the floor passes."""
+        self.assertTrue(bool(_is_valid_correlation(_dependence_matrix(4, 0.8))))
+
+    @parameterized.named_parameters(
+        ("below_floor", [[1.0, _BELOW_FLOOR_RHO], [_BELOW_FLOOR_RHO, 1.0]]),
+        ("indefinite", _REPAIRED_RHO["indefinite"]),
+        ("not_symmetric", [[1.0, 0.5], [0.4, 1.0]]),
+        ("not_unit_diagonal", [[2.0, 0.5], [0.5, 1.0]]),
+        ("nan", [[1.0, np.nan], [np.nan, 1.0]]),
+    )
+    def test_floor_check_rejects(self, matrix):
+        """A matrix that isn't a correlation matrix above the floor fails."""
+        self.assertFalse(bool(_is_valid_correlation(jnp.asarray(matrix))))
+
+    def test_estimate_under_jit_is_identical(self):
+        """Jitted, the estimate gives the eager values bit for bit."""
+        tau = self._tau(_NOT_POSITIVE_DEFINITE)
+        eager = _estimate_correlation(tau)
+        jitted = jax.jit(_estimate_correlation)(tau)
+        for expected, actual in zip(eager, jitted, strict=True):
+            np.testing.assert_array_equal(actual, expected)
+
+    def test_estimate_under_vmap_selects_each_branch(self):
+        """Batched, a valid and a repaired estimate equal their single runs bit for bit."""
+        u = _t_copula_uniforms(_dependence_matrix(4, 0.8), _TRUE_DF, _NUM_ROWS)
+        taus = jnp.stack(
+            [self._tau(stats.norm.ppf(u)), self._tau(_NOT_POSITIVE_DEFINITE)]
+        )
+        correlations, projected = jax.vmap(_estimate_correlation)(taus)
+        np.testing.assert_array_equal(projected, [False, True])
+        for tau, correlation in zip(taus, correlations, strict=True):
+            np.testing.assert_array_equal(correlation, _estimate_correlation(tau)[0])
 
 
 class ProfileLikelihoodTest(parameterized.TestCase):
