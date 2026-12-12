@@ -19,14 +19,28 @@ chosen row's rank at u_j. Because each variable's sample depends only on its own
 rank, uniform and marginal, refitting with the columns reordered gives samples
 identical with the columns permuted.
 
+The Student-t sampler draws exactly d uniforms per draw, one from each
+variable's ID stream, the same streams an empirical beta model of the same IDs
+draws, and no stream for a mixing variable (research.md R10). Its copula sample
+is the sequential construction of R10 applied to those uniforms. The streams it
+draws are also recorded, by wrapping the provider, so a refit with the columns
+reordered can be shown to draw identical streams, for the joint model and for
+an EQUAL-conditioned scenario. Its samples may change under a reordering
+(FR-018), so they aren't compared.
+
 "Identical" is bit-for-bit, on one backend (research.md R22). HDR sampling
 isn't built yet, so the provider and both samplers reject HDR parameters.
 """
+
+import contextlib
+import importlib
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
+from scipy import stats
 
 from metalog_jax.base import (
     MetalogBoundedness,
@@ -37,7 +51,7 @@ from metalog_jax.base import (
 from metalog_jax.base.core import _jax_uniforms
 from metalog_jax.copula._special import betaincinv
 from metalog_jax.copula.base import _stream_uniforms
-from metalog_jax.copula.enums import _UniformClamp
+from metalog_jax.copula.enums import ConditionMode, CopulaFamily, _UniformClamp
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.utils import HDRPRNGParameters, JaxUniformDistributionParameters
 
@@ -56,6 +70,18 @@ _CORRELATION = 0.6
 # 1 and v by about 1 / n; a wrong stream moves every value. 1e-12 relative is
 # the inverse beta's own accuracy target (research.md R1) and catches both.
 _COPULA_SAMPLE_RTOL = 1e-12
+
+# Student-t: nu is fixed, so the fit doesn't profile it.
+_STUDENT_T_DF = 5.0
+# The Student-t copula samples against R10's construction rebuilt with scipy's t
+# quantile and CDF. The two t implementations differ by a few ulps per step,
+# compounded through the sequential construction and the Cholesky product; a
+# wrong stream moves every value by order 1.
+_STUDENT_T_SAMPLE_RTOL = 1e-8
+# The EQUAL-conditioned scenario: the middle variable is held at the value of
+# its marginal's quantile here; the others are FREE.
+_EQUAL_COLUMN = 1
+_EQUAL_PROBABILITY = 0.4
 
 
 def _data(num_columns):
@@ -104,6 +130,25 @@ def _fit(data, variable_ids, row_stream_id=None):
         _marginal(),
         list(variable_ids),
         row_stream_id=row_stream_id,
+    )
+
+
+def _fit_student_t(data, variable_ids):
+    """Fits a Student-t copula with the default marginal entry and a fixed nu.
+
+    Args:
+        data: (n, d) data.
+        variable_ids: d distinct non-negative IDs.
+
+    Returns:
+        StudentTMetalogCopula: The fitted model.
+    """
+    return fit_copula(
+        jnp.asarray(data),
+        _marginal(),
+        list(variable_ids),
+        family=CopulaFamily.STUDENT_T,
+        df=_STUDENT_T_DF,
     )
 
 
@@ -163,6 +208,130 @@ def _assert_trees_identical(first, second):
     assert first_tree == second_tree, (first_tree, second_tree)
     for first_leaf, second_leaf in zip(first_leaves, second_leaves, strict=True):
         np.testing.assert_array_equal(first_leaf, second_leaf)
+
+
+@contextlib.contextmanager
+def _recorded_streams():
+    """Records every stream a sampler draws, keyed by its ID.
+
+    Wraps ``_stream_uniforms`` wherever a family module holds it, so each call
+    records its IDs and the uniforms it returns. The recording goes through
+    ``jax.debug.callback``, so it works traced or eager. The samplers run
+    under module-level ``jax.jit``, whose cached traces would skip the wrapper,
+    so the caches are cleared on entry, and on exit so no trace that records
+    outlives the context. The Student-t module is imported here, not at the
+    top, so the other tests run without it.
+
+    Yields:
+        dict[int, np.ndarray]: Filled with each drawn stream's (size,) uniforms
+        by ID. A stream drawn twice must give identical uniforms both times.
+    """
+    modules = [
+        importlib.import_module(f"metalog_jax.copula.{name}")
+        for name in ("base", "empirical_beta", "student_t")
+    ]
+    original = modules[0]._stream_uniforms
+    streams = {}
+
+    def store(stream_ids, uniforms):
+        for stream_id, column in zip(
+            np.asarray(stream_ids).tolist(), np.asarray(uniforms).T, strict=True
+        ):
+            if stream_id in streams:
+                np.testing.assert_array_equal(column, streams[stream_id])
+            streams[stream_id] = column
+
+    def record(prng_params, stream_ids, size, **options):
+        uniforms = original(prng_params, stream_ids, size, **options)
+        jax.debug.callback(store, stream_ids, uniforms)
+        return uniforms
+
+    with contextlib.ExitStack() as stack:
+        stack.callback(jax.clear_caches)
+        for module in modules:
+            if hasattr(module, "_stream_uniforms"):
+                stack.enter_context(
+                    mock.patch.object(module, "_stream_uniforms", record)
+                )
+        jax.clear_caches()
+        yield streams
+
+
+def _streams_drawn(sample):
+    """The streams one sampling call draws, by ID.
+
+    Args:
+        sample: A function of no arguments that samples.
+
+    Returns:
+        dict[int, np.ndarray]: Each drawn stream's (size,) uniforms by ID.
+    """
+    with _recorded_streams() as streams:
+        jax.block_until_ready(sample())
+        jax.effects_barrier()
+    return dict(streams)
+
+
+def _assert_streams_identical(actual, expected):
+    """Asserts that two recordings drew the same IDs with identical uniforms.
+
+    Args:
+        actual: Uniforms by ID.
+        expected: Uniforms by ID.
+    """
+    assert sorted(actual) == sorted(expected), (sorted(actual), sorted(expected))
+    for stream_id, column in expected.items():
+        np.testing.assert_array_equal(actual[stream_id], column)
+
+
+def _expected_student_t_copula_samples(model, size=_SIZE):
+    """The Student-t copula samples the ID streams determine, from R10.
+
+    With the Cholesky factor L of P and variable k's uniform u_k from its ID's
+    stream: z_1 = t_nu^-1(u_1), z_k = sqrt((nu + sum_{i<k} z_i^2) / (nu + k - 1))
+    * t_{nu+k-1}^-1(u_k), X = L z, and v_j = t_nu(X_j) kept in [EPS, 1 - EPS].
+
+    Args:
+        model: A fitted Student-t model.
+        size: The number of draws.
+
+    Returns:
+        np.ndarray: The (size, d) copula samples.
+    """
+    ids = [int(stream_id) for stream_id in model.variable_ids]
+    uniforms = _provider(ids, size)
+    nu = float(model.df)
+    z = np.empty_like(uniforms)
+    squares = np.zeros(size)
+    for k in range(len(ids)):
+        scale = np.sqrt((nu + squares) / (nu + k))
+        z[:, k] = scale * stats.t.ppf(uniforms[:, k], nu + k)
+        squares += z[:, k] ** 2
+    samples = stats.t.cdf(z @ np.asarray(model.cholesky).T, nu)
+    eps = _UniformClamp.EPS.value
+    return np.clip(samples, eps, 1.0 - eps)
+
+
+def _equal_condition(model, variable_ids, equal_id, value):
+    """Conditions a model with one variable EQUAL and the others FREE.
+
+    Args:
+        model: A fitted Student-t model.
+        variable_ids: The model's IDs, in column order.
+        equal_id: The ID of the EQUAL variable.
+        value: The EQUAL variable's value, read from ``lower``.
+
+    Returns:
+        StudentTConditionalMetalogCopula: The scenario.
+    """
+    equal = np.asarray(variable_ids) == equal_id
+    modes = np.where(equal, ConditionMode.EQUAL.value, ConditionMode.FREE.value)
+    lower = np.where(equal, value, 0.0)
+    return model.condition(
+        jnp.asarray(modes, dtype=jnp.int64),
+        jnp.asarray(lower, dtype=jnp.float64),
+        jnp.zeros(len(variable_ids), dtype=jnp.float64),
+    )
 
 
 class UniformProviderTest(parameterized.TestCase):
@@ -333,6 +502,121 @@ class ReorderingTest(parameterized.TestCase):
                 _assert_trees_identical(
                     reordered.marginals[position], model.marginals[index]
                 )
+
+
+class StudentTStreamTest(absltest.TestCase):
+    """The Student-t sampler draws one uniform per variable from its ID stream."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fits the Student-t and empirical beta models the tests share."""
+        super().setUpClass()
+        cls.data = _data(len(_IDS))
+        cls.model = _fit_student_t(cls.data, _IDS)
+        cls.empirical_beta = _fit(cls.data, _IDS)
+
+    def test_copula_rvs_follow_the_construction_on_the_id_streams(self):
+        """Variable k's uniform is its ID's stream, fed through R10 in order."""
+        np.testing.assert_allclose(
+            np.asarray(self.model.copula_rvs(_jax_params())),
+            _expected_student_t_copula_samples(self.model),
+            rtol=_STUDENT_T_SAMPLE_RTOL,
+        )
+
+    def test_draws_the_empirical_beta_streams_of_the_same_ids(self):
+        """Exactly the d ID streams, identical to the empirical beta model's."""
+        empirical_beta = _streams_drawn(
+            lambda: self.empirical_beta.copula_rvs(_jax_params())
+        )
+        for method in ("rvs", "copula_rvs"):
+            with self.subTest(method=method):
+                drawn = _streams_drawn(
+                    lambda method=method: getattr(self.model, method)(_jax_params())
+                )
+                self.assertCountEqual(drawn, _IDS)
+                for stream_id in _IDS:
+                    np.testing.assert_array_equal(
+                        drawn[stream_id], empirical_beta[stream_id]
+                    )
+                    np.testing.assert_array_equal(
+                        drawn[stream_id], _expected_stream(stream_id)
+                    )
+
+
+class StudentTReorderingTest(parameterized.TestCase):
+    """Reordering keeps every Student-t stream; samples aren't compared (R14).
+
+    The sequential construction depends on variable order, so the samples may
+    change (FR-018). Only the uniform streams are guaranteed: each refit must
+    draw the same streams, by ID.
+    """
+
+    def _models(self, permutation):
+        """The model and its refit with the columns reordered.
+
+        Args:
+            permutation: The new column order, as old column indices.
+
+        Returns:
+            tuple: (model, reordered model, reordered IDs).
+        """
+        data = _data(len(permutation))
+        ids = _IDS[: len(permutation)]
+        moved_ids = tuple(ids[index] for index in permutation)
+        model = _fit_student_t(data, ids)
+        reordered = _fit_student_t(data[:, list(permutation)], moved_ids)
+        return model, reordered, moved_ids
+
+    @parameterized.named_parameters(
+        ("two_variables_swapped", (1, 0)),
+        ("three_variables_rotated", (2, 0, 1)),
+    )
+    def test_reordered_refit_keeps_the_joint_streams(self, permutation):
+        """Same data and IDs, columns reordered: identical streams by ID."""
+        model, reordered, _ = self._models(permutation)
+        for method in ("rvs", "copula_rvs"):
+            with self.subTest(method=method):
+                _assert_streams_identical(
+                    _streams_drawn(
+                        lambda m=method: getattr(reordered, m)(_jax_params())
+                    ),
+                    _streams_drawn(lambda m=method: getattr(model, m)(_jax_params())),
+                )
+        for label, each in (("original", model), ("reordered", reordered)):
+            with self.subTest(follows_streams=label):
+                np.testing.assert_allclose(
+                    np.asarray(each.copula_rvs(_jax_params())),
+                    _expected_student_t_copula_samples(each),
+                    rtol=_STUDENT_T_SAMPLE_RTOL,
+                )
+
+    @parameterized.named_parameters(
+        ("two_variables_swapped", (1, 0)),
+        ("three_variables_rotated", (2, 0, 1)),
+    )
+    def test_reordered_refit_keeps_the_equal_scenario_streams(self, permutation):
+        """Same data, IDs and EQUAL condition, columns reordered: same streams.
+
+        Every FREE variable draws its own ID's stream in both orders.
+        """
+        model, reordered, moved_ids = self._models(permutation)
+        ids = _IDS[: len(permutation)]
+        equal_id = ids[_EQUAL_COLUMN]
+        value = float(
+            model.marginals[_EQUAL_COLUMN].ppf(jnp.asarray(_EQUAL_PROBABILITY))
+        )
+        scenario = _equal_condition(model, ids, equal_id, value)
+        moved = _equal_condition(reordered, moved_ids, equal_id, value)
+        drawn = _streams_drawn(lambda: scenario.rvs(_jax_params()))
+        _assert_streams_identical(
+            _streams_drawn(lambda: moved.rvs(_jax_params())), drawn
+        )
+        for stream_id in ids:
+            if stream_id != equal_id:
+                with self.subTest(stream_id=stream_id):
+                    np.testing.assert_array_equal(
+                        drawn[stream_id], _expected_stream(stream_id)
+                    )
 
 
 if __name__ == "__main__":
