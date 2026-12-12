@@ -25,6 +25,9 @@ Functions:
         (private).
     _estimate_correlation: The tau_b matrix to the stored correlation and
         ``projected`` (private).
+    _copula_log_density: The t copula log density at t quantiles (private).
+    _df_profile: The profile log likelihood of every grid nu (private).
+    _profile_df: nu-hat, the argmax of the profile likelihood (private).
 
 See Also:
     metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
@@ -43,20 +46,25 @@ References:
 """
 
 from collections.abc import Sequence
+from typing import Final
 
 import chex
 import jax
 import jax.numpy as jnp
 from flax import struct
 from jax import lax
+from jax.scipy.linalg import solve_triangular
+from jax.scipy.special import gammaln
 from jax.typing import ArrayLike
 
 from metalog_jax.base.core import MetalogBase
+from metalog_jax.copula._special import t_ppf
 from metalog_jax.copula.base import MetalogCopula, _validate_stream_ids
 from metalog_jax.copula.enums import (
     CopulaFamily,
     DegreesOfFreedomMethod,
     DependenceEstimator,
+    _DfGrid,
     _Floors,
     _Higham,
 )
@@ -64,6 +72,13 @@ from metalog_jax.utils import assert_condition
 
 # The number of trailing axes of a (d, d) matrix
 _MATRIX_NDIM = 2
+
+# Average ranks are multiples of 1/2, so the pseudo-observations R / (n + 1)
+# lie on the lattice h / (STEPS (n + 1)) with integer h: STEPS points per rank
+_LATTICE_STEPS_PER_RANK: Final = 2
+
+# The smallest lattice index h a real cell can have: the rank 1
+_FIRST_LATTICE_INDEX: Final = _LATTICE_STEPS_PER_RANK
 
 
 def _check_square(name: str, shape: tuple, dim: int) -> None:
@@ -303,6 +318,171 @@ def _estimate_correlation(tau: ArrayLike) -> tuple[jax.Array, jax.Array]:
         valid, lambda m: m, lambda m: _floor_eigenvalues(_higham_projection(m)), rho
     )
     return correlation, jnp.logical_not(valid)
+
+
+def _copula_log_density(
+    quantiles: jax.Array, cholesky: jax.Array, df: chex.Numeric
+) -> jax.Array:
+    """Return the t copula log density at t quantiles q = t_nu^-1(u).
+
+    The copula density is the multivariate t density over its t marginals
+    (Demarta & McNeil 2005): log t_(nu,P)(q) - sum_j log t_nu(q_j). The
+    quadratic form q^T P^-1 q is |L^-1 q|^2 from a triangular solve with the
+    lower Cholesky factor L of P, and log|P| = 2 sum log diag L, so P is never
+    inverted.
+
+    Args:
+        quantiles: The (..., d) t quantiles q.
+        cholesky: The (d, d) lower Cholesky factor L of the correlation P.
+        df: The degrees of freedom nu, a scalar.
+
+    Returns:
+        jax.Array: The (...) float64 log copula densities.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> # At P = I the d = 1 copula density is uniform: log density 0.
+        >>> q = jnp.array([[-1.5], [0.0], [2.0]])
+        >>> _copula_log_density(q, jnp.eye(1), 4.0).round(12).tolist()
+        [0.0, 0.0, 0.0]
+
+    References:
+        Demarta, S., & McNeil, A. J. (2005). The t copula and related copulas.
+        International Statistical Review, 73(1), 111-129.
+        https://doi.org/10.1111/j.1751-5823.2005.tb00254.x
+    """
+    quantiles = jnp.asarray(quantiles, dtype=jnp.float64)
+    dim = quantiles.shape[-1]
+    flat = quantiles.reshape(-1, dim)
+    whitened = solve_triangular(cholesky, flat.T, lower=True).T
+    quadratic = jnp.sum(whitened**2, axis=-1).reshape(quantiles.shape[:-1])
+    log_det = 2 * jnp.sum(jnp.log(jnp.diagonal(cholesky)))
+    half_df = df / 2
+    joint = (
+        gammaln(half_df + dim / 2)
+        - gammaln(half_df)
+        - dim / 2 * jnp.log(df * jnp.pi)
+        - log_det / 2
+        - (half_df + dim / 2) * jnp.log1p(quadratic / df)
+    )
+    margins = jnp.sum(jax.scipy.stats.t.logpdf(quantiles, df), axis=-1)
+    return joint - margins
+
+
+def _half_lattice_quantiles(
+    df_grid: jax.Array, num_rows: jax.Array, num_padded_rows: int
+) -> jax.Array:
+    """Return each grid nu's t quantiles on the lower half of the rank lattice.
+
+    The pseudo-observations are u = h / (2 (n + 1)) with h from 2 to 2n. The
+    lattice is symmetric about 1/2 and t_nu^-1(1 - u) = -t_nu^-1(u), so only
+    h = 2, ..., n + 1 (u <= 1/2) is solved for (research.md R9). The shape is
+    static: n_pad points, where those past n + 1 repeat u = 1/2.
+
+    Args:
+        df_grid: The (G,) degrees of freedom.
+        num_rows: The true row count n; may be traced.
+        num_padded_rows: The static padded row count n_pad, at least n.
+
+    Returns:
+        jax.Array: The (G, n_pad) quantiles; entry k is at h = k + 2.
+    """
+    upper = num_rows + 1
+    index = jnp.arange(num_padded_rows) + _FIRST_LATTICE_INDEX
+    u = jnp.minimum(index, upper) / (_LATTICE_STEPS_PER_RANK * upper)
+    return t_ppf(df_grid[:, None], u[None, :])
+
+
+def _df_profile(
+    ranks: ArrayLike, num_rows: ArrayLike, correlation: ArrayLike
+) -> jax.Array:
+    """Return the profile log likelihood of every nu in ``_DfGrid.VALUES``.
+
+    For each grid nu, l(nu) = sum_i [log t_(nu,P)(q_i) - sum_j log t_nu(q_ij)]
+    with q = t_nu^-1(u) at the pseudo-observations u = R / (n + 1) and P held
+    at the correlation estimate (research.md R9). The t quantiles are solved
+    once per lattice point, on half the lattice, and gathered to the n x d
+    cells; the grid is vmapped. Padded rows contribute nothing. Working memory
+    is O(G n_pad d) for G grid values.
+
+    Args:
+        ranks: The (n_pad, d) average ranks, as ``_ranks.average_ranks``
+            gives: 1 to n on the real rows, which come first.
+        num_rows: The true row count n; may be traced.
+        correlation: The (d, d) correlation matrix P.
+
+    Returns:
+        jax.Array: The (G,) float64 log likelihoods, in grid order.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.copula.enums import _DfGrid
+        >>> ranks = jnp.array([[1.0, 2.0], [2.0, 1.0], [3.0, 3.0], [0.0, 0.0]])
+        >>> profile = _df_profile(ranks, 3, jnp.eye(2))
+        >>> profile.shape == (len(_DfGrid.VALUES.value),)
+        True
+
+    References:
+        Demarta, S., & McNeil, A. J. (2005). The t copula and related copulas.
+        International Statistical Review, 73(1), 111-129.
+        https://doi.org/10.1111/j.1751-5823.2005.tb00254.x
+    """
+    ranks = jnp.asarray(ranks, dtype=jnp.float64)
+    num_rows = jnp.asarray(num_rows)
+    num_padded_rows = ranks.shape[0]
+    df_grid = jnp.asarray(_DfGrid.VALUES.value, dtype=jnp.float64)
+    half_quantiles = _half_lattice_quantiles(df_grid, num_rows, num_padded_rows)
+
+    lattice = jnp.round(_LATTICE_STEPS_PER_RANK * ranks).astype(jnp.int64)
+    mirror = _LATTICE_STEPS_PER_RANK * (num_rows + 1)
+    mirrored = lattice > num_rows + 1
+    half_index = jnp.where(mirrored, mirror - lattice, lattice) - _FIRST_LATTICE_INDEX
+    half_index = jnp.clip(half_index, 0, num_padded_rows - 1)
+    real = (jnp.arange(num_padded_rows) < num_rows)[:, None]
+    cholesky = jnp.linalg.cholesky(jnp.asarray(correlation, dtype=jnp.float64))
+
+    def log_likelihood(df: jax.Array, quantiles: jax.Array) -> jax.Array:
+        cells = quantiles[half_index]
+        cells = jnp.where(real, jnp.where(mirrored, -cells, cells), 0.0)
+        rows = _copula_log_density(cells, cholesky, df)
+        return jnp.sum(jnp.where(real[:, 0], rows, 0.0))
+
+    return jax.vmap(log_likelihood)(df_grid, half_quantiles)
+
+
+def _profile_df(
+    ranks: ArrayLike, num_rows: ArrayLike, correlation: ArrayLike
+) -> tuple[jax.Array, jax.Array]:
+    """Return nu-hat, the grid nu of largest profile likelihood, and the profile.
+
+    ``_df_profile`` evaluates the grid and nu-hat is its argmax; a tie goes to
+    the smaller nu (research.md R9).
+
+    Args:
+        ranks: The (n_pad, d) average ranks, real rows first, padded rows 0.
+        num_rows: The true row count n; may be traced.
+        correlation: The (d, d) correlation matrix P held fixed.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: nu-hat, a float64 scalar from
+        ``_DfGrid.VALUES``, and the (G,) profile log likelihoods.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.copula.enums import _DfGrid
+        >>> ranks = jnp.array([[1.0, 2.0], [2.0, 1.0], [3.0, 3.0], [0.0, 0.0]])
+        >>> df, _ = _profile_df(ranks, 3, jnp.eye(2))
+        >>> float(df) in _DfGrid.VALUES.value
+        True
+
+    References:
+        Demarta, S., & McNeil, A. J. (2005). The t copula and related copulas.
+        International Statistical Review, 73(1), 111-129.
+        https://doi.org/10.1111/j.1751-5823.2005.tb00254.x
+    """
+    profile = _df_profile(ranks, num_rows, correlation)
+    df_grid = jnp.asarray(_DfGrid.VALUES.value, dtype=jnp.float64)
+    return df_grid[jnp.argmax(profile)], profile
 
 
 @struct.dataclass

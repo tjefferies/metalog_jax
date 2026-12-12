@@ -49,7 +49,12 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
-from metalog_jax.copula._ranks import kendall_tau_b, pad_rows, padded_row_count
+from metalog_jax.copula._ranks import (
+    average_ranks,
+    kendall_tau_b,
+    pad_rows,
+    padded_row_count,
+)
 from metalog_jax.copula.enums import (
     CopulaFamily,
     DegreesOfFreedomMethod,
@@ -62,8 +67,10 @@ from metalog_jax.copula.fit import fit_copula
 from metalog_jax.copula.student_t import (
     StudentTMetalogCopula,
     _correlation_from_tau,
+    _df_profile,
     _estimate_correlation,
     _is_valid_correlation,
+    _profile_df,
 )
 from metalog_jax.metalog import fit
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
@@ -161,6 +168,14 @@ _BELOW_FLOOR_RHO = 1.0 - 1e-11
 _RECOVERY_ROWS = 5_000
 _RECOVERY_CORRELATION = np.array([[1.0, 0.5, -0.3], [0.5, 1.0, 0.2], [-0.3, 0.2, 1.0]])
 _RECOVERY_DF_RANGE = (4.0, 6.0)
+
+# The profile likelihood sums one copula log density per row, each held to the
+# Student-t log density's absolute 1e-8 (contracts/python-api.md § Tolerances),
+# so the sum over n rows is held to n x 1e-8. Measured: about 1e-10 at n = 300.
+_PROFILE_ATOL_PER_ROW = 1e-8
+
+# Values written into padded rows' ranks, which the mask must ignore.
+_PADDING_JUNK = 7.5
 
 # Interior points for strictly positive densities, and copula coordinates deep
 # in the tails where the log density must stay finite (FR-014).
@@ -797,6 +812,99 @@ class ProfileLikelihoodTest(parameterized.TestCase):
         )
         expected = _DfGrid.VALUES.value[int(np.argmax(likelihood))]
         self.assertEqual(float(self.model.df), expected)
+
+
+class DfProfileTest(parameterized.TestCase):
+    """The profile likelihood function directly, without a fit (research.md R9)."""
+
+    @staticmethod
+    def _inputs(data, num_padded_rows=None):
+        """Padded average ranks and the implied correlation of data.
+
+        Args:
+            data: The (n, d) data.
+            num_padded_rows: The padded row count, or None for the fit's.
+
+        Returns:
+            tuple: The (n_pad, d) ranks and the (d, d) correlation.
+        """
+        num_rows = data.shape[0]
+        padded, _ = pad_rows(data, num_padded_rows or padded_row_count(num_rows))
+        correlation, _ = _estimate_correlation(kendall_tau_b(padded, num_rows))
+        return average_ranks(padded, num_rows), correlation
+
+    @parameterized.named_parameters(("tie_free", False), ("tied", True))
+    def test_profile_matches_the_per_cell_reference(self, ties):
+        """Every grid value matches scipy cell by cell, with the same argmax."""
+        u = _t_copula_uniforms(_dependence_matrix(4, -0.6), _TRUE_DF, _NUM_ROWS)
+        data = stats.norm.ppf(u)
+        if ties:
+            data = np.round(data * 2.0) / 2.0
+        ranks, correlation = self._inputs(data)
+        df, profile = _profile_df(ranks, _NUM_ROWS, correlation)
+        expected = _profile_log_likelihood(data, np.asarray(correlation))
+        np.testing.assert_allclose(
+            profile, expected, atol=_NUM_ROWS * _PROFILE_ATOL_PER_ROW, rtol=0.0
+        )
+        self.assertEqual(float(df), _DfGrid.VALUES.value[int(np.argmax(expected))])
+
+    def test_profile_recovers_a_known_nu(self):
+        """At 5,000 rows of a nu = 5 t copula, nu-hat is 5 or a neighbour."""
+        u = _t_copula_uniforms(_RECOVERY_CORRELATION, _TRUE_DF, _RECOVERY_ROWS)
+        ranks, correlation = self._inputs(stats.norm.ppf(u))
+        df, _ = _profile_df(ranks, _RECOVERY_ROWS, correlation)
+        low, high = _RECOVERY_DF_RANGE
+        self.assertBetween(float(df), low, high)
+
+    def test_padded_rows_contribute_nothing(self):
+        """Junk in padded rows, or more padding, leaves the profile unchanged."""
+        data = _data(3, 0.8)
+        ranks, correlation = self._inputs(data)
+        expected = _df_profile(ranks, _NUM_ROWS, correlation)
+        junk = ranks.at[_NUM_ROWS:].set(_PADDING_JUNK)
+        np.testing.assert_array_equal(
+            _df_profile(junk, _NUM_ROWS, correlation), expected
+        )
+        wider, _ = self._inputs(data, 2 * ranks.shape[0])
+        np.testing.assert_allclose(
+            _df_profile(wider, _NUM_ROWS, correlation),
+            expected,
+            atol=_NUM_ROWS * _PROFILE_ATOL_PER_ROW,
+            rtol=0.0,
+        )
+
+    def test_jit_chooses_the_eager_nu(self):
+        """Jitted with a traced row count, nu-hat is the eager one exactly.
+
+        The profile values are held to the reference tolerance, not bit for
+        bit: XLA fuses the jitted sums differently from eager dispatch.
+        """
+        ranks, correlation = self._inputs(_data(3, 0.8))
+        df, profile = _profile_df(ranks, _NUM_ROWS, correlation)
+        jitted_df, jitted_profile = jax.jit(_profile_df)(ranks, _NUM_ROWS, correlation)
+        np.testing.assert_array_equal(jitted_df, df)
+        np.testing.assert_allclose(
+            jitted_profile, profile, atol=_NUM_ROWS * _PROFILE_ATOL_PER_ROW, rtol=0.0
+        )
+
+    def test_vmap_over_datasets_matches_each_dataset(self):
+        """Batched over datasets of different n, each result is its own run's."""
+        datasets = (_data(3, 0.8), _data(3, -0.6, num_rows=_NUM_ROWS - 50))
+        num_padded_rows = padded_row_count(_NUM_ROWS)
+        inputs = [self._inputs(data, num_padded_rows) for data in datasets]
+        ranks = jnp.stack([rank for rank, _ in inputs])
+        correlations = jnp.stack([correlation for _, correlation in inputs])
+        num_rows = jnp.array([data.shape[0] for data in datasets])
+        dfs, profiles = jax.vmap(_profile_df)(ranks, num_rows, correlations)
+        for index, data in enumerate(datasets):
+            df, profile = _profile_df(ranks[index], data.shape[0], correlations[index])
+            np.testing.assert_allclose(
+                profiles[index],
+                profile,
+                atol=_NUM_ROWS * _PROFILE_ATOL_PER_ROW,
+                rtol=0.0,
+            )
+            np.testing.assert_array_equal(dfs[index], df)
 
 
 class ReferenceTest(parameterized.TestCase):
