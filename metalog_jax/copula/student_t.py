@@ -12,8 +12,15 @@ Every model is built through ``StudentTMetalogCopula.from_correlation``, which
 computes the Cholesky factor and checks the stream IDs and nu, so a fit and a
 loaded file go through the same checks (FR-026).
 
+Conditioning on ``EQUAL`` values gives a multivariate t again (Kotz &
+Nadarajah 2004, section 1.11), cached by ``StudentTConditionalMetalogCopula``
+as masked leaves of fixed shape (research.md R11). The family has no
+``INTERVAL`` mode: it is rejected, pointing to the empirical beta family.
+
 Classes:
     StudentTMetalogCopula: Metalog marginals joined by the Student-t copula.
+    StudentTConditionalMetalogCopula: A Student-t model conditioned on
+        ``EQUAL`` values.
 
 Functions:
     _check_square: Check that a matrix's last two axes are (d, d) (private).
@@ -25,10 +32,16 @@ Functions:
         (private).
     _estimate_correlation: The tau_b matrix to the stored correlation and
         ``projected`` (private).
+    _multivariate_t_log_density: A centered multivariate t log density
+        (private).
     _copula_log_density: The t copula log density at t quantiles (private).
     _df_profile: The profile log likelihood of every grid nu (private).
     _profile_df: nu-hat, the argmax of the profile likelihood (private).
     _sequential_t_variates: The t variates z of the sequential construction
+        (private).
+    _conditional_t: The t law of the free variables given the EQUAL ones
+        (private).
+    _reject_intervals: Reject every INTERVAL mode, at condition and at load
         (private).
 
 See Also:
@@ -51,7 +64,7 @@ References:
 """
 
 from collections.abc import Sequence
-from typing import Final
+from typing import Final, NamedTuple
 
 import chex
 import jax
@@ -62,15 +75,18 @@ from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import gammaln
 from jax.typing import ArrayLike
 
-from metalog_jax.base.core import MetalogBase
+from metalog_jax.base.core import MetalogBase, _LogitScale
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
-from metalog_jax.copula._special import t_cdf_logit, t_ppf, t_ppf_logit
+from metalog_jax.copula._special import t_cdf, t_cdf_logit, t_ppf, t_ppf_logit
 from metalog_jax.copula.base import (
+    ConditionalMetalogCopula,
     MetalogCopula,
+    _assert_columns,
     _stream_uniforms,
     _validate_stream_ids,
 )
 from metalog_jax.copula.enums import (
+    ConditionMode,
     CopulaFamily,
     DegreesOfFreedomMethod,
     DependenceEstimator,
@@ -89,6 +105,16 @@ _LATTICE_STEPS_PER_RANK: Final = 2
 
 # The smallest lattice index h a real cell can have: the rank 1
 _FIRST_LATTICE_INDEX: Final = _LATTICE_STEPS_PER_RANK
+
+# The uniform an inactive variable of the sequential construction takes: its
+# t quantile is exactly 0 at every df
+_MEDIAN: Final = 0.5
+
+_INTERVAL_UNSUPPORTED = (
+    "variable {} has mode INTERVAL, which the Student-t family can't condition "
+    "on: it conditions on EQUAL and FREE modes only. Condition on intervals "
+    "with the empirical beta family (CopulaFamily.EMPIRICAL_BETA)"
+)
 
 
 def _check_square(name: str, shape: tuple, dim: int) -> None:
@@ -330,6 +356,55 @@ def _estimate_correlation(tau: ArrayLike) -> tuple[jax.Array, jax.Array]:
     return correlation, jnp.logical_not(valid)
 
 
+def _multivariate_t_log_density(
+    centered: jax.Array, cholesky: jax.Array, df: chex.Numeric, dim: chex.Numeric
+) -> jax.Array:
+    """Return the log density of a centered multivariate t with scale L L^T.
+
+    log t_(nu,Sigma)(x) = log Gamma((nu + p) / 2) - log Gamma(nu / 2)
+    - (p / 2) log(nu pi) - log|Sigma| / 2 - ((nu + p) / 2) log(1 + x^T
+    Sigma^-1 x / nu) (Kotz & Nadarajah 2004, section 1.1). The quadratic form
+    is |L^-1 x|^2 from a triangular solve and log|Sigma| = 2 sum log diag L,
+    so Sigma is never inverted. A coordinate whose row and column of L are
+    the unit vector's and whose entry of x is 0 adds nothing, so a masked
+    conditional passes its dimension count p as ``dim`` and keeps its shapes.
+
+    Args:
+        centered: The (..., d) points minus the location.
+        cholesky: The (d, d) lower Cholesky factor L of the scale matrix.
+        df: The degrees of freedom nu, a scalar.
+        dim: The dimension p of the distribution: d, or a masked count.
+
+    Returns:
+        jax.Array: The (...) float64 log densities.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> import jax.scipy.stats as jstats
+        >>> x = jnp.array([[0.7]])
+        >>> value = _multivariate_t_log_density(x, jnp.eye(1), 3.0, 1)
+        >>> bool(jnp.allclose(value, jstats.t.logpdf(0.7, 3.0)))
+        True
+
+    References:
+        Kotz, S., & Nadarajah, S. (2004). Multivariate t Distributions and
+        Their Applications, section 1.1. Cambridge University Press.
+        https://doi.org/10.1017/CBO9780511550683
+    """
+    flat = centered.reshape(-1, centered.shape[-1])
+    whitened = solve_triangular(cholesky, flat.T, lower=True).T
+    quadratic = jnp.sum(whitened**2, axis=-1).reshape(centered.shape[:-1])
+    log_det = 2 * jnp.sum(jnp.log(jnp.diagonal(cholesky)))
+    half_df = df / 2
+    return (
+        gammaln(half_df + dim / 2)
+        - gammaln(half_df)
+        - dim / 2 * jnp.log(df * jnp.pi)
+        - log_det / 2
+        - (half_df + dim / 2) * jnp.log1p(quadratic / df)
+    )
+
+
 def _copula_log_density(
     quantiles: jax.Array, cholesky: jax.Array, df: chex.Numeric
 ) -> jax.Array:
@@ -362,19 +437,7 @@ def _copula_log_density(
         https://doi.org/10.1111/j.1751-5823.2005.tb00254.x
     """
     quantiles = jnp.asarray(quantiles, dtype=jnp.float64)
-    dim = quantiles.shape[-1]
-    flat = quantiles.reshape(-1, dim)
-    whitened = solve_triangular(cholesky, flat.T, lower=True).T
-    quadratic = jnp.sum(whitened**2, axis=-1).reshape(quantiles.shape[:-1])
-    log_det = 2 * jnp.sum(jnp.log(jnp.diagonal(cholesky)))
-    half_df = df / 2
-    joint = (
-        gammaln(half_df + dim / 2)
-        - gammaln(half_df)
-        - dim / 2 * jnp.log(df * jnp.pi)
-        - log_det / 2
-        - (half_df + dim / 2) * jnp.log1p(quadratic / df)
-    )
+    joint = _multivariate_t_log_density(quantiles, cholesky, df, quantiles.shape[-1])
     margins = jnp.sum(jax.scipy.stats.t.logpdf(quantiles, df), axis=-1)
     return joint - margins
 
@@ -495,7 +558,9 @@ def _profile_df(
     return df_grid[jnp.argmax(profile)], profile
 
 
-def _sequential_t_variates(uniforms: jax.Array, df: chex.Numeric) -> jax.Array:
+def _sequential_t_variates(
+    uniforms: jax.Array, df: chex.Numeric, *, active: jax.Array | None = None
+) -> jax.Array:
     """Return the variates z of the sequential construction from d uniforms.
 
     Variable k (0-based) takes w_k = t_(nu+k)^-1(u_k) and is scaled by
@@ -508,9 +573,18 @@ def _sequential_t_variates(uniforms: jax.Array, df: chex.Numeric) -> jax.Array:
     nu + S_k = (nu + S_(k-1)) (1 + w_k^2 / (nu + k)), summed as logs with
     log1p of the square computed as a logaddexp, so no square overflows.
 
+    With ``active``, only the active variables take part, in column order: an
+    inactive variable's uniform is replaced by 1/2, so its w is exactly 0, it
+    adds nothing to S, and it doesn't count in the next variable's degrees of
+    freedom. Its z is 0. A conditional scenario passes its free variables, so
+    one traced mask serves every pattern of ``EQUAL`` variables (research.md
+    R11).
+
     Args:
         uniforms: The (size, d) uniforms, column k variable k's, in (0, 1).
         df: The degrees of freedom nu, a scalar.
+        active: The (d,) bool mask of the variables that take part; all of
+            them when None.
 
     Returns:
         jax.Array: The (size, d) float64 variates z.
@@ -528,8 +602,11 @@ def _sequential_t_variates(uniforms: jax.Array, df: chex.Numeric) -> jax.Array:
         https://doi.org/10.1017/CBO9780511550683
     """
     dim = uniforms.shape[-1]
-    column_df = df + jnp.arange(dim, dtype=jnp.float64)
-    quantiles = t_ppf(column_df, uniforms)
+    if active is None:
+        active = jnp.ones(dim, dtype=jnp.bool_)
+    counted = active.astype(jnp.float64)
+    column_df = df + jnp.cumsum(counted) - counted
+    quantiles = t_ppf(column_df, jnp.where(active, uniforms, _MEDIAN))
     log_growth = jnp.logaddexp(
         0.0, 2 * jnp.log(jnp.abs(quantiles)) - jnp.log(column_df)
     )
@@ -539,6 +616,116 @@ def _sequential_t_variates(uniforms: jax.Array, df: chex.Numeric) -> jax.Array:
         axis=-1,
     )
     return jnp.exp((log_before - jnp.log(column_df)) / 2) * quantiles
+
+
+class _ConditionalT(NamedTuple):
+    """The cached leaves of a Student-t scenario (research.md R11).
+
+    Attributes:
+        location: The (d,) conditional location, 0 on the ``EQUAL`` entries.
+        scale_cholesky: The (d, d) lower Cholesky factor of the masked
+            conditional scale, a unit row and column on each ``EQUAL`` entry.
+        df: The conditional degrees of freedom nu + k, a float64 scalar.
+    """
+
+    location: jax.Array
+    scale_cholesky: jax.Array
+    df: jax.Array
+
+
+def _conditional_t(
+    correlation: jax.Array, df: chex.Numeric, equal: jax.Array, values: jax.Array
+) -> _ConditionalT:
+    """Return the t law of the free variables given the ``EQUAL`` ones.
+
+    If q ~ t_nu(0, P) and the k variables S take the values q_S, the free
+    variables F follow t_(nu+k)(P_FS P_SS^-1 q_S, (nu + q_S^T P_SS^-1 q_S) /
+    (nu + k) (P_FF - P_FS P_SS^-1 P_SF)) (Kotz & Nadarajah 2004, section
+    1.11). Masks keep every shape (d,) or (d, d) whatever S is (research.md
+    R11): with m the ``EQUAL`` mask, P_SS' = (m m^T) * P + diag(1 - m),
+    P_SF' = (m (1 - m)^T) * P and P_FF' = ((1 - m)(1 - m)^T) * P. P_SS' is
+    P_SS with the identity on F, so its Cholesky factor L_S gives every
+    solve: a = L_S^-1 q and B = L_S^-1 P_SF', location B^T a, Mahalanobis
+    term a^T a, Schur complement P_FF' - B^T B. No matrix is inverted. The
+    scale is the Schur complement times (nu + a^T a) / (nu + k), plus
+    diag(m), so its ``EQUAL`` rows and columns are unit vectors and its
+    Cholesky factor's free block is that of the free variables' scale. With
+    no ``EQUAL`` variable the factor is exactly 1 and the scale exactly P.
+
+    Args:
+        correlation: The (d, d) correlation matrix P.
+        df: The degrees of freedom nu, a scalar.
+        equal: The (d,) bool ``EQUAL`` mask m.
+        values: The (d,) t-scale values q, read on the ``EQUAL`` entries.
+
+    Returns:
+        _ConditionalT: The location, the scale's Cholesky factor and nu + k.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> correlation = jnp.array([[1.0, 0.6], [0.6, 1.0]])
+        >>> law = _conditional_t(
+        ...     correlation, 4.0, jnp.array([True, False]), jnp.array([1.0, 0.0])
+        ... )
+        >>> law.location.round(12).tolist(), float(law.df)
+        ([0.0, 0.6], 5.0)
+        >>> # (4 + 1) / 5 * (1 - 0.36) on the free entry, 1 on the EQUAL one
+        >>> (law.scale_cholesky @ law.scale_cholesky.T).round(12).tolist()
+        [[1.0, 0.0], [0.0, 0.64]]
+
+    References:
+        Kotz, S., & Nadarajah, S. (2004). Multivariate t Distributions and
+        Their Applications, section 1.11. Cambridge University Press.
+        https://doi.org/10.1017/CBO9780511550683
+    """
+    given = equal.astype(jnp.float64)
+    free = 1.0 - given
+    given_block = jnp.outer(given, given) * correlation + jnp.diag(free)
+    cross_block = jnp.outer(given, free) * correlation
+    free_block = jnp.outer(free, free) * correlation
+    given_cholesky = jnp.linalg.cholesky(given_block)
+    whitened_values = solve_triangular(
+        given_cholesky, jnp.where(equal, values, 0.0), lower=True
+    )
+    whitened_cross = solve_triangular(given_cholesky, cross_block, lower=True)
+    conditional_df = df + jnp.sum(given)
+    factor = (df + whitened_values @ whitened_values) / conditional_df
+    schur = free_block - whitened_cross.T @ whitened_cross
+    scale = factor * (schur + schur.T) / 2 + jnp.diag(given)
+    return _ConditionalT(
+        location=whitened_cross.T @ whitened_values,
+        scale_cholesky=jnp.linalg.cholesky(scale),
+        df=conditional_df,
+    )
+
+
+def _reject_intervals(modes: jax.Array) -> None:
+    """Reject every ``INTERVAL`` mode: the Student-t family has none (FR-023).
+
+    The family conditions on ``EQUAL`` and ``FREE`` modes only, so an
+    ``INTERVAL`` fails whatever its bounds, the whole line included, with a
+    message that points to the empirical beta family. ``condition`` and
+    ``loads`` both reach it through ``_condition_single``, so a call and a
+    saved file fail alike (FR-026). The check goes through
+    ``assert_condition`` and names the first ``INTERVAL`` variable.
+
+    Args:
+        modes: The (d,) integer ``ConditionMode`` values.
+
+    Raises:
+        ValueError: On a direct call, if any mode is ``INTERVAL``.
+        checkify.JaxRuntimeError: Under ``jax.vmap``, for the same modes.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.copula.enums import ConditionMode
+        >>> _reject_intervals(jnp.array([ConditionMode.EQUAL, ConditionMode.FREE]))
+        >>> _reject_intervals(jnp.array([ConditionMode.FREE, ConditionMode.INTERVAL]))
+        Traceback (most recent call last):
+            ...
+        ValueError: variable 1 has mode INTERVAL, which the Student-t family ...
+    """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
+    _assert_columns(modes != ConditionMode.INTERVAL.value, _INTERVAL_UNSUPPORTED)
 
 
 @struct.dataclass
@@ -558,6 +745,9 @@ class StudentTMetalogCopula(MetalogCopula):
     Reordering the variables (same data and IDs) keeps every variable's
     uniform stream but may change the samples, because the construction
     depends on variable order (FR-018).
+
+    ``condition`` takes ``EQUAL`` and ``FREE`` modes and returns a
+    ``StudentTConditionalMetalogCopula``; any ``INTERVAL`` mode is rejected.
 
     The joint CDFs aren't built yet: ``cdf``, ``copula_cdf``,
     ``cdf_with_error`` and ``copula_cdf_with_error`` raise
@@ -799,6 +989,51 @@ class StudentTMetalogCopula(MetalogCopula):
         variates = _sequential_t_variates(uniforms, self.df)
         return t_cdf_logit(self.df, variates @ self.cholesky.T)
 
+    def _condition_single(
+        self, modes: jax.Array, lower: jax.Array, upper: jax.Array
+    ) -> "StudentTConditionalMetalogCopula":
+        """Build the scenario of one condition, after rejecting any interval.
+
+        ``condition`` and ``loads`` have checked the arrays' shapes and the
+        rules every family shares. Any ``INTERVAL`` mode then fails
+        (``_reject_intervals``). Each ``EQUAL`` value goes to the t scale,
+        q = t_nu^-1(F(x)), through its marginal's CDF logit, capped at
+        +-``_LogitScale.BOUND``, and ``t_ppf_logit``, so neither tail rounds;
+        the cached leaves follow from the masked Schur complements of
+        ``_conditional_t`` (research.md R11). The modes enter only as masks,
+        so the hook runs under ``jax.jit``, ``jax.vmap`` and
+        ``jax.eval_shape`` with the modes traced, and one compiled function
+        serves every pattern of ``EQUAL`` and ``FREE`` (FR-022).
+
+        Args:
+            modes: The (d,) integer ``ConditionMode`` values.
+            lower: The (d,) float64 ``EQUAL`` values, as given; the other
+                entries are ignored.
+            upper: The (d,) float64 upper ends, as given; ignored.
+
+        Returns:
+            StudentTConditionalMetalogCopula: The scenario, with
+            ``parent=self`` and the three arrays as given.
+
+        Raises:
+            ValueError: On a direct call, if any mode is ``INTERVAL``.
+            checkify.JaxRuntimeError: Under ``jax.vmap``, for the same modes.
+
+        References:
+            Kotz, S., & Nadarajah, S. (2004). Multivariate t Distributions and
+            Their Applications, section 1.11. Cambridge University Press.
+            https://doi.org/10.1017/CBO9780511550683
+        """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
+        _reject_intervals(modes)
+        equal = modes == ConditionMode.EQUAL.value
+        bound = _LogitScale.BOUND.value
+        logits = jnp.clip(self._marginal_logits(lower[None, :])[0], -bound, bound)
+        values = t_ppf_logit(self.df, jnp.where(equal, logits, 0.0))
+        law = _conditional_t(self.correlation, self.df, equal, values)
+        return StudentTConditionalMetalogCopula(
+            parent=self, modes=modes, lower=lower, upper=upper, **law._asdict()
+        )
+
     def cdf_with_error(self, x: ArrayLike) -> tuple[jax.Array, jax.Array]:
         """Return the joint CDF at values x and its integration error estimate.
 
@@ -836,3 +1071,226 @@ class StudentTMetalogCopula(MetalogCopula):
         raise NotImplementedError(
             f"{type(self).__name__}.copula_cdf_with_error isn't built yet"
         )
+
+
+@struct.dataclass
+class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
+    """A Student-t model conditioned on some of its variables being ``EQUAL``.
+
+    Built by ``StudentTMetalogCopula.condition``, never directly. On the t
+    scale q = t_nu^-1(F(x)) the model is a standard multivariate t with
+    correlation P and nu degrees of freedom, so given the ``EQUAL``
+    variables' values the free variables follow a multivariate t again, with
+    nu + k degrees of freedom for k ``EQUAL`` variables (Kotz & Nadarajah
+    2004, section 1.11). Its location and scale are cached as masked (d,) and
+    (d, d) leaves (research.md R11), so every pattern of modes has the same
+    shapes, and a batch of conditions vmaps. Every result is that closed
+    form: ``EQUAL`` conditioning is exact (FR-023).
+
+    Only ``EQUAL`` and ``FREE`` modes are supported. Any ``INTERVAL`` mode is
+    rejected, whatever its bounds, at ``condition`` and at load, with a
+    message that points to the empirical beta family, which conditions on
+    intervals.
+
+    The per-variable ``cdf`` and ``ppf`` are the univariate t laws of the
+    free variables, ``logpdf`` the multivariate t density of the free
+    variables over their t_nu marginal densities, plus the metalog log
+    densities, and ``rvs`` the sequential construction of research.md R10 on
+    the conditional law, with each free variable's uniform from its ID's
+    stream. Only the streams, not the samples, are guaranteed under a
+    reordering of the variables (FR-018). The cached leaves are never saved:
+    loading a scenario computes them again.
+
+    Attributes:
+        location: The (d,) conditional location on the t scale; the free
+            entries are the free variables' location, and the ``EQUAL``
+            entries are 0 and unused.
+        scale_cholesky: The (d, d) lower Cholesky factor of the masked
+            conditional scale: its free block's L L^T is the free variables'
+            scale matrix, and each ``EQUAL`` variable has a unit row and
+            column.
+        df: The conditional degrees of freedom, a float64 scalar: the
+            parent's nu plus the number of ``EQUAL`` variables.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.copula.enums import ConditionMode
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> model = StudentTMetalogCopula.from_correlation(
+        ...     correlation=jnp.array([[1.0, 0.6], [0.6, 1.0]]),
+        ...     df=4.0,
+        ...     df_method=DegreesOfFreedomMethod.FIXED,
+        ...     projected=False,
+        ...     marginals=(logistic, logistic),
+        ...     variable_ids=[101, 205],
+        ... )
+        >>> # Variable 0 EQUAL to its median, whose t quantile is 0
+        >>> scenario = model.condition(
+        ...     [ConditionMode.EQUAL, ConditionMode.FREE], [0.0, 0.0], [0.0, 0.0]
+        ... )
+        >>> float(scenario.df), scenario.location.round(12).tolist()
+        (5.0, [0.0, 0.0])
+        >>> # 4 / 5 * (1 - 0.6^2) on the free variable
+        >>> round(float(scenario.scale_cholesky[1, 1] ** 2), 12)
+        0.512
+        >>> model.condition(
+        ...     [ConditionMode.INTERVAL, ConditionMode.FREE], [0.0, 0.0], [1.0, 0.0]
+        ... )
+        Traceback (most recent call last):
+            ...
+        ValueError: variable 0 has mode INTERVAL, which the Student-t family ...
+
+    See Also:
+        metalog_jax.copula.base.ConditionalMetalogCopula: The evaluators.
+        metalog_jax.copula.empirical_beta.EmpiricalBetaConditionalMetalogCopula:
+            The family that conditions on intervals.
+
+    References:
+        Kotz, S., & Nadarajah, S. (2004). Multivariate t Distributions and
+        Their Applications, section 1.11. Cambridge University Press.
+        https://doi.org/10.1017/CBO9780511550683
+    """
+
+    location: chex.Array
+    scale_cholesky: chex.Array
+    df: chex.Array
+
+    def _free(self) -> jax.Array:
+        """Return the (d,) bool mask of the variables that aren't ``EQUAL``.
+
+        Returns:
+            jax.Array: True where the mode isn't ``EQUAL``.
+        """
+        return self.modes != ConditionMode.EQUAL.value
+
+    def _scales(self) -> jax.Array:
+        """Return each variable's univariate conditional scale.
+
+        The square root of the scale matrix's diagonal, the norm of each row
+        of ``scale_cholesky``; 1 on an ``EQUAL`` variable.
+
+        Returns:
+            jax.Array: The (d,) scales.
+        """
+        return jnp.sqrt(jnp.sum(self.scale_cholesky**2, axis=-1))
+
+    def _conditional_logpdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return the conditional copula log density of one tile of logits.
+
+        Each logit goes to its t quantile q = t_nu^-1(sigmoid(t)) through
+        ``t_ppf_logit``. The free variables' q follow the conditional
+        multivariate t, so the log density is that law's at q_F, through the
+        cached Cholesky factor (``_multivariate_t_log_density``, with the
+        free count as its dimension), minus each free variable's t_nu log
+        density, the Jacobian of q = t_nu^-1(u). The ``EQUAL`` entries are
+        centered to 0 and drop out, so every pattern of modes runs the same
+        code; with every mode ``EQUAL`` the result is exactly 0, and with
+        every mode ``FREE`` it is the model's copula log density. The base
+        class runs it on one ``_Blocks.QUERY`` tile at a time, so working
+        memory is O(T d + d^2), whatever the number of points (FR-015).
+
+        Args:
+            t: The (T, d) finite logits; the ``EQUAL`` columns are ignored.
+
+        Returns:
+            jax.Array: The (T,) conditional copula log densities.
+        """
+        free = self._free()
+        parent_df = self.parent.df
+        quantiles = t_ppf_logit(parent_df, t)
+        centered = jnp.where(free, quantiles - self.location, 0.0)
+        joint = _multivariate_t_log_density(
+            centered, self.scale_cholesky, self.df, jnp.sum(free)
+        )
+        margins = jax.scipy.stats.t.logpdf(quantiles, parent_df)
+        return joint - jnp.sum(jnp.where(free, margins, 0.0), axis=-1)
+
+    def _conditional_cdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return each variable's conditional CDF at one tile of logits.
+
+        A free variable j follows the univariate t with nu + k degrees of
+        freedom, location ``location[j]`` and scale ``_scales()[j]``, so its
+        CDF at sigmoid(t) is t_(nu+k)((q - location) / scale) with
+        q = t_nu^-1(sigmoid(t)). The base class sets the ``EQUAL`` columns.
+
+        Args:
+            t: The (T, d) logits, capped to +-``_LogitScale.BOUND``; the
+                ``EQUAL`` columns are ignored.
+
+        Returns:
+            jax.Array: The (T, d) conditional CDFs.
+        """
+        quantiles = t_ppf_logit(self.parent.df, t)
+        return t_cdf(self.df, (quantiles - self.location) / self._scales())
+
+    def _conditional_ppf_logits(self, p: jax.Array) -> jax.Array:
+        """Return each variable's conditional quantile at one tile, as logits.
+
+        A free variable's quantile on the t scale is location + scale
+        t_(nu+k)^-1(p), and its copula-scale logit is logit t_nu of that,
+        from ``t_cdf_logit`` so the upper tail doesn't round. The base class
+        clamps it, maps it through the marginal's ``_ppf_logit`` and sets
+        the ``EQUAL`` columns.
+
+        Args:
+            p: The (T, d) probabilities, in (0, 1).
+
+        Returns:
+            jax.Array: The (T, d) logits of the conditional quantiles.
+        """
+        quantiles = self.location + self._scales() * t_ppf(self.df, p)
+        return t_cdf_logit(self.parent.df, quantiles)
+
+    def _conditional_sample_logits(
+        self, rv_params: MetalogRandomVariableParameters
+    ) -> jax.Array:
+        """Return the copula-scale logits of ``rv_params.size`` samples.
+
+        The sequential exact construction of research.md R10 on the
+        conditional law: ``_sequential_t_variates`` over the free variables
+        only, in column order, with nu + k degrees of freedom, gives a
+        standard multivariate t vector z with 0 on the ``EQUAL`` entries;
+        X = location + L z with the cached ``scale_cholesky`` L, and the
+        copula-scale logit is logit t_nu(X), from ``t_cdf_logit``. Every
+        variable's stream is read, the modes being traced, and an ``EQUAL``
+        variable's uniform is left unused, so its ID moves no sample
+        (FR-021). ``rvs`` clamps the logits and sets the ``EQUAL`` columns.
+
+        Only the uniform streams, not the samples, are guaranteed under a
+        reordering of the variables: the construction depends on the order
+        of the free variables (FR-018).
+
+        Args:
+            rv_params: The sampling parameters; ``size`` is static.
+
+        Returns:
+            jax.Array: The (size, d) logits of the samples.
+
+        Raises:
+            NotImplementedError: If ``rv_params.prng_params`` is
+                ``HDRPRNGParameters``.
+            chex.AssertionError: If ``size`` isn't positive or exceeds
+                ``max_draws``.
+
+        References:
+            Kotz, S., & Nadarajah, S. (2004). Multivariate t Distributions and
+            Their Applications, section 1.11. Cambridge University Press.
+            https://doi.org/10.1017/CBO9780511550683
+        """  # noqa: DOC502 -- _stream_uniforms raises these
+        uniforms = _stream_uniforms(
+            rv_params.prng_params,
+            self.parent.variable_ids,
+            rv_params.size,
+            max_draws=rv_params.max_draws,
+        )
+        variates = _sequential_t_variates(uniforms, self.df, active=self._free())
+        values = self.location + variates @ self.scale_cholesky.T
+        return t_cdf_logit(self.parent.df, values)
