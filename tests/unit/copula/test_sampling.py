@@ -39,6 +39,11 @@ parameters, and the two sample tables are compared. A conditioned scenario
 keys each non-``EQUAL`` variable by its ID, and an ``EQUAL`` variable draws
 nothing: its column repeats its value, and changing its ID moves no sample.
 
+The seed and the HDR coordinates are leaves of the sampling parameters, and
+``size`` is static, so ``jax.vmap`` of ``rvs`` or ``copula_rvs`` over stacked
+parameters draws a batch (FR-016). Each slice of the batch must be identical to
+sampling with that slice's parameters alone, for both families.
+
 "Identical" is bit-for-bit, on one backend (research.md R22).
 """
 
@@ -110,9 +115,20 @@ _HDR_AGENT = 5
 # Draws skipped to show that draw i uses trial ``trial + i``.
 _HDR_TRIAL_OFFSET = 7
 
+# Batches of sampling parameters: one coordinate takes these values, and the
+# others stay fixed. The draws per slice are few, because bit equality with the
+# slice sampled alone doesn't need more.
+_BATCH_SIZE = 16
+_BATCH_VALUES = (3, 8, 21)
+_HDR_COORDINATES = ("trial", "entity", "time", "agent")
+
 _FAMILIES = (
     ("empirical_beta", CopulaFamily.EMPIRICAL_BETA),
     ("student_t", CopulaFamily.STUDENT_T),
+)
+# Each family's joint and copula-scale samplers, as (family name, method).
+_FAMILY_SAMPLERS = tuple(
+    (name, method) for name, _ in _FAMILIES for method in ("rvs", "copula_rvs")
 )
 
 
@@ -238,6 +254,36 @@ def _hdr_params(size=_SIZE):
         MetalogRandomVariableParameters: The fixed coordinates and the given size.
     """
     return MetalogRandomVariableParameters(prng_params=_hdr_prng(), size=size)
+
+
+def _batch_member_params(coordinate, value):
+    """Sampling parameters with one seed or HDR coordinate set.
+
+    Args:
+        coordinate: ``"seed"`` for jax.random, or the name of an HDR coordinate.
+        value: The coordinate's value.
+
+    Returns:
+        MetalogRandomVariableParameters: ``_BATCH_SIZE`` draws from jax.random
+        with that seed, or from HDR with that coordinate and the others fixed.
+    """
+    if coordinate == "seed":
+        prng_params = JaxUniformDistributionParameters(seed=value)
+    else:
+        prng_params = _hdr_prng().replace(**{coordinate: value})
+    return MetalogRandomVariableParameters(prng_params=prng_params, size=_BATCH_SIZE)
+
+
+def _stacked(trees):
+    """Stacks pytrees of one structure into a batch along a new leading axis.
+
+    Args:
+        trees: The pytrees, one per slice of the batch.
+
+    Returns:
+        The pytree whose every leaf is the stack of the given trees' leaves.
+    """
+    return jax.tree.map(lambda *leaves: jnp.stack(leaves), *trees)
 
 
 @functools.cache
@@ -1074,6 +1120,78 @@ class HdrReorderingTest(parameterized.TestCase):
             _streams_drawn(lambda: moved.rvs(_hdr_params())), drawn
         )
         _assert_streams_are_hdr(drawn, drawn)
+
+
+class ParameterBatchTest(parameterized.TestCase):
+    """Sampling mapped over a batch of seeds or HDR coordinates (FR-016).
+
+    The batch is the documented route: the seed and the HDR coordinates are
+    leaves of the sampling parameters and ``size`` is static, so the sampler is
+    mapped with ``jax.vmap`` over stacked parameters.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Fits one model of each family on the same data and IDs."""
+        super().setUpClass()
+        data = _data(len(_IDS))
+        cls.models = {
+            name: _fit_family(family, data, _IDS) for name, family in _FAMILIES
+        }
+
+    def _assert_batch_is_each_member_alone(self, sampler, members):
+        """Asserts that the mapped sampler gives each member's own samples.
+
+        Args:
+            sampler: A model's ``rvs`` or ``copula_rvs``.
+            members: The sampling parameters of each slice, which must differ.
+        """
+        mapped = np.asarray(jax.vmap(sampler)(_stacked(members)))
+        self.assertEqual(mapped.shape, (len(members), _BATCH_SIZE, len(_IDS)))
+        self.assertTrue(np.all(np.isfinite(mapped)))
+        for index, member in enumerate(members):
+            with self.subTest(member=index):
+                np.testing.assert_array_equal(
+                    mapped[index], np.asarray(sampler(member))
+                )
+        for index in range(1, len(members)):
+            with self.subTest(differs_from_first=index):
+                self.assertFalse(np.array_equal(mapped[index], mapped[0]))
+
+    @parameterized.named_parameters(
+        (f"{family_name}_{method}_{coordinate}", family_name, method, coordinate)
+        for family_name, method in _FAMILY_SAMPLERS
+        for coordinate in ("seed", *_HDR_COORDINATES)
+    )
+    def test_batch_over_one_coordinate_is_each_value_alone(
+        self, family_name, method, coordinate
+    ):
+        """One coordinate batched, the others fixed: each slice as if alone."""
+        self._assert_batch_is_each_member_alone(
+            getattr(self.models[family_name], method),
+            [_batch_member_params(coordinate, value) for value in _BATCH_VALUES],
+        )
+
+    @parameterized.named_parameters(
+        (f"{family_name}_{method}", family_name, method)
+        for family_name, method in _FAMILY_SAMPLERS
+    )
+    def test_batch_over_every_hdr_coordinate_is_each_member_alone(
+        self, family_name, method
+    ):
+        """Trial, entity, time and agent batched together: each slice as if alone."""
+        members = [
+            MetalogRandomVariableParameters(
+                prng_params=HDRPRNGParameters(
+                    trial=value, entity=value + 1, time=value + 2, agent=value + 3
+                ),
+                size=_BATCH_SIZE,
+            )
+            for value in _BATCH_VALUES
+        ]
+        self._assert_batch_is_each_member_alone(
+            getattr(self.models[family_name], method), members
+        )
 
 
 if __name__ == "__main__":
