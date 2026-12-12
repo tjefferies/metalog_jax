@@ -173,6 +173,12 @@ _INCREASING_TRANSFORMS = {
     "cubic_plus_linear": lambda x: x**3 + x,
 }
 
+# Families whose joint CDF isn't built yet: their copula_cdf raises
+# NotImplementedError, so the properties that compare copula_cdf check that
+# instead (_copula_cdf_if_built). When the Student-t joint CDF lands that check
+# fails; empty this set then, which restores the comparison for the family.
+_FAMILIES_WITHOUT_JOINT_CDF = frozenset({CopulaFamily.STUDENT_T})
+
 # One fit method per column, drawn for the largest dimension and cut to d
 _METHODS = st.lists(
     st.sampled_from(strategies.FIT_METHODS),
@@ -298,6 +304,29 @@ def _assert_same_dependence(actual, expected, err_msg=""):
         np.testing.assert_array_equal(
             value, expected_parameters[name], err_msg=f"{err_msg} {name}"
         )
+
+
+def _copula_cdf_if_built(test_case, model, uniforms):
+    """The model's copula_cdf, or None for a family whose joint CDF isn't built.
+
+    For a family in _FAMILIES_WITHOUT_JOINT_CDF this asserts that copula_cdf
+    raises NotImplementedError, so the property fails as soon as the family
+    gains a joint CDF and its comparison has to be restored.
+
+    Args:
+        test_case: The running test case, for its assertions.
+        model: A fitted copula.
+        uniforms: Shape (m, d) points on the copula scale.
+
+    Returns:
+        np.ndarray | None: The (m,) copula CDF values, or None when the
+            family's joint CDF isn't built yet.
+    """
+    if model.family in _FAMILIES_WITHOUT_JOINT_CDF:
+        with test_case.assertRaises(NotImplementedError):
+            model.copula_cdf(uniforms)
+        return None
+    return np.asarray(model.copula_cdf(uniforms))
 
 
 def _rv_params(seed):
@@ -562,10 +591,12 @@ class SklarInvariantsTest(_BoundedCompileCacheTestCase):
         The empirical beta copula keeps the data's ranks; the Student-t copula's
         correlation comes from Kendall's tau-b and its degrees of freedom from
         the pseudo-observations R / (n + 1), both functions of the ranks alone.
+        Until the Student-t joint CDF lands, that family's copula_cdf is only
+        checked to raise NotImplementedError; its parameters are still compared.
         """
         model = _fit_dataset(dataset, methods, family)
         uniforms = jnp.asarray(_interior_uniforms(len(dataset.boundedness)))
-        expected_cdf = np.asarray(model.copula_cdf(uniforms))
+        expected_cdf = _copula_cdf_if_built(self, model, uniforms)
         # The transformed data can leave the drawn supports, so its marginal is
         # one pre-fitted unbounded metalog for every column; the copula depends on
         # the ranks alone, so a different marginal mustn't change it either
@@ -576,9 +607,11 @@ class SklarInvariantsTest(_BoundedCompileCacheTestCase):
             assume(np.all(np.isfinite(moved)) and strategies.is_tie_free(moved))
             transformed = _fit(moved, dataset, marginal, family)
             _assert_same_dependence(transformed, model, err_msg=name)
-            np.testing.assert_array_equal(
-                np.asarray(transformed.copula_cdf(uniforms)), expected_cdf, err_msg=name
-            )
+            transformed_cdf = _copula_cdf_if_built(self, transformed, uniforms)
+            if expected_cdf is not None:
+                np.testing.assert_array_equal(
+                    transformed_cdf, expected_cdf, err_msg=name
+                )
 
     @FEW
     @given(
@@ -624,20 +657,22 @@ class PaddingInvariantsTest(_BoundedCompileCacheTestCase):
         The Student-t fit ranks over padded rows too, with the padding mask
         excluding them from its pseudo-observations (R9). Its tau-b comes from
         sorts and integer counts and its nu from an argmax, so its parameters
-        are held identical, as the ranks are.
+        are held identical, as the ranks are. Until the Student-t joint CDF
+        lands, that family's copula_cdf is only checked to raise
+        NotImplementedError; its parameters and logpdf are still compared.
         """
         entries = _certified_entries(dataset.data, dataset, methods)
         model = _fit(dataset.data, dataset, entries, family)
         uniforms = _interior_uniforms(len(dataset.boundedness))
         points = jnp.asarray(_to_variable_scale(model, uniforms))
         uniforms = jnp.asarray(uniforms)
-        expected_cdf = np.asarray(model.copula_cdf(uniforms))
+        expected_cdf = _copula_cdf_if_built(self, model, uniforms)
         expected_logpdf = np.asarray(model.logpdf(points))
         # n_pad is the next power of two at or above max(n, MIN_ROWS), fixed at fit
         # time as a static field, so raising MIN_ROWS pads the same ranks further
         with mock.patch.object(_RankPadding.MIN_ROWS, "_value_", _LARGER_MIN_ROWS):
             padded = _fit(dataset.data, dataset, entries, family)
-            padded_cdf = np.asarray(padded.copula_cdf(uniforms))
+            padded_cdf = _copula_cdf_if_built(self, padded, uniforms)
             padded_logpdf = np.asarray(padded.logpdf(points))
         if family == CopulaFamily.EMPIRICAL_BETA:
             # Only the empirical beta model keeps its padded ranks
@@ -645,7 +680,8 @@ class PaddingInvariantsTest(_BoundedCompileCacheTestCase):
             self.assertLess(model.num_padded_rows, padded.num_padded_rows)
             self.assertEqual(int(padded.num_rows), int(model.num_rows))
         _assert_same_dependence(padded, model, err_msg="padded")
-        np.testing.assert_allclose(padded_cdf, expected_cdf, rtol=0, atol=_CDF_ATOL)
+        if expected_cdf is not None:
+            np.testing.assert_allclose(padded_cdf, expected_cdf, rtol=0, atol=_CDF_ATOL)
         np.testing.assert_allclose(
             padded_logpdf, expected_logpdf, rtol=0, atol=_LOGPDF_ATOL
         )
