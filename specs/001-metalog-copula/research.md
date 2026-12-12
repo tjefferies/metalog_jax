@@ -225,6 +225,7 @@ R21 and the change to R9 are the response.
     - The first lattice coordinate gives the radial factor s/√ν, computed once per call for every point, partner and shift: 16 × POINTS × SHIFTS bytes, the only memory that grows with the lattice. The other d − 1 coordinates are generated block by block.
     - Queries run one at a time (`lax.map`), each over blocks of at most `_Blocks.LATTICE_POINTS` point indices. A block is evaluated under every shift at once, so it holds 2 × SHIFTS × its length evaluations, and a query's working memory is a few arrays of that many × d float64 values. A query's result therefore doesn't depend on the other queries in the call, and working memory doesn't grow with their number.
     - The block size is also what sets the speed on a CPU: XLA spreads an elementwise step over several threads only from about 32,768 elements up. Measured on the reference laptop at d = 20: about 770 ns per evaluation in blocks of 2,048 evaluations, about 280 ns in blocks of 40,960.
+    - The integrand evaluates Φ(x) as ½·erfc(−x/√2), one `erfc` call (`_normal_cdf`), not `ndtr`, which evaluates both `erf` and `erfc` and selects one. Measured on the reference laptop (1,000 queries at d = 20, ρ = 0.5, ν = 4, 2,048 points × 10 shifts): 10.8 s becomes 8.0 s, about 265 ns per evaluation becomes about 195, and p moves by at most 1.2e-16 and the error estimate by at most 2e-17. The reordering step keeps `ndtr` and `log_ndtr`: it evaluates them d² times per query, against 2 × POINTS × SHIFTS × d in the integrand. `ndtri` stays: an `erf_inv` form measured slower.
     - Limits of ±∞ are allowed. Uniforms are clamped to [`_UniformClamp.EPS`, 1 − `_UniformClamp.EPS`], so no normal variate is infinite.
     - The Enum values are read when a shape is first compiled; a test that patches them clears JAX's caches first.
   - **Measured with the kernel as built (reference laptop, 2026-12-12; throwaway timings, not benchmark results):**
@@ -237,7 +238,7 @@ R21 and the change to R9 are the response.
   - **Above d = 20 (FR-024):** the same lattice runs, with generators for as many dimensions as asked. The result is returned and deterministic, and its accuracy is best-effort. The `cdf` docstring says so, and points to `cdf_with_error`. A test at d = 25 checks that the result is finite, in [0, 1] and repeatable, and that the error estimate comes back. It doesn't check 1e-4.
   - **A point alone equals the same point in a batch (FR-024):** queries run through fixed-size tiles (`_Blocks.CDF_QUERY`), the last overlapping the one before, as R22 describes.
   - **Copula CDF:** the copula-scale CDF uses b_j = t_ν⁻¹(u_j). The joint CDF uses u_j = F_j(x_j) first.
-- **Rationale:** the radial transform moves every expensive inverse (χ) out of the per-query loop. The per-query cost is N × d `ndtr`/`ndtri` evaluations.
+- **Rationale:** the radial transform moves every expensive inverse (χ) out of the per-query loop. The per-query cost is N × d normal CDF and `ndtri` evaluations.
 - **Reference:**
   - for d = 2 and integer ν, the Dunnett & Sobel (1954) closed form;
   - otherwise `scipy.stats.multivariate_t(...).cdf` with `maxpts` raised and a fixed `random_state` (it has no `abseps` argument; only the normal's CDF does), with a tolerance comment noting the reference's own error;

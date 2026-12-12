@@ -44,7 +44,8 @@ variable is at most its limit, and an error estimate, ``_MvtCdf.ERROR_MULTIPLIER
 standard errors across the lattice's shifts. It is checked against Dunnett &
 Sobel's (1954) closed form at two dimensions, against
 ``scipy.stats.multivariate_t.cdf`` at 2 to 20 dimensions, in the comonotone
-limit, and for identical results on repeated calls.
+limit, and for identical results on repeated calls. The normal CDF of its
+integrand, ``_normal_cdf``, is checked against ``scipy.special.ndtr``.
 """
 
 import functools
@@ -1054,6 +1055,15 @@ _COMONOTONE_CASES = tuple(
     for dim, df in itertools.product((2, 5), (2, 50))
 )
 
+# The integrand's normal CDF is checked from the far lower tail, where the
+# CDF is about 1e-300, to the far upper tail, where it rounds to 1, and at
+# both infinities. The tolerance is relative, so the lower tail is held to
+# the same number of digits as the centre: 16 float64 spacings, above the 2
+# measured against scipy over this grid.
+_NORMAL_CDF_EXTENT = 37.0
+_NORMAL_CDF_POINTS = 14_801
+_NORMAL_CDF_RTOL = 16 * np.finfo(np.float64).eps
+
 # The case the repeated-call check runs twice.
 _REPEATED_CASE = {"dim": 5, "df": 4, "rho": 0.5, "alternating": True}
 
@@ -1276,6 +1286,18 @@ class MvtCdfTest(parameterized.TestCase):
         np.testing.assert_allclose(
             p, stats.t.cdf(upper.min(axis=-1), df), rtol=0, atol=_MVT_ATOL
         )
+
+    def test_integrand_normal_cdf_matches_scipy_into_both_tails(self):
+        """The integrand's normal CDF matches scipy.special.ndtr to a few ulps."""
+        finite = np.linspace(
+            -_NORMAL_CDF_EXTENT, _NORMAL_CDF_EXTENT, _NORMAL_CDF_POINTS
+        )
+        x = np.concatenate([[-np.inf], finite, [np.inf]])
+
+        cdf = np.asarray(_special._normal_cdf(x))
+
+        # A few float64 spacings of the result; see _NORMAL_CDF_RTOL.
+        np.testing.assert_allclose(cdf, special.ndtr(x), rtol=_NORMAL_CDF_RTOL, atol=0)
 
     def test_repeated_calls_give_identical_results(self):
         """A second call returns bit-for-bit the same CDF and error estimate.

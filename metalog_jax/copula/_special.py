@@ -82,7 +82,7 @@ import chex
 import jax
 import jax.numpy as jnp
 from jax import lax
-from jax.scipy.special import log_ndtr, ndtr, ndtri
+from jax.scipy.special import erfc, log_ndtr, ndtr, ndtri
 from jax.scipy.stats import norm
 
 from metalog_jax.copula.enums import (
@@ -117,6 +117,7 @@ _HUGE: Final = float(jnp.finfo(jnp.float64).max)
 _LOG_TINY: Final = math.log(_TINY)
 _HALF_LOG_PI: Final = 0.5 * math.log(math.pi)  # log Gamma(1/2)
 _LOG_EPS: Final = math.log(_EPS)
+_SQRT_HALF: Final = math.sqrt(0.5)  # 1 / sqrt(2)
 _FIRST_PRIME: Final = 2
 
 
@@ -1931,6 +1932,25 @@ def _reorder(correlation: chex.Array, upper: chex.Array) -> _Ordered:
     return _Ordered(upper[order] / diagonal, factor / diagonal[:, None])
 
 
+def _normal_cdf(x: chex.Array) -> chex.Array:
+    """Evaluates the standard normal CDF through one complementary error function.
+
+    Phi(x) = erfc(-x / sqrt(2)) / 2. ``jax.scipy.special.ndtr`` evaluates both
+    ``erf`` and ``erfc`` at every point and selects one; this form evaluates
+    ``erfc`` alone, which is faster in the multivariate t CDF's integrand,
+    where the normal CDF is evaluated once per variable per lattice point.
+    The two agree to about one float64 spacing, relative to the result in
+    the lower tail and absolute elsewhere.
+
+    Args:
+        x: The points, any shape; infinite values are allowed.
+
+    Returns:
+        The CDF at each point, the shape of ``x``.
+    """
+    return 0.5 * erfc(-_SQRT_HALF * x)
+
+
 def _separated_integrand(
     ordered: _Ordered, radial: chex.Array, uniforms: chex.Array
 ) -> chex.Array:
@@ -1962,10 +1982,10 @@ def _separated_integrand(
         uniform, column, limit, variable = inputs
         variate = ndtri(jnp.clip(uniform * probability, clamp, 1.0 - clamp))
         mean = mean + variate[:, None] * column
-        probability = ndtr(radial * limit - mean[:, variable])
+        probability = _normal_cdf(radial * limit - mean[:, variable])
         return (mean, probability, product * probability), None
 
-    first = ndtr(radial * ordered.limits[0])
+    first = _normal_cdf(radial * ordered.limits[0])
     start = (jnp.zeros((radial.shape[0], dim)), first, first)
     inputs = (
         uniforms,
