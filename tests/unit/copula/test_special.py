@@ -41,15 +41,21 @@ upper)``: the degrees of freedom first, as the t functions take them, then the
 (d, d) correlation matrix and the (m, d) upper limits on the t scale. It
 returns the pair (p, error), each of shape (m,): the probability that every
 variable is at most its limit, and an error estimate, ``_MvtCdf.ERROR_MULTIPLIER``
-standard errors across the lattice's shifts. It is checked against Dunnett &
-Sobel's (1954) closed form at two dimensions, against
-``scipy.stats.multivariate_t.cdf`` at 2 to 20 dimensions, in the comonotone
-limit, and for identical results on repeated calls. The normal CDF of its
-integrand, ``_normal_cdf``, is checked against ``scipy.special.ndtr``.
+standard errors across the lattice's shifts. Each query's lattice grows in
+stages until its error estimate has stayed within the target, up to
+``_MvtCdf.MAX_POINTS`` points. It is checked against Dunnett & Sobel's (1954)
+closed form at two dimensions, against ``scipy.stats.multivariate_t.cdf`` at 2
+to 20 dimensions, in the comonotone limit, for identical results on repeated
+calls and alone against inside a batch, for what a query returns when it
+stops early, late or at the largest lattice, and for working memory that
+doesn't grow with the queries. The normal CDF of its integrand,
+``_normal_cdf``, is checked against ``scipy.special.ndtr``.
 """
 
+import contextlib
 import functools
 import itertools
+from unittest import mock
 
 import jax
 import numpy as np
@@ -65,6 +71,7 @@ from metalog_jax.copula._special import (
     t_ppf,
     t_ppf_logit,
 )
+from metalog_jax.copula.enums import _Blocks, _MvtCdf
 from tests.unit.copula import reference
 
 # research.md R1 sets the solver's target at a relative error of about 1e-12
@@ -1067,6 +1074,33 @@ _NORMAL_CDF_RTOL = 16 * np.finfo(np.float64).eps
 # The case the repeated-call check runs twice.
 _REPEATED_CASE = {"dim": 5, "df": 4, "rho": 0.5, "alternating": True}
 
+# The case of the stopping-rule checks: five variables that alternate in sign
+# at correlations of 0.95 and two degrees of freedom, where the scipy grid's
+# points need lattices of very different sizes. Its easy query is the grid's
+# point with every variable at its median, which stops at the first stage a
+# query may stop at: 2,048 points. Its hard query is the grid's point with
+# every variable at its 0.9 quantile, which runs on for several stages more.
+_STOPPING_CASE = {"dim": 5, "df": 2, "rho": 0.95, "alternating": True}
+
+# The alone-against-batch check's queries: two tiles and part of a third, so
+# the last tile overlaps the one before. They are the stopping case's two
+# queries, then the case's grid points in turn, each moved by an offset from
+# _BATCH_OFFSETS so that no two are equal. About half of them stop at the
+# first stage a query may stop at, and the rest later.
+_BATCH_QUERIES = 2 * _Blocks.LATTICE_QUERIES.value + 3
+_BATCH_OFFSETS = (-0.5, 0.5)
+
+# A lattice size far below what the hard query needs, to force it to stop at
+# the largest lattice: the opening stages every query runs end at 2,048
+# points, so this leaves two more stages.
+_SMALL_MAX_POINTS = 4096
+
+# Working memory is measured at d = 2 on compiled code only: nothing at these
+# sizes is allocated or run. The sizes are those of the model-level check, one
+# query tile of ``_Blocks.CDF_QUERY`` points against sixteen.
+_FEW_MVT_QUERIES = 2**6
+_MANY_MVT_QUERIES = 2**10
+
 
 def _mvt_cdf(df, correlation, upper):
     """Calls mvt_cdf and returns its two results as NumPy arrays.
@@ -1192,6 +1226,92 @@ def _scipy_mvt_cdf(dim, df, rho, alternating):
     )
 
 
+def _stopping_case():
+    """Builds the stopping-rule case's correlation matrix and two queries.
+
+    Returns:
+        The degrees of freedom, the (d, d) correlation matrix and the (2, d)
+        upper limits: the easy query, then the hard one.
+    """
+    dim, df = _STOPPING_CASE["dim"], _STOPPING_CASE["df"]
+    correlation = _one_size_correlation(
+        dim, _STOPPING_CASE["rho"], alternating=_STOPPING_CASE["alternating"]
+    )
+    uniforms = np.stack([np.full(dim, _MVT_MEDIAN), np.full(dim, _MVT_UPPER)])
+    return df, correlation, stats.t.ppf(uniforms, df)
+
+
+def _batch_upper():
+    """Builds the alone-against-batch check's queries.
+
+    Returns:
+        The (_BATCH_QUERIES, d) upper limits: the stopping case's easy query,
+        its hard query, then the case's grid points in turn, each moved by
+        its own offset.
+    """
+    df, _, ends = _stopping_case()
+    grid = _mvt_grid_upper(_STOPPING_CASE["dim"], df)
+    count = _BATCH_QUERIES - len(ends)
+    offsets = np.linspace(*_BATCH_OFFSETS, count)[:, None]
+    return np.concatenate([ends, grid[np.arange(count) % len(grid)] + offsets])
+
+
+@contextlib.contextmanager
+def _max_points(points):
+    """Sets ``_MvtCdf.MAX_POINTS`` for the calls made inside the block.
+
+    ``mvt_cdf`` reads its settings when a shape is first compiled, so its
+    compiled code is dropped on the way in and again on the way out.
+
+    Args:
+        points: The largest lattice, in points per shift.
+
+    Yields:
+        Nothing.
+    """
+    _special.mvt_cdf.clear_cache()
+    try:
+        with mock.patch.object(_MvtCdf.MAX_POINTS, "_value_", points):
+            yield
+    finally:
+        _special.mvt_cdf.clear_cache()
+
+
+@functools.cache
+def _stopping_results():
+    """Evaluates the stopping case at the full and at a small largest lattice.
+
+    Returns:
+        The pairs (p, error) at ``_MvtCdf.MAX_POINTS`` and at
+        _SMALL_MAX_POINTS, each array of shape (2,): the easy query, then the
+        hard one.
+    """
+    full = _mvt_cdf(*_stopping_case())
+    with _max_points(_SMALL_MAX_POINTS):
+        small = _mvt_cdf(*_stopping_case())
+    return full, small
+
+
+def _mvt_temp_bytes(num_queries):
+    """Reads the temporary memory of ``mvt_cdf`` compiled at d = 2.
+
+    Args:
+        num_queries: The number of queries m.
+
+    Returns:
+        ``temp_size_in_bytes`` of the compiled function, or None where the
+        backend doesn't report it.
+    """
+    float64 = np.dtype(np.float64)
+    arguments = (
+        jax.ShapeDtypeStruct((), float64),
+        jax.ShapeDtypeStruct((2, 2), float64),
+        jax.ShapeDtypeStruct((num_queries, 2), float64),
+    )
+    compiled = _special.mvt_cdf.lower(*arguments).compile()
+    return getattr(compiled.memory_analysis(), "temp_size_in_bytes", None)
+
+
 def _comonotone_upper(dim):
     """Builds upper limits whose smallest entry isn't the first variable's.
 
@@ -1262,8 +1382,8 @@ class MvtCdfTest(parameterized.TestCase):
 
         self.assertEqual(error.shape, p.shape)
         self.assertGreaterEqual(error.min(), 0.0)
-        # R12 sizes the lattice so the estimate stays within the target; see
-        # _MVT_ATOL.
+        # R12 grows each query's lattice until the estimate is within the
+        # target; see _MVT_ATOL.
         self.assertLessEqual(error.max(), _MVT_ATOL)
 
     @parameterized.named_parameters(*_COMONOTONE_CASES)
@@ -1316,6 +1436,77 @@ class MvtCdfTest(parameterized.TestCase):
 
         np.testing.assert_array_equal(second_p, first_p)
         np.testing.assert_array_equal(second_error, first_error)
+
+    def test_single_query_is_identical_to_the_same_query_in_a_batch(self):
+        """Each query alone gives bit-for-bit its CDF and error in a batch.
+
+        The batch spans tiles, the last overlapping the one before, and holds
+        a query that stops at the first stage it may next to one that runs on
+        for many. A lone query is padded to a tile (research.md R12, R22).
+        """
+        df, correlation, _ = _stopping_case()
+        upper = _batch_upper()
+
+        batch_p, batch_error = _mvt_cdf(df, correlation, upper)
+        alone = [
+            _mvt_cdf(df, correlation, upper[index:][:1]) for index in range(len(upper))
+        ]
+
+        alone_p, alone_error = (
+            np.concatenate(values) for values in zip(*alone, strict=True)
+        )
+        np.testing.assert_array_equal(alone_p, batch_p)
+        np.testing.assert_array_equal(alone_error, batch_error)
+
+    def test_hard_query_meets_the_target_by_running_more_stages(self):
+        """A query that misses the target on a small lattice meets it in full.
+
+        With the largest lattice set small, the hard query's error estimate is
+        above the target; at the library's size it is within it, so the query
+        ran further stages. The easy query is within the target either way.
+        """
+        (_, error), (_, small_error) = _stopping_results()
+
+        # R12 target for the error estimate; see _MVT_ATOL.
+        self.assertLessEqual(error.max(), _MVT_ATOL)
+        self.assertLessEqual(small_error[0], _MVT_ATOL)
+        self.assertGreater(small_error[1], _MVT_ATOL)
+
+    def test_easy_query_stops_before_the_largest_lattice(self):
+        """A query that stops early returns the same result at any largest lattice."""
+        (p, error), (small_p, small_error) = _stopping_results()
+
+        np.testing.assert_array_equal(small_p[0], p[0])
+        np.testing.assert_array_equal(small_error[0], error[0])
+
+    def test_query_at_the_largest_lattice_returns_its_estimate_and_error(self):
+        """A query still above the target at the largest lattice reports it.
+
+        The CDF is finite and in [0, 1], the error estimate is finite and
+        above the target, and the two agree with the full-size result to
+        within their error estimates.
+        """
+        (p, error), (small_p, small_error) = _stopping_results()
+
+        self.assertTrue(np.isfinite(small_error[1]))
+        self.assertGreater(small_error[1], _MVT_ATOL)
+        self.assertBetween(small_p[1], 0.0, 1.0)
+        # Each estimate is three standard errors, so the two results differ
+        # by less than the sum of their estimates.
+        np.testing.assert_allclose(
+            small_p[1], p[1], rtol=0, atol=small_error[1] + error[1]
+        )
+
+    def test_working_memory_is_the_same_at_more_queries(self):
+        """Compiled for 2**6 and for 2**10 queries, the temporary memory is equal."""
+        few = _mvt_temp_bytes(_FEW_MVT_QUERIES)
+        if few is None:
+            self.skipTest(
+                f"the {jax.default_backend()} backend doesn't report the compiled "
+                "code's temporary memory"
+            )
+
+        self.assertEqual(_mvt_temp_bytes(_MANY_MVT_QUERIES), few)
 
 
 if __name__ == "__main__":

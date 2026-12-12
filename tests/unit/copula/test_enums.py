@@ -59,7 +59,19 @@ _PUBLIC_ENUMS = (
 
 _TUNING_ENUMS = (
     ("rank_padding", _RankPadding, ("MIN_ROWS",)),
-    ("blocks", _Blocks, ("QUERY", "ROW", "CDF_QUERY", "TAU_PAIRS", "LATTICE_POINTS")),
+    (
+        "blocks",
+        _Blocks,
+        (
+            "QUERY",
+            "ROW",
+            "CDF_QUERY",
+            "TAU_PAIRS",
+            "LATTICE_POINTS",
+            "LATTICE_OPENING_POINTS",
+            "LATTICE_QUERIES",
+        ),
+    ),
     ("rank_lattice", _RankLattice, ("WINDOW",)),
     ("inverse_beta", _InverseBeta, ("HALLEY_STEPS", "BISECTION_FALLBACK")),
     ("inverse_gamma", _InverseGamma, ("HALLEY_STEPS", "BISECTION_FALLBACK")),
@@ -69,7 +81,20 @@ _TUNING_ENUMS = (
     ("higham", _Higham, ("ITERATIONS",)),
     ("floors", _Floors, ("EIGENVALUE", "LOG_INTERVAL_PROBABILITY")),
     ("uniform_clamp", _UniformClamp, ("EPS",)),
-    ("mvt_cdf", _MvtCdf, ("POINTS", "SHIFTS", "SHIFT_SEED", "ERROR_MULTIPLIER")),
+    (
+        "mvt_cdf",
+        _MvtCdf,
+        (
+            "FIRST_STAGE_POINTS",
+            "STAGE_GROWTH",
+            "MAX_POINTS",
+            "ERROR_TARGET",
+            "CONFIRMING_STAGES",
+            "SHIFTS",
+            "SHIFT_SEED",
+            "ERROR_MULTIPLIER",
+        ),
+    ),
 )
 
 

@@ -23,9 +23,10 @@ quantile starts from Hill's (1970) approximation (research.md R9).
 The multivariate Student-t CDF (``mvt_cdf``) is a randomized lattice rule
 (Genz & Bretz 2002): a chi variate from ``gammaincinv`` scales the limits of a
 multivariate normal probability, which Genz's (1992) separation of variables
-integrates over a Richtmyer (1951) lattice. The shifts come from a fixed key,
-so it is deterministic, and it returns an error estimate with the CDF
-(research.md R12).
+integrates over a Richtmyer (1951) lattice. Each query's lattice grows in
+stages until its error estimate has stayed within the target. The shifts come
+from a fixed key, so it is deterministic, and it returns an error estimate
+with the CDF (research.md R12).
 
 Functions:
     betaincinv: Two-sided inverse of the regularized incomplete beta function.
@@ -37,7 +38,7 @@ Functions:
     mvt_cdf: Multivariate Student-t CDF with an error estimate, by a lattice rule.
 
 See Also:
-    metalog_jax.copula.enums: ``_InverseBeta``, ``_InverseGamma`` and ``_InverseT`` iteration settings, ``_MvtCdf`` lattice settings.
+    metalog_jax.copula.enums: ``_InverseBeta``, ``_InverseGamma`` and ``_InverseT`` iteration settings, ``_MvtCdf`` lattice and stopping settings.
     scipy.stats.multivariate_t: The reference the multivariate t CDF's tests compare against.
     scipy.special.betaincinv: The reference the tests compare against.
     scipy.special.gammaincinv: The reference the tests compare against.
@@ -1709,24 +1710,18 @@ def t_ppf_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
 
 
 class _Lattice(NamedTuple):
-    """A randomized Richtmyer lattice, with its points cut into blocks.
+    """A randomized Richtmyer lattice.
 
-    A block is a run of at most ``_Blocks.LATTICE_POINTS`` point indices. It
-    is evaluated under every shift at once, each point with its antithetic
-    partner, so a block holds 2 x ``_MvtCdf.SHIFTS`` x its length evaluations.
+    Point k has the coordinates frac(k x generator + shift), so a longer
+    lattice keeps every point of a shorter one.
 
     Attributes:
         generators: The lattice's generating vector, shape (d,).
         shifts: The random shifts, shape (shifts, d).
-        indices: Each block's point indices, shape (blocks, length).
-        weights: 1 for a point index below ``_MvtCdf.POINTS``, 0 for the
-            padding of the last block, shape (blocks, length).
     """
 
     generators: chex.Array
     shifts: chex.Array
-    indices: chex.Array
-    weights: chex.Array
 
 
 class _Ordered(NamedTuple):
@@ -1762,6 +1757,71 @@ class _Pivoting(NamedTuple):
     remaining: chex.Array
 
 
+class _Progress(NamedTuple):
+    """One query's integration so far.
+
+    Attributes:
+        sums: The sum of the integrand over the lattice points used so far,
+            partners included, under each shift, shape (shifts,).
+        p: The CDF estimate at the last stage the query ran, a scalar.
+        error: Its error estimate, a scalar.
+        streak: How many stages in a row, up to the last one the query ran,
+            had an error estimate within ``_MvtCdf.ERROR_TARGET``, an int32
+            scalar. The query has stopped once this exceeds
+            ``_MvtCdf.CONFIRMING_STAGES``.
+    """
+
+    sums: chex.Array
+    p: chex.Array
+    error: chex.Array
+    streak: chex.Array
+
+
+class _RadialCache(NamedTuple):
+    """The radial factors of the stages past the opening ones, filled on demand.
+
+    Attributes:
+        ready: How many of the stages hold their radial factors, an int32
+            scalar. Stages are filled in order.
+        radial: One array per stage, shape (blocks, 2 x shifts x length);
+            zeros until the stage is filled.
+    """
+
+    ready: chex.Array
+    radial: tuple[chex.Array, ...]
+
+
+class _Stages(NamedTuple):
+    """What one call of the multivariate t CDF fixes for all of its queries.
+
+    The opening stages are the ``_MvtCdf.CONFIRMING_STAGES`` + 1 stages every
+    query runs; the later stages are the ones a query runs only until it
+    stops.
+
+    Attributes:
+        df: The degrees of freedom, a scalar.
+        correlation: The correlation matrix, shape (d, d).
+        lattice: The lattice.
+        opening_ends: The cumulative number of lattice points at the end of
+            each opening stage, Python ints.
+        opening_indices: Each opening stage's new point indices, shape
+            (blocks, length).
+        opening_radial: Each opening stage's radial factors, shape
+            (blocks, 2 x shifts x length).
+        later_ends: As ``opening_ends``, for the later stages.
+        later_indices: As ``opening_indices``, for the later stages.
+    """
+
+    df: chex.Array
+    correlation: chex.Array
+    lattice: _Lattice
+    opening_ends: tuple[int, ...]
+    opening_indices: tuple[chex.Array, ...]
+    opening_radial: tuple[chex.Array, ...]
+    later_ends: tuple[int, ...]
+    later_indices: tuple[chex.Array, ...]
+
+
 def _first_primes(count: int) -> list[int]:
     """Lists the first primes, by trial division.
 
@@ -1780,32 +1840,63 @@ def _first_primes(count: int) -> list[int]:
     return primes
 
 
+def _stage_ends() -> list[int]:
+    """Lists the number of lattice points at the end of every stage.
+
+    The first stage ends at ``_MvtCdf.FIRST_STAGE_POINTS``. Each end after it
+    is the last power-of-two multiple of the first times a factor of
+    ``_MvtCdf.STAGE_GROWTH``, so the ends are 1, 1.5, 2, 3, 4, 6, ... times
+    the first, up to ``_MvtCdf.MAX_POINTS``.
+
+    Returns:
+        The ends in increasing order, at least one.
+    """
+    ends = [_MvtCdf.FIRST_STAGE_POINTS.value]
+    while True:
+        base = ends[-1]
+        for factor in _MvtCdf.STAGE_GROWTH.value:
+            end = round(base * factor)
+            if end > _MvtCdf.MAX_POINTS.value:
+                return ends
+            ends.append(end)
+
+
+def _stage_indices(start: int, stop: int, block: int) -> chex.Array:
+    """Cuts one stage's new lattice point indices into blocks of one length.
+
+    Args:
+        start: The number of points before the stage.
+        stop: The number of points at its end.
+        block: The most points per block.
+
+    Returns:
+        The indices from ``start`` up to ``stop``, as float64, shape
+        (blocks, length): the longest length that divides the stage and
+        ``block``.
+    """
+    length = math.gcd(stop - start, block)
+    return jnp.arange(start, stop, dtype=jnp.float64).reshape(-1, length)
+
+
 def _richtmyer_lattice(dim: int) -> _Lattice:
     """Builds the randomized lattice of the multivariate t CDF.
 
     The generators are the square roots of the first ``dim`` primes
     (Richtmyer 1951), so there is a lattice for any dimension. The shifts are
     uniform draws from the fixed key ``_MvtCdf.SHIFT_SEED``, so the lattice is
-    the same on every call. The points are cut into the fewest blocks of at
-    most ``_Blocks.LATTICE_POINTS``, all of one length.
+    the same on every call.
 
     Args:
         dim: The number of variables d: one coordinate for the radial variate
             and one for each variable but the last.
 
     Returns:
-        The lattice, in blocks.
+        The lattice.
     """
-    points = _MvtCdf.POINTS.value
-    blocks = -(-points // _Blocks.LATTICE_POINTS.value)
-    length = -(-points // blocks)
     key = jax.random.PRNGKey(_MvtCdf.SHIFT_SEED.value)
-    indices = jnp.arange(blocks * length, dtype=jnp.float64).reshape(blocks, length)
     return _Lattice(
         jnp.sqrt(jnp.asarray(_first_primes(dim), dtype=jnp.float64)),
         jax.random.uniform(key, (_MvtCdf.SHIFTS.value, dim), dtype=jnp.float64),
-        indices,
-        (indices < points).astype(jnp.float64),
     )
 
 
@@ -1836,26 +1927,27 @@ def _lattice_pairs(
     return jnp.clip(points, clamp, 1.0 - clamp)
 
 
-def _radial_variates(df: chex.Array, lattice: _Lattice) -> chex.Array:
-    """Evaluates s / sqrt(df) at every lattice point, for s chi with df.
+def _stage_radial(df: chex.Array, lattice: _Lattice, indices: chex.Array) -> chex.Array:
+    """Evaluates s / sqrt(df) at one stage's lattice points, for s chi with df.
 
     A multivariate t variate is a normal one over s / sqrt(df). The chi
     quantile at the lattice's first coordinate w is sqrt(2 P^-1(df / 2, w))
     (research.md R3). It depends on the lattice and df only, not on the
-    query, so one call computes it once.
+    query, so the queries of one call share it.
 
     Args:
         df: The degrees of freedom, a scalar.
         lattice: The lattice.
+        indices: The stage's point indices, shape (blocks, length).
 
     Returns:
         The radial factors, shape (blocks, 2 x shifts x length).
     """
     uniforms = jax.vmap(
-        lambda indices: _lattice_pairs(
-            lattice.generators[:1], lattice.shifts[:, :1], indices
+        lambda block: _lattice_pairs(
+            lattice.generators[:1], lattice.shifts[:, :1], block
         )[0]
-    )(lattice.indices)
+    )(indices)
     return jnp.sqrt(2.0 * gammaincinv(0.5 * df, uniforms) / df)
 
 
@@ -1997,35 +2089,299 @@ def _separated_integrand(
     return product
 
 
-def _mvt_cdf_point(
-    lattice: _Lattice, radial: chex.Array, correlation: chex.Array, upper: chex.Array
-) -> tuple[chex.Array, chex.Array]:
-    """Integrates the multivariate t CDF at one query point.
+def _stage_sums(
+    lattice: _Lattice, ordered: _Ordered, indices: chex.Array, radial: chex.Array
+) -> chex.Array:
+    """Sums one query's integrand over one stage's new lattice points.
+
+    The stage runs block by block, each block under every shift at once and
+    each point with its antithetic partner.
 
     Args:
         lattice: The lattice.
-        radial: The radial factors, shape (blocks, 2 x shifts x length).
-        correlation: The correlation matrix, shape (d, d).
-        upper: The upper limits, shape (d,).
+        ordered: The query in integration order.
+        indices: The stage's point indices, shape (blocks, length).
+        radial: The stage's radial factors, shape (blocks, 2 x shifts x length).
 
     Returns:
-        The CDF and its error estimate, both scalars.
+        The sum under each shift, shape (shifts,).
     """
-    ordered = _reorder(correlation, upper)
-    shifts = _MvtCdf.SHIFTS.value
 
-    def shift_sums(block: tuple[chex.Array, chex.Array, chex.Array]) -> chex.Array:
-        indices, weights, block_radial = block
+    def block_sums(block: tuple[chex.Array, chex.Array]) -> chex.Array:
+        block_indices, block_radial = block
         uniforms = _lattice_pairs(
-            lattice.generators[1:], lattice.shifts[:, 1:], indices
+            lattice.generators[1:], lattice.shifts[:, 1:], block_indices
         )
         integrand = _separated_integrand(ordered, block_radial, uniforms)
-        return jnp.sum(integrand.reshape(shifts, -1) * jnp.tile(weights, 2), axis=1)
+        return jnp.sum(integrand.reshape(lattice.shifts.shape[0], -1), axis=1)
 
-    sums = lax.map(shift_sums, (lattice.indices, lattice.weights, radial))
-    estimates = jnp.sum(sums, axis=0) / (2 * _MvtCdf.POINTS.value)
-    standard_error = jnp.std(estimates, ddof=1) / math.sqrt(shifts)
-    return jnp.mean(estimates), _MvtCdf.ERROR_MULTIPLIER.value * standard_error
+    return jnp.sum(lax.map(block_sums, (indices, radial)), axis=0)
+
+
+def _advance(progress: _Progress, sums: chex.Array, points: int) -> _Progress:
+    """Adds one stage's sums to a query's integration and re-estimates it.
+
+    The CDF is the mean over the shifts of each shift's mean integrand, and
+    the error estimate is ``_MvtCdf.ERROR_MULTIPLIER`` standard errors of that
+    mean. This must run one query at a time (under ``lax.map``, not
+    ``jax.vmap``): batched, the mean and standard error can round differently
+    with the batch size, and the stopping rule compares the error estimate
+    with the target, so a query would no longer give the same result alone as
+    in a batch.
+
+    Args:
+        progress: The integration before the stage.
+        sums: The stage's sum under each shift, shape (shifts,).
+        points: The number of lattice points at the end of the stage.
+
+    Returns:
+        The integration after the stage.
+    """
+    total = progress.sums + sums
+    estimates = total / (2 * points)
+    standard_error = jnp.std(estimates, ddof=1) / math.sqrt(estimates.shape[0])
+    error = _MvtCdf.ERROR_MULTIPLIER.value * standard_error
+    within = error <= _MvtCdf.ERROR_TARGET.value
+    streak = jnp.where(within, progress.streak + 1, 0).astype(jnp.int32)
+    return _Progress(total, jnp.mean(estimates), error, streak)
+
+
+def _running(progress: _Progress) -> chex.Array:
+    """Tells whether queries have yet to stop.
+
+    Args:
+        progress: The integration of one query or of a tile of queries.
+
+    Returns:
+        True where the error estimate hasn't been within the target at
+        ``_MvtCdf.CONFIRMING_STAGES`` + 1 stages in a row, the shape of
+        ``progress.streak``.
+    """
+    return progress.streak <= _MvtCdf.CONFIRMING_STAGES.value
+
+
+def _opening_sums(stages: _Stages, upper: chex.Array) -> tuple[_Ordered, chex.Array]:
+    """Orders one query and sums its integrand over each opening stage.
+
+    Args:
+        stages: The call's stages.
+        upper: The query's upper limits, shape (d,).
+
+    Returns:
+        The query in integration order and each opening stage's sum under
+        each shift, shape (stages, shifts).
+    """
+    ordered = _reorder(stages.correlation, upper)
+    sums = [
+        _stage_sums(stages.lattice, ordered, indices, radial)
+        for indices, radial in zip(
+            stages.opening_indices, stages.opening_radial, strict=True
+        )
+    ]
+    return ordered, jnp.stack(sums)
+
+
+def _opening_progress(
+    stages: _Stages, sums: chex.Array, is_query: chex.Array
+) -> _Progress:
+    """Estimates one query at the end of the opening stages.
+
+    Args:
+        stages: The call's stages.
+        sums: Each opening stage's sum under each shift, shape
+            (stages, shifts).
+        is_query: False for the padding of a call with fewer queries than a
+            tile, which is marked as stopped so that it costs nothing more.
+
+    Returns:
+        The query's integration after the opening stages.
+    """
+    zero = jnp.zeros(())
+    progress = _Progress(jnp.zeros_like(sums[0]), zero, zero, jnp.int32(0))
+    for number, points in enumerate(stages.opening_ends):
+        progress = _advance(progress, sums[number], points)
+    stopped = jnp.int32(_MvtCdf.CONFIRMING_STAGES.value + 1)
+    return progress._replace(streak=jnp.where(is_query, progress.streak, stopped))
+
+
+def _later_stage(
+    stages: _Stages,
+    number: int,
+    radial: chex.Array,
+    tile: tuple[_Progress, _Ordered],
+) -> _Progress:
+    """Runs one later stage for the queries of a tile that have yet to stop.
+
+    Args:
+        stages: The call's stages.
+        number: The stage's position among the later stages.
+        radial: The stage's radial factors, shape (blocks, 2 x shifts x length).
+        tile: The tile's integrations so far and its queries in integration
+            order, each with a leading axis of the tile.
+
+    Returns:
+        The tile's integrations after the stage: a stopped query's is
+        unchanged.
+    """
+    indices = stages.later_indices[number]
+
+    def integrate(query: tuple[_Progress, _Ordered]) -> _Progress:
+        progress, ordered = query
+        sums = _stage_sums(stages.lattice, ordered, indices, radial)
+        return _advance(progress, sums, stages.later_ends[number])
+
+    return lax.map(
+        lambda query: lax.cond(
+            _running(query[0]), integrate, lambda query: query[0], query
+        ),
+        tile,
+    )
+
+
+def _later_stages(
+    stages: _Stages, cache: _RadialCache, progress: _Progress, ordered: _Ordered
+) -> tuple[_RadialCache, _Progress]:
+    """Runs the later stages for the queries of a tile that have yet to stop.
+
+    A stage's radial factors are computed the first time a query of the call
+    reaches the stage, and kept for the tiles after it.
+
+    Args:
+        stages: The call's stages.
+        cache: The later stages' radial factors, as far as earlier tiles
+            filled them.
+        progress: The tile's integrations after the opening stages.
+        ordered: The tile's queries in integration order.
+
+    Returns:
+        The cache and the tile's integrations after the last stage any of its
+        queries ran.
+    """
+    ready = cache.ready
+    filled = []
+    for number, cached in enumerate(cache.radial):
+        wanted = jnp.any(_running(progress))
+        radial = lax.cond(
+            wanted & (ready <= number),
+            lambda number=number: _stage_radial(
+                stages.df, stages.lattice, stages.later_indices[number]
+            ),
+            lambda cached=cached: cached,
+        )
+        ready = jnp.where(wanted, jnp.maximum(ready, number + 1), ready)
+        progress = _later_stage(stages, number, radial, (progress, ordered))
+        filled.append(radial)
+    return _RadialCache(ready, tuple(filled)), progress
+
+
+def _integrate_tile(
+    stages: _Stages, cache: _RadialCache, upper: chex.Array, is_query: chex.Array
+) -> tuple[_RadialCache, _Progress]:
+    """Integrates the multivariate t CDF at one tile of queries.
+
+    The opening stages, which every query runs, are evaluated for the whole
+    tile at once, so their short blocks still fill a CPU's threads. Each
+    query's estimates and the later stages run one query at a time.
+
+    Args:
+        stages: The call's stages.
+        cache: The later stages' radial factors, as far as earlier tiles
+            filled them.
+        upper: The tile's upper limits, shape (tile, d).
+        is_query: False for padding, shape (tile,).
+
+    Returns:
+        The cache and the tile's finished integrations.
+    """
+    ordered, sums = jax.vmap(lambda limits: _opening_sums(stages, limits))(upper)
+    progress = lax.map(
+        lambda query: _opening_progress(stages, *query), (sums, is_query)
+    )
+    return _later_stages(stages, cache, progress, ordered)
+
+
+def _mvt_stages(df: chex.Array, correlation: chex.Array) -> _Stages:
+    """Lays out the stages of one call of the multivariate t CDF.
+
+    Args:
+        df: The degrees of freedom, a scalar.
+        correlation: The correlation matrix, shape (d, d).
+
+    Returns:
+        The stages, with the opening stages' radial factors computed.
+    """
+    lattice = _richtmyer_lattice(correlation.shape[-1])
+    ends = _stage_ends()
+    starts = [0, *ends[:-1]]
+    opening = _MvtCdf.CONFIRMING_STAGES.value + 1
+    opening_indices = tuple(
+        _stage_indices(start, stop, _Blocks.LATTICE_OPENING_POINTS.value)
+        for start, stop in zip(starts[:opening], ends[:opening], strict=True)
+    )
+    return _Stages(
+        df,
+        correlation,
+        lattice,
+        tuple(ends[:opening]),
+        opening_indices,
+        tuple(_stage_radial(df, lattice, indices) for indices in opening_indices),
+        tuple(ends[opening:]),
+        tuple(
+            _stage_indices(start, stop, _Blocks.LATTICE_POINTS.value)
+            for start, stop in zip(starts[opening:], ends[opening:], strict=True)
+        ),
+    )
+
+
+def _map_lattice_queries(
+    stages: _Stages, upper: chex.Array
+) -> tuple[chex.Array, chex.Array]:
+    """Integrates the multivariate t CDF at every query, a tile at a time.
+
+    Tiles hold ``_Blocks.LATTICE_QUERIES`` queries. When that doesn't divide
+    the queries, the last tile ends at the last query, overlapping the one
+    before, and fewer queries than one tile are padded to one by repeating
+    the last (research.md R22). Each tile's results are written into the
+    results in place, so no working memory grows with the number of queries.
+
+    Args:
+        stages: The call's stages.
+        upper: The upper limits, shape (m, d).
+
+    Returns:
+        The pair (p, error), each of shape (m,).
+    """
+    count = upper.shape[0]
+    tile = _Blocks.LATTICE_QUERIES.value
+    widths = ((0, max(0, tile - count)), (0, 0))
+    padded = jnp.pad(upper, widths, mode="edge" if count else "constant")
+    size = padded.shape[0]
+    pairs = 2 * stages.lattice.shifts.shape[0]
+    empty = _RadialCache(
+        jnp.int32(0),
+        tuple(
+            jnp.zeros((indices.shape[0], pairs * indices.shape[1]))
+            for indices in stages.later_indices
+        ),
+    )
+
+    def run_tile(
+        index: chex.Array, carry: tuple[_RadialCache, chex.Array, chex.Array]
+    ) -> tuple[_RadialCache, chex.Array, chex.Array]:
+        cache, p, error = carry
+        start = jnp.minimum(index * tile, size - tile)
+        is_query = start + jnp.arange(tile) < count
+        limits = lax.dynamic_slice_in_dim(padded, start, tile)
+        cache, progress = _integrate_tile(stages, cache, limits, is_query)
+        return (
+            cache,
+            lax.dynamic_update_slice_in_dim(p, progress.p, start, 0),
+            lax.dynamic_update_slice_in_dim(error, progress.error, start, 0),
+        )
+
+    results = (empty, jnp.zeros(size), jnp.zeros(size))
+    _, p, error = lax.fori_loop(0, -(-size // tile), run_tile, results)
+    return p[:count], error[:count]
 
 
 @jax.jit
@@ -2042,20 +2398,41 @@ def mvt_cdf(
     variables, after each query's variables are reordered so the ones least
     likely to be under their limits come first.
 
-    The integral runs over a rank-1 Richtmyer (1951) lattice of
-    ``_MvtCdf.POINTS`` points, each with its antithetic partner, under
-    ``_MvtCdf.SHIFTS`` random shifts drawn from the fixed key
-    ``_MvtCdf.SHIFT_SEED``. The CDF is the mean over the shifts, and the
-    error estimate is ``_MvtCdf.ERROR_MULTIPLIER`` times their standard
-    error. The lattice has generators for any d; the accuracy the lattice is
-    sized for holds for d up to 20.
+    The integral runs over a rank-1 Richtmyer (1951) lattice, each point with
+    its antithetic partner, under ``_MvtCdf.SHIFTS`` random shifts drawn from
+    the fixed key ``_MvtCdf.SHIFT_SEED``. The CDF is the mean over the shifts,
+    and the error estimate is ``_MvtCdf.ERROR_MULTIPLIER`` times their
+    standard error: a statistical bound on the integration error, not a
+    guaranteed one.
 
-    Nothing is random between calls, and each query is integrated on its own
-    through blocks of at most ``_Blocks.LATTICE_POINTS`` lattice points, so a query
-    gives bit-for-bit the same result alone as in a batch, on one backend
-    (research.md R22), and working memory doesn't grow with the number of
-    queries. The chi quantiles, one per lattice point, are computed once per
-    call. Reverse-mode gradients aren't supported.
+    Each query's lattice grows in stages, and a longer lattice keeps every
+    point of a shorter one. The first stage ends at
+    ``_MvtCdf.FIRST_STAGE_POINTS`` points per shift and the later ones at
+    1.5, 2, 3, 4, 6, ... times that (``_MvtCdf.STAGE_GROWTH``). A query stops
+    at the first stage where its error estimate is at most
+    ``_MvtCdf.ERROR_TARGET`` and was at each of the
+    ``_MvtCdf.CONFIRMING_STAGES`` stages before it too, so one small estimate
+    alone doesn't stop it. A query that never meets that rule stops at
+    ``_MvtCdf.MAX_POINTS`` points and returns its estimates there, so its
+    error estimate can be above the target; check it where that matters. The
+    run time therefore depends on the queries: one in a smooth region costs
+    the opening stages, and one that needs the whole lattice costs about 60
+    times as much. The lattice has generators for any d; the target and the
+    largest lattice were chosen for d up to 20, and above that more queries
+    stop at the largest lattice.
+
+    Nothing is random between calls, and each query's stages, estimates and
+    stopping decision are computed by the same compiled code whatever else is
+    in the call, so a query gives bit-for-bit the same CDF and error estimate
+    alone as in a batch, on one backend (research.md R22). Queries run in
+    tiles of ``_Blocks.LATTICE_QUERIES``, each written into the results in
+    place, and each stage in blocks of at most ``_Blocks.LATTICE_POINTS``
+    lattice points, so working memory doesn't grow with the number of
+    queries. The chi quantiles, one per lattice point, are shared by the
+    queries of a call: those of a later stage are computed the first time a
+    query reaches it, and take up to 16 x ``_MvtCdf.SHIFTS`` x
+    ``_MvtCdf.MAX_POINTS`` bytes. The settings are read when a shape is
+    first compiled. Reverse-mode gradients aren't supported.
 
     Args:
         df: The degrees of freedom, a positive float64 scalar.
@@ -2069,7 +2446,7 @@ def mvt_cdf(
     Example:
         >>> import jax.numpy as jnp
         >>> p, error = mvt_cdf(jnp.array(4.0), jnp.eye(2), jnp.zeros((1, 2)))
-        >>> print(round(float(p[0]), 3), bool(error[0] < 1e-3))
+        >>> print(round(float(p[0]), 3), bool(error[0] <= 1e-4))
         0.25 True
 
     References:
@@ -2088,9 +2465,5 @@ def mvt_cdf(
         numbers. Report LA-1342, Los Alamos Scientific Laboratory.
     """
     df, correlation = _t_arguments(df, correlation)
-    upper = jnp.asarray(upper, dtype=jnp.float64)
-    lattice = _richtmyer_lattice(upper.shape[-1])
-    radial = _radial_variates(df, lattice)
-    return lax.map(
-        lambda limits: _mvt_cdf_point(lattice, radial, correlation, limits), upper
-    )
+    stages = _mvt_stages(df, correlation)
+    return _map_lattice_queries(stages, jnp.asarray(upper, dtype=jnp.float64))

@@ -180,12 +180,21 @@ class _Blocks(Enum):
             scalar differently from an array, and the last bits can differ, so
             a point goes through a tile of this size even when alone.
         LATTICE_POINTS: The most lattice points per block of the multivariate
-            t CDF's integration. A block is evaluated under every shift at
-            once, each point with its antithetic partner, so a query's working
-            memory is a few arrays of 2 x ``_MvtCdf.SHIFTS`` x this many
-            points x d float64 values, whatever ``_MvtCdf.POINTS`` is. Blocks
-            of fewer than about 32,768 evaluations run on one thread on a
-            CPU.
+            t CDF's integration, in the stages a query runs on its own. A
+            block is evaluated under every shift at once, each point with its
+            antithetic partner, so a query's working memory is a few arrays
+            of 2 x ``_MvtCdf.SHIFTS`` x this many points x d float64 values,
+            whatever ``_MvtCdf.MAX_POINTS`` is. A block of fewer than about
+            32,768 evaluations runs on one thread on a CPU, at about twice
+            the cost per evaluation; this size gives 40,960.
+        LATTICE_OPENING_POINTS: The most lattice points per block in the
+            opening stages, which a tile of ``LATTICE_QUERIES`` queries runs
+            together: 81,920 evaluations per block.
+        LATTICE_QUERIES: Queries per tile of the multivariate t CDF. A tile's
+            opening stages are evaluated for all of its queries at once; its
+            later stages one query at a time. Measured on 1,000 queries at
+            d = 20 (see ``_MvtCdf``): 13.1 s with tiles of 4, 11.0 s with 8
+            and 18.8 s with 16.
     """
 
     QUERY = 256
@@ -194,6 +203,8 @@ class _Blocks(Enum):
     TAU_PAIRS = 32
     SPECIAL_FUNCTION = 128
     LATTICE_POINTS = 2048
+    LATTICE_OPENING_POINTS = 512
+    LATTICE_QUERIES = 8
 
 
 @unique
@@ -431,20 +442,70 @@ class _MvtCdf(Enum):
 
     A rank-1 Richtmyer lattice with antithetic pairs, randomized by SHIFTS
     shifts drawn from the fixed key SHIFT_SEED, so results are deterministic
-    (Genz & Bretz 2002). POINTS and SHIFTS are placeholders until a sweep sizes
-    them so that the error estimate and the error against scipy are at most
-    1e-4 for d up to 20. Members need distinct values, so neither may equal
-    SHIFT_SEED or ERROR_MULTIPLIER.
+    (Genz & Bretz 2002). Each query's lattice grows in stages, and a query
+    stops once its error estimate, ERROR_MULTIPLIER standard errors across
+    the shifts, has been at most ERROR_TARGET at CONFIRMING_STAGES + 1 stages
+    in a row, or at MAX_POINTS points.
+
+    Chosen on the reference laptop (research.md R12) on two measures. One is
+    the test grid: 52 cases of three queries each at d from 2 to 20,
+    correlations of 0.5 and 0.95 in size and 2 to 50 degrees of freedom,
+    where a case passes when its error estimates and its errors against
+    scipy are all at most 1e-4. The other is the time of 1,000 queries drawn
+    from a multivariate t distribution at d = 20 with correlations of 0.5
+    and 4 degrees of freedom. No single lattice size does both: of the sizes
+    tried with 10 shifts, 35 cases miss at 2,048 points, 11 at 8,192, 5 at
+    32,768 and none at 65,536, where the 1,000 queries take about 420 s.
+    With stages, as set here, all 52 cases pass, with a largest error
+    estimate of 9.1e-5 and a largest error against scipy of 5.8e-5, and the
+    1,000 queries take 11.0 s.
+
+    Members need distinct values: an Enum treats 3 and 3.0 as one value, so
+    the number of stages in a row, 3, is held as the 2 that confirm the
+    first, and ERROR_MULTIPLIER stays a float. No other member may equal
+    SHIFT_SEED's 0 either.
 
     Attributes:
-        POINTS: Lattice points per shift (placeholder).
-        SHIFTS: Random shifts of the lattice (placeholder).
+        FIRST_STAGE_POINTS: Lattice points per shift at the end of the first
+            stage.
+        STAGE_GROWTH: Where the stages after a power-of-two multiple of
+            FIRST_STAGE_POINTS end, as multiples of it: one stage halfway to
+            the next doubling and one at it, so stages end at 1, 1.5, 2, 3,
+            4, 6, ... times FIRST_STAGE_POINTS. A lattice of any length
+            keeps the points of a shorter one, so a stage costs only its new
+            points, and the half steps let a query stop sooner than doubling
+            alone would.
+        MAX_POINTS: The most lattice points per shift. A query that hasn't
+            stopped by then returns its estimates at this size, whatever its
+            error estimate. No query of the test grid or of the timed sets
+            (d = 5, 10 and 20 at correlations of 0.5; d = 20 at 0.95) gets
+            this far: the grid passes the same at 65,536, and the doubling
+            is a margin for harder queries. The radial factors of a call
+            take up to 16 x SHIFTS x this many bytes.
+        ERROR_TARGET: The error estimate a query must reach to stop, the
+            absolute accuracy the CDF is held to.
+        CONFIRMING_STAGES: How many stages before the current one must also
+            have had an error estimate within ERROR_TARGET for a query to
+            stop; the first CONFIRMING_STAGES + 1 stages are the ones every
+            query runs. An estimate from 10 shifts is noisy, and stopping at
+            the first small one (0 here) picks out the stages where it
+            happens to be low: 6 grid cases then miss, with errors against
+            scipy up to 1.3e-4, in 5.3 s for the 1,000 queries. With 1 the
+            grid passes (largest estimate 9.3e-5, largest error 6.9e-5) in
+            8.1 s; 2 was chosen for the wider margin against scipy, at
+            11.0 s.
+        SHIFTS: Random shifts of the lattice. The CDF is the mean over the
+            shifts, and their spread gives the error estimate.
         SHIFT_SEED: The seed of the fixed PRNG key the shifts are drawn from.
         ERROR_MULTIPLIER: The error estimate is this multiple of the standard
             error across shifts.
     """
 
-    POINTS = 2048
+    FIRST_STAGE_POINTS = 1024
+    STAGE_GROWTH = (1.5, 2.0)
+    MAX_POINTS = 131072
+    ERROR_TARGET = 1e-4
+    CONFIRMING_STAGES = 2
     SHIFTS = 10
     SHIFT_SEED = 0
     ERROR_MULTIPLIER = 3.0
