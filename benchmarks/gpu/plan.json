@@ -71,12 +71,13 @@
           "conditional_ppf": 0.15
         },
         "student_t": {
-          "fit": 0.35,
-          "rvs": 0.15,
-          "logpdf": 0.15,
-          "condition": 0.05,
-          "conditional_rvs": 0.15,
-          "conditional_ppf": 0.15
+          "fit": 0.3,
+          "rvs": 0.08,
+          "logpdf": 0.08,
+          "cdf": 0.3,
+          "condition": 0.08,
+          "conditional_rvs": 0.08,
+          "conditional_ppf": 0.08
         }
       },
       "points": {

@@ -9,6 +9,7 @@ compilation is timed separately from the steady state.
 """
 
 import contextlib
+import functools
 import io
 import json
 import resource
@@ -19,6 +20,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.experimental import checkify
+from jax.typing import ArrayLike
 
 from benchmarks.gpu.common import RESULT_PREFIX, to_json, utc_now
 from benchmarks.gpu.data import correlated, quantiles
@@ -33,6 +35,7 @@ from metalog_jax.base import (
 from metalog_jax.copula.base import MetalogCopula
 from metalog_jax.copula.enums import ConditionMode, CopulaFamily
 from metalog_jax.copula.fit import fit_copula
+from metalog_jax.copula.student_t import StudentTMetalogCopula
 from metalog_jax.grid_search import fit_grid
 from metalog_jax.metalog import fit
 from metalog_jax.utils import (
@@ -58,6 +61,9 @@ _BOUND_VARIABLES = {
     ),
     CopulaFamily.STUDENT_T: ((ConditionMode.EQUAL, _EQUAL_PROBABILITY),),
 }
+# The Student-t joint CDF's accuracy target: the largest error estimate a point may
+# have (spec.md FR-024)
+_CDF_ERROR_TOLERANCE = 1e-4
 
 
 class CompileClock:
@@ -473,6 +479,51 @@ def _prepare_conditional_ppf(model: MetalogCopula, spec: dict, plan: dict):
     return lambda: scenario.ppf(p), (scenario, p)
 
 
+def cdf_error_summary(error: ArrayLike) -> dict:
+    """What a record keeps of a joint CDF's error estimates.
+
+    A NaN among the estimates is the largest, and isn't within the tolerance.
+
+    Args:
+        error: The points' error estimates, as ``cdf_with_error`` returns them.
+
+    Returns:
+        dict: ``max_error_estimate``, the largest; ``error_tolerance``, the accuracy
+        target; and ``error_within_tolerance``, whether the largest is at or below
+        the target.
+    """
+    largest = float(np.max(np.asarray(error)))
+    return {
+        "max_error_estimate": largest,
+        "error_tolerance": _CDF_ERROR_TOLERANCE,
+        "error_within_tolerance": largest <= _CDF_ERROR_TOLERANCE,
+    }
+
+
+def _confirm_cdf(model: MetalogCopula, spec: dict, plan: dict) -> dict:
+    """The error estimates of the ``cdf`` line's probabilities, from one untimed call.
+
+    The Student-t ``cdf`` returns the probabilities of ``cdf_with_error``, so one call
+    of that at the line's points gives the estimates of what was timed. The empirical
+    beta CDF is exact and has no estimate, so its record gets no fields.
+
+    Args:
+        model: The fitted model.
+        spec: The measurement.
+        plan: The plan.
+
+    Returns:
+        dict: The fields of ``cdf_error_summary`` and ``confirm_s``, the seconds
+        the call took; empty for a family without error estimates.
+    """
+    if not isinstance(model, StudentTMetalogCopula):
+        return {}
+    began = time.perf_counter()
+    _, error = model.cdf_with_error(_query_points(spec, plan))
+    summary = cdf_error_summary(error)
+    return {**summary, "confirm_s": time.perf_counter() - began}
+
+
 # How each copula line, but fit, prepares its call from the fitted model, untimed:
 # the call, and what preparing it built, to wait for
 _COPULA_CALLS = {
@@ -483,6 +534,8 @@ _COPULA_CALLS = {
     "conditional_rvs": _prepare_conditional_rvs,
     "conditional_ppf": _prepare_conditional_ppf,
 }
+# What a copula line adds to its record after it's timed, from the fitted model
+_COPULA_CONFIRMATIONS = {"cdf": _confirm_cdf}
 
 
 def _copula_operation(spec: dict, plan: dict, data: jax.Array, variable_ids):
@@ -492,7 +545,8 @@ def _copula_operation(spec: dict, plan: dict, data: jax.Array, variable_ids):
     The other lines fit the model eagerly first, untimed. The ``condition`` line times
     ``condition`` jitted inside checkify, as the fit line times the fit. The other
     lines time a public method as a user calls it: the model's, or for the conditional
-    lines the scenario's, which is conditioned eagerly while preparing.
+    lines the scenario's, which is conditioned eagerly while preparing. A line with a
+    confirmation in ``_COPULA_CONFIRMATIONS`` also gets a call to run after the timing.
 
     Args:
         spec: The measurement.
@@ -501,8 +555,10 @@ def _copula_operation(spec: dict, plan: dict, data: jax.Array, variable_ids):
         variable_ids: The d variable IDs.
 
     Returns:
-        tuple: A function that runs the operation and blocks until it's done, and
-        the seconds spent fitting and conditioning the model and drawing the points.
+        tuple: A function that runs the operation and blocks until it's done, a
+        function that returns the record's fields from the line's confirmation
+        (none for most lines), and the seconds spent fitting and conditioning the
+        model and drawing the points.
     """
     family = CopulaFamily[spec["method"].upper()]
     marginal = _copula_marginal(spec["K"])
@@ -514,12 +570,17 @@ def _copula_operation(spec: dict, plan: dict, data: jax.Array, variable_ids):
             err.throw()
             return jax.block_until_ready(model)
 
-        return fit_once, 0.0
+        return fit_once, dict, 0.0
     began = time.perf_counter()
     model = fit_copula(data, marginal, variable_ids, family=family)
     call, prepared = _COPULA_CALLS[spec["operation"]](model, spec, plan)
     jax.block_until_ready((model, prepared))
-    return lambda: jax.block_until_ready(call()), time.perf_counter() - began
+    prepare_s = time.perf_counter() - began
+    confirmation = _COPULA_CONFIRMATIONS.get(spec["operation"])
+    confirm = (
+        functools.partial(confirmation, model, spec, plan) if confirmation else dict
+    )
+    return lambda: jax.block_until_ready(call()), confirm, prepare_s
 
 
 def measure_copula(spec: dict, plan: dict, clock: CompileClock) -> dict:
@@ -530,14 +591,16 @@ def measure_copula(spec: dict, plan: dict, clock: CompileClock) -> dict:
     ``copula_condition`` for the model's family, and that scenario's ``conditional_rvs`` of ``points`` draws
     and ``conditional_ppf`` on a (``points``, d) array of probabilities. The values
     are a second sample from the data's distribution, so they lie inside every
-    marginal's support.
+    marginal's support. The Student-t ``cdf`` line's record also holds the fields of
+    ``cdf_error_summary`` and ``confirm_s``, from one ``cdf_with_error`` call at the
+    same values after the timing.
     """
     n, d = spec["N"], spec["D"]
     began = time.perf_counter()
     data = correlated(plan["seed"], _FIT_STREAM, n, d, spec["correlation"])
     jax.block_until_ready(data)
     generate_s = time.perf_counter() - began
-    run, prepare_s = _copula_operation(spec, plan, data, jnp.arange(d))
+    run, confirm, prepare_s = _copula_operation(spec, plan, data, jnp.arange(d))
     _, timing = timed(run, plan["repetitions"], plan["repetition_budget_s"], clock)
     points = spec.get("points")
     record = {
@@ -552,6 +615,7 @@ def measure_copula(spec: dict, plan: dict, clock: CompileClock) -> dict:
         **timing,
         "generate_s": generate_s,
         "prepare_s": prepare_s,
+        **confirm(),
     }
     if points:
         record["ns_per_point"] = 1e9 * timing["steady_s"] / points

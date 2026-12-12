@@ -242,6 +242,12 @@ class SchedulingTest(absltest.TestCase):
         # 20-s calls leave room for one steady call in the 30-s budget
         self.assertAlmostEqual(run.predicted_wall(record, 10, 3, 30), 22 + 2 * 20)
 
+    def test_predicted_wall_grows_the_confirmation(self):
+        """A record's untimed confirming call grows with the batch, as its calls do."""
+        record = {"steady_s": 2.0, "wall_s": 30.0, "repetitions": 3, "confirm_s": 2.5}
+        # 30 - 2 * 4 - 2.5 = 19.5 s of overhead, 4 calls of 8 s, a confirmation of 10 s
+        self.assertAlmostEqual(run.predicted_wall(record, 4, 3, 30), 19.5 + 4 * 8 + 10)
+
     def test_sizes_stop_before_running_out_of_time(self):
         """A batch whose predicted time doesn't fit is recorded as skipped."""
         runner = self.runner()
@@ -380,6 +386,7 @@ class CopulaPhaseTest(absltest.TestCase):
                 "fit",
                 "rvs",
                 "logpdf",
+                "cdf",
                 "condition",
                 "conditional_rvs",
                 "conditional_ppf",
@@ -507,6 +514,7 @@ class CopulaMeasurementTest(parameterized.TestCase):
         ("t_fit", "student_t", "fit", None),
         ("t_rvs", "student_t", "rvs", 64),
         ("t_logpdf", "student_t", "logpdf", 64),
+        ("t_cdf", "student_t", "cdf", 8),
         ("t_condition", "student_t", "condition", None),
         ("t_conditional_rvs", "student_t", "conditional_rvs", 64),
         ("t_conditional_ppf", "student_t", "conditional_ppf", 8),
@@ -530,6 +538,57 @@ class CopulaMeasurementTest(parameterized.TestCase):
         self.assertEqual(record["repetitions"], 2)
         self.assertGreater(record["steady_s"], 0)
         self.assertGreater(record["first_s"], 0)
+
+    def test_the_student_t_cdf_confirms_its_error_estimates(self):
+        """The record holds the largest estimate of cdf_with_error at the same points."""
+        spec = {"phase": "copula", "kind": "copula", "method": "student_t"}
+        spec |= {"operation": "cdf", "N": 200, "D": 2, "K": 5, "B": 1}
+        spec |= {"points": 8, "correlation": 0.5}
+        plan = {**PLAN, "repetitions": 1}
+        record = measure.MEASUREMENTS["copula"](spec, plan, measure.CompileClock())
+        model = fit_copula(
+            correlated(PLAN["seed"], 0, 200, 2, 0.5),
+            _MARGINAL,
+            jnp.arange(2),
+            family=CopulaFamily.STUDENT_T,
+        )
+        _, error = model.cdf_with_error(correlated(PLAN["seed"], 1, 8, 2, 0.5))
+        self.assertEqual(record["max_error_estimate"], float(np.max(error)))
+        self.assertEqual(record["error_tolerance"], 1e-4)
+        self.assertIs(record["error_within_tolerance"], True)
+        self.assertGreater(record["confirm_s"], 0)
+
+    def test_the_empirical_beta_cdf_has_no_error_estimate(self):
+        """The empirical beta CDF is exact, so its record has no error fields."""
+        spec = {"phase": "copula", "kind": "copula", "method": "empirical_beta"}
+        spec |= {"operation": "cdf", "N": 200, "D": 2, "K": 5, "B": 1}
+        spec |= {"points": 8, "correlation": 0.5}
+        plan = {**PLAN, "repetitions": 1}
+        record = measure.MEASUREMENTS["copula"](spec, plan, measure.CompileClock())
+        for field in ("max_error_estimate", "error_tolerance", "confirm_s"):
+            self.assertNotIn(field, record)
+        self.assertNotIn("error_within_tolerance", record)
+
+    @parameterized.named_parameters(
+        ("at_the_tolerance", [0.0, 1e-4, 2e-5], 1e-4, True),
+        ("over_the_tolerance", [0.0, 1.1e-4, 2e-5], 1.1e-4, False),
+    )
+    def test_the_error_summary(self, error, largest, within):
+        """The largest estimate, the tolerance, and whether the one is within the other."""
+        self.assertEqual(
+            measure.cdf_error_summary(np.asarray(error)),
+            {
+                "max_error_estimate": largest,
+                "error_tolerance": 1e-4,
+                "error_within_tolerance": within,
+            },
+        )
+
+    def test_an_error_estimate_of_nan_is_not_within_the_tolerance(self):
+        """A NaN among the estimates is the largest, and fails the confirmation."""
+        summary = measure.cdf_error_summary(np.asarray([0.0, np.nan]))
+        self.assertTrue(np.isnan(summary["max_error_estimate"]))
+        self.assertIs(summary["error_within_tolerance"], False)
 
     def test_the_condition_of_the_conditional_lines(self):
         """Variable 0 EQUAL at its median, 1 above its 90th percentile, the rest FREE."""

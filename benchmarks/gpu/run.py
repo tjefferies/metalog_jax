@@ -123,7 +123,9 @@ def predicted_wall(
 
     The work grows at most in proportion to the batch. The rest of the record's wall
     time, starting the process, drawing the data and compiling, stays about the same.
-    The steady-state calls are counted as benchmarks.gpu.measure.timed makes them.
+    The steady-state calls are counted as benchmarks.gpu.measure.timed makes them. A
+    record with ``confirm_s``, the seconds of an untimed confirming call, has that
+    call grow with the batch too.
 
     Args:
         record: A successful single-batch record.
@@ -135,9 +137,11 @@ def predicted_wall(
         float: The predicted seconds, without a margin.
     """
     steady = record["steady_s"] * growth
-    overhead = record["wall_s"] - record["steady_s"] * (record["repetitions"] + 1)
+    confirm_s = record.get("confirm_s", 0.0)
+    timed_s = record["steady_s"] * (record["repetitions"] + 1)
+    overhead = record["wall_s"] - timed_s - confirm_s
     calls = 1 + max(1, min(repetitions, math.floor(budget_s / steady)))
-    return max(overhead, 0.0) + calls * steady
+    return max(overhead, 0.0) + calls * steady + confirm_s * growth
 
 
 def describe(record: dict) -> str:
