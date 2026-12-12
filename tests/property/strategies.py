@@ -24,7 +24,7 @@ from metalog_jax.base import (
     MetalogParameters,
     SPTMetalogParameters,
 )
-from metalog_jax.copula.enums import ConditionMode
+from metalog_jax.copula.enums import ConditionMode, CopulaFamily
 from metalog_jax.feasibility import (
     DEFAULT_TERM_ORDER,
     TermOrder,
@@ -47,9 +47,28 @@ COPULA_SAMPLE_SIZES = (200, 500)
 TERM_ORDERS = tuple(TermOrder)
 # Gaussian copula correlations: independence, strong positive, negative dependence
 DEPENDENCE = (0.0, 0.8, -0.6)
+# Student-t copula degrees of freedom: heavy tails, and moderate ones. Both lie on
+# the profile likelihood's grid (research.md R9).
+STUDENT_T_DF = (3.0, 10.0)
+# Rows of a Student-t recovery dataset: the size research.md R9 recovers nu at
+STUDENT_T_SAMPLE_SIZE = 5000
 # Small and large stream IDs, up to the largest int32, so ID handling is exercised
 COPULA_VARIABLE_IDS = (0, 1, 2, 7, 1_000, 65_536, 2**31 - 2, 2**31 - 1)
+# The families every copula property runs over, from a fixed list
+COPULA_FAMILIES = (CopulaFamily.EMPIRICAL_BETA, CopulaFamily.STUDENT_T)
 CONDITION_MODES = tuple(ConditionMode)
+# The modes each family conditions on: Student-t takes exact values only, and
+# rejects every interval, a whole-line one included (FR-021, FR-023)
+FAMILY_CONDITION_MODES = {
+    CopulaFamily.EMPIRICAL_BETA: CONDITION_MODES,
+    CopulaFamily.STUDENT_T: (ConditionMode.FREE, ConditionMode.EQUAL),
+}
+# The modes that leave a variable unconstrained: FREE, and for the empirical beta
+# family an interval from -inf to +inf
+FAMILY_UNCONSTRAINED_MODES = {
+    CopulaFamily.EMPIRICAL_BETA: (ConditionMode.FREE, ConditionMode.INTERVAL),
+    CopulaFamily.STUDENT_T: (ConditionMode.FREE,),
+}
 # Copula-scale levels an EQUAL value sits at: inside the support, out of the tails
 CONDITION_VALUE_LEVELS = (0.1, 0.25, 0.5, 0.75, 0.9)
 # Copula-scale interval ends, at least 0.2 apart, so no condition is near the
@@ -691,20 +710,70 @@ def copula_condition_levels(draw, mode):
 
 
 @st.composite
-def copula_conditions(draw, dim):
-    """A condition on dim variables, any mix of FREE, EQUAL and INTERVAL.
+def copula_conditions(draw, dim, modes=CONDITION_MODES):
+    """A condition on dim variables, any mix of the given modes.
 
     Args:
         draw: Hypothesis's draw function.
         dim: Number of variables d.
+        modes: The ConditionModes to draw from; FAMILY_CONDITION_MODES gives the
+            ones each family accepts.
 
     Returns:
         A CopulaCondition.
     """
-    modes = tuple(draw(st.sampled_from(CONDITION_MODES)) for _ in range(dim))
+    modes = tuple(draw(st.sampled_from(modes)) for _ in range(dim))
     levels = [draw(copula_condition_levels(mode)) for mode in modes]
     return CopulaCondition(
         modes=modes,
         lower_levels=tuple(lower for lower, _ in levels),
         upper_levels=tuple(upper for _, upper in levels),
     )
+
+
+def copula_families():
+    """A copula family from COPULA_FAMILIES (shrinking prefers empirical beta)."""
+    return st.sampled_from(COPULA_FAMILIES)
+
+
+class StudentTCopulaDataset(NamedTuple):
+    """One draw of student_t_copula_datasets(): data and the parameters behind it.
+
+    Attributes:
+        data: Shape (STUDENT_T_SAMPLE_SIZE, d) float64 multivariate t sample.
+        correlation: The (d, d) correlation matrix the data was drawn with.
+        df: The degrees of freedom the data was drawn with.
+    """
+
+    data: np.ndarray
+    correlation: np.ndarray
+    df: float
+
+
+@st.composite
+def student_t_copula_datasets(draw, dim=None, dependence=None, df=None):
+    """Seeded multivariate t data with a known correlation and degrees of freedom.
+
+    The rows come from ``scipy.stats.multivariate_t`` with a zero location, so
+    their copula is the Student-t copula with the same correlation and degrees
+    of freedom (Demarta & McNeil 2005). The margins are t, on the real line.
+
+    Args:
+        draw: Hypothesis's draw function.
+        dim: Number of variables, or None to draw from COPULA_DIMS.
+        dependence: Correlation, or None to draw from DEPENDENCE.
+        df: Degrees of freedom, or None to draw from STUDENT_T_DF.
+
+    Returns:
+        A StudentTCopulaDataset.
+    """
+    dim = draw(st.sampled_from(COPULA_DIMS)) if dim is None else dim
+    if dependence is None:
+        dependence = draw(st.sampled_from(DEPENDENCE))
+    df = draw(st.sampled_from(STUDENT_T_DF)) if df is None else df
+    correlation = dependence_correlation(dim, dependence)
+    rng = np.random.default_rng(draw(st.integers(0, 2**32 - 1)))
+    data = stats.multivariate_t(np.zeros(dim), correlation, df=df).rvs(
+        size=STUDENT_T_SAMPLE_SIZE, random_state=rng
+    )
+    return StudentTCopulaDataset(data=data, correlation=correlation, df=df)

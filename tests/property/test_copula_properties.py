@@ -1,15 +1,22 @@
 # Copyright: Travis Jefferies 2026
-"""Property-based tests of the empirical beta metalog copula: Sklar's invariants.
+"""Property-based tests of the metalog copulas: Sklar's invariants.
 
 Constitution Principle VI asks every copula family for the Sklar invariants
-(Sklar 1959; Segers, Sibuya & Tsukahara 2017), and research.md R19 lists them:
+(Sklar 1959; Segers, Sibuya & Tsukahara 2017; Demarta & McNeil 2005), and
+research.md R19 lists them. Each property draws its family from
+``strategies.copula_families()``, so it runs over the empirical beta and the
+Student-t copula alike:
 
 - copula samples have uniform margins on data without ties (SC-003, R6);
 - each column of joint samples follows its metalog marginal (Kolmogorov-Smirnov);
 - the copula is invariant under strictly increasing transforms of the columns,
-  because it depends on the data only through their ranks;
+  because both families depend on the data only through their ranks;
 - fitting a model's own samples recovers its dependence within sampling error;
 - outputs with a different row padding match (R22: "matches", not identical).
+
+The Student-t family adds self-fit recovery: on multivariate t data with a known
+correlation and degrees of freedom, ``fit_copula`` recovers rho as
+sin(pi tau_b / 2) (R8) and nu by profile likelihood over its grid (R9).
 
 Conditioned scenarios (US3) add three more:
 
@@ -21,6 +28,9 @@ Conditioned scenarios (US3) add three more:
 
 Conditions come from ``strategies.copula_conditions()``, whose levels sit on the
 copula scale and are mapped onto each variable's scale by its fitted marginal.
+Each family's conditions use only the modes it accepts
+(``strategies.FAMILY_CONDITION_MODES``): the Student-t family conditions on exact
+values alone and rejects every interval, a whole-line one included (FR-023).
 
 Datasets come from ``strategies.copula_datasets()``: Gaussian copula data, tie-free,
 with each column mapped onto the support of its own boundedness type, so shapes
@@ -33,13 +43,14 @@ A failure shrinks to a minimal counterexample; pin it with ``@example`` and, if 
 a real bug, add a regression test in tests/unit/copula or tests/integration.
 """
 
+import itertools
 from unittest import mock
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
-from hypothesis import assume, event, given, settings
+from hypothesis import Phase, assume, event, given, settings
 from hypothesis import strategies as st
 from scipy import stats
 
@@ -50,7 +61,12 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
-from metalog_jax.copula.enums import ConditionMode, _RankPadding
+from metalog_jax.copula.enums import (
+    ConditionMode,
+    CopulaFamily,
+    DegreesOfFreedomMethod,
+    _RankPadding,
+)
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.metalog import Metalog
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
@@ -58,8 +74,14 @@ from tests.property import strategies
 
 # A fifth of the profile's examples, as tests/property/test_properties.py gives
 # properties that fit several models per example: each example here fits d
-# marginals and a copula, and compiles once per new (n_pad, d) shape
-FEW = settings(max_examples=max(5, settings().max_examples // 5))
+# marginals and a copula, and compiles once per new (n_pad, d) shape. No explain
+# phase: it reruns a failing example once per argument it varies, each run d
+# marginal fits, which took 5 of a failing test's 6 minutes, and it doesn't
+# change the shrunk counterexample.
+FEW = settings(
+    max_examples=max(5, settings().max_examples // 5),
+    phases=tuple(phase for phase in Phase if phase != Phase.explain),
+)
 
 # Seven terms, so the two term orders span different functions (they agree for
 # up to 6 terms; see MetalogParameters.term_order). One count bounds compilation.
@@ -114,6 +136,32 @@ _LOGPDF_ATOL = 1e-8
 _CONDITIONAL_LOGPDF_ATOL = 1e-8
 _CONDITIONAL_CDF_ATOL = 1e-10
 _CONDITIONAL_PPF_RTOL = 1e-8
+
+# Student-t self-fit recovery (research.md R8, R9). The fitted rho is
+# sin(pi tau_b / 2) of the data: tau-b is a ratio of integer pair counts, so
+# the model and scipy.stats.kendalltau agree to rounding, and 1e-12 leaves room
+# for the sine. The other two are sampling error at the STUDENT_T_SAMPLE_SIZE
+# rows of strategies.student_t_copula_datasets(), measured by a NumPy replica
+# of the R8 and R9 fit over 200 seeds of every STUDENT_T_DF, DEPENDENCE and
+# COPULA_DIMS case. On the tau scale each entry's error had a standard
+# deviation of at most 0.0106 (nu = 3, independence), so 0.055 is over 5
+# standard deviations. log(nu-hat / nu) had one of at most 0.18 (nu = 10,
+# d = 2), its widest seen 0.51, so nu-hat within a factor 2.5 of nu is over 5.
+_ESTIMATOR_ATOL = 1e-12
+_RECOVERED_TAU_ATOL = 0.055
+_RECOVERED_LOG_DF_ATOL = np.log(2.5)
+
+# JAX keeps every compiled function for the life of the process, and nearly
+# every example compiles new ones: a model's methods compile once per mix of its
+# marginals' static fields (boundedness, fit method, term order), up to
+# (4 * 3)**d * 2 mixes. Measured on the empirical beta properties, that grew the
+# process by about 40 MB an example, past 4 GB over the file. Clearing the
+# caches after every example holds the Sklar properties near 700 MB but runs
+# them 2.5 times as slowly, since the shared functions recompile each time;
+# clearing every 5 examples let the batched-conditions property pass 3 GB.
+# Every 2 examples kept the whole file under 2.5 GB.
+_EXAMPLES_PER_CACHE_CLEAR = 2
+_EXAMPLES_RUN = itertools.count(1)
 
 # The number K of conditions in a batch; one size bounds compilation
 _NUM_CONDITIONS = 3
@@ -184,32 +232,72 @@ def _certified_entries(data, dataset, methods):
     return entries
 
 
-def _fit(data, dataset, entries):
-    """Fit an empirical beta copula with the dataset's variable IDs.
+def _fit(data, dataset, entries, family):
+    """Fit a copula of the family with the dataset's variable IDs.
+
+    A Student-t fit chooses its degrees of freedom by profile likelihood.
 
     Args:
         data: The (n, d) data.
         dataset: The CopulaDataset giving the variable IDs.
         entries: The marginal entries, one per column, or a single entry.
+        family: The CopulaFamily to fit.
 
     Returns:
-        EmpiricalBetaMetalogCopula: The fitted model.
+        MetalogCopula: The fitted model.
     """
-    return fit_copula(jnp.asarray(data), entries, list(dataset.variable_ids))
+    return fit_copula(
+        jnp.asarray(data), entries, list(dataset.variable_ids), family=family
+    )
 
 
-def _fit_dataset(dataset, methods):
+def _fit_dataset(dataset, methods, family):
     """Fit the dataset's own data with certified entries.
 
     Args:
         dataset: The CopulaDataset.
         methods: At least d fit methods, one per column.
+        family: The CopulaFamily to fit.
 
     Returns:
-        EmpiricalBetaMetalogCopula: The fitted model.
+        MetalogCopula: The fitted model.
     """
     entries = _certified_entries(dataset.data, dataset, methods)
-    return _fit(dataset.data, dataset, entries)
+    return _fit(dataset.data, dataset, entries, family)
+
+
+def _dependence_parameters(model):
+    """The fitted copula's own parameters, the ones its family fits from ranks.
+
+    Args:
+        model: A fitted copula.
+
+    Returns:
+        dict[str, np.ndarray]: The empirical beta copula's ranks of its real
+            rows, or the Student-t copula's correlation, degrees of freedom and
+            whether Higham's projection repaired the correlation.
+    """
+    if model.family == CopulaFamily.EMPIRICAL_BETA:
+        return {"ranks": np.asarray(model.ranks)[: int(model.num_rows)]}
+    return {
+        name: np.asarray(getattr(model, name))
+        for name in ("correlation", "df", "projected")
+    }
+
+
+def _assert_same_dependence(actual, expected, err_msg=""):
+    """Both models have identical (bit-for-bit) dependence parameters.
+
+    Args:
+        actual: A fitted copula.
+        expected: A fitted copula of the same family.
+        err_msg: Context for a failure.
+    """
+    expected_parameters = _dependence_parameters(expected)
+    for name, value in _dependence_parameters(actual).items():
+        np.testing.assert_array_equal(
+            value, expected_parameters[name], err_msg=f"{err_msg} {name}"
+        )
 
 
 def _rv_params(seed):
@@ -404,16 +492,37 @@ def _inside_support(column, marginal):
     return bool(np.all(inside))
 
 
-class SklarInvariantsTest(parameterized.TestCase):
-    """Sklar's invariants of the empirical beta copula (Principle VI)."""
+class _BoundedCompileCacheTestCase(parameterized.TestCase):
+    """A test case that clears JAX's compile caches every few examples."""
+
+    def teardown_example(self, example):
+        """Clear JAX's caches after every _EXAMPLES_PER_CACHE_CLEAR-th example.
+
+        Hypothesis calls this after each example it runs, shrinking included.
+
+        Args:
+            example: The example that ran; unused.
+        """
+        del example
+        if next(_EXAMPLES_RUN) % _EXAMPLES_PER_CACHE_CLEAR == 0:
+            jax.clear_caches()
+
+
+class SklarInvariantsTest(_BoundedCompileCacheTestCase):
+    """Sklar's invariants of each copula family (Principle VI)."""
 
     @FEW
-    @given(dataset=strategies.copula_datasets(), methods=_METHODS)
-    def test_copula_samples_have_uniform_margins(self, dataset, methods):
+    @given(
+        dataset=strategies.copula_datasets(),
+        methods=_METHODS,
+        family=strategies.copula_families(),
+    )
+    def test_copula_samples_have_uniform_margins(self, dataset, methods, family):
         """Each copula_rvs column passes a KS test against U(0, 1) on tie-free data."""
         # copula_datasets() rejects ties, so each column's ranks are 1..n and every
-        # margin is exactly uniform (SC-003, R6)
-        model = _fit_dataset(dataset, methods)
+        # empirical beta margin is exactly uniform (SC-003, R6); a Student-t
+        # copula's margins are uniform by construction (R10)
+        model = _fit_dataset(dataset, methods, family)
         samples = np.asarray(model.copula_rvs(_rv_params(_SAMPLE_SEED)))
         self.assertEqual(samples.shape, (_NUM_DRAWS, len(dataset.boundedness)))
         for j, column in enumerate(samples.T):
@@ -421,10 +530,14 @@ class SklarInvariantsTest(parameterized.TestCase):
             self.assertGreater(pvalue, _KS_ALPHA, msg=f"column {j}")
 
     @FEW
-    @given(dataset=strategies.copula_datasets(), methods=_METHODS)
-    def test_joint_samples_follow_their_marginals(self, dataset, methods):
+    @given(
+        dataset=strategies.copula_datasets(),
+        methods=_METHODS,
+        family=strategies.copula_families(),
+    )
+    def test_joint_samples_follow_their_marginals(self, dataset, methods, family):
         """Each rvs column passes a KS test against its fitted marginal's cdf."""
-        model = _fit_dataset(dataset, methods)
+        model = _fit_dataset(dataset, methods, family)
         samples = np.asarray(model.rvs(_rv_params(_SAMPLE_SEED)))
         self.assertEqual(samples.shape, (_NUM_DRAWS, len(dataset.boundedness)))
         for j, (column, marginal) in enumerate(
@@ -436,10 +549,21 @@ class SklarInvariantsTest(parameterized.TestCase):
             self.assertGreater(pvalue, _KS_ALPHA, msg=f"column {j}")
 
     @FEW
-    @given(dataset=strategies.copula_datasets(), methods=_METHODS)
-    def test_copula_is_invariant_under_increasing_transforms(self, dataset, methods):
-        """Increasing maps of the columns give identical ranks and copula_cdf."""
-        model = _fit_dataset(dataset, methods)
+    @given(
+        dataset=strategies.copula_datasets(),
+        methods=_METHODS,
+        family=strategies.copula_families(),
+    )
+    def test_copula_is_invariant_under_increasing_transforms(
+        self, dataset, methods, family
+    ):
+        """Increasing maps of the columns give identical parameters and copula_cdf.
+
+        The empirical beta copula keeps the data's ranks; the Student-t copula's
+        correlation comes from Kendall's tau-b and its degrees of freedom from
+        the pseudo-observations R / (n + 1), both functions of the ranks alone.
+        """
+        model = _fit_dataset(dataset, methods, family)
         uniforms = jnp.asarray(_interior_uniforms(len(dataset.boundedness)))
         expected_cdf = np.asarray(model.copula_cdf(uniforms))
         # The transformed data can leave the drawn supports, so its marginal is
@@ -450,25 +574,32 @@ class SklarInvariantsTest(parameterized.TestCase):
             moved = transform(dataset.data)
             # Rounding could merge two values a strictly increasing map keeps apart
             assume(np.all(np.isfinite(moved)) and strategies.is_tie_free(moved))
-            transformed = _fit(moved, dataset, marginal)
-            np.testing.assert_array_equal(
-                np.asarray(transformed.ranks), np.asarray(model.ranks), err_msg=name
-            )
+            transformed = _fit(moved, dataset, marginal, family)
+            _assert_same_dependence(transformed, model, err_msg=name)
             np.testing.assert_array_equal(
                 np.asarray(transformed.copula_cdf(uniforms)), expected_cdf, err_msg=name
             )
 
     @FEW
-    @given(dataset=strategies.copula_datasets(), methods=_METHODS)
-    def test_refitting_own_samples_recovers_kendall_tau(self, dataset, methods):
-        """A refit on n of the model's samples keeps its pairwise Kendall's tau."""
-        model = _fit_dataset(dataset, methods)
+    @given(
+        dataset=strategies.copula_datasets(),
+        methods=_METHODS,
+        family=strategies.copula_families(),
+    )
+    def test_refitting_own_samples_recovers_kendall_tau(self, dataset, methods, family):
+        """A refit on n of the model's samples keeps its pairwise Kendall's tau.
+
+        A Student-t refit's population tau, (2 / pi) arcsin rho, is the tau-b of
+        the rows it saw (R8), unless Higham's projection moved rho, so it's held
+        to the same sampling error.
+        """
+        model = _fit_dataset(dataset, methods, family)
         draws = np.asarray(model.rvs(_rv_params(_SAMPLE_SEED)))
         num_rows = dataset.data.shape[0]
         # n rows keep the refit in the model's padding band, so nothing compiles anew
         refit_data = draws[:num_rows]
         entries = _certified_entries(refit_data, dataset, methods)
-        refit = _fit(refit_data, dataset, entries)
+        refit = _fit(refit_data, dataset, entries, family)
         refit_draws = np.asarray(refit.copula_rvs(_rv_params(_REFIT_SAMPLE_SEED)))
         np.testing.assert_allclose(
             _kendall_taus(refit_draws),
@@ -478,15 +609,25 @@ class SklarInvariantsTest(parameterized.TestCase):
         )
 
 
-class PaddingInvariantsTest(parameterized.TestCase):
+class PaddingInvariantsTest(_BoundedCompileCacheTestCase):
     """Outputs don't depend on how far the ranks are padded (R22)."""
 
     @FEW
-    @given(dataset=strategies.copula_datasets(), methods=_METHODS)
-    def test_padded_outputs_match_unpadded_ones(self, dataset, methods):
-        """A larger n_pad gives the same ranks and matching copula_cdf and logpdf."""
+    @given(
+        dataset=strategies.copula_datasets(),
+        methods=_METHODS,
+        family=strategies.copula_families(),
+    )
+    def test_padded_outputs_match_unpadded_ones(self, dataset, methods, family):
+        """A larger n_pad gives the same parameters and matching copula_cdf and logpdf.
+
+        The Student-t fit ranks over padded rows too, with the padding mask
+        excluding them from its pseudo-observations (R9). Its tau-b comes from
+        sorts and integer counts and its nu from an argmax, so its parameters
+        are held identical, as the ranks are.
+        """
         entries = _certified_entries(dataset.data, dataset, methods)
-        model = _fit(dataset.data, dataset, entries)
+        model = _fit(dataset.data, dataset, entries, family)
         uniforms = _interior_uniforms(len(dataset.boundedness))
         points = jnp.asarray(_to_variable_scale(model, uniforms))
         uniforms = jnp.asarray(uniforms)
@@ -495,32 +636,43 @@ class PaddingInvariantsTest(parameterized.TestCase):
         # n_pad is the next power of two at or above max(n, MIN_ROWS), fixed at fit
         # time as a static field, so raising MIN_ROWS pads the same ranks further
         with mock.patch.object(_RankPadding.MIN_ROWS, "_value_", _LARGER_MIN_ROWS):
-            padded = _fit(dataset.data, dataset, entries)
+            padded = _fit(dataset.data, dataset, entries, family)
             padded_cdf = np.asarray(padded.copula_cdf(uniforms))
             padded_logpdf = np.asarray(padded.logpdf(points))
-        self.assertEqual(padded.num_padded_rows, _LARGER_MIN_ROWS)
-        self.assertLess(model.num_padded_rows, padded.num_padded_rows)
-        self.assertEqual(int(padded.num_rows), int(model.num_rows))
-        num_rows = int(model.num_rows)
-        np.testing.assert_array_equal(
-            np.asarray(padded.ranks)[:num_rows], np.asarray(model.ranks)[:num_rows]
-        )
+        if family == CopulaFamily.EMPIRICAL_BETA:
+            # Only the empirical beta model keeps its padded ranks
+            self.assertEqual(padded.num_padded_rows, _LARGER_MIN_ROWS)
+            self.assertLess(model.num_padded_rows, padded.num_padded_rows)
+            self.assertEqual(int(padded.num_rows), int(model.num_rows))
+        _assert_same_dependence(padded, model, err_msg="padded")
         np.testing.assert_allclose(padded_cdf, expected_cdf, rtol=0, atol=_CDF_ATOL)
         np.testing.assert_allclose(
             padded_logpdf, expected_logpdf, rtol=0, atol=_LOGPDF_ATOL
         )
 
 
-class ConditionalInvariantsTest(parameterized.TestCase):
+class ConditionalInvariantsTest(_BoundedCompileCacheTestCase):
     """Conditioned scenarios keep their conditions and reduce correctly (US3)."""
 
     @FEW
-    @given(dataset=strategies.copula_datasets(), methods=_METHODS, data=st.data())
-    def test_conditional_samples_satisfy_their_conditions(self, dataset, methods, data):
+    @given(
+        dataset=strategies.copula_datasets(),
+        methods=_METHODS,
+        family=strategies.copula_families(),
+        data=st.data(),
+    )
+    def test_conditional_samples_satisfy_their_conditions(
+        self, dataset, methods, family, data
+    ):
         """EQUAL columns repeat, INTERVAL columns lie in (lower, upper] (SC-004)."""
-        model = _fit_dataset(dataset, methods)
+        model = _fit_dataset(dataset, methods, family)
         dim = len(dataset.boundedness)
-        condition = data.draw(strategies.copula_conditions(dim), label="condition")
+        condition = data.draw(
+            strategies.copula_conditions(
+                dim, strategies.FAMILY_CONDITION_MODES[family]
+            ),
+            label="condition",
+        )
         modes, lower, upper = _condition_arrays(model, condition)
         scenario = _condition(model, modes, lower, upper)
         samples = np.asarray(scenario.rvs(_rv_params(_SAMPLE_SEED)))
@@ -541,14 +693,11 @@ class ConditionalInvariantsTest(parameterized.TestCase):
     @given(
         dataset=strategies.copula_datasets(),
         methods=_METHODS,
-        unconstrained_modes=st.lists(
-            st.sampled_from((ConditionMode.FREE, ConditionMode.INTERVAL)),
-            min_size=max(strategies.COPULA_DIMS),
-            max_size=max(strategies.COPULA_DIMS),
-        ),
+        family=strategies.copula_families(),
+        data=st.data(),
     )
     def test_unconstrained_scenario_matches_the_model(
-        self, dataset, methods, unconstrained_modes
+        self, dataset, methods, family, data
     ):
         """Every mode FREE or a whole-line INTERVAL gives the model's outputs.
 
@@ -560,11 +709,20 @@ class ConditionalInvariantsTest(parameterized.TestCase):
         cumulative weights (R7) where the model takes floor(u_row n) (R14), so a
         row choice may differ, and only the samples' law is promised. Each
         sample column is therefore tested against its marginal by KS, as the
-        model's own samples are.
+        model's own samples are. A Student-t variable is unconstrained only when
+        FREE, because the family rejects whole-line intervals (FR-021).
         """
-        model = _fit_dataset(dataset, methods)
+        model = _fit_dataset(dataset, methods, family)
         dim = len(dataset.boundedness)
-        scenario = _whole_line_condition(model, unconstrained_modes[:dim])
+        unconstrained_modes = data.draw(
+            st.lists(
+                st.sampled_from(strategies.FAMILY_UNCONSTRAINED_MODES[family]),
+                min_size=dim,
+                max_size=dim,
+            ),
+            label="unconstrained_modes",
+        )
+        scenario = _whole_line_condition(model, unconstrained_modes)
         uniforms = _interior_uniforms(dim)
         points = _to_variable_scale(model, uniforms)
         np.testing.assert_allclose(
@@ -597,9 +755,14 @@ class ConditionalInvariantsTest(parameterized.TestCase):
             self.assertGreater(pvalue, _KS_ALPHA, msg=f"column {j}")
 
     @FEW
-    @given(dataset=strategies.copula_datasets(), methods=_METHODS, data=st.data())
+    @given(
+        dataset=strategies.copula_datasets(),
+        methods=_METHODS,
+        family=strategies.copula_families(),
+        data=st.data(),
+    )
     def test_batch_of_conditions_matches_conditions_one_at_a_time(
-        self, dataset, methods, data
+        self, dataset, methods, family, data
     ):
         """Slice k of a (K, d) scenario matches conditioning on condition k alone.
 
@@ -608,11 +771,13 @@ class ConditionalInvariantsTest(parameterized.TestCase):
         scenario's leaves all carry the leading K axis (data-model.md), so it's
         evaluated through jax.vmap, as the contract says a batch is used.
         """
-        model = _fit_dataset(dataset, methods)
+        model = _fit_dataset(dataset, methods, family)
         dim = len(dataset.boundedness)
         conditions = data.draw(
             st.lists(
-                strategies.copula_conditions(dim),
+                strategies.copula_conditions(
+                    dim, strategies.FAMILY_CONDITION_MODES[family]
+                ),
                 min_size=_NUM_CONDITIONS,
                 max_size=_NUM_CONDITIONS,
             ),
@@ -657,6 +822,54 @@ class ConditionalInvariantsTest(parameterized.TestCase):
                     outputs[name](single),
                     err_msg=f"{message}, {name}",
                 )
+
+
+class StudentTRecoveryTest(_BoundedCompileCacheTestCase):
+    """A Student-t fit of multivariate t data recovers its rho and nu (R8, R9)."""
+
+    @FEW
+    @given(dataset=strategies.student_t_copula_datasets())
+    def test_self_fit_recovers_correlation_and_df(self, dataset):
+        """The fitted rho is sin(pi tau_b / 2) of the data, near the truth, as is nu.
+
+        The copula depends on the data only through their ranks, so one
+        pre-fitted real-line marginal serves every column and no marginal is
+        fitted. Kendall's tau-b of the data, mapped by sin(pi tau / 2), is the
+        estimator itself (R8), held to rounding unless Higham's projection
+        repaired it; against the true rho it's held to sampling error on the
+        tau scale. nu, chosen by profile likelihood over the grid, is held to
+        sampling error on the log scale.
+        """
+        dim = dataset.correlation.shape[0]
+        model = fit_copula(
+            jnp.asarray(dataset.data),
+            _real_line_marginal(),
+            list(range(dim)),
+            family=CopulaFamily.STUDENT_T,
+        )
+        self.assertEqual(model.df_method, DegreesOfFreedomMethod.PROFILE_LIKELIHOOD)
+        rows, columns = np.triu_indices(dim, k=1)
+        correlation = np.asarray(model.correlation)[rows, columns]
+        if bool(model.projected):
+            event("Higham's projection repaired the correlation")
+        else:
+            np.testing.assert_allclose(
+                correlation,
+                np.sin(np.pi / 2 * _kendall_taus(dataset.data)),
+                rtol=0,
+                atol=_ESTIMATOR_ATOL,
+            )
+        # tau = (2 / pi) arcsin rho holds for every elliptical copula, the t
+        # included (Lindskog, McNeil & Schmock 2003)
+        np.testing.assert_allclose(
+            strategies.gaussian_kendall_tau(correlation),
+            strategies.gaussian_kendall_tau(dataset.correlation[rows, columns]),
+            rtol=0,
+            atol=_RECOVERED_TAU_ATOL,
+        )
+        self.assertLessEqual(
+            abs(np.log(float(model.df) / dataset.df)), _RECOVERED_LOG_DF_ATOL
+        )
 
 
 if __name__ == "__main__":
