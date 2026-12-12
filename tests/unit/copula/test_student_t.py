@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""Tests for the Student-t metalog copula's fit, densities and sampler.
+"""Tests for the Student-t metalog copula's fit, densities, CDFs and sampler.
 
 ``fit_copula(..., family=CopulaFamily.STUDENT_T, df=...)`` (contracts/python-api.md
 § Fitting) returns a ``StudentTMetalogCopula`` (data-model.md
@@ -17,8 +17,15 @@ The densities are compared with ``scipy.stats.multivariate_t`` divided by its
 t marginals, the copula density of Demarta & McNeil (2005), and the joint
 density adds each metalog marginal's log density. Samples are checked by KS
 against their marginals, by Kendall's tau against (2/pi) arcsin rho, and by the
-upper and lower tail dependence against its closed form. The CDFs aren't built
-yet and raise ``NotImplementedError``.
+upper and lower tail dependence against its closed form.
+
+The CDFs are numerical (research.md R12), so they are held to an absolute 1e-4
+for 2 to 20 variables (FR-024): against Dunnett & Sobel's (1954) closed form at
+d = 2 and ``scipy.stats.multivariate_t.cdf`` on a raised lattice above it.
+``cdf_with_error`` and ``copula_cdf_with_error`` return the same probabilities
+with their error estimates (FR-024a). The CDF models are built from a
+correlation matrix with ``StudentTMetalogCopula.from_correlation``, so no CDF
+test pays for a fit.
 
 Most models are fitted on data drawn from a t copula and mapped through four
 supplied marginals, one per boundedness type, so the data lie inside every
@@ -61,6 +68,7 @@ from metalog_jax.copula.enums import (
     CopulaFamily,
     DegreesOfFreedomMethod,
     DependenceEstimator,
+    _Blocks,
     _DfGrid,
     _Floors,
     _Higham,
@@ -105,7 +113,9 @@ _JOINT_DENSITIES = ("logpdf", "pdf")
 _DENSITIES = _COPULA_DENSITIES + _JOINT_DENSITIES
 _LOG_DENSITIES = ("copula_logpdf", "logpdf")
 _SAMPLERS = ("rvs", "copula_rvs")
-_CDFS = ("cdf", "copula_cdf", "cdf_with_error", "copula_cdf_with_error")
+_PLAIN_CDFS = ("cdf", "copula_cdf")
+_CDFS_WITH_ERROR = ("cdf_with_error", "copula_cdf_with_error")
+_CDFS = _PLAIN_CDFS + _CDFS_WITH_ERROR
 
 # contracts/python-api.md § Tolerances: the Student-t copula_logpdf and logpdf
 # within an absolute 1e-8 of scipy.stats.multivariate_t with t marginals; the
@@ -186,9 +196,82 @@ _INTERIOR_HIGH = 0.99
 _COPULA_TAILS = (1e-12, 1.0 - 1e-12)
 
 # Working memory (FR-015), measured at d = 2 on compiled code only: nothing at
-# these sizes is allocated or run.
+# these sizes is allocated or run. The CDFs are measured at fewer queries, one
+# query tile of ``_Blocks.CDF_QUERY`` points against sixteen.
 _FEW_QUERIES = 2**10
 _MANY_QUERIES = 2**14
+_FEW_CDF_QUERIES = 2**6
+_MANY_CDF_QUERIES = 2**10
+
+# contracts/python-api.md § Tolerances (FR-024): the Student-t cdf and
+# copula_cdf within an absolute 1e-4 of the reference for 2 <= d <= 20, and
+# research.md R12 holds the error estimate to the same number. Against the
+# closed form the whole tolerance belongs to the library. Against scipy it also
+# covers the reference's own error, see _SCIPY_REFERENCE_ERROR.
+_CDF_ATOL = 1e-4
+
+# The CDF cases, as (name, d, dependence, nu): the correlation matrix is
+# ``_dependence_matrix(d, dependence)``, so a negative dependence alternates the
+# variables' signs, and nu is an integer, as the closed form needs. They cover
+# d in {2, 3, 5, 10, 20}, correlations of 0.5 and 0.95 in size and nu in
+# {2, 4, 10, 50}, the range research.md R12 sizes the lattice for. Each is a
+# case of the special-function tests' grid, where the reference's error was
+# measured. A scipy reference at d = 20 costs about five seconds a case, so
+# d = 20 has two cases only.
+_CDF_CASES = (
+    ("d2_positive_0_95_df2", 2, 0.95, 2),
+    ("d2_negative_0_95_df10", 2, -0.95, 10),
+    ("d3_positive_0_5_df50", 3, 0.5, 50),
+    ("d5_alternating_0_95_df4", 5, -0.95, 4),
+    ("d10_positive_0_95_df2", 10, 0.95, 2),
+    ("d20_positive_0_5_df10", 20, 0.5, 10),
+    ("d20_alternating_0_95_df2", 20, -0.95, 2),
+)
+
+# Each case's three query points, on the copula scale: every variable at its
+# median (an orthant probability), a ramp from 0.6 to 0.99 across the
+# variables, and every variable at 0.9.
+_CDF_MEDIAN = 0.5
+_CDF_RAMP = (0.6, 0.99)
+_CDF_UPPER = 0.9
+
+# scipy's maxpts by dimension and its seed, the special-function tests' values.
+# scipy.stats.multivariate_t.cdf has no abseps argument, so the lattice size is
+# its one accuracy setting, and the seed makes the reference repeatable.
+_CDF_REFERENCE_MAXPTS = {3: 400_000, 5: 400_000, 10: 1_000_000, 20: 2_000_000}
+_CDF_REFERENCE_SEED = 0
+
+# What each reference can be wrong by. scipy integrates over a randomized
+# lattice too: at these sizes its own error estimate (three standard errors) is
+# at most about 4e-5 on the special-function tests' grid, and on the cases here
+# seeds 0, 1 and 2 agree within 1.1e-5. The closed form is exact; its allowance
+# covers the rounding of the t quantiles on both sides and of the joint CDF's
+# marginal round trip (see ``_cdf_reference``), each far below it.
+_CLOSED_FORM_DIM = 2
+_SCIPY_REFERENCE_ERROR = 4e-5
+_CLOSED_FORM_REFERENCE_ERROR = 1e-7
+
+# The error estimate is three standard errors, with the standard error itself
+# estimated from a few lattice shifts. Such a bound misses the true value for
+# a few points in a hundred by chance (a Student-t ratio beyond 3), and the
+# checks below run on dozens of fixed points, so a check against one bound
+# would fail for a correct integrator. The reference must instead lie within
+# twice the estimate (six estimated standard errors, which chance exceeds for
+# under one point in a thousand at eight shifts or more), plus the reference's
+# own error. The estimate is separately held to _CDF_ATOL, so this still ties
+# the size of the estimate to the error it reports.
+_ERROR_BOUND_FACTOR = 2.0
+
+# FR-024 above d = 20: the result is returned and repeatable, and its accuracy
+# is best-effort, so the d = 25 checks don't compare it with anything.
+_BEST_EFFORT_CASE = (25, 0.5, 4)
+
+# A point alone against the same point in a batch (FR-024, research.md R22):
+# the batch is one query tile and part of another, and the rows compared are
+# the first, the first of the second tile and the last, at d = 5.
+_BATCH_CASE = (5, -0.95, 4)
+_BATCH_QUERIES = _Blocks.CDF_QUERY.value + 6
+_ALONE_ROWS = (0, _Blocks.CDF_QUERY.value, _BATCH_QUERIES - 1)
 
 # Sampling. The support check draws enough to reach into the tails. The tau
 # check uses the sizes of the tolerances table: tau within 0.03 at 10,000 draws.
@@ -519,6 +602,161 @@ def _evaluate(model, method, points):
         np.ndarray: The (m,) results.
     """
     return np.asarray(getattr(model, method)(jnp.asarray(points)))
+
+
+@functools.cache
+def _cdf_model(dim, dependence, df):
+    """A Student-t model built from a correlation matrix, for the CDF tests.
+
+    Args:
+        dim: The number of columns d.
+        dependence: The dependence passed to ``_dependence_matrix``.
+        df: The degrees of freedom nu.
+
+    Returns:
+        StudentTMetalogCopula: The model, with the four shared marginals
+        repeated across its columns.
+    """
+    marginals = _marginals()
+    return StudentTMetalogCopula.from_correlation(
+        correlation=_dependence_matrix(dim, dependence),
+        df=float(df),
+        df_method=DegreesOfFreedomMethod.FIXED,
+        projected=False,
+        marginals=[marginals[column % len(marginals)] for column in range(dim)],
+        variable_ids=tuple(range(dim)),
+    )
+
+
+def _cdf_uniforms(dim):
+    """The three copula-scale query points of a CDF case.
+
+    Args:
+        dim: The number of columns d.
+
+    Returns:
+        np.ndarray: The (3, d) points: the median, ramp and upper uniforms.
+    """
+    return np.stack(
+        [
+            np.full(dim, _CDF_MEDIAN),
+            np.linspace(*_CDF_RAMP, dim),
+            np.full(dim, _CDF_UPPER),
+        ]
+    )
+
+
+@functools.cache
+def _cdf_reference(dim, dependence, df):
+    """The reference t copula CDF at a case's query points, computed once.
+
+    The copula CDF at u is the multivariate t CDF at b_j = t_nu^{-1}(u_j):
+    Dunnett & Sobel's closed form at d = 2, scipy on a raised lattice above it.
+    The joint CDF at x_j = F_j^{-1}(u_j) has the same reference, since
+    F_j(x_j) = u_j to the marginal round trip, within 1e-12 and so far below
+    the tolerance; that keeps scipy to one run a case.
+
+    Args:
+        dim: The number of columns d.
+        dependence: The dependence passed to ``_dependence_matrix``.
+        df: The degrees of freedom nu, an integer.
+
+    Returns:
+        np.ndarray: The (3,) reference CDF values.
+    """
+    upper = stats.t.ppf(_cdf_uniforms(dim), df)
+    if dim == _CLOSED_FORM_DIM:
+        return reference.dunnett_sobel_cdf(upper, dependence, df)
+    return stats.multivariate_t.cdf(
+        upper,
+        shape=_dependence_matrix(dim, dependence),
+        df=df,
+        maxpts=_CDF_REFERENCE_MAXPTS[dim],
+        random_state=_CDF_REFERENCE_SEED,
+    )
+
+
+def _cdf_reference_error(dim):
+    """What a case's reference can be wrong by.
+
+    Args:
+        dim: The number of columns d.
+
+    Returns:
+        float: The closed form's allowance at d = 2, scipy's above it.
+    """
+    if dim == _CLOSED_FORM_DIM:
+        return _CLOSED_FORM_REFERENCE_ERROR
+    return _SCIPY_REFERENCE_ERROR
+
+
+def _evaluate_with_error(model, method, points):
+    """Call a CDF that returns its error estimate, by name.
+
+    Args:
+        model: The model.
+        method: ``cdf_with_error`` or ``copula_cdf_with_error``.
+        points: The (..., d) inputs.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: The (...) probabilities and their
+        error estimates.
+    """
+    p, error = getattr(model, method)(jnp.asarray(points))
+    return np.asarray(p), np.asarray(error)
+
+
+@functools.cache
+def _cdf_probability(dim, dependence, df, method):
+    """A case's ``cdf`` or ``copula_cdf`` at its query points, computed once.
+
+    Args:
+        dim: The number of columns d.
+        dependence: The dependence passed to ``_dependence_matrix``.
+        df: The degrees of freedom nu.
+        method: ``cdf`` or ``copula_cdf``.
+
+    Returns:
+        np.ndarray: The (3,) probabilities.
+    """
+    model = _cdf_model(dim, dependence, df)
+    return _evaluate(model, method, _inputs(model, method, _cdf_uniforms(dim)))
+
+
+@functools.cache
+def _cdf_with_error(dim, dependence, df, method):
+    """A case's probabilities and error estimates, computed once.
+
+    Args:
+        dim: The number of columns d.
+        dependence: The dependence passed to ``_dependence_matrix``.
+        df: The degrees of freedom nu.
+        method: ``cdf_with_error`` or ``copula_cdf_with_error``.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: The (3,) probabilities and their
+        error estimates.
+    """
+    model = _cdf_model(dim, dependence, df)
+    points = _inputs(model, method, _cdf_uniforms(dim))
+    return _evaluate_with_error(model, method, points)
+
+
+def _cdf_cases(methods):
+    """Every CDF case with each of the given methods, as named parameters.
+
+    Args:
+        methods: The CDF methods' names.
+
+    Returns:
+        list[tuple]: (name, dim, dependence, df, method) named parameters.
+    """
+    return [
+        (f"{name}_{method}", dim, dependence, df, method)
+        for (name, dim, dependence, df), method in itertools.product(
+            _CDF_CASES, methods
+        )
+    ]
 
 
 def _jax_params(size, seed=_SAMPLE_SEED):
@@ -972,9 +1210,9 @@ class SupportTest(parameterized.TestCase):
 
 
 class WorkingMemoryTest(parameterized.TestCase):
-    """The densities' working memory doesn't grow with the queries (FR-015).
+    """No evaluator's working memory grows with the queries (FR-015).
 
-    As for the empirical beta (tasks.md T021): the evaluation is compiled on
+    Measured as the empirical beta's is: the evaluation is compiled on
     ``jax.ShapeDtypeStruct`` queries and ``memory_analysis().temp_size_in_bytes``
     is read; nothing is allocated or run. The Student-t model holds no rows, so
     a fitted model serves at every size.
@@ -1011,6 +1249,14 @@ class WorkingMemoryTest(parameterized.TestCase):
         self.assertEqual(
             self._temp_bytes(method, _MANY_QUERIES),
             self._temp_bytes(method, _FEW_QUERIES),
+        )
+
+    @parameterized.named_parameters(*((method, method) for method in _CDFS))
+    def test_cdf_memory_is_the_same_at_more_queries(self, method):
+        """2**6 and 2**10 query points need the same memory."""
+        self.assertEqual(
+            self._temp_bytes(method, _MANY_CDF_QUERIES),
+            self._temp_bytes(method, _FEW_CDF_QUERIES),
         )
 
 
@@ -1229,16 +1475,102 @@ class SavedScalarTypesTest(parameterized.TestCase):
             MetalogCopula.loads(json.dumps(payload))
 
 
-class CdfNotImplementedTest(parameterized.TestCase):
-    """The Student-t CDFs aren't built yet."""
+class CdfTest(parameterized.TestCase):
+    """The numerical CDFs against their references for 2 <= d <= 20 (FR-024)."""
 
-    @parameterized.named_parameters(*((method, method) for method in _CDFS))
-    def test_cdf_raises_not_implemented_error(self, method):
-        """Each CDF method raises NotImplementedError."""
-        model = _model(2, 0.8, _FIXED_DF)
-        points = _inputs(model, method, _copula_points(_NUM_POINTS, 2))
-        with self.assertRaises(NotImplementedError):
-            getattr(model, method)(jnp.asarray(points))
+    @parameterized.named_parameters(*_cdf_cases(_PLAIN_CDFS))
+    def test_cdf_matches_reference(self, dim, dependence, df, method):
+        """The CDF is within 1e-4 of the reference; see _CDF_ATOL."""
+        np.testing.assert_allclose(
+            _cdf_probability(dim, dependence, df, method),
+            _cdf_reference(dim, dependence, df),
+            rtol=0,
+            atol=_CDF_ATOL,
+        )
+
+    @parameterized.named_parameters(*_cdf_cases(_CDFS_WITH_ERROR))
+    def test_probability_with_error_is_identical_to_the_cdf(
+        self, dim, dependence, df, method
+    ):
+        """``p`` of a CDF with its error is the plain CDF, bit for bit."""
+        p, _ = _cdf_with_error(dim, dependence, df, method)
+        plain = _cdf_probability(
+            dim, dependence, df, method.removesuffix("_with_error")
+        )
+        np.testing.assert_array_equal(p, plain)
+
+    @parameterized.named_parameters(*_cdf_cases(_CDFS_WITH_ERROR))
+    def test_error_estimate_is_within_the_target(self, dim, dependence, df, method):
+        """Each point has an error estimate from 0 to 1e-4; see _CDF_ATOL."""
+        p, error = _cdf_with_error(dim, dependence, df, method)
+        self.assertEqual(error.shape, p.shape)
+        self.assertGreaterEqual(error.min(), 0.0)
+        self.assertLessEqual(error.max(), _CDF_ATOL)
+
+    @parameterized.named_parameters(*_cdf_cases(_CDFS_WITH_ERROR))
+    def test_reference_is_inside_the_error_bound(self, dim, dependence, df, method):
+        """The reference lies within the estimate; see _ERROR_BOUND_FACTOR."""
+        p, error = _cdf_with_error(dim, dependence, df, method)
+        distance = np.abs(p - _cdf_reference(dim, dependence, df))
+        bound = _ERROR_BOUND_FACTOR * error + _cdf_reference_error(dim)
+        np.testing.assert_array_less(distance, bound)
+
+
+class CdfDeterminismTest(parameterized.TestCase):
+    """The CDFs are deterministic at every d (FR-024, research.md R22)."""
+
+    @parameterized.named_parameters(*((method, method) for method in _PLAIN_CDFS))
+    def test_point_alone_is_identical_to_the_point_in_a_batch(self, method):
+        """A (d,) point gives the bits of its row in a batch of two tiles."""
+        model = _cdf_model(*_BATCH_CASE)
+        dim = _BATCH_CASE[0]
+        points = _inputs(model, method, _copula_points(_BATCH_QUERIES, dim))
+        batch = _evaluate(model, method, points)
+        for row in _ALONE_ROWS:
+            with self.subTest(row=row):
+                alone = _evaluate(model, method, points[row])
+                np.testing.assert_array_equal(alone, batch[row])
+
+    @parameterized.named_parameters(*((method, method) for method in _CDFS_WITH_ERROR))
+    def test_point_alone_has_the_error_estimate_it_has_in_a_batch(self, method):
+        """A (d,) point gives the bits of its row's ``p`` and ``err``."""
+        model = _cdf_model(*_BATCH_CASE)
+        dim = _BATCH_CASE[0]
+        points = _inputs(model, method, _copula_points(_BATCH_QUERIES, dim))
+        batch_p, batch_error = _evaluate_with_error(model, method, points)
+        for row in _ALONE_ROWS:
+            with self.subTest(row=row):
+                p, error = _evaluate_with_error(model, method, points[row])
+                np.testing.assert_array_equal(p, batch_p[row])
+                np.testing.assert_array_equal(error, batch_error[row])
+
+    @parameterized.named_parameters(*((method, method) for method in _PLAIN_CDFS))
+    def test_cdf_above_twenty_variables_is_valid_and_repeatable(self, method):
+        """At d = 25 the CDF is finite, in [0, 1] and the same on a second call."""
+        dim = _BEST_EFFORT_CASE[0]
+        model = _cdf_model(*_BEST_EFFORT_CASE)
+        points = _inputs(model, method, _cdf_uniforms(dim))
+        first = _evaluate(model, method, points)
+        self.assertEqual(first.shape, points.shape[:-1])
+        self.assertTrue(np.all(np.isfinite(first)))
+        self.assertTrue(np.all((first >= 0.0) & (first <= 1.0)))
+        np.testing.assert_array_equal(_evaluate(model, method, points), first)
+
+    @parameterized.named_parameters(*((method, method) for method in _CDFS_WITH_ERROR))
+    def test_error_estimate_above_twenty_variables_is_returned(self, method):
+        """At d = 25 ``p`` is the plain CDF and ``err`` a repeatable estimate."""
+        dim = _BEST_EFFORT_CASE[0]
+        model = _cdf_model(*_BEST_EFFORT_CASE)
+        points = _inputs(model, method, _cdf_uniforms(dim))
+        p, error = _evaluate_with_error(model, method, points)
+        plain = _evaluate(model, method.removesuffix("_with_error"), points)
+        np.testing.assert_array_equal(p, plain)
+        self.assertEqual(error.shape, p.shape)
+        self.assertTrue(np.all(np.isfinite(error)))
+        self.assertGreaterEqual(error.min(), 0.0)
+        again_p, again_error = _evaluate_with_error(model, method, points)
+        np.testing.assert_array_equal(again_p, p)
+        np.testing.assert_array_equal(again_error, error)
 
 
 class TransformTest(parameterized.TestCase):
