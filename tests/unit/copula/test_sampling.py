@@ -44,9 +44,9 @@ The seed and the HDR coordinates are leaves of the sampling parameters, and
 parameters draws a batch. Each slice of the batch must be identical to sampling
 with that slice's parameters alone, for both families, joint and conditional. A
 batch of four slices of 500 draws is checked as well as a small
-one: XLA's code for a kernel depends on the kernel's shape, and that batch is
-one whose shapes rounded about 1 empirical beta sample in 100 differently from
-the slice alone, before each slice was mapped through the sampler on its own.
+one: XLA's code for a kernel depends on the kernel's shape, a plain
+``jax.vmap`` of that batch would give the inverse beta's tiles a shape a slice
+alone never has, and it has enough points for a last-bit difference to show.
 
 The batching rule that does this must not cost the samplers their derivatives:
 the samples are still differentiated through the marginals' coefficients, in
@@ -128,8 +128,8 @@ _HDR_TRIAL_OFFSET = 7
 _BATCH_SIZE = 16
 _BATCH_VALUES = (3, 8, 21)
 # A batch of four slices of _SIZE draws. Under a plain jax.vmap the inverse
-# beta's tiles of 128 points become (4, 128), a shape XLA compiles to code that
-# rounds a few points per thousand differently from a (128,) tile.
+# beta's tiles of 128 points would become (4, 128), a shape XLA compiles apart
+# from a (128,) tile, so this batch shows any last bit that shape changes.
 _WIDE_BATCH_VALUES = (3, 8, 21, 34)
 # The interval the first variable is conditioned on, as probabilities of its
 # marginal.
@@ -1183,9 +1183,10 @@ class ParameterBatchTest(parameterized.TestCase):
 class WideParameterBatchTest(parameterized.TestCase):
     """Four slices of ``_SIZE`` draws, joint and conditional.
 
-    Plain ``jax.vmap`` gave the empirical beta samplers' kernels the shapes of
-    this batch, and about 1 sample in 100 a last bit or two away from the slice
-    sampled alone. The samplers map each slice through on its own.
+    Wide enough that the inverse beta's tiles would take a batched shape under
+    a plain ``jax.vmap``, and long enough that a last-bit difference from the
+    slice sampled alone would show. The samplers map each slice through on its
+    own, and each slice must match its own call bit for bit.
     """
 
     @classmethod

@@ -1163,11 +1163,12 @@ def betaincinv(
     ``_beta_start``): on the reference laptop's CPU, 4,096 points of general
     shape gave the same bits shifted by one to three places, and 512 of them
     the same bits alone. Under a caller's ``jax.vmap`` a tile becomes a (B,
-    ``SPECIAL_FUNCTION``) block, which XLA compiles differently, so its last
-    bits aren't promised to match its row computed alone. The copula's
-    samplers keep bit equality under ``jax.vmap`` by sampling each member alone
-    (``_each_member_alone``). Quantiles below the smallest normal float64 are
-    not resolved.
+    ``SPECIAL_FUNCTION``) block, which XLA compiles separately, so its last
+    bits aren't promised to match its row computed alone. A batched predicate
+    also turns the ``lax.cond`` around BGRAT and the bisection fallback into
+    selects, so every tile pays for both branches. The copula's samplers
+    avoid that cost by sampling each member alone (``_each_member_alone``).
+    Quantiles below the smallest normal float64 are not resolved.
 
     Args:
         a: First shape parameters, positive, float64.

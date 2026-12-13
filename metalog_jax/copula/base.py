@@ -674,7 +674,8 @@ def _map_members(
 
     The batching rule of ``_each_member_alone``. ``lax.map`` gives each member
     its own slice of the batched leaves, and the other leaves whole, so the
-    sampler sees the shapes of a call outside ``jax.vmap``. It is compiled
+    sampler sees the shapes of a call outside ``jax.vmap`` and its
+    ``lax.cond`` branches stay branches, not selects. It is compiled
     once per sampler, argument structure and pattern of batched leaves.
 
     Args:
@@ -711,23 +712,33 @@ def _map_members(
 def _each_member_alone(sampler: Callable[..., jax.Array]) -> Callable[..., jax.Array]:
     """Make ``jax.vmap`` of a sampler run each batch member through it alone.
 
-    XLA compiles a kernel for the static shapes it is given, and its optimized
-    code for one shape can round an elementwise step's last bits differently
-    from its code for another. Plain ``jax.vmap`` adds the batch axis to every
-    array, so the sampler's kernels would run on shapes they never have for a
-    member sampled alone: the inverse beta's tile of
-    ``_Blocks.SPECIAL_FUNCTION`` points becomes one of (B, SPECIAL_FUNCTION),
-    and at B = 4 about 1 sample in 100 came out a few ulps away.
+    The rule is there for speed. Under a plain ``jax.vmap`` a ``lax.cond``
+    whose predicate depends on the batch becomes a select, which runs both
+    branches on every tile. The inverse beta and the t quantile each take two
+    branches only where some point needs them: BGRAT, where one shape
+    parameter is large and the other small, and the bisection fallback, where
+    the Halley steps leave a point unconverged. Measured at B = 8, 10,000
+    draws and d = 20, a plain ``jax.vmap`` of ``copula_rvs`` took about 16
+    times as long as the mapped one for the empirical beta family and about 27
+    times as long for the Student-t, and compiled about 10 times slower.
+
+    The bits don't need the rule: plain ``jax.vmap`` gives each member exactly
+    the samples it gets alone, for every sampler and both families. The rule
+    still guards them: XLA compiles a kernel for the static shapes it is
+    given, and plain ``jax.vmap`` turns the inverse beta's tile of
+    ``_Blocks.SPECIAL_FUNCTION`` points into a (B, SPECIAL_FUNCTION) block, so
+    if XLA's code for that block ever rounded last bits differently, the
+    mapped members would still match.
 
     The returned sampler has its own batching rule (``jax.custom_batching``),
     ``_map_members``: ``lax.map`` over the batch, each member going through the
-    sampler with the shapes it has alone, so a batched result is bit for bit
-    the member's own on one backend, at the cost of the members running one
-    after another. The rule maps the returned sampler, not the bare one, so a
-    nested ``jax.vmap`` is treated the same way at every level. Whatever is
-    batched is
-    mapped: the seed, the HDR coordinates, or the leaves of a batch of models
-    or scenarios. A call outside ``jax.vmap`` runs the sampler as it is.
+    sampler with the shapes it has alone, so every ``lax.cond`` stays a branch
+    and a batched result is bit for bit the member's own on one backend, at
+    the cost of the members running one after another. The rule maps the
+    returned sampler, not the bare one, so a nested ``jax.vmap`` is treated
+    the same way at every level. Whatever is batched is mapped: the seed, the
+    HDR coordinates, or the leaves of a batch of models or scenarios. A call
+    outside ``jax.vmap`` runs the sampler as it is.
 
     Derivatives are the bare sampler's: ``custom_vmap`` has no reverse mode, so
     a ``jax.custom_jvp`` rule differentiates the sampler without the batching
