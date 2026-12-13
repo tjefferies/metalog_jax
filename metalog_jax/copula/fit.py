@@ -80,6 +80,7 @@ Functions:
     _supported_family: Check the family and the data's dimensions (private).
     _check_family_options: Check df and row_stream_id suit the family (private).
     _column_entries: One marginal entry per column (private).
+    _check_entry_kinds: Check every entry is of a kind fit_copula takes (private).
     _check_row_counts: Check there are enough rows for the ranks and fits (private).
     _fitted_terms: The number of terms an entry fits, or 0 if supplied (private).
     _naming_column: Add the column to a checkify error's message (private).
@@ -162,6 +163,9 @@ from metalog_jax.utils import DEFAULT_Y, assert_condition
 
 MarginalEntry = MetalogParameters | SPTMetalogParameters | MetalogBase
 
+# The kinds of marginal entry a column takes, for isinstance
+_ENTRY_KINDS = (MetalogParameters, SPTMetalogParameters, MetalogBase)
+
 # The number of dimensions of one (n, d) dataset, and of a (B, n, d) batch
 _DATA_NDIM = 2
 _BATCHED_NDIM = 3
@@ -238,10 +242,14 @@ def fit_copula(
 
     The function works under ``checkify.checkify(jax.jit(fit_copula,
     static_argnames=("family",)))`` and under ``jax.vmap`` over ``data``.
-    Shape checks raise ``ValueError`` when the call is traced, and value checks
-    surface as checkify errors (research.md R16). Under ``jax.jit`` a failed
-    feasibility certificate reports the library's own message, without the
-    column. A batch inside a transform is fitted one dataset after another
+    Shape checks raise ``ValueError``, and an entry of no accepted kind
+    ``TypeError``, when the call is traced, and value checks surface as
+    checkify errors (research.md R16). Under ``jax.jit`` a failed feasibility
+    certificate reports the library's own message, without the column, for a
+    fitted column and for a supplied marginal passed in as an argument. A
+    supplied marginal the jitted function closes over is certified when the
+    call is traced, and fails with a direct call's error, naming the column.
+    A batch inside a transform is fitted one dataset after another
     (``lax.map``), because ``checkify`` can't functionalize a vmapped Feasible
     or Lasso fit; its one error says that some dataset failed, with that
     dataset's message.
@@ -288,10 +296,14 @@ def fit_copula(
             column is constant or lies outside a supplied marginal's support
             (naming the column). For a batch, the error of the first dataset
             that fails alone.
+        TypeError: If a marginal entry isn't a ``MetalogParameters``, an
+            ``SPTMetalogParameters`` or a fitted metalog (naming the column),
+            also when the call is traced.
         checkify.JaxRuntimeError: If a marginal fails its feasibility
-            certificate (naming the column on a direct call; for a batch, the
-            error of the first dataset that fails alone), or under ``jax.vmap``
-            if a value check fails.
+            certificate (naming the column on a direct call, or under
+            ``jax.jit`` for a supplied marginal the jitted function closes
+            over; for a batch, the error of the first dataset that fails
+            alone), or under ``jax.vmap`` if a value check fails.
 
     Example:
         >>> import numpy as np
@@ -364,6 +376,7 @@ def fit_copula(
     entries = _column_entries(marginals, dim)
     ids = jnp.asarray(variable_ids, dtype=jnp.int64)
     _check_sizes(dim, len(entries), ())
+    _check_entry_kinds(entries)
     if ids.shape != (dim,):
         raise ValueError(f"variable_ids must hold d = {dim} IDs, got shape {ids.shape}")
     _check_family_options(family, df, row_stream_id)
@@ -638,9 +651,31 @@ def _column_entries(
         tuple: The entries, one per column; a sequence is returned as given,
         whatever its length, for the caller to check.
     """
-    if isinstance(marginals, (MetalogParameters, SPTMetalogParameters, MetalogBase)):
+    if isinstance(marginals, _ENTRY_KINDS):
         return (marginals,) * dim
     return tuple(marginals)
+
+
+def _check_entry_kinds(entries: Sequence[object]) -> None:
+    """Check that every entry is of a kind ``fit_copula`` takes.
+
+    The entries are static or pytree structure, never traced values, so this
+    runs when the call is traced.
+
+    Args:
+        entries: The marginal entries, one per column.
+
+    Raises:
+        TypeError: If an entry isn't a ``MetalogParameters``, an
+            ``SPTMetalogParameters`` or a fitted metalog, naming the column.
+    """
+    for column, entry in enumerate(entries):
+        if not isinstance(entry, _ENTRY_KINDS):
+            raise TypeError(
+                f"column {column} has a marginal entry of type "
+                f"{type(entry).__name__}; an entry must be a MetalogParameters, "
+                "SPTMetalogParameters or a fitted metalog (MetalogBase)"
+            )
 
 
 def _check_row_counts(num_rows: int, entries: Sequence[MarginalEntry]) -> None:
@@ -732,7 +767,10 @@ def _column_marginal(
     )
     if isinstance(entry, MetalogBase):
         _assert_inside_support(values, entry, column)
-        with _naming_column(column):
+        # A marginal whose leaves are concrete, as when a caller's jax.jit
+        # closes over it, is certified when the call is traced, so its error
+        # names the column as on a direct call
+        with _naming_column(column), jax.ensure_compile_time_eval():
             entry.assert_fitted()
         return entry
     with _naming_column(column):

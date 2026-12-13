@@ -99,6 +99,13 @@ _LOWER_BOUNDED_AT_ZERO = MetalogParameters(
     upper_bound=0.0,
     num_terms=_NUM_TERMS,
 )
+_UPPER_BOUNDED_AT_ZERO = MetalogParameters(
+    boundedness=MetalogBoundedness.STRICTLY_UPPER_BOUND,
+    method=MetalogFitMethod.Feasible,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    num_terms=_NUM_TERMS,
+)
 
 _OLS = MetalogParameters(
     boundedness=MetalogBoundedness.UNBOUNDED,
@@ -183,6 +190,21 @@ def _fit_column(column, params):
 def _fit_spt_column(column, params):
     """Fit one column on its own, as fit_copula must for SPTMetalogParameters."""
     return fit_spt_metalog(jnp.asarray(column), params)
+
+
+def _infeasible_metalog():
+    """A fitted-looking Metalog whose density is negative: it fails certification."""
+    return Metalog(
+        metalog_params=MetalogParameters(
+            boundedness=MetalogBoundedness.UNBOUNDED,
+            method=MetalogFitMethod.OLS,
+            lower_bound=0.0,
+            upper_bound=0.0,
+            num_terms=3,
+        ),
+        # A negative logit coefficient makes the quantile function decrease
+        a=[0.0, -1.0, 0.0],
+    )
 
 
 def _assert_trees_identical(actual, expected):
@@ -599,6 +621,9 @@ class FitCopulaRaisesTest(parameterized.TestCase):
         cls.lower_bounded = _fit_column(
             np.exp(rng.standard_normal(_NUM_ROWS)), _LOWER_BOUNDED_AT_ZERO
         )
+        cls.upper_bounded = _fit_column(
+            -np.exp(rng.standard_normal(_NUM_ROWS)), _UPPER_BOUNDED_AT_ZERO
+        )
 
     @parameterized.named_parameters(
         ("one_dimensional", lambda data: data[:, 0]),
@@ -649,13 +674,34 @@ class FitCopulaRaisesTest(parameterized.TestCase):
         with self.assertRaises(ValueError):
             fit_copula(data, [self.supplied, self.supplied, self.supplied], _IDS)
 
-    def test_data_outside_a_supplied_support_raises_naming_the_column(self):
-        """A value below a supplied marginal's lower bound names its column."""
+    @parameterized.named_parameters(
+        ("below_a_lower_bound", "lower_bounded", 1.0, -0.5),
+        ("above_an_upper_bound", "upper_bounded", -1.0, 0.5),
+    )
+    def test_data_outside_a_supplied_support_raises_naming_the_column(
+        self, supplied, sign, outside
+    ):
+        """A value past a supplied marginal's finite bound names its column."""
         data = self.data.copy()
-        data[5, 1] = -0.5
-        entries = [_UNBOUNDED, self.lower_bounded, _UNBOUNDED]
+        # Column 1 is lognormal: positive, and negated, negative. One value
+        # then crosses the supplied marginal's bound at 0
+        data[:, 1] *= sign
+        data[5, 1] = outside
+        entries = [_UNBOUNDED, getattr(self, supplied), _UNBOUNDED]
         with self.assertRaisesRegex(ValueError, r"column 1\b"):
             fit_copula(data, entries, _IDS)
+
+    @parameterized.named_parameters(
+        ("none", None),
+        ("number", 0.5),
+        ("string", "unbounded"),
+        ("dict", {"num_terms": _NUM_TERMS}),
+    )
+    def test_unknown_marginal_entry_raises_type_error_naming_the_column(self, entry):
+        """An entry of no accepted kind raises TypeError naming column and kinds."""
+        accepted = r"MetalogParameters, SPTMetalogParameters or a fitted metalog"
+        with self.assertRaisesRegex(TypeError, rf"column 1\b.*{accepted}"):
+            fit_copula(self.data, [_UNBOUNDED, entry, _UNBOUNDED], _IDS)
 
     def test_fewer_rows_than_num_terms_raises_naming_the_column(self):
         """Four rows can't fit a 5-term marginal: ValueError names the column."""
@@ -670,18 +716,7 @@ class FitCopulaRaisesTest(parameterized.TestCase):
 
     def test_supplied_marginal_failing_certification_raises_naming_the_column(self):
         """A supplied marginal with a negative density fails its certificate."""
-        infeasible = Metalog(
-            metalog_params=MetalogParameters(
-                boundedness=MetalogBoundedness.UNBOUNDED,
-                method=MetalogFitMethod.OLS,
-                lower_bound=0.0,
-                upper_bound=0.0,
-                num_terms=3,
-            ),
-            # A negative logit coefficient makes the quantile function decrease
-            a=[0.0, -1.0, 0.0],
-        )
-        entries = [_UNBOUNDED, _UNBOUNDED, infeasible]
+        entries = [_UNBOUNDED, _UNBOUNDED, _infeasible_metalog()]
         with self.assertRaisesRegex(checkify.JaxRuntimeError, r"column 2\b"):
             fit_copula(self.data, entries, _IDS)
 
@@ -760,6 +795,38 @@ class FitCopulaTransformsTest(parameterized.TestCase):
         entries = [self.supplied, self.lower_bounded, self.supplied]
         error, _ = _JIT_FIT(jnp.asarray(data), entries, self.ids)
         self.assertRegex(error.get(), r"column 1\b")
+
+    def test_closed_over_supplied_marginal_failing_certification_names_it(self):
+        """A supplied marginal the jit closes over is certified when traced."""
+        entries = [self.supplied, self.supplied, _infeasible_metalog()]
+        jitted = checkify.checkify(
+            jax.jit(lambda data, ids: fit_copula(data, entries, ids))
+        )
+        with self.assertRaisesRegex(checkify.JaxRuntimeError, r"column 2\b"):
+            jitted(jnp.asarray(self.data), self.ids)
+
+    def test_supplied_marginal_argument_failing_certification_is_a_checkify_error(
+        self,
+    ):
+        """A supplied marginal passed to the jit fails with the library's message."""
+        entries = [self.supplied, self.supplied, _infeasible_metalog()]
+        error, _ = _JIT_FIT(jnp.asarray(self.data), entries, self.ids)
+        self.assertRegex(error.get(), "non-positive")
+
+    def test_none_entry_argument_raises_type_error_at_trace_time(self):
+        """None passed to the jit as an entry raises TypeError when traced."""
+        entries = [self.supplied, None, self.supplied]
+        with self.assertRaisesRegex(TypeError, r"column 1\b"):
+            _JIT_FIT(jnp.asarray(self.data), entries, self.ids)
+
+    def test_closed_over_unknown_entry_raises_type_error_at_trace_time(self):
+        """An unknown entry the jit closes over raises TypeError when traced."""
+        entries = [self.supplied, "unbounded", self.supplied]
+        jitted = checkify.checkify(
+            jax.jit(lambda data, ids: fit_copula(data, entries, ids))
+        )
+        with self.assertRaisesRegex(TypeError, r"column 1\b"):
+            jitted(jnp.asarray(self.data), self.ids)
 
     @parameterized.named_parameters(
         ("one_column", lambda data: data[:, :1], _IDS[:1], _UNBOUNDED),
