@@ -194,9 +194,10 @@ class _Blocks(Enum):
         LATTICE_QUERIES: Queries per tile of the multivariate t CDF. A tile's
             opening stages are evaluated for all of its queries at once; its
             later stages one query at a time. Measured on 1,000 queries at
-            d = 20 (see ``_MvtCdf``) when a query stopped after three stages
-            in a row: 13.1 s with tiles of 4, 11.0 s with 8 and 18.8 s with
-            16.
+            d = 20 (see ``_MvtCdf``) with opening blocks of 512 points: 10.3 s
+            with tiles of 4, 8.1-8.4 s with 8 and 13.9 s with 16. Tiles of 32
+            with opening blocks of 128 points took 7.4 s, but a call is padded
+            to a whole tile, so one query alone took three times as long.
     """
 
     QUERY = 256
