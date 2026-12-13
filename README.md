@@ -103,6 +103,7 @@ cumulative = metalog.cdf(10.0)           # CDF at x=10
 | Multiple fit methods | Yes (OLS, LASSO, Feasible) | OLS only |
 | Always-feasible fitting (Baucells et al. 2025) | Yes | No |
 | Hyperparameter grid search | Yes (vectorized) | No |
+| Joint distributions with copulas | Yes (empirical beta, Student-t) | No |
 | Serialization (save/load) | Yes | No |
 | Active development | Yes | No |
 
@@ -639,6 +640,74 @@ Metalog: 7 terms, Feasible, lower bound 0
   arrays by an earlier release, needs `term_order=TermOrder.KEELIN_2016`, or
   `convert_term_order(a, TermOrder.KEELIN_2016, TermOrder.METALOG_2)` first.
 
+### Copulas
+
+`metalog_jax.copula` models several variables that move together: it fits a metalog
+to each column of an (n, d) array and a copula to the dependence between the columns,
+so every variable keeps its own shape and bounds. The empirical beta copula, the
+default, follows the data's ranks: pick it when you have enough data to trust its
+dependence as it is, or when you want to condition on ranges of values. The Student-t
+copula is a correlation matrix and degrees of freedom: pick it for less data, a
+compact model, or dependence that extends past the data. It conditions on exact
+values (`ConditionMode.EQUAL`) only; intervals need the empirical beta copula.
+
+`import metalog_jax` doesn't load the subpackage, so import `metalog_jax.copula`
+explicitly:
+
+```python
+from pathlib import Path
+
+import jax.numpy as jnp
+import numpy as np
+from metalog_jax.base import MetalogBoundedness, MetalogFitMethod, MetalogParameters
+from metalog_jax.base import MetalogRandomVariableParameters
+from metalog_jax.copula import ConditionMode, CopulaFamily, MetalogCopula, fit_copula
+from metalog_jax.utils import JaxUniformDistributionParameters
+
+# 1,000 joint observations of two correlated, positive quantities: shape (n, d)
+rng = np.random.default_rng(0)
+normal = rng.multivariate_normal([0.0, 0.0], [[1.0, 0.7], [0.7, 1.0]], size=1000)
+data = np.exp(3.0 + 0.4 * normal)
+
+# One entry for every column. Each variable's ID keys its random stream.
+params = MetalogParameters(
+    boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    method=MetalogFitMethod.Feasible,
+    num_terms=5,
+)
+model = fit_copula(data, params, variable_ids=[101, 205])  # empirical beta (default)
+t_model = fit_copula(data, params, [101, 205], family=CopulaFamily.STUDENT_T)
+
+draws = MetalogRandomVariableParameters(
+    prng_params=JaxUniformDistributionParameters(seed=0), size=5000
+)
+samples = model.rvs(draws)  # shape (5000, 2)
+points = jnp.array([[15.0, 20.0], [25.0, 30.0]])
+print(model.logpdf(points))  # [-6.37503898 -7.7649324 ]
+print(model.cdf(points))  # [0.20495451 0.64987536]
+
+# Fix the first variable at 30 and leave the second free
+scenario = t_model.condition(
+    modes=[ConditionMode.EQUAL, ConditionMode.FREE],
+    lower=[30.0, -jnp.inf],
+    upper=[jnp.inf, jnp.inf],
+)
+median = scenario.ppf(jnp.array([[0.5, 0.5]]))[0, 1]  # of the second, given the first
+print(median)  # 26.85625512972323
+
+model.save(Path("copula.json"))
+restored = MetalogCopula.load(Path("copula.json"))  # an EmpiricalBetaMetalogCopula
+```
+
+`condition` returns a scenario with its own `rvs`, `ppf`, `cdf` and `logpdf`, and
+`ConditionMode.INTERVAL` conditions the empirical beta copula on a range. Each column
+takes its own `MetalogParameters`, `SPTMetalogParameters` or an already fitted
+metalog. A (B, n, d) array fits B datasets in one call. The
+[copulas tutorial](https://github.com/tjefferies/metalog_jax/blob/main/docs/source/copulas.ipynb)
+walks through all of it.
+
 ## Features
 
 ### Full Probability Distribution API
@@ -1045,6 +1114,12 @@ metalog_jax/
 │   ├── analysis.py         # check_feasibility, exact moments
 │   ├── engine.py           # Coefficient layout, modes/anti-modes (Algorithm 1)
 │   └── _exact.py           # Exact rational tables for moments and derivatives
+├── copula/                  # Joint distributions: metalog marginals and a copula
+│   ├── base.py             # MetalogCopula, ConditionalMetalogCopula
+│   ├── empirical_beta.py   # Empirical beta copula and its scenarios
+│   ├── student_t.py        # Student-t copula and its scenarios
+│   ├── enums.py            # CopulaFamily, ConditionMode, estimators
+│   └── fit.py              # fit_copula
 ├── metalog.py              # Metalog, SPTMetalog, fit, fit_spt_metalog
 ├── grid_search.py          # Unified fit_grid for hyperparameter optimization
 └── utils.py                # HDRPRNG, KS distance, DEFAULT_Y, helpers
@@ -1080,11 +1155,13 @@ Interactive notebooks are available in two formats:
 - [Basic Usage](https://github.com/tjefferies/metalog_jax/blob/main/docs/source/basic_usage.ipynb) - Core API and distribution methods
 - [Grid Search](https://github.com/tjefferies/metalog_jax/blob/main/docs/source/fitting_grids.ipynb) - Hyperparameter optimization with `fit_grid`
 - [Feasible Fits](https://github.com/tjefferies/metalog_jax/blob/main/docs/source/feasible_fits.ipynb) - Batch fitting with `MetalogFitMethod.Feasible`
+- [Copulas](https://github.com/tjefferies/metalog_jax/blob/main/docs/source/copulas.ipynb) - Joint distributions with `metalog_jax.copula`
 
 **Marimo Notebooks** (interactive, run locally):
 - `marimo run examples/basic_usage.py`
 - `marimo run examples/fitting_grids.py`
 - `marimo run examples/feasible_fits.py` - Batch fitting with `MetalogFitMethod.Feasible`
+- `marimo run examples/copulas.py` - Joint distributions with `metalog_jax.copula`
 
 ## Contributing
 
