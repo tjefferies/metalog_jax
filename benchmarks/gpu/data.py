@@ -97,8 +97,9 @@ def correlated(
 
     Args:
         seed: The benchmark's seed.
-        stream: Which sample: 0 for the data a model is fitted to, 1 for the points
-            it's evaluated at.
+        stream: Which sample: 0 for the data a model of one dataset is fitted
+            to, 1 for the points it's evaluated at, and 2 + b for dataset b of a
+            batched fit of B > 1 datasets.
         num_rows: n, the number of rows (static).
         dim: d, the number of variables (static).
         correlation: The correlation between the normals of any two variables, in
