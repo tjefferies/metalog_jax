@@ -53,10 +53,10 @@ _FIT_STREAM, _QUERY_STREAM = 0, 1
 # batch has its own stream, apart from the two above
 _BATCH_STREAM = 2
 # The conditional lines' scenario: variable 0 EQUAL at this quantile of its marginal,
-# variable 1 in the INTERVAL above this one, and the rest FREE (research.md R18)
+# variable 1 in the INTERVAL above this one, and the rest FREE
 _EQUAL_PROBABILITY, _INTERVAL_PROBABILITY = 0.5, 0.9
 # Each family's bound variables, from variable 0 on: the mode and the quantile of the
-# marginal its lower end is at. The Student-t takes no INTERVAL (research.md R18).
+# marginal its lower end is at. The Student-t takes no INTERVAL.
 _BOUND_VARIABLES = {
     CopulaFamily.EMPIRICAL_BETA: (
         (ConditionMode.EQUAL, _EQUAL_PROBABILITY),
@@ -65,7 +65,7 @@ _BOUND_VARIABLES = {
     CopulaFamily.STUDENT_T: ((ConditionMode.EQUAL, _EQUAL_PROBABILITY),),
 }
 # The Student-t joint CDF's accuracy target: the largest error estimate a point may
-# have (spec.md FR-024)
+# have
 _CDF_ERROR_TOLERANCE = 1e-4
 
 
