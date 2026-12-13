@@ -42,7 +42,11 @@ checks the conditions as ``condition`` does, and calls the family's
 shapes and the rules every family shares in ``_validate_condition``, which
 loading a saved scenario calls too, then calls the family's hook
 ``_condition_single`` on one (d,) condition, or through ``jax.vmap`` on a
-(K, d) batch. ``ConditionalMetalogCopula`` holds the scenario and its
+(K, d) batch. On a batched model of B fits it conditions each fit on its row
+of (B, d) arrays, or on one shared (d,) condition: side by side through the
+jitted ``_condition_fits`` on a direct call, and one fit after another through
+``_condition_fits_in_turn`` inside a transform, all or nothing either way.
+``ConditionalMetalogCopula`` holds the scenario and its
 evaluators, which run a family's four conditional kernels through the same
 query tiles and marginal conversions as the model's.
 
@@ -69,9 +73,16 @@ Functions:
     _sample_values: Clamped sample logits through each marginal (private).
     _sample_uniforms: Clamped sample logits as uniforms (private).
     _support_ends: Each marginal's support ends on the value scale (private).
+    _has_condition_shape: Whether a condition array's shape is one condition takes (private).
+    _condition_shapes: The shapes condition takes, for its shape errors (private).
     _condition_arrays: Check a condition's dtype and shapes (private).
     _assert_columns: Check (..., d) booleans, naming the first failure (private).
     _validate_condition: The condition checks every family shares (private).
+    _condition_one: Check one condition on one model and build its scenario (private).
+    _condition_row: _condition_one on one fit's packed arguments, for lax.map (private).
+    _condition_fits_in_turn: Condition each fit of a traced batched model in turn (private).
+    _condition_each_fit_alone: Condition each fit alone, for its own error (private).
+    _is_traced: Whether any leaf of the arguments is a JAX tracer (private).
     _conditional_clamp: A scenario's per-variable logit clamp (private).
     _conditional_sample_values: A scenario's clamped samples (private).
     _is_json_int: Whether a parsed JSON value is an integer, not a bool (private).
@@ -115,6 +126,7 @@ import functools
 import importlib
 import json
 import math
+import operator
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -125,6 +137,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import struct
 from jax import lax
+from jax.core import Tracer
 from jax.experimental import checkify
 from jax.typing import ArrayLike
 
@@ -840,8 +853,63 @@ def _support_ends(marginals: Sequence[MetalogBase]) -> tuple[jax.Array, jax.Arra
     )
 
 
+def _has_condition_shape(
+    shape: tuple[int, ...], dim: int, num_fits: int | None
+) -> bool:
+    """Return whether a condition array's shape is one ``condition`` takes.
+
+    Args:
+        shape: The array's shape.
+        dim: The model's ``dim``, d.
+        num_fits: The number of fits B of a batched model, or None for one
+            model.
+
+    Returns:
+        bool: True for (d,), and for (K, d) on one model or (B, d) on a
+        batched model.
+
+    Example:
+        >>> _has_condition_shape((4, 2), 2, None), _has_condition_shape((4, 2), 2, 3)
+        (True, False)
+    """
+    if len(shape) not in _CONDITION_NDIMS or shape[-1] != dim:
+        return False
+    return num_fits is None or len(shape) == 1 or shape[0] == num_fits
+
+
+def _condition_shapes(dim: int, num_fits: int | None) -> str:
+    """Return the shapes ``condition`` takes, as its shape errors name them.
+
+    Args:
+        dim: The model's ``dim``, d.
+        num_fits: The number of fits B of a batched model, or None for one
+            model.
+
+    Returns:
+        str: "(d,) or (K, d)" for one model; for a batched model, (d,) shared
+        by every fit or (B, d), one row per fit.
+
+    Example:
+        >>> _condition_shapes(2, None)
+        '(2,) or (K, 2)'
+        >>> _condition_shapes(2, 3)
+        '(2,), one condition for every fit, or (3, 2), one per fit of the batched model'
+    """
+    if num_fits is None:
+        return f"({dim},) or (K, {dim})"
+    return (
+        f"({dim},), one condition for every fit, or ({num_fits}, {dim}), one per "
+        "fit of the batched model"
+    )
+
+
 def _condition_arrays(
-    dim: int, modes: ArrayLike, lower: ArrayLike, upper: ArrayLike
+    dim: int,
+    modes: ArrayLike,
+    lower: ArrayLike,
+    upper: ArrayLike,
+    *,
+    num_fits: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Return a condition's arrays, after checking their dtype and shapes.
 
@@ -853,15 +921,18 @@ def _condition_arrays(
         modes: The ``ConditionMode`` values, as a list, a NumPy or a JAX array.
         lower: The ``EQUAL`` values and ``INTERVAL`` lower ends.
         upper: The ``INTERVAL`` upper ends.
+        num_fits: The number of fits B of a batched model, whose arrays are
+            (d,) or (B, d); None, the default, for one model, whose arrays are
+            (d,) or (K, d).
 
     Returns:
         tuple[jax.Array, jax.Array, jax.Array]: ``modes`` as an integer array,
-        and ``lower`` and ``upper`` as float64 arrays, each of shape (d,) or
-        (K, d).
+        and ``lower`` and ``upper`` as float64 arrays, each of shape (d,), or
+        (K, d) or (B, d).
 
     Raises:
-        ValueError: If ``modes`` isn't integer, an array's shape isn't (d,) or
-            (K, d), or the three shapes differ.
+        ValueError: If ``modes`` isn't integer, an array's shape isn't one of
+            those, or the three shapes differ.
 
     Example:
         >>> modes, lower, upper = _condition_arrays(2, [0, 1], [0.0, 1.5], [0, 0])
@@ -877,9 +948,10 @@ def _condition_arrays(
         "upper": jnp.asarray(upper, dtype=jnp.float64),
     }
     for name, array in arrays.items():
-        if array.ndim not in _CONDITION_NDIMS or array.shape[-1] != dim:
+        if not _has_condition_shape(array.shape, dim, num_fits):
             raise ValueError(
-                f"{name} must have shape ({dim},) or (K, {dim}), got {array.shape}"
+                f"{name} must have shape {_condition_shapes(dim, num_fits)}, "
+                f"got {array.shape}"
             )
     shapes = {array.shape for array in arrays.values()}
     if len(shapes) != 1:
@@ -981,6 +1053,138 @@ def _validate_condition(
     _assert_columns(
         ~interval | overlaps, _INTERVAL_OFF_SUPPORT, lower, upper, low_end, high_end
     )
+
+
+def _condition_one(
+    model: "MetalogCopula", modes: jax.Array, lower: jax.Array, upper: jax.Array
+) -> "ConditionalMetalogCopula":
+    """Check one (d,) condition on one model, then build its scenario.
+
+    These are the steps of ``condition`` on one model, in its order: the
+    marginals' fits, the rules every family shares, then the family's hook.
+    ``_condition_fits`` runs them on each fit of a batched model.
+
+    Args:
+        model: One model, every leaf unbatched.
+        modes: The (d,) integer ``ConditionMode`` values.
+        lower: The (d,) float64 ``EQUAL`` values and ``INTERVAL`` lower ends.
+        upper: The (d,) float64 ``INTERVAL`` upper ends.
+
+    Returns:
+        ConditionalMetalogCopula: The family's scenario.
+
+    Raises:
+        ValueError: On a direct call, if a check fails.
+        checkify.JaxRuntimeError: Under a transform, for the same values, or
+            if a marginal's fit is infeasible.
+        NotFittedError: If a marginal has no coefficients.
+    """  # noqa: DOC502 -- the checks and the family's hook raise these
+    model._assert_marginals_fitted()
+    _validate_condition(model.marginals, modes, lower, upper)
+    return model._condition_single(modes, lower, upper)
+
+
+# condition on a batched model of B fits, on a direct call: _condition_one on
+# each fit side by side, with (B, d) arrays, each fit's checks functionalized
+# where they run. It is jitted here, once, so new condition values never
+# compile anew (FR-012); a failed check comes back as an error that condition
+# turns into the failing fit's own error.
+_condition_fits = jax.jit(jax.vmap(checkify.checkify(_condition_one)))
+
+
+def _condition_row(
+    arguments: tuple["MetalogCopula", jax.Array, jax.Array, jax.Array],
+) -> "ConditionalMetalogCopula":
+    """Run ``_condition_one`` on one fit's arguments, packed for ``lax.map``.
+
+    Args:
+        arguments: One fit, and its (d,) modes, lower and upper.
+
+    Returns:
+        ConditionalMetalogCopula: The fit's scenario.
+    """
+    return _condition_one(*arguments)
+
+
+_checked_condition_row = checkify.checkify(_condition_row)
+
+
+def _condition_fits_in_turn(
+    model: "MetalogCopula", modes: jax.Array, lower: jax.Array, upper: jax.Array
+) -> "ConditionalMetalogCopula":
+    """Condition each fit of a batched model inside a transform, in turn.
+
+    ``checkify`` can't functionalize a ``jax.vmap`` of a ``lax.while_loop``,
+    and the Student-t quantile is such a loop, so a traced batch isn't
+    vmapped: ``lax.map`` conditions one fit after another. Each fit's checks
+    are functionalized where they run, and one check after the map fails if
+    any fit's did, so the caller's ``checkify.checkify`` gets one error for
+    the batch and no scenario is used without it (FR-011, FR-025).
+
+    Args:
+        model: The batched model, every leaf with a leading B axis.
+        modes: The (B, d) integer modes, row b for fit b.
+        lower: The (B, d) float64 values and lower ends.
+        upper: The (B, d) float64 upper ends.
+
+    Returns:
+        ConditionalMetalogCopula: The scenario, every leaf with a leading B
+        axis.
+
+    Raises:
+        checkify.JaxRuntimeError: Through the caller's ``checkify.checkify``,
+            if any fit's condition fails a check.
+    """  # noqa: DOC502 -- check_error raises it once the caller functionalizes it
+    error, scenario = lax.map(_checked_condition_row, (model, modes, lower, upper))
+    checkify.check_error(error)
+    return scenario
+
+
+def _condition_each_fit_alone(
+    model: "MetalogCopula", modes: jax.Array, lower: jax.Array, upper: jax.Array
+) -> None:
+    """Condition each fit of a batched model alone, in order, for its error.
+
+    ``condition`` calls this once ``_condition_fits`` has failed, so the first
+    fit whose (d,) row fails raises the error that fit's ``condition`` gives
+    alone, of the same type and with the same message (FR-011, FR-025).
+
+    Args:
+        model: The batched model, every leaf with a leading B axis.
+        modes: The (B, d) integer modes, row b for fit b.
+        lower: The (B, d) float64 values and lower ends.
+        upper: The (B, d) float64 upper ends.
+
+    Raises:
+        ValueError: If a fit's condition fails a check, as that fit alone.
+        checkify.JaxRuntimeError: If a fit's marginal is infeasible, as that
+            fit alone.
+        NotFittedError: If a marginal has no coefficients.
+    """  # noqa: DOC502 -- each fit's condition raises these
+    for b in range(modes.shape[0]):
+        fit = jax.tree.map(operator.itemgetter(b), model)
+        fit.condition(modes[b], lower[b], upper[b])
+
+
+def _is_traced(*trees: object) -> bool:
+    """Return whether any leaf of the pytrees is a JAX tracer.
+
+    Args:
+        *trees: The pytrees to look through.
+
+    Returns:
+        bool: True inside ``jax.jit``, ``jax.vmap`` or another transform of a
+        function that was given one of the leaves.
+
+    Example:
+        >>> import jax
+        >>> import jax.numpy as jnp
+        >>> seen = []
+        >>> _ = jax.jit(lambda x: seen.append(_is_traced(x)) or x)(0.0)
+        >>> _is_traced(jnp.zeros(2)), seen
+        (False, [True])
+    """
+    return any(isinstance(leaf, Tracer) for leaf in jax.tree.leaves(trees))
 
 
 def _conditional_clamp(
@@ -1576,8 +1780,10 @@ class MetalogCopula:
         through ``assert_condition`` with ``ValueError``, and returns its
         ``ConditionalMetalogCopula`` subclass with ``parent=self`` and the three
         arrays as given. It must be traceable: ``condition`` runs it under
-        ``jax.vmap`` for a batch, and callers run it under ``jax.jit`` and
-        ``jax.eval_shape``, with ``modes`` a traced leaf.
+        ``jax.vmap`` for a batch, and on each fit of a batched model under
+        ``jax.jit`` of ``jax.vmap``, or ``lax.map``, of ``checkify.checkify``;
+        callers run it under ``jax.jit`` and ``jax.eval_shape``, with ``modes``
+        a traced leaf.
 
         Args:
             modes: The (d,) integer ``ConditionMode`` values.
@@ -1981,7 +2187,7 @@ class MetalogCopula:
     def condition(
         self, modes: ArrayLike, lower: ArrayLike, upper: ArrayLike
     ) -> "ConditionalMetalogCopula":
-        """Condition the model on a scenario, or on a batch of K scenarios.
+        """Condition the model on a scenario, or each fit of a batched model.
 
         Variable j is ``FREE`` (unconditioned), ``EQUAL`` to ``lower[j]``, or
         in the ``INTERVAL`` (``lower[j]``, ``upper[j]``], whose ends may be
@@ -1991,45 +2197,71 @@ class MetalogCopula:
         arrays as given, never clipped. An interval that partly overlaps the
         support is clipped to it silently.
 
-        ``modes`` is a traced leaf, so a new pattern of modes doesn't compile
-        anew (FR-022). With (K, d) arrays the result is a ``jax.vmap`` of the
-        single-condition path: every leaf of the batched scenario, the
-        parent's included, carries a leading K axis, so slice k matches
-        conditioning on row k alone, and the batch is used through
-        ``jax.vmap`` and can't be saved. Its memory is K times one scenario's,
-        the parent's leaves included: for the empirical beta family each
-        scenario caches d x (2 n_pad + 1) lattice weights, about 42 MB at
+        The model decides what the arrays' shapes mean, never the arrays:
+
+        - One model takes (d,) arrays, one condition, or (K, d) arrays, a
+          batch of K conditions of this one model (FR-022).
+        - A batched model of B fits, such as one from ``fit_copula`` on
+          (B, n, d) data or ``jax.vmap`` of a fit, takes (d,) arrays, one
+          condition shared by every fit, or (B, d) arrays, row b for fit b.
+          A batched model is told apart by ``variable_ids`` of shape (B, d),
+          as ``dumps`` tells it apart.
+
+        A batched result has a leading batch axis, K or B, on every leaf, the
+        parent's and the stored ``modes``, ``lower`` and ``upper`` included
+        (a shared (d,) condition is stored as its row repeated B times), so
+        slice k or b matches conditioning that one model on that one
+        condition alone. Its methods are called through ``jax.vmap`` over the
+        scenario, and it can't be saved. Its memory is K or B times one
+        scenario's, the parent's leaves included: for the empirical beta family
+        each scenario caches d x (2 n_pad + 1) lattice weights, about 42 MB at
         n_pad = 131,072 and d = 20 (research.md R21).
 
+        A batched model is conditioned all or nothing (FR-011): if any fit's
+        condition fails a check, the call raises the error that fit's
+        condition gives alone, of the same type and with the same message, and
+        returns no scenario. That path is compiled once per B, d, family and
+        dtype; new values, bounds and patterns of modes don't compile anew
+        (FR-012). Under ``checkify.checkify(jax.jit(...))`` a failed fit comes
+        back as one checkify error for the batch.
+
+        ``modes`` is a traced leaf, so a new pattern of modes doesn't compile
+        anew (FR-022).
+
         Args:
-            modes: The (d,) or (K, d) ``ConditionMode`` values, as a list (of
-                integers or members), a NumPy or a JAX integer array.
+            modes: The ``ConditionMode`` values, as a list (of integers or
+                members), a NumPy or a JAX integer array: (d,) or (K, d) on one
+                model, (d,) or (B, d) on a batched model of B fits.
             lower: The ``EQUAL`` values and ``INTERVAL`` lower ends, of the same
                 shape.
             upper: The ``INTERVAL`` upper ends, of the same shape.
 
         Returns:
             ConditionalMetalogCopula: The family's scenario, batched when the
-            input is.
+            input or the model is.
 
         Raises:
             ValueError: If ``modes`` isn't integer, or the arrays' shapes aren't
-                one (d,) or (K, d), even when the call is traced; or, on a
+                one of those above, even when the call is traced; or, on a
                 direct call, if a mode isn't a ``ConditionMode`` value, an
                 ``EQUAL`` value isn't strictly inside its marginal's support
                 (a bound is outside), an ``INTERVAL`` has lower >= upper or
                 misses the support, or the family's own check fails.
             checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
                 Under ``jax.jit`` the call needs ``checkify.checkify``.
-            NotImplementedError: If the model is batched; condition each model
-                of the batch through ``jax.vmap`` instead.
+            NotImplementedError: If the model has more than one batch axis;
+                condition such a batch through ``jax.vmap`` over its outer axes.
             NotFittedError: If a marginal has no coefficients.
         """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
-        if jnp.ndim(self.variable_ids) != 1:
+        batch_shape = self._fit_batch_shape()
+        if len(batch_shape) > 1:
             raise NotImplementedError(
-                "condition takes one model; condition a batched model through "
-                "jax.vmap over the model"
+                f"condition takes one model or a batch of fits, but variable_ids "
+                f"has shape {jnp.shape(self.variable_ids)}; condition a nested "
+                "batch through jax.vmap over its outer axes"
             )
+        if batch_shape:
+            return self._condition_batch(modes, lower, upper)
         modes, lower, upper = _condition_arrays(self.dim, modes, lower, upper)
         self._assert_marginals_fitted()
         _validate_condition(self.marginals, modes, lower, upper)
@@ -2038,6 +2270,60 @@ class MetalogCopula:
         return jax.vmap(type(self)._condition_single, in_axes=(None, 0, 0, 0))(
             self, modes, lower, upper
         )
+
+    def _fit_batch_shape(self) -> tuple[int, ...]:
+        """Return the model's batch axes: (B,) for a batch of B fits, () for one.
+
+        A batched model, from ``fit_copula`` on (B, n, d) data or ``jax.vmap``
+        of a fit, has a leading batch axis on every leaf, ``variable_ids``
+        included, so its IDs have a shape other than (d,).
+
+        Returns:
+            tuple[int, ...]: The axes of ``variable_ids`` before its last.
+        """
+        return tuple(jnp.shape(self.variable_ids)[:-1])
+
+    def _condition_batch(
+        self, modes: ArrayLike, lower: ArrayLike, upper: ArrayLike
+    ) -> "ConditionalMetalogCopula":
+        """Condition each fit of a batched model, all or nothing.
+
+        The arrays become (B, d), a (d,) condition repeated for every fit. On a
+        direct call ``_condition_fits`` conditions every fit at once, and a
+        failed check sends each fit through ``condition`` alone, so the first
+        that fails raises its own error. Inside a transform
+        ``_condition_fits_in_turn`` conditions the fits one after another, and
+        the batch's error goes to the caller's ``checkify.checkify``.
+
+        Args:
+            modes: The (d,) or (B, d) modes.
+            lower: The values and lower ends, of the same shape.
+            upper: The upper ends, of the same shape.
+
+        Returns:
+            ConditionalMetalogCopula: The scenario, every leaf with a leading B
+            axis.
+
+        Raises:
+            ValueError: If the shapes are wrong; or if a fit's condition fails
+                a check, as that fit alone.
+            checkify.JaxRuntimeError: If a fit's marginal is infeasible, as
+                that fit alone; the batch's own error, if no fit fails alone;
+                or, under a transform, the batch's error.
+            NotFittedError: If a marginal has no coefficients.
+        """  # noqa: DOC502, DOC503 -- the helpers raise these on its behalf
+        (num_fits,) = self._fit_batch_shape()
+        arrays = _condition_arrays(self.dim, modes, lower, upper, num_fits=num_fits)
+        rows = [jnp.broadcast_to(array, (num_fits, self.dim)) for array in arrays]
+        if _is_traced(self, rows):
+            return _condition_fits_in_turn(self, *rows)
+        error, scenario = _condition_fits(self, *rows)
+        if error.get() is not None:
+            _condition_each_fit_alone(self, *rows)
+            # Compiled for the batch, a check on its edge can round differently
+            # from the fit alone: still no partial batch
+            error.throw()
+        return scenario
 
     # Saving and loading (contracts/json-format.md)
 
@@ -2062,7 +2348,7 @@ class MetalogCopula:
                 or ``SPTMetalog``, or a saved value is NaN or infinite.
         """
         shape = jnp.shape(self.variable_ids)
-        if shape != (self.dim,):
+        if self._fit_batch_shape():
             raise ValueError(
                 f"dumps saves one model, but variable_ids has shape {shape}, not "
                 f"({self.dim},): a batched model can't be serialized; save each "
@@ -2214,7 +2500,8 @@ class ConditionalMetalogCopula:
     ordinary pytree node, and ``modes``, ``lower`` and ``upper`` are leaves, so
     the scenario is a ``jax.jit`` argument, and a new pattern of modes doesn't
     compile anew (FR-022). A batch of K conditions has a leading K axis on
-    every leaf, the parent's included, and is used through ``jax.vmap``. Each
+    every leaf, the parent's included, and is used through ``jax.vmap``; so is
+    the scenario of a batched model of B fits, with a leading B axis. Each
     family's subclass adds its cached leaves, computed by ``condition``.
 
     The evaluators live here, on the logit scale (research.md R20), and run
@@ -2635,9 +2922,9 @@ class ConditionalMetalogCopula:
         output reads. No cached leaf is written: ``loads`` recomputes them. The
         file holds only standard JSON tokens.
 
-        A batched scenario, from (K, d) conditions, has a leading batch axis
-        on every leaf; it is detected by ``modes`` having a shape other than
-        (d,), and rejected.
+        A batched scenario, from (K, d) conditions or a batched model of B
+        fits, has a leading batch axis on every leaf; it is detected by
+        ``modes`` having a shape other than (d,), and rejected.
 
         Returns:
             str: The JSON.

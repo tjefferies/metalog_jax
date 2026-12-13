@@ -26,7 +26,9 @@ and boundary classes at the end check the support at the bounds, partial
 overlap, rejected conditions (FR-025), and accuracy and validity under tail
 intervals (FR-023). The batch classes last check (K, d) conditions against
 the K conditions one at a time, and (d,) and (B, d) conditions on a batched
-model of B fits against each fit conditioned alone (FR-022, FR-011).
+model of B fits against each fit conditioned alone (FR-022, FR-011), then the
+batched model's errors, shapes, checkified jax.jit route and compilations
+(FR-011, FR-012, FR-025).
 
 Row weights are compared after normalization, log_weights - log_normalizer:
 the reference's raw weights include log(1/n), and the scenario's needn't.
@@ -40,6 +42,7 @@ import functools
 import itertools
 import math
 import re
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -64,6 +67,7 @@ from metalog_jax.copula.fit import fit_copula
 from metalog_jax.metalog import fit
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
 from tests.unit.copula import reference
+from tests.unit.copula.test_fit import _compilations
 
 _FREE = ConditionMode.FREE.value
 _EQUAL = ConditionMode.EQUAL.value
@@ -2623,6 +2627,144 @@ class BatchedModelTest(parameterized.TestCase):
         batched = _fit_batch_scenario(route, shape)
         with self.assertRaises(ValueError):
             batched.dumps()
+
+
+# A row of the per-fit condition that only fit 1 gets wrong: its lognormal
+# column EQUAL to a value below the column's lower bound, 0.
+_FIT_BATCH_BAD_FIT = 1
+_FIT_BATCH_BAD_VALUE = -1.0
+# Shapes a batched model of B = 3 fits rejects: K = 2 rows, and a (B, K, d)
+# batch of batches.
+_FIT_BATCH_WRONG_SHAPES = (
+    ("two_rows", (2, _FIT_BATCH_DIM)),
+    ("batch_of_batches", (_FIT_BATCH_SIZE, 2, _FIT_BATCH_DIM)),
+)
+# The batch conditioned in a transform runs its fits one after another, not
+# side by side, so the cached leaves may differ from the direct call's by
+# rounding, and by no more.
+_IN_TURN_RTOL = 1e-12
+
+
+def _fit_batch_bad_rows():
+    """The per-fit condition with fit 1's lognormal EQUAL value below 0.
+
+    Returns:
+        tuple[jax.Array, jax.Array, jax.Array]: The (B, d) modes, lower and
+        upper.
+    """
+    lower = _FIT_BATCH_LOWER.copy()
+    lower[_FIT_BATCH_BAD_FIT, _LOGNORMAL_COLUMN] = _FIT_BATCH_BAD_VALUE
+    return tuple(
+        jnp.asarray(array) for array in (_FIT_BATCH_MODES, lower, _FIT_BATCH_UPPER)
+    )
+
+
+def _assert_trees_close(first, second, rtol):
+    """Assert that two pytrees have one structure and leaves within rtol.
+
+    Args:
+        first: A pytree.
+        second: Another pytree.
+        rtol: The relative tolerance of each leaf.
+    """
+    first_leaves, first_tree = jax.tree.flatten(first)
+    second_leaves, second_tree = jax.tree.flatten(second)
+    assert first_tree == second_tree, (first_tree, second_tree)
+    for first_leaf, second_leaf in zip(first_leaves, second_leaves, strict=True):
+        np.testing.assert_allclose(first_leaf, second_leaf, rtol=rtol, atol=0)
+
+
+class BatchedModelChecksTest(parameterized.TestCase):
+    """A batched model's condition: its shapes, its errors, jit and compiling.
+
+    A bad row fails the whole batch with the error that fit gives alone and
+    returns no scenario (FR-011, FR-025); a shape that is neither (d,) nor
+    (B, d) is a ValueError naming both, even under jax.jit; the call works under
+    a checkified jax.jit; and new condition values compile nothing (FR-012).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the batched model of the B datasets."""
+        super().setUpClass()
+        cls.model = _fit_batch_model(_BATCH_FIT)
+
+    def test_one_bad_row_raises_the_error_of_that_fit_alone(self):
+        """A bad row of one fit raises that fit's own ValueError, no scenario."""
+        modes, lower, upper = _fit_batch_bad_rows()
+        b = _FIT_BATCH_BAD_FIT
+        fit = _batch_slice(self.model, b)
+        with self.assertRaisesRegex(ValueError, "must lie above") as alone:
+            fit.condition(modes[b], lower[b], upper[b])
+        with self.assertRaises(ValueError) as in_batch:
+            self.model.condition(modes, lower, upper)
+        # checkify.JaxRuntimeError is a ValueError, so compare the exact types
+        self.assertIs(type(in_batch.exception), type(alone.exception))
+        self.assertEqual(str(in_batch.exception), str(alone.exception))
+
+    def test_a_batch_error_no_fit_gives_alone_still_fails_the_batch(self):
+        """If every fit passes alone, the batch's own error is raised."""
+
+        def failing_only_in_a_batch(*_):
+            # Stands for a check on its edge, which the batch's rounding can
+            # fail while every fit alone passes
+            return checkify.checkify(
+                lambda: checkify.check(jnp.array(False), "fails only in a batch")
+            )()
+
+        modes, lower, upper = _fit_batch_condition(_PER_FIT)
+        with (
+            mock.patch.object(base, "_condition_fits", failing_only_in_a_batch),
+            self.assertRaisesRegex(checkify.JaxRuntimeError, "fails only in a batch"),
+        ):
+            self.model.condition(
+                jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper)
+            )
+
+    @parameterized.named_parameters(*_FIT_BATCH_WRONG_SHAPES)
+    def test_a_wrong_shape_raises_value_error_naming_both_shapes(self, shape):
+        """Neither (d,) nor (B, d): a ValueError naming both, also under jit."""
+        modes = jnp.full(shape, _FREE)
+        bounds = jnp.zeros(shape)
+        expected = re.escape(f"({_FIT_BATCH_DIM},), one condition for every fit")
+        with self.assertRaisesRegex(ValueError, expected):
+            self.model.condition(modes, bounds, bounds)
+        with self.assertRaisesRegex(ValueError, re.escape(f"({_FIT_BATCH_SIZE}, ")):
+            jax.jit(_condition_call)(self.model, modes, bounds, bounds)
+
+    @parameterized.named_parameters(("shared", _SHARED), ("per_fit", _PER_FIT))
+    def test_checkified_jit_matches_the_direct_call(self, shape):
+        """Under checkify(jax.jit(...)) the scenario is the direct call's."""
+        modes, lower, upper = (
+            jnp.asarray(array) for array in _fit_batch_condition(shape)
+        )
+        checked = checkify.checkify(jax.jit(_condition_call))
+        error, scenario = checked(self.model, modes, lower, upper)
+        self.assertIsNone(error.get())
+        _assert_trees_close(
+            scenario, _fit_batch_scenario(_BATCH_FIT, shape), _IN_TURN_RTOL
+        )
+
+    def test_checkified_jit_reports_one_bad_row(self):
+        """Under checkify(jax.jit(...)) one bad row is the batch's error."""
+        checked = checkify.checkify(jax.jit(_condition_call))
+        error, _ = checked(self.model, *_fit_batch_bad_rows())
+        with self.assertRaisesRegex(checkify.JaxRuntimeError, "must lie above"):
+            error.throw()
+
+    def test_new_values_and_patterns_compile_nothing(self):
+        """Once conditioned, new values, patterns and a shared row compile nothing."""
+        shared = tuple(jnp.asarray(array) for array in _fit_batch_condition(_SHARED))
+        per_fit = tuple(jnp.asarray(array) for array in _fit_batch_condition(_PER_FIT))
+        # Rows rolled: every fit gets a new pattern of modes and new values
+        rolled = tuple(jnp.roll(array, 1, axis=0) for array in per_fit)
+        rolled_row = tuple(array[1] for array in rolled)
+        self.model.condition(*shared)
+        self.model.condition(*per_fit)
+        with _compilations() as compiled:
+            self.model.condition(*rolled)
+            self.model.condition(*rolled_row)
+        self.assertEqual(compiled, [])
 
 
 if __name__ == "__main__":

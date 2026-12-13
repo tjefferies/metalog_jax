@@ -24,7 +24,6 @@ Classes:
 
 Functions:
     fit_copula: Fit metalog marginals and a copula to a sample or a batch of samples.
-    _is_traced: Whether any leaf of the arguments is a JAX tracer (private).
     _fit_dataset: Fit one (n, d) dataset (private).
     _fit_batch: Fit a (B, n, d) batch on a direct call, vmapped (private).
     _batch_marginals: Check and fit a batch's marginals, all or nothing (private).
@@ -87,7 +86,6 @@ import chex
 import jax
 import jax.numpy as jnp
 from jax import lax
-from jax.core import Tracer
 from jax.experimental import checkify
 from jax.typing import ArrayLike
 
@@ -104,7 +102,7 @@ from metalog_jax.copula._ranks import (
     pad_rows,
     padded_row_count,
 )
-from metalog_jax.copula.base import _check_sizes, _validate_stream_ids
+from metalog_jax.copula.base import _check_sizes, _is_traced, _validate_stream_ids
 from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
 from metalog_jax.copula.enums import CopulaFamily, DegreesOfFreedomMethod
 from metalog_jax.copula.student_t import (
@@ -180,7 +178,9 @@ def fit_copula(
     versions, and its marginal coefficients are within 1e-7 of the largest
     coefficient, the Feasible solver's tolerance across batch sizes (FR-011,
     research.md R22). Call a batched model's methods through ``jax.vmap`` over
-    the model; it can't be serialized.
+    the model, except ``condition``, which takes the batched model directly
+    and returns a scenario of every fit, itself used through ``jax.vmap``. A
+    batched model can't be serialized.
 
     A batched fit is all or nothing. If any dataset fails a check or gives a
     marginal that fails its certificate, the call raises the error that
@@ -348,19 +348,6 @@ class _CopulaOptions(NamedTuple):
     df: chex.Numeric | None
     variable_ids: jax.Array
     row_stream_id: chex.Numeric | None
-
-
-def _is_traced(*trees: object) -> bool:
-    """Return whether any leaf of the pytrees is a JAX tracer.
-
-    Args:
-        *trees: The pytrees to look through.
-
-    Returns:
-        bool: True inside ``jax.jit``, ``jax.vmap`` or another transform of a
-        function that was given one of the leaves.
-    """
-    return any(isinstance(leaf, Tracer) for leaf in jax.tree.leaves(trees))
 
 
 def _fit_dataset(

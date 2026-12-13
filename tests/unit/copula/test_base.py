@@ -1397,12 +1397,14 @@ class ConditionTest(parameterized.TestCase):
         with self.assertRaisesRegex(NotImplementedError, "_Concrete"):
             _model().condition(*_arrays(_VALID_CONDITIONS["mixed"]))
 
-    def test_batched_model_raises_not_implemented_error(self):
-        """A batched model is conditioned through jax.vmap, not directly."""
+    def test_nested_batch_raises_not_implemented_error(self):
+        """A model with two batch axes is conditioned through jax.vmap."""
         model = _independence(_Conditionable)
-        batched = jax.tree.map(lambda leaf: jnp.stack([leaf, leaf]), model)
-        with self.assertRaises(NotImplementedError):
-            batched.condition(*_arrays(_VALID_CONDITIONS["mixed"]))
+        nested = jax.tree.map(
+            lambda leaf: jnp.broadcast_to(leaf, (3, 2, *jnp.shape(leaf))), model
+        )
+        with self.assertRaisesRegex(NotImplementedError, "jax.vmap"):
+            nested.condition(*_arrays(_VALID_CONDITIONS["mixed"]))
 
     def test_dispatches_to_the_family_and_stores_as_given(self):
         """The family's scenario holds the model and the arrays as given."""

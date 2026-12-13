@@ -25,7 +25,8 @@ and every mode ``EQUAL`` (FR-021), rejected conditions (FR-023, FR-025), (K, d)
 batches against the conditions one at a time (FR-022), a batched model of B
 fits conditioned on (d,) arrays, shared by every fit, and on (B, d) arrays, one
 per fit (FR-011, FR-022), one compiled function for every mask (FR-022), and
-working memory (FR-015).
+working memory (FR-015). The last class checks the batched model's errors, its
+checkified jax.jit route and its compilations (FR-011, FR-012, FR-025).
 
 "Identical" means bit-for-bit, asserted with ``numpy.testing.assert_array_equal``
 (research.md R22); "matches" means within a contracts § Tolerances tolerance.
@@ -55,6 +56,7 @@ from metalog_jax.copula.student_t import StudentTConditionalMetalogCopula
 from metalog_jax.metalog import fit
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
 from tests.unit.copula import reference
+from tests.unit.copula.test_fit import _compilations
 
 _FREE = ConditionMode.FREE.value
 _EQUAL = ConditionMode.EQUAL.value
@@ -1486,6 +1488,94 @@ class WorkingMemoryTest(parameterized.TestCase):
             self._temp_bytes(method, _MANY_QUERIES),
             self._temp_bytes(method, _FEW_QUERIES),
         )
+
+
+# Fit 1 of the batched model given an INTERVAL on its column 0, which is
+# lower-bounded at 0: inside the support, so only the family rejects it.
+_BAD_FIT = 1
+_BAD_INTERVAL = (0.1, 0.5)
+# The batch conditioned in a transform runs its fits one after another, not
+# side by side, so the cached leaves may differ from the direct call's by
+# rounding, and by no more.
+_IN_TURN_RTOL = 1e-12
+
+
+def _bad_fit_rows():
+    """The per-fit condition with an INTERVAL on fit 1's column 0.
+
+    Returns:
+        tuple[jax.Array, jax.Array, jax.Array]: The (B, d) modes, lower and
+        upper.
+    """
+    _, rows = _fit_condition("per_fit")
+    modes, lower, upper = (np.array(array) for array in rows)
+    modes[_BAD_FIT, 0] = _INTERVAL
+    lower[_BAD_FIT, 0], upper[_BAD_FIT, 0] = _BAD_INTERVAL
+    return tuple(jnp.asarray(array) for array in (modes, lower, upper))
+
+
+class BatchedModelChecksTest(parameterized.TestCase):
+    """A batched model's condition: one bad fit, jit and compiling.
+
+    A rejected row fails the whole batch with the error that fit gives alone
+    and returns no scenario (FR-011, FR-025). Under a checkified jax.jit the
+    fits are conditioned one after another, since checkify can't take a
+    jax.vmap of the t quantile's while-loop, and give the direct call's
+    scenario. New condition values compile nothing (FR-012).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the batched model of the B datasets."""
+        super().setUpClass()
+        cls.model = _batched_model()
+
+    def test_one_interval_raises_the_error_of_that_fit_alone(self):
+        """An INTERVAL in one fit's row raises that fit's own ValueError."""
+        modes, lower, upper = _bad_fit_rows()
+        fit = _member(self.model, _BAD_FIT)
+        with self.assertRaisesRegex(ValueError, _EMPIRICAL_BETA_MESSAGE) as alone:
+            fit.condition(modes[_BAD_FIT], lower[_BAD_FIT], upper[_BAD_FIT])
+        with self.assertRaises(ValueError) as in_batch:
+            self.model.condition(modes, lower, upper)
+        # checkify.JaxRuntimeError is a ValueError, so compare the exact types
+        self.assertIs(type(in_batch.exception), type(alone.exception))
+        self.assertEqual(str(in_batch.exception), str(alone.exception))
+
+    @parameterized.named_parameters(*_FIT_CONDITION_KINDS)
+    def test_checkified_jit_matches_the_direct_call(self, kind):
+        """Under checkify(jax.jit(...)) the scenario is the direct call's."""
+        given, _ = _fit_condition(kind)
+        checked = checkify.checkify(jax.jit(_condition_call))
+        error, scenario = checked(self.model, *(jnp.asarray(a) for a in given))
+        self.assertIsNone(error.get())
+        direct, _ = _batched_model_case(kind)
+        np.testing.assert_array_equal(scenario.df, direct.df)
+        for leaf, expected in zip(
+            jax.tree.leaves(scenario), jax.tree.leaves(direct), strict=True
+        ):
+            np.testing.assert_allclose(leaf, expected, rtol=_IN_TURN_RTOL, atol=0)
+
+    def test_checkified_jit_reports_one_interval(self):
+        """Under checkify(jax.jit(...)) one INTERVAL is the batch's error."""
+        checked = checkify.checkify(jax.jit(_condition_call))
+        error, _ = checked(self.model, *_bad_fit_rows())
+        with self.assertRaisesRegex(checkify.JaxRuntimeError, _EMPIRICAL_BETA_MESSAGE):
+            error.throw()
+
+    def test_new_values_and_patterns_compile_nothing(self):
+        """Once conditioned, new values, patterns and a shared row compile nothing."""
+        shared = tuple(jnp.asarray(a) for a in _fit_condition("shared")[0])
+        per_fit = tuple(jnp.asarray(a) for a in _fit_condition("per_fit")[0])
+        # Rows rolled: every fit gets a new pattern of modes and new values
+        rolled = tuple(jnp.roll(array, 1, axis=0) for array in per_fit)
+        rolled_row = tuple(array[1] for array in rolled)
+        self.model.condition(*shared)
+        self.model.condition(*per_fit)
+        with _compilations() as compiled:
+            self.model.condition(*rolled)
+            self.model.condition(*rolled_row)
+        self.assertEqual(compiled, [])
 
 
 if __name__ == "__main__":
