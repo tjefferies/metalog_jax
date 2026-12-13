@@ -59,7 +59,7 @@ library:
   model's methods compile anew for them too;
 - whether ``df`` or ``row_stream_id`` is given (``df`` sets the static
   ``df_method``, so a model fitted with ``df`` and one fitted without it
-  compile their methods apart), and an input array's dtype.
+  compile their methods apart), and an input array's dtype (or weak type).
 
 Inside a caller's ``jax.jit`` nothing here compiles on its own: the caller's
 function compiles once for each set of argument shapes, dtypes and static
