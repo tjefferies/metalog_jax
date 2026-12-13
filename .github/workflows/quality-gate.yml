@@ -217,6 +217,10 @@ jobs:
       # Cache every compilation, not only those over a second; the suite writes
       # about 50 MB. (Capping it with JAX_COMPILATION_CACHE_MAX_SIZE needs the
       # filelock package, which isn't installed; without it nothing is cached.)
+      # Each pytest-xdist worker keeps its own cache in .jax-cache/<worker id>
+      # (gw0, gw1, ...; set in tests/conftest.py), because JAX writes an entry
+      # in place and a worker sharing the directory could read one half written.
+      # actions/cache saves and restores the whole .jax-cache directory.
       JAX_COMPILATION_CACHE_DIR: .jax-cache
       JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: "0"
     steps:
