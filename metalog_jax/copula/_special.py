@@ -597,6 +597,11 @@ def _beta_tail(
     is used instead. (BGRAT is an expansion in powers of log x, so it is kept
     away from small x.)
 
+    BGRAT runs only in a tile with a point that needs it, which spares about
+    two fifths of the cost where no point does: an empirical beta sample's
+    shapes R and n + 1 - R need it only at the lattice's ends, R = 1 or n.
+    A point's result is the same either way (``test_special``).
+
     Args:
         a: First shape parameter.
         b: Second shape parameter.
@@ -614,7 +619,11 @@ def _beta_tail(
     )
     prefactor = jnp.exp(_log_beta_prefactor(a, b, x, y) - log_unit)
     continued = prefactor * _beta_continued_fraction(a, b, x) / a
-    asymptotic = _bgrat(a, b, x, y, log_unit)
+    asymptotic = lax.cond(
+        jnp.any(use_asymptotic),
+        lambda: _bgrat(a, b, x, y, log_unit),
+        lambda: jnp.zeros_like(x),
+    )
     return jnp.where(use_asymptotic, asymptotic, continued)
 
 
@@ -678,12 +687,12 @@ def _t_beta_tail(
     fraction, or BGRAT where a is at least
     ``_InverseBeta.ASYMPTOTIC_MIN_LARGE_SHAPE``, b at most
     ``_InverseBeta.ASYMPTOTIC_MAX_SMALL_SHAPE`` and x at least 1/2, so b is
-    1/2 there. Three things make it cheaper: each point stops taking
+    1/2 there. Two things make it cheaper: each point stops taking
     continued-fraction terms once they settle
-    (``_settling_continued_fraction``), and BGRAT's points take none; BGRAT
-    uses the coefficients of b = 1/2, computed once; and BGRAT runs only in a
-    tile that has a point needing it. Each point's result is its own, as in a
-    batch.
+    (``_settling_continued_fraction``), and BGRAT's points take none; and
+    BGRAT uses the coefficients of b = 1/2, computed once. As in
+    ``_beta_tail``, BGRAT runs only in a tile that has a point needing it.
+    Each point's result is its own, as in a batch.
 
     Args:
         a: First shape parameter: df / 2, or 1/2 on the mirrored side.

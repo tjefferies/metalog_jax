@@ -446,6 +446,26 @@ class BetaincinvTest(parameterized.TestCase):
                 np.testing.assert_array_equal(x, batched_x[index])
                 np.testing.assert_array_equal(one_minus_x, batched_one_minus_x[index])
 
+    def test_point_is_identical_whether_or_not_its_tile_needs_bgrat(self):
+        """A point gives the same bits in a tile that runs BGRAT and one that doesn't.
+
+        BGRAT runs only in a tile with a point that needs it. The second
+        point, a = 100 and b = 1/2, needs it at x = 1/2, where the side is
+        chosen; the first point and the tile's padding never do.
+        """
+        alone = betaincinv(
+            np.array([20.0]), np.array([30.0]), np.array([0.3]), np.array([0.7])
+        )
+        beside_bgrat = betaincinv(
+            np.array([20.0, 100.0]),
+            np.array([30.0, 0.5]),
+            np.array([0.3, 0.5]),
+            np.array([0.7, 0.5]),
+        )
+
+        for alone_side, mixed_side in zip(alone, beside_bgrat, strict=True):
+            np.testing.assert_array_equal(alone_side, mixed_side[:1])
+
 
 class GammaincinvTest(parameterized.TestCase):
     """Tests the inverse regularized lower incomplete gamma function."""
