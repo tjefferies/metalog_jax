@@ -19,6 +19,53 @@ Every value check goes through ``assert_condition``, so a bad call raises an
 ordinary exception, and under ``jax.jit`` (inside ``checkify.checkify``) or
 ``jax.vmap`` the same checks surface as checkify errors (research.md R16).
 
+Compilation (FR-012). This is the one full statement of what compiles anew in
+``metalog_jax.copula``; each method's docstring names the arguments that apply
+to it and points here. The data never extend the shapes of the copula's
+kernels: the rows are padded to a power-of-two band (``_RankPadding``), and the
+queries, rows and lattice points are worked through in tiles of fixed size
+(``_Blocks``).
+
+Nothing compiles anew for new data values, new variable IDs, a new value of
+``row_stream_id`` or ``df``, new seeds or HDR coordinates, a new pattern of
+condition modes, or new condition values and bounds. A new row count n in a
+band already seen compiles none of the copula's own kernels (ranks, tau-b, the
+profile likelihood, densities, CDFs, sampling, conditioning), so a model fitted
+at that n is evaluated, sampled and conditioned without compiling anything.
+
+A new n does compile, on a direct ``fit_copula`` call, the steps that take the
+unpadded (n, d) data. Each fitted column's marginal quantile step compiles as
+the existing single-variable fit compiles it, once per distinct n, the
+recorded exception to compiled shapes the data can't extend. So do the short
+steps before the padding (the finite and constant-column checks, the column
+slices, a supplied marginal's support check, the padding itself). A supplied,
+already-fitted marginal has no quantile step.
+
+These sizes and choices the caller makes may compile anew, as elsewhere in the
+library:
+
+- the power-of-two band of n, the dimension d and the family;
+- the batch size B of a (B, n, d) fit or of a batched model, and the number K
+  of conditions in a (K, d) batch of conditions;
+- the shape of an evaluator's points, their number and batch shape: each
+  evaluator is one compiled program per shape, with its fixed-size tiles
+  inside;
+- the sample size ``size``, which is static, the random source (the type of
+  ``prng_params``: jax.random or HDR), and the number of seeds or HDR
+  coordinates under ``jax.vmap``;
+- each column's marginal entry kind (``MetalogParameters``,
+  ``SPTMetalogParameters`` or a fitted metalog), and each marginal's bounds
+  type, number of terms, fit method and term order: static fields, so the
+  model's methods compile anew for them too;
+- whether ``df`` or ``row_stream_id`` is given (``df`` sets the static
+  ``df_method``, so a model fitted with ``df`` and one fitted without it
+  compile their methods apart), and an input array's dtype.
+
+Inside a caller's ``jax.jit`` nothing here compiles on its own: the caller's
+function compiles once for each set of argument shapes, dtypes and static
+values, so data at a new n compile it again, as any new input shape does, and
+new values don't.
+
 Classes:
     _CopulaOptions: What a copula is fitted with beside data and entries (private).
 
@@ -199,17 +246,18 @@ def fit_copula(
     or Lasso fit; its one error says that some dataset failed, with that
     dataset's message.
 
-    Compilation (FR-012): the copula's rank and padding code compiles once per
-    power-of-two band of n, and new data values, variable IDs and row stream
-    IDs don't compile anew. Each column's marginal fit compiles as the existing
-    single-variable fit does, so its quantile step compiles once per distinct
-    n, as do the single steps that read the data before they are padded (the
-    finite and constant-column checks, the column slices, the padding). These
-    choices may compile anew: d, the batch size B, the family, each column's
-    entry kind (``MetalogParameters``, ``SPTMetalogParameters`` or a fitted
-    metalog), each marginal's bounds type, number of terms, fit method and
-    term order, and whether ``df`` or ``row_stream_id`` is given. A new value
-    of ``df`` doesn't compile anew.
+    Compilation (FR-012; the module docstring has the whole statement): the
+    copula's kernels compile once per power-of-two band of n, and new data
+    values, variable IDs and values of ``row_stream_id`` or ``df`` compile
+    nothing. A new n in a band compiles each fitted column's marginal quantile
+    step, as the existing single-variable fit does, and the short steps that
+    read the data before they are padded (the finite and constant-column
+    checks, the column slices, a supplied marginal's support check, the
+    padding), and nothing in the copula's own kernels. These choices may
+    compile anew: the band of n, d, the batch size B, the family, each
+    column's entry kind (``MetalogParameters``, ``SPTMetalogParameters`` or a
+    fitted metalog), each marginal's bounds type, number of terms, fit method
+    and term order, and whether ``df`` or ``row_stream_id`` is given.
 
     Args:
         data: The (n, d) finite sample, d >= 2, or a (B, n, d) batch of B such

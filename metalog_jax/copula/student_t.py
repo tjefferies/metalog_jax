@@ -22,6 +22,17 @@ quantiles of the uniforms, integrated numerically by ``mvt_cdf`` (Genz & Bretz
 2009) to an absolute 1e-4 for 2 <= d <= 20, with an error estimate that
 ``cdf_with_error`` and ``copula_cdf_with_error`` return (research.md R12).
 
+Compilation (FR-012, stated in full in ``metalog_jax.copula.fit``). The fit's
+kernels (tau-b, the correlation and its repair, the profile likelihood) and
+the conditioning are compiled once for each set of the caller's choices and
+kept, so new data, a new value of nu and new conditions compile nothing. The
+four CDF methods are one compiled program, ``_cdf_with_error``, whose
+integration runs in tiles of ``_Blocks.LATTICE_QUERIES`` points: a new shape of
+the points compiles that program anew, tiles and lattice included, whatever the
+number of tiles, and new point values, correlations or values of nu compile
+nothing. ``df_method`` is static, so a model fitted with ``df`` and one fitted
+with ``df=None`` compile their methods apart.
+
 Classes:
     StudentTMetalogCopula: Metalog marginals joined by the Student-t copula.
     StudentTConditionalMetalogCopula: A Student-t model conditioned on ``EQUAL`` values.
@@ -1569,7 +1580,9 @@ class StudentTMetalogCopula(MetalogCopula):
         gives the same bits of ``p`` and ``err`` alone as in a batch
         (research.md R22). The lattice's chi quantiles are shared by all the
         points of a call, so one call with every point is faster than a call
-        per point. A new shape of x compiles anew (FR-012). Reverse-mode
+        per point. A new shape of x compiles the whole tiled integration
+        anew, once per shape, whatever the number of tiles; new values, a new
+        correlation or a new nu compile nothing (FR-012). Reverse-mode
         gradients aren't supported.
 
         Args:

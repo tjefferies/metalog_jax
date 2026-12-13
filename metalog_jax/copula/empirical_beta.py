@@ -1759,8 +1759,12 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
     (research.md R6).
 
     The padded row count is static, so a new n in the same power-of-two band
-    doesn't compile anew; the true row count is a traced leaf. Real rows come
-    first and padded rows last, so a sampled row index below n is a real row.
+    doesn't compile anew; the true row count is a traced leaf. A model fitted
+    at that n is evaluated, sampled and conditioned by the kernels compiled
+    for the band, and neither new ranks nor a new ``row_stream_id`` compile
+    anything (FR-012, stated in full in ``metalog_jax.copula.fit``). Real
+    rows come first and padded rows last, so a sampled row index below n is a
+    real row.
 
     ``rvs`` and ``copula_rvs`` take either PRNG, and key every stream by an
     ID, never by a column position (FR-018):

@@ -21,6 +21,10 @@ and the evaluators run them, with the marginal conversions, through fixed-size
 query tiles (``_map_query_tiles``), so no temporary grows with the number of
 points (FR-015).
 
+What compiles anew, and what never does, is stated once, in full, in the
+module docstring of ``metalog_jax.copula.fit`` (FR-012). Each method's note
+here says which of those arguments apply to it and cites FR-012.
+
 A model saves as the JSON of contracts/json-format.md § Joint model. The
 envelope here writes and checks what every family shares: the format name and
 version, the family and estimator, the variable IDs, and each marginal as its
@@ -1613,9 +1617,12 @@ class MetalogCopula:
     ``_copula_cdf_logits``, each mapping one (T, d) tile of logits to (T,)
     results, and ``_copula_sample_logits``, mapping the sampling parameters to
     (size, d) logits. The evaluators take (..., d) points and return (...);
-    the samplers return (size, d). A new number of query points or a new
-    ``size`` may compile anew, and so may a new type of ``prng_params``; new
-    values, seeds, HDR coordinates and IDs don't (FR-012).
+    the samplers return (size, d). A new shape of the points or a new
+    ``size`` may compile anew, and so may a new type of ``prng_params`` or a
+    new number of seeds under ``jax.vmap``. New values, seeds, HDR
+    coordinates and IDs compile nothing, and neither does a model fitted at a
+    new row count in a power-of-two band already seen (FR-012, stated in full
+    in ``metalog_jax.copula.fit``).
 
     Sampling streams (FR-016 to FR-018). ``rvs`` and ``copula_rvs`` take
     ``JaxUniformDistributionParameters`` or ``HDRPRNGParameters``:
@@ -2248,16 +2255,22 @@ class MetalogCopula:
         A batched model is conditioned all or nothing (FR-011): if any fit's
         condition fails a check, the call raises the error that fit's
         condition gives alone, of the same type and with the same message, and
-        returns no scenario. That path is compiled once per B, d, family and
-        dtype; new values, bounds and patterns of modes don't compile anew
-        (FR-012). Under ``checkify.checkify(jax.jit(...))`` a failed fit comes
-        back as one checkify error for the batch. A (K, d) batch of conditions
-        inside a transform is conditioned one condition after another, as a
-        batched model's fits are, and a failed condition is likewise one
-        checkify error for the batch, with that condition's message.
+        returns no scenario. That path is compiled once per B, d, family,
+        dtype of the arrays and set of the marginals' static fields, and a
+        shared (d,) condition takes the same compiled path as (B, d) arrays;
+        new values, bounds and patterns of modes don't compile anew (FR-012).
+        Under ``checkify.checkify(jax.jit(...))`` a failed fit comes back as
+        one checkify error for the batch. A (K, d) batch of conditions inside
+        a transform is conditioned one condition after another, as a batched
+        model's fits are, and a failed condition is likewise one checkify
+        error for the batch, with that condition's message.
 
         ``modes`` is a traced leaf, so a new pattern of modes doesn't compile
-        anew (FR-022).
+        anew (FR-022). On one model, one condition or a (K, d) batch with new
+        values, bounds and patterns of modes compiles nothing either, while a
+        new K compiles anew. Inside a caller's ``jax.jit`` the condition
+        compiles with the caller's function (FR-012, stated in full in
+        ``metalog_jax.copula.fit``).
 
         Args:
             modes: The ``ConditionMode`` values, as a list (of integers or
@@ -2533,10 +2546,14 @@ class ConditionalMetalogCopula:
     ConditionalMetalogCopula). The scenario is a pytree: ``parent`` is an
     ordinary pytree node, and ``modes``, ``lower`` and ``upper`` are leaves, so
     the scenario is a ``jax.jit`` argument, and a new pattern of modes doesn't
-    compile anew (FR-022). A batch of K conditions has a leading K axis on
-    every leaf, the parent's included, and is used through ``jax.vmap``; so is
-    the scenario of a batched model of B fits, with a leading B axis. Each
-    family's subclass adds its cached leaves, computed by ``condition``.
+    compile anew (FR-022). Nor do new values or bounds: the evaluators and
+    ``rvs`` of a new scenario compile nothing, while a new shape of the
+    points, a new ``size`` or a new type of ``prng_params`` may (FR-012,
+    stated in full in ``metalog_jax.copula.fit``). A batch of K conditions
+    has a leading K axis on every leaf, the parent's included, and is used
+    through ``jax.vmap``; so is the scenario of a batched model of B fits,
+    with a leading B axis. Each family's subclass adds its cached leaves,
+    computed by ``condition``.
 
     The evaluators live here, on the logit scale (research.md R20), and run
     through the model's query tiles (FR-015). A family supplies four kernels:
