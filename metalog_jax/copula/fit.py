@@ -262,7 +262,8 @@ def fit_copula(
     compile anew: the band of n, d, the batch size B, the family, each
     column's entry kind (``MetalogParameters``, ``SPTMetalogParameters`` or a
     fitted metalog), each marginal's bounds type, number of terms, fit method
-    and term order, and whether ``df`` or ``row_stream_id`` is given.
+    and term order, the data's dtype (or weak type), and whether ``df`` or
+    ``row_stream_id`` is given.
 
     Args:
         data: The (n, d) finite sample, d >= 2, or a (B, n, d) batch of B such

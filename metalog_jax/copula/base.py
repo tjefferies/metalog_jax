@@ -726,8 +726,13 @@ def _each_member_alone(sampler: Callable[..., jax.Array]) -> Callable[..., jax.A
 
     Derivatives are the bare sampler's: ``custom_vmap`` has no reverse mode, so
     a ``jax.custom_jvp`` rule differentiates the sampler without the batching
-    rule. A batch taken inside a derivative is therefore a plain ``jax.vmap``,
-    equal to its members alone within rounding, not bit for bit.
+    rule. Samples drawn inside a derivative are equal to the plain call's
+    within rounding only, not bit for bit, batched or not: the derivative
+    compiles its own program, and a batch inside it is a plain ``jax.vmap``.
+    Measured with ``jax.jvp`` through a marginal's coefficients (d = 3, 2,000
+    draws), a single unbatched call moved about half the empirical beta
+    samples and a third of the Student-t ones, each within 12 ulps of its
+    column's largest magnitude.
 
     The rules are given the arguments' leaves, not the arguments:
     ``custom_vmap`` rebuilds what it is given with booleans for leaves, which a
