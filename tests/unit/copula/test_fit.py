@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""Tests for ``fit_copula`` on 2-D data and the empirical beta family.
+"""Tests for ``fit_copula``: 2-D data, and (B, n, d) batches of both families.
 
 ``fit_copula(data, marginals, variable_ids, *, family, df, row_stream_id)``
 (contracts/python-api.md § Fitting) fits one metalog marginal per column and
@@ -21,7 +21,20 @@ column are matched against ``column <j>``, with j the zero-based column index.
 (research.md R22). Batched and jitted fits are held to the Feasible solver's
 tolerance on marginal coefficients, as contracts/python-api.md § Tolerances
 states for batched fits, and the copula parameters are identical.
+
+The batch tests fit 8 datasets of 1,000 rows and 3 columns in one call, for the
+empirical beta and the Student-t family (FR-011): each slice against the same
+dataset fitted alone and against ``jax.vmap`` of the 2-D fit, ``jax.vmap`` of
+``logpdf`` and ``rvs`` over the batched model, the all-or-nothing errors, and
+``dumps``. The compilation tests read ``jax.log_compiles`` across a second fit
+in the same power-of-two band of n (FR-012, SC-007).
 """
+
+import contextlib
+import functools
+import logging
+import re
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -35,6 +48,7 @@ from metalog_jax.base import (
     MetalogFitMethod,
     MetalogInputData,
     MetalogParameters,
+    MetalogRandomVariableParameters,
     SPTMetalogParameters,
 )
 from metalog_jax.copula._ranks import padded_row_count
@@ -43,7 +57,7 @@ from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import DEFAULT_TERM_ORDER
 from metalog_jax.metalog import Metalog, SPTMetalog, fit, fit_spt_metalog
-from metalog_jax.utils import DEFAULT_Y
+from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
 
 _SEED = 20261211
 _NUM_ROWS = 300
@@ -84,7 +98,71 @@ _LOWER_BOUNDED_AT_ZERO = MetalogParameters(
     num_terms=_NUM_TERMS,
 )
 
+_OLS = MetalogParameters(
+    boundedness=MetalogBoundedness.UNBOUNDED,
+    method=MetalogFitMethod.OLS,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    num_terms=_NUM_TERMS,
+)
+
 _JIT_FIT = checkify.checkify(jax.jit(fit_copula, static_argnames=("family",)))
+
+_FAMILIES = (
+    ("empirical_beta", CopulaFamily.EMPIRICAL_BETA),
+    ("student_t", CopulaFamily.STUDENT_T),
+)
+
+# The leaves each family's copula is made of, which a batched or jitted fit
+# gives bit for bit (research.md R22): ranks and tau-b come from sorts and
+# integer counts, and nu from an argmax. The static fields come with them.
+_COPULA_LEAVES = {
+    CopulaFamily.EMPIRICAL_BETA: (
+        "ranks",
+        "mask",
+        "num_rows",
+        "variable_ids",
+        "row_stream_id",
+    ),
+    CopulaFamily.STUDENT_T: (
+        "correlation",
+        "cholesky",
+        "df",
+        "projected",
+        "variable_ids",
+    ),
+}
+_STATIC_FIELDS = {
+    CopulaFamily.EMPIRICAL_BETA: ("dim", "family", "estimator", "num_padded_rows"),
+    CopulaFamily.STUDENT_T: ("dim", "family", "estimator", "df_method"),
+}
+
+# The batch: 8 datasets of 1,000 rows. A second row count in the same
+# power-of-two band (513 to 1,024 rows pad to 1,024) is for the compilation
+# tests, and one dataset of a batch is the one made to fail.
+_BATCH_SIZE = 8
+_BATCH_ROWS = 1_000
+_SAME_BAND_ROWS = 1_010
+_FAILING_DATASET = 5
+
+_NUM_POINTS = 32
+_SAMPLE_SIZE = 64
+_SAMPLE_SEED = 7
+
+# The joint log density of a batched fit against the same dataset fitted
+# alone: the absolute 1e-8 the contract gives every log density
+# (contracts/python-api.md § Tolerances). The coefficient difference doesn't
+# call for more: a naive jax.vmap of the 2-D fit differed by 5e-13.
+_LOGPDF_ATOL = 1e-8
+
+# A sample is its marginal's quantile function at the copula-scale uniform,
+# which is linear in the coefficients, so samples follow the coefficients:
+# within 1e-7 of the largest sample in size, times 10 for the sum of the five
+# basis terms. A naive jax.vmap of the 2-D fit differed by 1e-15.
+_SAMPLE_RELATIVE_TOLERANCE = 1e-6
+
+_COMPILE_MESSAGE = "Compiling "
+_QUANTILE_STEP = re.compile(r"\bquantile\b")
 
 
 def _correlated_data(rng, num_rows):
@@ -149,18 +227,177 @@ def _assert_coefficients_match(actual_marginals, expected_marginals):
 
 
 def _assert_copula_parameters_identical(actual, expected):
-    """Assert the empirical beta parameters that come from ranks are identical.
+    """Assert the copula's own leaves and static fields are identical.
 
     Args:
         actual: The model under test.
-        expected: The reference model.
+        expected: The reference model, whose family names the fields.
     """
-    for name in ("ranks", "mask", "num_rows", "variable_ids", "row_stream_id"):
+    for name in _COPULA_LEAVES[expected.family]:
         np.testing.assert_array_equal(
             getattr(actual, name), getattr(expected, name), err_msg=name
         )
-    for name in ("dim", "family", "estimator", "num_padded_rows"):
+    for name in _STATIC_FIELDS[expected.family]:
         np.testing.assert_equal(getattr(actual, name), getattr(expected, name))
+
+
+def _datasets(rng, batch_shape, num_rows):
+    """Correlated data of shape (*batch_shape, num_rows, 3).
+
+    Args:
+        rng: The NumPy generator.
+        batch_shape: () for one dataset, or (B,) for a batch of B.
+        num_rows: The number of rows n of each dataset.
+
+    Returns:
+        np.ndarray: One dataset, or B datasets stacked.
+    """
+    if not batch_shape:
+        return _correlated_data(rng, num_rows)
+    (batch_size,) = batch_shape
+    return np.stack([_correlated_data(rng, num_rows) for _ in range(batch_size)])
+
+
+def _member(batched, index):
+    """One fit of a batched model: every leaf at ``index`` of its batch axis."""
+    return jax.tree_util.tree_map(lambda leaf: leaf[index], batched)
+
+
+def _sampling(seed):
+    """jax.random sampling parameters for ``_SAMPLE_SIZE`` draws from ``seed``."""
+    return MetalogRandomVariableParameters(
+        prng_params=JaxUniformDistributionParameters(seed=seed), size=_SAMPLE_SIZE
+    )
+
+
+def _over_fits(model, method, argument, *, batched):
+    """Call a model method, through ``jax.vmap`` over the fits of a batched model.
+
+    Args:
+        model: One model, or a batched model of B fits.
+        method: The method's name.
+        argument: The method's argument, shared by every fit.
+        batched: Whether ``model`` is batched.
+
+    Returns:
+        jax.Array: The method's result, with a leading B axis if batched.
+    """
+    if not batched:
+        return getattr(model, method)(argument)
+    return jax.vmap(lambda fit_: getattr(fit_, method)(argument))(model)
+
+
+@functools.cache
+def _batch_data():
+    """The shared (8, 1000, 3) batch of datasets."""
+    rng = np.random.default_rng(_SEED + 6)
+    return _datasets(rng, (_BATCH_SIZE,), _BATCH_ROWS)
+
+
+@functools.cache
+def _batch_entries():
+    """One entry of each kind: fitted, supplied pre-fitted, and SPT.
+
+    Returns:
+        tuple: The entries of columns 0, 1 and 2. Column 1's is a ``Metalog``
+        fitted to other data, to be broadcast across the batch unchanged.
+    """
+    history = _correlated_data(np.random.default_rng(_SEED + 7), _BATCH_ROWS)
+    return (_UNBOUNDED, _fit_column(history[:, 1], _UNBOUNDED), _SPT)
+
+
+@functools.cache
+def _batched_fit(family):
+    """The shared batch fitted in one call, once for each family."""
+    return fit_copula(_batch_data(), _batch_entries(), _IDS, family=family)
+
+
+@functools.cache
+def _single_fits(family):
+    """Each dataset of the shared batch fitted alone, once for each family."""
+    return tuple(
+        fit_copula(data, _batch_entries(), _IDS, family=family)
+        for data in _batch_data()
+    )
+
+
+@contextlib.contextmanager
+def _compilations():
+    """Record what JAX compiles inside the block, from ``jax.log_compiles``.
+
+    Yields:
+        list[str]: The log message of each compilation, which names the
+        compiled function and its argument shapes; filled as the block runs.
+    """
+    messages = []
+    handler = logging.Handler()
+    handler.emit = lambda record: messages.append(record.getMessage())
+    logger = logging.getLogger("jax")
+    logger.addHandler(handler)
+    try:
+        with jax.log_compiles():
+            yield messages
+    finally:
+        logger.removeHandler(handler)
+        messages[:] = [m for m in messages if m.startswith(_COMPILE_MESSAGE)]
+
+
+def _takes_row_count(message, num_rows):
+    """Whether a compilation's argument shapes hold the unpadded row count."""
+    return re.search(rf"[\[,]{num_rows}[,\]]", message) is not None
+
+
+class _SameBandCompilations(NamedTuple):
+    """What compiled at each step after a first fit and its first use.
+
+    Attributes:
+        new_values_and_ids: A fit of new data values and IDs, n unchanged.
+        new_row_count: A fit at a new n in the same power-of-two band.
+        new_fit_in_use: ``logpdf``, and ``rvs`` at a new seed, on that new fit.
+    """
+
+    new_values_and_ids: tuple[str, ...]
+    new_row_count: tuple[str, ...]
+    new_fit_in_use: tuple[str, ...]
+
+
+@functools.cache
+def _same_band_compilations(family, batch_shape):
+    """Fit and use one model, then record what three further steps compile.
+
+    JAX's caches are cleared first, so the record doesn't depend on which
+    tests ran before.
+
+    Args:
+        family: The copula family.
+        batch_shape: () to fit single datasets, or (B,) to fit batches.
+
+    Returns:
+        _SameBandCompilations: The compilation messages of each step.
+    """
+    rng = np.random.default_rng(_SEED + 8)
+    batched = bool(batch_shape)
+    points = _correlated_data(rng, _NUM_POINTS)
+
+    def fit_rows(num_rows, variable_ids):
+        data = _datasets(rng, batch_shape, num_rows)
+        return fit_copula(data, _UNBOUNDED, variable_ids, family=family)
+
+    def use(model, seed):
+        _over_fits(model, "logpdf", points, batched=batched)
+        _over_fits(model, "rvs", _sampling(seed), batched=batched)
+
+    jax.clear_caches()
+    use(fit_rows(_BATCH_ROWS, _IDS), _SAMPLE_SEED)
+    with _compilations() as new_values_and_ids:
+        fit_rows(_BATCH_ROWS, tuple(reversed(_IDS)))
+    with _compilations() as new_row_count:
+        same_band = fit_rows(_SAME_BAND_ROWS, _IDS)
+    with _compilations() as new_fit_in_use:
+        use(same_band, _SAMPLE_SEED + 1)
+    return _SameBandCompilations(
+        tuple(new_values_and_ids), tuple(new_row_count), tuple(new_fit_in_use)
+    )
 
 
 class FitCopulaModelTest(parameterized.TestCase):
@@ -446,14 +683,6 @@ class FitCopulaRaisesTest(parameterized.TestCase):
         with self.assertRaisesRegex(checkify.JaxRuntimeError, r"column 2\b"):
             fit_copula(self.data, entries, _IDS)
 
-    @parameterized.named_parameters(("eager", False), ("jit", True))
-    def test_batched_data_is_not_implemented_yet(self, jit):
-        """Until the batched fit lands, 3-D data raises when traced."""
-        call = _JIT_FIT if jit else fit_copula
-        batch = np.stack([self.data, self.data[::-1]])
-        with self.assertRaises(NotImplementedError):
-            call(batch, _UNBOUNDED, _IDS)
-
 
 class FitCopulaTransformsTest(parameterized.TestCase):
     """fit_copula under checkify.checkify(jax.jit(...)) and jax.vmap (R16)."""
@@ -552,9 +781,269 @@ class FitCopulaTransformsTest(parameterized.TestCase):
         )
         for b, data in enumerate(datasets):
             single = fit_copula(data, _UNBOUNDED, self.ids)
-            sliced = jax.tree_util.tree_map(lambda leaf, b=b: leaf[b], batched)
+            sliced = _member(batched, b)
             _assert_copula_parameters_identical(sliced, single)
             _assert_coefficients_match(sliced.marginals, single.marginals)
+
+
+class BatchedFitTest(parameterized.TestCase):
+    """A (B, n, d) batch fitted in one call, against each dataset fitted alone."""
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_every_leaf_gains_a_leading_batch_axis(self, family):
+        """The batched model is the single model with B first on every leaf."""
+        batched = _batched_fit(family)
+        single = _single_fits(family)[0]
+        np.testing.assert_equal(
+            jax.tree_util.tree_structure(batched), jax.tree_util.tree_structure(single)
+        )
+        single_leaves = jax.tree_util.tree_leaves(single)
+        for (path, leaf), single_leaf in zip(
+            jax.tree_util.tree_leaves_with_path(batched), single_leaves, strict=True
+        ):
+            self.assertEqual(
+                jnp.shape(leaf),
+                (_BATCH_SIZE, *jnp.shape(single_leaf)),
+                msg=jax.tree_util.keystr(path),
+            )
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_copula_parameters_are_identical_to_the_individual_fits(self, family):
+        """Each slice has its own fit's ranks, or correlation and nu, bit for bit."""
+        batched = _batched_fit(family)
+        for b, single in enumerate(_single_fits(family)):
+            _assert_copula_parameters_identical(_member(batched, b), single)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_marginal_coefficients_match_the_individual_fits(self, family):
+        """Each slice's coefficients are within 1e-7 of the largest coefficient."""
+        batched = _batched_fit(family)
+        # The existing Feasible solver's tolerance across batch sizes (FR-011):
+        # the solver's iterations round differently when it runs B fits at once
+        for b, single in enumerate(_single_fits(family)):
+            _assert_coefficients_match(_member(batched, b).marginals, single.marginals)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_supplied_marginal_broadcasts_across_the_batch(self, family):
+        """A pre-fitted marginal is every fit's marginal, unchanged."""
+        batched = _batched_fit(family)
+        supplied = _batch_entries()[1]
+        for b in range(_BATCH_SIZE):
+            marginal = _member(batched, b).marginals[1]
+            self.assertIsInstance(marginal, Metalog)
+            _assert_trees_identical(marginal, supplied)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_matches_vmap_of_the_single_fit_over_the_data(self, family):
+        """The (B, n, d) path gives what jax.vmap of the 2-D fit gives."""
+        batched = _batched_fit(family)
+        mapped = jax.vmap(
+            lambda data: fit_copula(data, _batch_entries(), _IDS, family=family)
+        )(jnp.asarray(_batch_data()))
+        np.testing.assert_equal(
+            jax.tree_util.tree_structure(batched), jax.tree_util.tree_structure(mapped)
+        )
+        for b in range(_BATCH_SIZE):
+            sliced, expected = _member(batched, b), _member(mapped, b)
+            _assert_copula_parameters_identical(sliced, expected)
+            _assert_coefficients_match(sliced.marginals, expected.marginals)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_checkified_jit_matches_the_eager_batch(self, family):
+        """A jitted batched fit reports no error and gives the eager batch."""
+        eager = _batched_fit(family)
+        error, jitted = _JIT_FIT(
+            jnp.asarray(_batch_data()),
+            _batch_entries(),
+            jnp.asarray(_IDS),
+            family=family,
+        )
+        error.throw()
+        for b in range(_BATCH_SIZE):
+            sliced, expected = _member(jitted, b), _member(eager, b)
+            _assert_copula_parameters_identical(sliced, expected)
+            _assert_coefficients_match(sliced.marginals, expected.marginals)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_vmapped_logpdf_matches_each_fit(self, family):
+        """jax.vmap of logpdf over the batched model gives each fit's density."""
+        batched = _batched_fit(family)
+        points = _batch_data()[0, :_NUM_POINTS]
+        mapped = _over_fits(batched, "logpdf", points, batched=True)
+        self.assertEqual(mapped.shape, (_BATCH_SIZE, _NUM_POINTS))
+        for b, single in enumerate(_single_fits(family)):
+            np.testing.assert_allclose(
+                mapped[b], single.logpdf(points), rtol=0, atol=_LOGPDF_ATOL
+            )
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_vmapped_rvs_matches_each_fit(self, family):
+        """jax.vmap of the samplers over the batched model gives each fit's draws."""
+        batched = _batched_fit(family)
+        rv_params = _sampling(_SAMPLE_SEED)
+        uniforms = _over_fits(batched, "copula_rvs", rv_params, batched=True)
+        samples = _over_fits(batched, "rvs", rv_params, batched=True)
+        self.assertEqual(samples.shape, (_BATCH_SIZE, _SAMPLE_SIZE, len(_IDS)))
+        for b, single in enumerate(_single_fits(family)):
+            # The copula-scale draws read only the copula's parameters, which
+            # are identical, and jax.vmap samples each member alone
+            np.testing.assert_array_equal(uniforms[b], single.copula_rvs(rv_params))
+            expected = single.rvs(rv_params)
+            scale = float(jnp.max(jnp.abs(expected)))
+            np.testing.assert_allclose(
+                samples[b], expected, rtol=0, atol=_SAMPLE_RELATIVE_TOLERANCE * scale
+            )
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_dumps_of_a_batched_model_raises_value_error(self, family):
+        """A batched model can't be serialized."""
+        batched = _batched_fit(family)
+        with self.assertRaises(ValueError):
+            batched.dumps()
+
+
+def _with_a_non_finite_value(data):
+    """Put a NaN in one dataset; every marginal is supplied."""
+    data[_FAILING_DATASET, 17, 2] = np.nan
+    supplied = _batch_entries()[1]
+    return [supplied, supplied, supplied]
+
+
+def _with_a_constant_column(data):
+    """Make column 1 of one dataset constant; every column is fitted."""
+    data[_FAILING_DATASET, :, 1] = 0.25
+    return _UNBOUNDED
+
+
+def _outside_a_supplied_support(data):
+    """Put one dataset's column 1 below its supplied marginal's lower bound."""
+    history = _correlated_data(np.random.default_rng(_SEED + 9), _BATCH_ROWS)
+    lower_bounded = _fit_column(history[:, 1], _LOWER_BOUNDED_AT_ZERO)
+    data[_FAILING_DATASET, 5, 1] = -0.5
+    return [_UNBOUNDED, lower_bounded, _UNBOUNDED]
+
+
+def _with_an_uncertified_marginal(data):
+    """Make one dataset's column 0 bimodal, which its OLS fit can't certify."""
+    # Two modes 12 apart: five terms fitted by least squares give a quantile
+    # function that decreases between them, so the certificate fails
+    data[_FAILING_DATASET, 0::2, 0] -= 6.0
+    data[_FAILING_DATASET, 1::2, 0] += 6.0
+    return [_OLS, _UNBOUNDED, _UNBOUNDED]
+
+
+_FAILING_BATCHES = (
+    ("non_finite_value", _with_a_non_finite_value, ValueError, "finite"),
+    ("constant_column", _with_a_constant_column, ValueError, r"column 1\b"),
+    ("outside_support", _outside_a_supplied_support, ValueError, r"column 1\b"),
+    (
+        "uncertified_marginal",
+        _with_an_uncertified_marginal,
+        checkify.JaxRuntimeError,
+        r"column 0\b",
+    ),
+)
+
+
+class BatchedFitRaisesTest(parameterized.TestCase):
+    """A batched fit is all or nothing (FR-011)."""
+
+    @parameterized.named_parameters(
+        (f"{family_name}_{case_name}", family, *case)
+        for family_name, family in _FAMILIES
+        for case_name, *case in _FAILING_BATCHES
+    )
+    def test_one_failing_dataset_raises_its_own_error(
+        self, family, spoil, error, message
+    ):
+        """One bad dataset fails the batch with the error it gives alone."""
+        data = _batch_data().copy()
+        entries = spoil(data)
+        with self.assertRaisesRegex(error, message) as alone:
+            fit_copula(data[_FAILING_DATASET], entries, _IDS, family=family)
+        with self.assertRaisesRegex(error, message) as in_batch:
+            fit_copula(data, entries, _IDS, family=family)
+        # checkify.JaxRuntimeError is a ValueError, so compare the exact types:
+        # a value check that raises ValueError alone raises it for the batch
+        self.assertIs(type(in_batch.exception), type(alone.exception))
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_one_failing_dataset_is_a_checkify_error_under_jit(self, family):
+        """Under a checkified jit, one bad dataset returns an error."""
+        data = _batch_data().copy()
+        entries = _with_a_non_finite_value(data)
+        error, _ = _JIT_FIT(
+            jnp.asarray(data), entries, jnp.asarray(_IDS), family=family
+        )
+        with self.assertRaises(checkify.JaxRuntimeError):
+            error.throw()
+
+
+_COMPILATION_CASES = tuple(
+    (f"{family_name}_{path_name}", family, batch_shape)
+    for family_name, family in _FAMILIES
+    for path_name, batch_shape in (("single", ()), ("batch", (_BATCH_SIZE,)))
+)
+
+
+class SameBandCompilationTest(parameterized.TestCase):
+    """What a fit in an already-seen band of n compiles (FR-012, SC-007).
+
+    Each case fits at n = 1,000 and uses the model, then fits new data values
+    and IDs at n = 1,000, then fits at n = 1,010, which pads to the same 1,024
+    rows, and uses that model with a new seed.
+    """
+
+    @parameterized.named_parameters(*_COMPILATION_CASES)
+    def test_new_data_values_and_ids_compile_nothing(self, family, batch_shape):
+        """A second fit of the same shape reuses every compiled function."""
+        compiled = _same_band_compilations(family, batch_shape).new_values_and_ids
+        self.assertEqual(compiled, ())
+
+    @parameterized.named_parameters(*_COMPILATION_CASES)
+    def test_new_row_count_in_the_band_compiles_no_copula_kernel(
+        self, family, batch_shape
+    ):
+        """At a new n in the band, nothing that reads the padded rows compiles."""
+        compiled = _same_band_compilations(family, batch_shape).new_row_count
+        # Past the padding n is a traced value, and the copula's kernels
+        # (ranks, tau-b, the profile likelihood) read the padded rows, so they
+        # were compiled at n = 1,000. What may compile takes an array of the
+        # unpadded n rows: the marginal quantile step, and the single steps on
+        # the data before it is padded (the finite and constant-column checks,
+        # the column slices, the padding itself), which an eager call compiles
+        # for any new array shape.
+        reads_padded_rows = [
+            message
+            for message in compiled
+            if not _takes_row_count(message, _SAME_BAND_ROWS)
+        ]
+        self.assertEqual(reads_padded_rows, [])
+
+    @parameterized.named_parameters(*_COMPILATION_CASES)
+    def test_new_row_count_compiles_the_marginal_quantile_step(
+        self, family, batch_shape
+    ):
+        """Each fitted column's quantile step does compile for the new n."""
+        compiled = _same_band_compilations(family, batch_shape).new_row_count
+        # The recorded exception to compiled shapes the data can't extend
+        # (plan.md § Complexity Tracking): the existing marginal fit takes its
+        # quantiles of the unpadded column, so that step compiles once per n
+        quantile_steps = [
+            message
+            for message in compiled
+            if _QUANTILE_STEP.search(message)
+            and _takes_row_count(message, _SAME_BAND_ROWS)
+        ]
+        self.assertNotEmpty(quantile_steps)
+
+    @parameterized.named_parameters(*_COMPILATION_CASES)
+    def test_density_and_new_seed_on_the_new_fit_compile_nothing(
+        self, family, batch_shape
+    ):
+        """logpdf, and rvs at a new seed, reuse the band's compiled kernels."""
+        compiled = _same_band_compilations(family, batch_shape).new_fit_in_use
+        self.assertEqual(compiled, ())
 
 
 if __name__ == "__main__":
