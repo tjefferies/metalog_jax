@@ -1006,6 +1006,14 @@ class StudentTMetalogCopula(MetalogCopula):
     all the same, because the construction depends on variable order
     (FR-018).
 
+    Bit equality across sample sizes isn't promised. A draw's uniforms don't
+    depend on ``size`` (with the HDR generator, draw i is at trial
+    ``trial + i`` whatever the size), but the product X = L z compiles to a
+    different kernel for each ``size``, so one draw taken in samples of two
+    sizes can differ in its last bits (measured: up to about 200 ulps). What
+    is bit for bit is the same call repeated or reloaded, and each slice
+    under ``jax.vmap`` against its call alone (research.md R22).
+
     ``condition`` takes ``EQUAL`` and ``FREE`` modes and returns a
     ``StudentTConditionalMetalogCopula``; any ``INTERVAL`` mode is rejected.
 
@@ -1399,6 +1407,10 @@ class StudentTMetalogCopula(MetalogCopula):
         samples: z_k depends on the variables before it and, through its
         nu + k degrees of freedom, on its position (FR-018).
 
+        The matrix product L z compiles to a kernel that depends on
+        ``size``, so a draw's last bits can too; the class docstring says
+        what is bit for bit.
+
         Args:
             rv_params: The sampling parameters; ``size`` is static.
 
@@ -1691,8 +1703,14 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
     model. No sample depends on an ``EQUAL`` variable's stream or ID: its
     stream is computed, because the modes are traced, and then not used.
     Adding or reordering variables changes no stream; only the streams, not
-    the samples, are guaranteed under a reordering (FR-018). The cached
-    leaves are never saved: loading a scenario computes them again.
+    the samples, are guaranteed under a reordering (FR-018). Nor is bit
+    equality across sample sizes promised, as for the model: the uniforms
+    don't depend on ``size``, but the product with ``scale_cholesky``
+    compiles to a different kernel for each ``size``, so one draw taken in
+    samples of two sizes can differ in its last bits. The same call
+    repeated, and each slice under ``jax.vmap`` against its call alone, are
+    bit for bit (research.md R22). The cached leaves are never saved:
+    loading a scenario computes them again.
 
     Attributes:
         location: The (d,) conditional location on the t scale; the free
@@ -1878,7 +1896,9 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
 
         Only the uniform streams, not the samples, are guaranteed under a
         reordering of the variables: the construction depends on the order
-        of the free variables (FR-018).
+        of the free variables (FR-018). The matrix product L z compiles to a
+        kernel that depends on ``size``, so a draw's last bits can too; the
+        class docstring says what is bit for bit.
 
         Args:
             rv_params: The sampling parameters; ``size`` is static.
