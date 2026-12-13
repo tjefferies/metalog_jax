@@ -2200,9 +2200,13 @@ class MetalogCopula:
         from the key ``fold_in(PRNGKey(seed), variable_ids[j])``. Identical
         uniforms give identical samples with either. Adding or reordering
         variables changes no other variable's stream; the family's class
-        says what that means for the samples. Under ``jax.vmap`` over the
-        seed or the HDR coordinates, each slice is the sample of its own
-        parameters alone, bit for bit on one backend (FR-016 to FR-018).
+        says what that means for the samples. In short, reordering the
+        variables (same data, IDs and row stream ID) leaves the empirical
+        beta samples identical, with the columns reordered, but may change
+        the Student-t samples, because their construction depends on
+        variable order. Under ``jax.vmap`` over the seed or the HDR
+        coordinates, each slice is the sample of its own parameters alone,
+        bit for bit on one backend (FR-016 to FR-018).
 
         ``jax.jit(model.rvs)`` and ``jax.jit(jax.vmap(model.rvs))`` check the
         marginals' fits as they trace, so they need no ``checkify.checkify``;

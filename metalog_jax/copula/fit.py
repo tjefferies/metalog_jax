@@ -138,7 +138,6 @@ from jax.experimental import checkify
 from jax.typing import ArrayLike
 
 from metalog_jax.base import (
-    MetalogBoundedness,
     MetalogInputData,
     MetalogParameters,
     SPTMetalogParameters,
@@ -150,7 +149,13 @@ from metalog_jax.copula._ranks import (
     pad_rows,
     padded_row_count,
 )
-from metalog_jax.copula.base import _check_sizes, _is_traced, _validate_stream_ids
+from metalog_jax.copula.base import (
+    _HAS_LOWER_END,
+    _HAS_UPPER_END,
+    _check_sizes,
+    _is_traced,
+    _validate_stream_ids,
+)
 from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
 from metalog_jax.copula.enums import CopulaFamily, DegreesOfFreedomMethod
 from metalog_jax.copula.student_t import (
@@ -172,14 +177,6 @@ _BATCHED_NDIM = 3
 
 # The fewest rows the ranks need
 _MIN_ROWS = 2
-
-# The bounds types whose support has a finite lower or upper end
-_HAS_LOWER_BOUND = frozenset(
-    {MetalogBoundedness.STRICTLY_LOWER_BOUND, MetalogBoundedness.BOUNDED}
-)
-_HAS_UPPER_BOUND = frozenset(
-    {MetalogBoundedness.STRICTLY_UPPER_BOUND, MetalogBoundedness.BOUNDED}
-)
 
 
 def fit_copula(
@@ -793,8 +790,8 @@ def _assert_inside_support(
         ValueError: On a direct call, if a value is at or past a finite bound.
         checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
     """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
-    unbounded_below = marginal.boundedness not in _HAS_LOWER_BOUND
-    unbounded_above = marginal.boundedness not in _HAS_UPPER_BOUND
+    unbounded_below = marginal.boundedness not in _HAS_LOWER_END
+    unbounded_above = marginal.boundedness not in _HAS_UPPER_END
     above_lower = unbounded_below | (values > marginal.lower_bound)
     below_upper = unbounded_above | (values < marginal.upper_bound)
     inside = above_lower & below_upper

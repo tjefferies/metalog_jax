@@ -37,8 +37,6 @@ Classes:
     _Bracket: A bracket around each quantile, with its residuals (private).
 
 Functions:
-    _is_json_int: Whether a parsed JSON value is an integer, not a bool (private).
-    _is_json_number: Whether a parsed JSON value is a number, not a bool (private).
     _check_saved_ranks_shape: Check saved ranks are num_rows rows of d numbers (private).
     _validate_ranks: Check that padded ranks are average ranks (private).
     _log_beta_norm: Each row's sum of betaln(R, n + 1 - R) over its columns (private).
@@ -114,6 +112,8 @@ from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
     _check_json_keys,
+    _is_json_int,
+    _is_json_number,
     _stream_uniforms,
     _validate_stream_ids,
 )
@@ -143,30 +143,6 @@ _IMPROBABLE_INTERVALS = (
     "the INTERVAL conditions have log probability {} given the EQUAL "
     "conditions, below the limit {} (a probability of 1e-300)"
 )
-
-
-def _is_json_int(value: object) -> bool:
-    """Return whether a parsed JSON value is an integer, not a bool.
-
-    Args:
-        value: The parsed value.
-
-    Returns:
-        bool: True if ``value`` is an int and not a bool.
-    """
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _is_json_number(value: object) -> bool:
-    """Return whether a parsed JSON value is a number, not a bool.
-
-    Args:
-        value: The parsed value.
-
-    Returns:
-        bool: True if ``value`` is an int or a float and not a bool.
-    """
-    return isinstance(value, float) or _is_json_int(value)
 
 
 def _check_saved_ranks_shape(ranks: object, num_rows: object, dim: int) -> None:

@@ -139,8 +139,9 @@ _INTERIOR_HIGH = 0.99
 _COPULA_TAILS = (1e-12, 1.0 - 1e-12)
 
 # Tiling: tiles far smaller than the defaults, and a query count that is no
-# multiple of either query tile, so the queries are padded to whole tiles and
-# the 256 padded rows span four row tiles.
+# multiple of either query tile, so the last query tile ends at the last query
+# and overlaps the one before (nothing is padded), and the 200 rows, padded to
+# 256, span four row tiles.
 _SMALL_QUERY_TILE = 8
 _SMALL_CDF_QUERY_TILE = 4
 _SMALL_ROW_TILE = 64
