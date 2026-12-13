@@ -15,11 +15,12 @@
 #      a run's directory like that, or a single results directory: a pod's, or one
 #      from gpu/run_docker.sh or cpu/run.sh.
 #   2. Tables: benchmarks/report/tables.py prints the README's tables in Markdown, and
-#      saves them as DIR/report.md:
+#      saves them as DIR/report.md. Each table prints only for a run with records of
+#      its phases, so a run of the copula phase alone prints the copula table alone:
 #        - batch sizes
 #        - term counts
-#        - copula, for a run with the copula phase: each family's operations, their
-#          steady time by rows at the most variables, and the batched fit's B
+#        - copula: each family's operations, their steady time by rows at the most
+#          variables, and the batched fit's B
 #        - fits per hour and cost per million fits
 #        - sampling
 #   3. Charts: benchmarks/report/charts.py draws them into DIR/charts, as SVG

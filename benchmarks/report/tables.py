@@ -5,8 +5,9 @@ Usage: uv run python benchmarks/report/tables.py RESULTS_DIR [RESULTS_DIR ...]
 Each RESULTS_DIR is a pod's (or a local run's) directory from benchmarks/gpu/run.py,
 such as ``benchmarks/gpu/results/<run id>/h100-sxm``. A ``launcher.json`` beside it
 gives the pod's billed hourly price. Prints, per device, the tables the README has
-for the M3 (by batch size and by term count), and for a run with the copula phase, a
-table of each copula operation's time; then the tables across devices.
+for the M3 (by batch size and by term count) and a table of each copula operation's
+time; then the tables across devices. A table prints only when a run has records of
+its phases, so a run of the copula phase alone prints the copula table alone.
 """
 
 import json
@@ -77,6 +78,11 @@ def memory(record: dict, on_gpu: bool) -> str:
     return MISSING if value is None else f"{value / GIB:.2f} GB"
 
 
+def has_phase(records: list[dict], *phases: str) -> bool:
+    """Whether any record, whatever its status, is from one of the phases."""
+    return any(r.get("phase") in phases for r in records)
+
+
 def ok(records: list[dict], **match) -> list[dict]:
     """The successful records matching every key."""
     return [
@@ -87,7 +93,12 @@ def ok(records: list[dict], **match) -> list[dict]:
 
 
 def batch_table(run: dict) -> str:
-    """Datasets, time, time per dataset and peak memory: single batches, then chunked."""
+    """Datasets, time, time per dataset and peak memory: single batches, then chunked.
+
+    Empty without a batches or chunked phase.
+    """
+    if not has_phase(run["records"], "batches", "chunked"):
+        return ""
     rows = [
         "| Datasets (10 terms) | Time | Per dataset | Peak memory |",
         "|---|---|---|---|",
@@ -115,7 +126,12 @@ def batch_table(run: dict) -> str:
 
 
 def terms_table(run: dict) -> str:
-    """Time per dataset at each term count, and for one grid over all of them."""
+    """Time per dataset at each term count, and for one grid over all of them.
+
+    Empty without a terms phase.
+    """
+    if not has_phase(run["records"], "terms"):
+        return ""
     fits = sorted(
         ok(run["records"], phase="terms", mode="feasible"), key=lambda r: r["K"]
     )
@@ -219,7 +235,13 @@ def throughput(records: list[dict], method: str) -> dict | None:
 
 
 def summary_table(runs: list[dict]) -> str:
-    """Fits per hour, the largest batch, and the cost per million fits, by device."""
+    """Fits per hour, the largest batch, and the cost per million fits, by device.
+
+    Lists the devices with a batches or chunked phase; empty if none has one.
+    """
+    runs = [r for r in runs if has_phase(r["records"], "batches", "chunked")]
+    if not runs:
+        return ""
     rows = [
         "| Device | Feasible fits per hour | OLS fits per hour | Largest Feasible batch | Cost per million Feasible fits |",
         "|---|---|---|---|---|",
@@ -245,7 +267,13 @@ def summary_table(runs: list[dict]) -> str:
 
 
 def sampling_table(runs: list[dict]) -> str:
-    """Millions of points per second at each kind's largest successful size."""
+    """Millions of points per second at each kind's largest successful size.
+
+    Lists the devices with a sampling phase; empty if none has one.
+    """
+    runs = [r for r in runs if has_phase(r["records"], "sampling")]
+    if not runs:
+        return ""
     kinds = ("ppf_jit", "rvs_jax", "rvs_hdr", "cdf", "pdf_cdf")
     names = ("Jitted ppf(u)", "rvs, jax.random", "rvs, HDR", "cdf", "pdf(cdf(x))")
     rows = ["| Device | " + " | ".join(names) + " |", "|---|" + "---|" * len(kinds)]
@@ -264,14 +292,16 @@ def sampling_table(runs: list[dict]) -> str:
 
 
 def main(argv: list[str]) -> int:
-    """Print every table."""
+    """Print every table that has records, each device's then those across devices."""
     runs = [load(Path(a)) for a in argv[1:]]
+    sections = []
     for run in runs:
-        print(f"## {run['name']}\n\n{batch_table(run)}\n\n{terms_table(run)}\n")
-        copula = copula_table(run)
-        if copula:
-            print(f"{copula}\n")
-    print(f"## Across devices\n\n{summary_table(runs)}\n\n{sampling_table(runs)}")
+        tables = (batch_table(run), terms_table(run), copula_table(run))
+        sections += [f"## {run['name']}", *(t for t in tables if t)]
+    across = [t for t in (summary_table(runs), sampling_table(runs)) if t]
+    if across:
+        sections += ["## Across devices", *across]
+    print("\n\n".join(sections))
     return 0
 
 
