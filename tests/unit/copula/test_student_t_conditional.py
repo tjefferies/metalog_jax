@@ -1677,7 +1677,32 @@ def _batch_with_one_interval():
     return tuple(jnp.asarray(array) for array in (modes, lower, upper))
 
 
-class BatchChecksTest(absltest.TestCase):
+# A second bad row, which a rule every family shares rejects: an EQUAL value
+# of NaN in column 1. Before the INTERVAL row, then after it.
+_SHARED_BAD_COLUMN = 1
+_TWO_BAD_ROWS = (
+    ("shared_rule_first", _BAD_ROW - 1, _BAD_ROW - 1),
+    ("family_check_first", _BAD_ROW + 1, _BAD_ROW),
+)
+
+
+def _batch_with_two_bad_rows(shared_row):
+    """The INTERVAL batch with an EQUAL value of NaN in another row too.
+
+    Args:
+        shared_row: The row whose column 1 becomes EQUAL to NaN.
+
+    Returns:
+        tuple[jax.Array, jax.Array, jax.Array]: The (K, d) modes, lower and
+        upper.
+    """
+    modes, lower, upper = (np.array(array) for array in _batch_with_one_interval())
+    modes[shared_row, _SHARED_BAD_COLUMN] = _EQUAL
+    lower[shared_row, _SHARED_BAD_COLUMN] = np.nan
+    return tuple(jnp.asarray(array) for array in (modes, lower, upper))
+
+
+class BatchChecksTest(parameterized.TestCase):
     """A (K, d) batch of conditions under a checkified jax.jit, and a bad row.
 
     Under checkify(jax.jit(...)) the conditions are taken one after another,
@@ -1726,12 +1751,35 @@ class BatchChecksTest(absltest.TestCase):
         self.assertIsNotNone(error.get())
         self.assertIn(self._alone_message(*arrays), error.get())
 
-    def test_direct_call_raises_the_message_of_the_row_alone(self):
-        """A direct call on the batch raises ValueError with the row's message."""
+    def test_direct_call_raises_the_error_of_the_row_alone(self):
+        """A direct call on the batch raises the INTERVAL row's own ValueError."""
         arrays = _batch_with_one_interval()
         with self.assertRaises(ValueError) as in_batch:
             self.model.condition(*arrays)
-        self.assertIn(self._alone_message(*arrays), str(in_batch.exception))
+        # checkify.JaxRuntimeError is a ValueError, so compare the exact type
+        self.assertIs(type(in_batch.exception), ValueError)
+        self.assertEqual(str(in_batch.exception), self._alone_message(*arrays))
+
+    def test_a_good_batch_is_each_row_alone_bit_for_bit(self):
+        """On a direct call, slice k is row k conditioned alone, bit for bit."""
+        arrays = (self.batched.modes, self.batched.lower, self.batched.upper)
+        for k in range(_BATCH_SIZE):
+            with self.subTest(k=k):
+                _assert_trees_identical(
+                    jax.tree.map(lambda leaf, k=k: leaf[k], self.batched),
+                    self.model.condition(*(array[k] for array in arrays)),
+                )
+
+    @parameterized.named_parameters(*_TWO_BAD_ROWS)
+    def test_two_bad_rows_raise_the_first_rows_error(self, shared_row, first):
+        """Of two bad rows, the first in order raises its own error."""
+        arrays = _batch_with_two_bad_rows(shared_row)
+        with self.assertRaises(ValueError) as alone:
+            self.model.condition(*(array[first] for array in arrays))
+        with self.assertRaises(ValueError) as in_batch:
+            self.model.condition(*arrays)
+        self.assertIs(type(in_batch.exception), type(alone.exception))
+        self.assertEqual(str(in_batch.exception), str(alone.exception))
 
 
 if __name__ == "__main__":

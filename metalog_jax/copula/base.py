@@ -56,7 +56,9 @@ checks the conditions as ``condition`` does, and calls the family's
 shapes and the rules every family shares in ``_validate_condition``, which
 loading a saved scenario calls too, then calls the family's hook
 ``_condition_single`` on one (d,) condition, or through ``jax.vmap`` on a
-(K, d) batch on a direct call. Inside a transform a (K, d) batch goes through
+(K, d) batch on a direct call; if that batch fails a check,
+``_condition_each_row_alone`` conditions each row alone, so the first that
+fails raises its own error. Inside a transform a (K, d) batch goes through
 ``_condition_fits_in_turn``, the model repeated K times by ``_repeat_model``,
 since ``checkify`` can't take a ``jax.vmap`` of the Student-t quantile's
 while-loop. On a batched model of B fits it conditions each fit on its row
@@ -99,6 +101,7 @@ Functions:
     _condition_row: _condition_one on one fit's packed arguments, for lax.map (private).
     _condition_fits_in_turn: Condition each fit of a traced batched model in turn (private).
     _condition_each_fit_alone: Condition each fit alone, for its own error (private).
+    _condition_each_row_alone: Condition each row alone, for its own error (private).
     _repeat_model: One model repeated as a batch of identical fits (private).
     _is_traced: Whether any leaf of the arguments is a JAX tracer (private).
     _conditional_clamp: A scenario's per-variable logit clamp (private).
@@ -1189,6 +1192,28 @@ def _condition_each_fit_alone(
     for b in range(modes.shape[0]):
         fit = jax.tree.map(operator.itemgetter(b), model)
         fit.condition(modes[b], lower[b], upper[b])
+
+
+def _condition_each_row_alone(
+    model: "MetalogCopula", modes: jax.Array, lower: jax.Array, upper: jax.Array
+) -> None:
+    """Condition one model on each row of a (K, d) batch alone, in order.
+
+    ``condition`` calls this once a direct (K, d) batch has failed a check, so
+    the first row that fails raises the error that row's ``condition`` gives
+    alone, of the same type and with the same message (FR-022, FR-025).
+
+    Args:
+        model: One model, every leaf unbatched.
+        modes: The (K, d) integer modes.
+        lower: The (K, d) float64 values and lower ends.
+        upper: The (K, d) float64 upper ends.
+
+    Raises:
+        ValueError: If a row fails a check, as that row alone.
+    """  # noqa: DOC502 -- each row's condition raises it
+    for k in range(modes.shape[0]):
+        model.condition(modes[k], lower[k], upper[k])
 
 
 def _repeat_model(model: "MetalogCopula", count: int) -> "MetalogCopula":
@@ -2293,10 +2318,14 @@ class MetalogCopula:
         shared (d,) condition takes the same compiled path as (B, d) arrays;
         new values, bounds and patterns of modes don't compile anew (FR-012).
         Under ``checkify.checkify(jax.jit(...))`` a failed fit comes back as
-        one checkify error for the batch. A (K, d) batch of conditions inside
-        a transform is conditioned one condition after another, as a batched
-        model's fits are, and a failed condition is likewise one checkify
-        error for the batch, with that condition's message.
+        one checkify error for the batch. A (K, d) batch of conditions on one
+        model is all or nothing too (FR-025): on a direct call, if any row
+        fails a check, a rule every family shares or the family's own, the
+        call raises the error the first such row gives alone, of the same type
+        and with the same message, and returns no scenario. Inside a transform
+        the batch is conditioned one condition after another, as a batched
+        model's fits are, and a failed condition is one checkify error for
+        the batch, with that condition's message.
 
         ``modes`` is a traced leaf, so a new pattern of modes doesn't compile
         anew (FR-022). On one model, one condition or a (K, d) batch with new
@@ -2323,7 +2352,8 @@ class MetalogCopula:
                 direct call, if a mode isn't a ``ConditionMode`` value, an
                 ``EQUAL`` value isn't strictly inside its marginal's support
                 (a bound is outside), an ``INTERVAL`` has lower >= upper or
-                misses the support, or the family's own check fails.
+                misses the support, or the family's own check fails; on a
+                batch, as the first row or fit that fails alone.
             checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
                 Under ``jax.jit`` the call needs ``checkify.checkify``.
             NotImplementedError: If the model has more than one batch axis;
@@ -2340,16 +2370,60 @@ class MetalogCopula:
         if batch_shape:
             return self._condition_batch(modes, lower, upper)
         modes, lower, upper = _condition_arrays(self.dim, modes, lower, upper)
-        if modes.ndim > 1 and _is_traced(self, modes, lower, upper):
+        if modes.ndim > 1:
+            return self._condition_rows(modes, lower, upper)
+        self._assert_marginals_fitted()
+        _validate_condition(self.marginals, modes, lower, upper)
+        return self._condition_single(modes, lower, upper)
+
+    def _condition_rows(
+        self, modes: jax.Array, lower: jax.Array, upper: jax.Array
+    ) -> "ConditionalMetalogCopula":
+        """Condition the model on each row of a (K, d) batch, all or nothing.
+
+        On a direct call the rules every family shares are checked on the
+        whole batch, then the family's hook runs through an eager ``jax.vmap``,
+        so each slice is bit for bit that row conditioned alone. If either
+        fails a check, each row is conditioned alone, in order, so the first
+        that fails raises its own error; if none fails alone, the batch's own
+        error is raised. Inside a transform ``_condition_fits_in_turn``
+        conditions the rows one after another on the model repeated K times,
+        and the batch's error goes to the caller's ``checkify.checkify``.
+
+        Args:
+            modes: The (K, d) integer modes, already checked for shape.
+            lower: The (K, d) float64 values and lower ends.
+            upper: The (K, d) float64 upper ends.
+
+        Returns:
+            ConditionalMetalogCopula: The scenario, every leaf with a leading K
+            axis.
+
+        Raises:
+            ValueError: If a row's condition fails a check, as that row alone;
+                or the batch's own error, if no row fails alone.
+            checkify.JaxRuntimeError: If a marginal's fit is infeasible; the
+                batch's own error, if no row fails alone; or, under a
+                transform, the batch's error.
+            NotFittedError: If a marginal has no coefficients.
+        """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
+        if _is_traced(self, modes, lower, upper):
             repeated = _repeat_model(self, modes.shape[0])
             return _condition_fits_in_turn(repeated, modes, lower, upper)
         self._assert_marginals_fitted()
-        _validate_condition(self.marginals, modes, lower, upper)
-        if modes.ndim == 1:
-            return self._condition_single(modes, lower, upper)
-        return jax.vmap(type(self)._condition_single, in_axes=(None, 0, 0, 0))(
-            self, modes, lower, upper
-        )
+        try:
+            _validate_condition(self.marginals, modes, lower, upper)
+            scenario = jax.vmap(type(self)._condition_single, in_axes=(None, 0, 0, 0))(
+                self, modes, lower, upper
+            )
+        except ValueError as error:
+            # A check under the vmap raises checkify.JaxRuntimeError, a ValueError
+            batch_error = error
+        else:
+            return scenario
+        _condition_each_row_alone(self, modes, lower, upper)
+        # Every row passed alone: still no partial batch
+        raise batch_error
 
     def _fit_batch_shape(self) -> tuple[int, ...]:
         """Return the model's batch axes: (B,) for a batch of B fits, () for one.

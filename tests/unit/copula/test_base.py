@@ -1393,6 +1393,20 @@ class _Conditionable(_Independence):
         return _IndependentScenario(parent=self, modes=modes, lower=lower, upper=upper)
 
 
+# The message of _RejectsIntervals's own check, as a family's hook words one.
+_FAMILY_REJECTS_INTERVAL = "variable {} has mode INTERVAL, which this family rejects"
+
+
+@struct.dataclass
+class _RejectsIntervals(_Conditionable):
+    """The conditionable model with a check of its own family: no INTERVAL."""
+
+    def _condition_single(self, modes, lower, upper):
+        """Reject every INTERVAL in the hook, as the Student-t family does."""
+        copula_base._assert_columns(modes != _INTERVAL, _FAMILY_REJECTS_INTERVAL)
+        return super()._condition_single(modes, lower, upper)
+
+
 def _arrays(condition):
     """A condition's (modes, lower, upper) as JAX arrays."""
     modes, lower, upper = condition
@@ -1593,12 +1607,15 @@ class ConditionValidationTest(parameterized.TestCase):
             )
 
     @parameterized.named_parameters(*((n, n) for n in _REJECTED_CONDITIONS))
-    def test_a_batch_with_a_bad_row_raises_value_error(self, name):
-        """A direct (K, d) call is checked before the vmap, as a direct call."""
+    def test_a_batch_with_a_bad_row_raises_the_error_of_that_row_alone(self, name):
+        """A direct (K, d) call raises the bad row's own ValueError."""
         rows = [_arrays(_VALID_CONDITIONS["all_free"]), _rejected(name)]
         modes, lower, upper = (jnp.stack(arrays) for arrays in zip(*rows, strict=True))
-        with self.assertRaisesRegex(ValueError, "variable"):
+        with self.assertRaises(ValueError) as in_batch:
             self.model.condition(modes, lower, upper)
+        # checkify.JaxRuntimeError is a ValueError, so compare the exact type
+        self.assertIs(type(in_batch.exception), ValueError)
+        self.assertEqual(str(in_batch.exception), str(self._error(name)))
 
     @parameterized.named_parameters(*_ON_AND_PAST_A_BOUND)
     def test_equal_on_a_bound_fails_as_a_value_past_it(self, on_bound, past):
@@ -1607,6 +1624,109 @@ class ConditionValidationTest(parameterized.TestCase):
             _without_numbers(str(self._error(on_bound))),
             _without_numbers(str(self._error(past))),
         )
+
+
+def _stacked(*rows):
+    """The (K, d) modes, lower and upper of (d,) rows, in order."""
+    return tuple(jnp.stack(arrays) for arrays in zip(*rows, strict=True))
+
+
+# Rows of a direct (K, d) batch: one the family's own check rejects, one a
+# shared rule rejects, and one both pass.
+_FAMILY_BAD_ROW = _arrays(_VALID_CONDITIONS["partial_overlap"])
+_SHARED_BAD_ROW = _rejected("equal_below_column_2")
+_GOOD_ROW = _arrays(_VALID_CONDITIONS["all_equal"])
+_TWO_BAD_ROWS = (
+    ("family_check_first", (_FAMILY_BAD_ROW, _SHARED_BAD_ROW)),
+    ("shared_rule_first", (_SHARED_BAD_ROW, _FAMILY_BAD_ROW)),
+)
+
+
+class DirectBatchErrorTest(parameterized.TestCase):
+    """A direct (K, d) batch with a bad row raises that row's own error (FR-025).
+
+    Whether the row breaks a shared rule or the family's own check, the first
+    bad row in order raises the error it raises alone, of the same type and
+    with the same message, and no scenario is returned.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the model whose family rejects INTERVAL."""
+        super().setUpClass()
+        cls.model = _independence(_RejectsIntervals)
+
+    def _error_alone(self, row):
+        """The error a direct call raises on one row alone."""
+        with self.assertRaises(ValueError) as alone:
+            self.model.condition(*row)
+        return alone.exception
+
+    def assert_same_error(self, raised, expected):
+        """Assert two errors have one exact type and one message."""
+        self.assertIs(type(raised), type(expected))
+        self.assertEqual(str(raised), str(expected))
+
+    def test_family_check_alone_is_a_value_error(self):
+        """The family's check raises a plain ValueError on one row alone."""
+        error = self._error_alone(_FAMILY_BAD_ROW)
+        self.assertIs(type(error), ValueError)
+        self.assertEqual(str(error), _FAMILY_REJECTS_INTERVAL.format(1))
+
+    def test_a_row_failing_the_family_check_raises_its_own_error(self):
+        """A batch with one row the family rejects raises that row's ValueError."""
+        arrays = _stacked(_GOOD_ROW, _FAMILY_BAD_ROW, _GOOD_ROW)
+        with self.assertRaises(ValueError) as in_batch:
+            self.model.condition(*arrays)
+        self.assert_same_error(in_batch.exception, self._error_alone(_FAMILY_BAD_ROW))
+
+    @parameterized.named_parameters(*_TWO_BAD_ROWS)
+    def test_two_bad_rows_raise_the_first_rows_error(self, bad_rows):
+        """Of two bad rows, the first in order raises its own error."""
+        first, second = bad_rows
+        arrays = _stacked(_GOOD_ROW, first, second)
+        with self.assertRaises(ValueError) as in_batch:
+            self.model.condition(*arrays)
+        self.assert_same_error(in_batch.exception, self._error_alone(first))
+
+    def test_a_good_batch_is_each_row_alone_bit_for_bit(self):
+        """A batch of good rows gives each row's scenario alone, bit for bit."""
+        rows = (_GOOD_ROW, _arrays(_VALID_CONDITIONS["all_free"]), _GOOD_ROW)
+        batched = self.model.condition(*_stacked(*rows))
+        for k, row in enumerate(rows):
+            alone = self.model.condition(*row)
+            for leaf, expected in zip(
+                jax.tree.leaves(jax.tree.map(lambda leaf, k=k: leaf[k], batched)),
+                jax.tree.leaves(alone),
+                strict=True,
+            ):
+                np.testing.assert_array_equal(leaf, expected)
+
+    def test_a_batch_error_no_row_gives_alone_still_fails_the_batch(self):
+        """If every row passes alone, the batch's own error is raised."""
+        validate = copula_base._validate_condition
+
+        def failing_only_in_a_batch(marginals, modes, lower, upper):
+            # Stands for a check on its edge, which the batch could fail while
+            # every row alone passes
+            if modes.ndim > 1:
+                raise checkify.JaxRuntimeError("fails only in a batch")
+            validate(marginals, modes, lower, upper)
+
+        arrays = _stacked(_GOOD_ROW, _GOOD_ROW)
+        with (
+            mock.patch.object(
+                copula_base, "_validate_condition", failing_only_in_a_batch
+            ),
+            self.assertRaisesRegex(checkify.JaxRuntimeError, "fails only in a batch"),
+        ):
+            self.model.condition(*arrays)
+
+    def test_a_traced_batch_still_gives_one_checkify_error(self):
+        """Under a checkified jax.jit, the family's row is the batch's error."""
+        arrays = _stacked(_GOOD_ROW, _FAMILY_BAD_ROW)
+        error, _ = jax.jit(checkify.checkify(_condition_call))(self.model, *arrays)
+        self.assertIn(str(self._error_alone(_FAMILY_BAD_ROW)), error.get())
 
 
 class ConditionalEvaluatorTest(parameterized.TestCase):

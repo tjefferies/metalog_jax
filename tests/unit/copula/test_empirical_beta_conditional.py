@@ -2867,6 +2867,32 @@ def _batch_with_one_bad_row():
     return tuple(jnp.asarray(array) for array in (modes, lower, upper))
 
 
+# Tail-model rows of a direct (K, d) batch: one the family's own check
+# rejects (an interval probability below the 1e-300 limit), one a rule every
+# family shares rejects, and one both pass.
+_FLOOR_BAD_ROW = _INVALID_CONDITIONS["upper_tail_below_the_limit"]
+_SHARED_BAD_ROW = _INVALID_CONDITIONS["equal_below_column_0"]
+_GOOD_ROW = _BOUND_ENDED
+_TWO_BAD_ROWS = (
+    ("floor_first", (_FLOOR_BAD_ROW, _SHARED_BAD_ROW)),
+    ("shared_rule_first", (_SHARED_BAD_ROW, _FLOOR_BAD_ROW)),
+)
+
+
+def _tail_batch(*rows):
+    """The (K, d) arrays of tail-model conditions, one row each, in order.
+
+    Args:
+        *rows: Each row's d (mode, lower, upper) triples.
+
+    Returns:
+        tuple[jax.Array, jax.Array, jax.Array]: The (K, d) modes, lower and
+        upper.
+    """
+    arrays = [_raw_condition(row) for row in rows]
+    return tuple(jnp.asarray(np.stack(field)) for field in zip(*arrays, strict=True))
+
+
 class BatchChecksTest(parameterized.TestCase):
     """A (K, d) batch of conditions under a checkified jax.jit, and a bad row.
 
@@ -2923,7 +2949,49 @@ class BatchChecksTest(parameterized.TestCase):
         arrays = _batch_with_one_bad_row()
         with self.assertRaises(ValueError) as in_batch:
             model.condition(*arrays)
+        # checkify.JaxRuntimeError is a ValueError, so compare the exact type
+        self.assertIs(type(in_batch.exception), ValueError)
         self.assertEqual(str(in_batch.exception), self._alone_message(model, *arrays))
+
+    def assert_raises_as_alone(self, arrays, row):
+        """Assert the batch raises the error the row raises alone.
+
+        Args:
+            arrays: The batch's (K, d) modes, lower and upper.
+            row: The row whose error the batch must raise.
+        """
+        model = _tail_model()
+        with self.assertRaises(ValueError) as alone:
+            model.condition(*(array[row] for array in arrays))
+        with self.assertRaises(ValueError) as in_batch:
+            model.condition(*arrays)
+        self.assertIs(type(in_batch.exception), type(alone.exception))
+        self.assertEqual(str(in_batch.exception), str(alone.exception))
+
+    def test_floor_row_raises_its_own_value_error(self):
+        """A row below the interval-probability limit raises its own ValueError."""
+        arrays = _tail_batch(_GOOD_ROW, _FLOOR_BAD_ROW, _GOOD_ROW)
+        with self.assertRaises(ValueError) as alone:
+            _tail_model().condition(*(array[1] for array in arrays))
+        self.assertIs(type(alone.exception), ValueError)
+        self.assert_raises_as_alone(arrays, 1)
+
+    @parameterized.named_parameters(*_TWO_BAD_ROWS)
+    def test_two_bad_rows_raise_the_first_rows_error(self, bad_rows):
+        """Of two bad rows, the first in order raises its own error."""
+        self.assert_raises_as_alone(_tail_batch(_GOOD_ROW, *bad_rows), 1)
+
+    @parameterized.named_parameters(*_BATCH_TIES)
+    def test_a_good_batch_is_each_row_alone_bit_for_bit(self, ties):
+        """On a direct call, slice k is row k conditioned alone, bit for bit."""
+        model, batched, _ = _batch_case(ties)
+        arrays = (batched.modes, batched.lower, batched.upper)
+        for k in range(_BATCH_SIZE):
+            with self.subTest(k=k):
+                _assert_trees_identical(
+                    _batch_slice(batched, k),
+                    model.condition(*(array[k] for array in arrays)),
+                )
 
 
 if __name__ == "__main__":
