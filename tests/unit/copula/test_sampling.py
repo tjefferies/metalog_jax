@@ -42,7 +42,15 @@ nothing: its column repeats its value, and changing its ID moves no sample.
 The seed and the HDR coordinates are leaves of the sampling parameters, and
 ``size`` is static, so ``jax.vmap`` of ``rvs`` or ``copula_rvs`` over stacked
 parameters draws a batch (FR-016). Each slice of the batch must be identical to
-sampling with that slice's parameters alone, for both families.
+sampling with that slice's parameters alone, for both families, joint and
+conditional. A batch of four slices of 500 draws is checked as well as a small
+one: XLA's code for a kernel depends on the kernel's shape, and that batch is
+one whose shapes rounded about 1 empirical beta sample in 100 differently from
+the slice alone, before each slice was mapped through the sampler on its own.
+
+The batching rule that does this must not cost the samplers their derivatives:
+the samples are still differentiated through the marginals' coefficients, in
+forward and in reverse mode.
 
 "Identical" is bit-for-bit, on one backend (research.md R22).
 """
@@ -120,6 +128,13 @@ _HDR_TRIAL_OFFSET = 7
 # slice sampled alone doesn't need more.
 _BATCH_SIZE = 16
 _BATCH_VALUES = (3, 8, 21)
+# A batch of four slices of _SIZE draws. Under a plain jax.vmap the inverse
+# beta's tiles of 128 points become (4, 128), a shape XLA compiles to code that
+# rounds a few points per thousand differently from a (128,) tile.
+_WIDE_BATCH_VALUES = (3, 8, 21, 34)
+# The interval the first variable is conditioned on, as probabilities of its
+# marginal.
+_INTERVAL_PROBABILITIES = (0.2, 0.7)
 _HDR_COORDINATES = ("trial", "entity", "time", "agent")
 
 _FAMILIES = (
@@ -256,22 +271,23 @@ def _hdr_params(size=_SIZE):
     return MetalogRandomVariableParameters(prng_params=_hdr_prng(), size=size)
 
 
-def _batch_member_params(coordinate, value):
+def _batch_member_params(coordinate, value, size=_BATCH_SIZE):
     """Sampling parameters with one seed or HDR coordinate set.
 
     Args:
         coordinate: ``"seed"`` for jax.random, or the name of an HDR coordinate.
         value: The coordinate's value.
+        size: The number of draws.
 
     Returns:
-        MetalogRandomVariableParameters: ``_BATCH_SIZE`` draws from jax.random
-        with that seed, or from HDR with that coordinate and the others fixed.
+        MetalogRandomVariableParameters: ``size`` draws from jax.random with
+        that seed, or from HDR with that coordinate and the others fixed.
     """
     if coordinate == "seed":
         prng_params = JaxUniformDistributionParameters(seed=value)
     else:
         prng_params = _hdr_prng().replace(**{coordinate: value})
-    return MetalogRandomVariableParameters(prng_params=prng_params, size=_BATCH_SIZE)
+    return MetalogRandomVariableParameters(prng_params=prng_params, size=size)
 
 
 def _stacked(trees):
@@ -598,6 +614,62 @@ def _equal_condition(model, variable_ids, equal_id, value):
         jnp.asarray(lower, dtype=jnp.float64),
         jnp.zeros(len(variable_ids), dtype=jnp.float64),
     )
+
+
+def _interval_condition(model):
+    """Conditions an empirical beta model with its first variable in an interval.
+
+    Args:
+        model: A fitted empirical beta model.
+
+    Returns:
+        ConditionalMetalogCopula: The scenario with variable 0 between its
+        marginal's quantiles at ``_INTERVAL_PROBABILITIES`` and the others FREE.
+    """
+    low, high = model.marginals[0].ppf(jnp.asarray(_INTERVAL_PROBABILITIES))
+    modes = np.full(model.dim, ConditionMode.FREE.value)
+    modes[0] = ConditionMode.INTERVAL.value
+    lower = np.zeros(model.dim)
+    lower[0] = float(low)
+    upper = np.zeros(model.dim)
+    upper[0] = float(high)
+    return model.condition(
+        jnp.asarray(modes, dtype=jnp.int64), jnp.asarray(lower), jnp.asarray(upper)
+    )
+
+
+def _assert_batch_is_each_member_alone(test_case, sampler, members):
+    """Asserts that the mapped sampler gives each member's own samples.
+
+    Args:
+        test_case: The running test case.
+        sampler: A model's ``rvs`` or ``copula_rvs``, or a scenario's ``rvs``.
+        members: The sampling parameters of each slice, which must differ.
+    """
+    mapped = np.asarray(jax.vmap(sampler)(_stacked(members)))
+    test_case.assertEqual(mapped.shape, (len(members), members[0].size, len(_IDS)))
+    test_case.assertTrue(np.all(np.isfinite(mapped)))
+    for index, member in enumerate(members):
+        with test_case.subTest(member=index):
+            np.testing.assert_array_equal(mapped[index], np.asarray(sampler(member)))
+    for index in range(1, len(members)):
+        with test_case.subTest(differs_from_first=index):
+            test_case.assertFalse(np.array_equal(mapped[index], mapped[0]))
+
+
+def _first_column_sum(model, coefficients):
+    """The sum of the first variable's samples, given its coefficients.
+
+    Args:
+        model: A fitted model.
+        coefficients: The first marginal's coefficients.
+
+    Returns:
+        jax.Array: The scalar sum of the first column of ``_BATCH_SIZE`` samples.
+    """
+    first = model.marginals[0].replace(a=coefficients)
+    moved = model.replace(marginals=(first, *model.marginals[1:]))
+    return jnp.sum(moved.rvs(_batch_member_params("seed", _SAMPLE_SEED))[:, 0])
 
 
 def _fit_family(family, data, variable_ids):
@@ -1139,25 +1211,6 @@ class ParameterBatchTest(parameterized.TestCase):
             name: _fit_family(family, data, _IDS) for name, family in _FAMILIES
         }
 
-    def _assert_batch_is_each_member_alone(self, sampler, members):
-        """Asserts that the mapped sampler gives each member's own samples.
-
-        Args:
-            sampler: A model's ``rvs`` or ``copula_rvs``.
-            members: The sampling parameters of each slice, which must differ.
-        """
-        mapped = np.asarray(jax.vmap(sampler)(_stacked(members)))
-        self.assertEqual(mapped.shape, (len(members), _BATCH_SIZE, len(_IDS)))
-        self.assertTrue(np.all(np.isfinite(mapped)))
-        for index, member in enumerate(members):
-            with self.subTest(member=index):
-                np.testing.assert_array_equal(
-                    mapped[index], np.asarray(sampler(member))
-                )
-        for index in range(1, len(members)):
-            with self.subTest(differs_from_first=index):
-                self.assertFalse(np.array_equal(mapped[index], mapped[0]))
-
     @parameterized.named_parameters(
         (f"{family_name}_{method}_{coordinate}", family_name, method, coordinate)
         for family_name, method in _FAMILY_SAMPLERS
@@ -1167,7 +1220,8 @@ class ParameterBatchTest(parameterized.TestCase):
         self, family_name, method, coordinate
     ):
         """One coordinate batched, the others fixed: each slice as if alone."""
-        self._assert_batch_is_each_member_alone(
+        _assert_batch_is_each_member_alone(
+            self,
             getattr(self.models[family_name], method),
             [_batch_member_params(coordinate, value) for value in _BATCH_VALUES],
         )
@@ -1189,9 +1243,88 @@ class ParameterBatchTest(parameterized.TestCase):
             )
             for value in _BATCH_VALUES
         ]
-        self._assert_batch_is_each_member_alone(
-            getattr(self.models[family_name], method), members
+        _assert_batch_is_each_member_alone(
+            self, getattr(self.models[family_name], method), members
         )
+
+
+class WideParameterBatchTest(parameterized.TestCase):
+    """Four slices of ``_SIZE`` draws, joint and conditional (FR-016).
+
+    Plain ``jax.vmap`` gave the empirical beta samplers' kernels the shapes of
+    this batch, and about 1 sample in 100 a last bit or two away from the slice
+    sampled alone. The samplers map each slice through on its own.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Fits one model of each family, and conditions each."""
+        super().setUpClass()
+        data = _data(len(_IDS))
+        models = {name: _fit_family(family, data, _IDS) for name, family in _FAMILIES}
+        cls.samplers = {
+            (name, method): getattr(model, method)
+            for name, model in models.items()
+            for method in ("rvs", "copula_rvs")
+        }
+        for name, model in models.items():
+            scenario = _equal_condition(
+                model, _IDS, _IDS[_EQUAL_COLUMN], _equal_value(model)
+            )
+            cls.samplers[name, "equal_rvs"] = scenario.rvs
+        cls.samplers["empirical_beta", "interval_rvs"] = _interval_condition(
+            models["empirical_beta"]
+        ).rvs
+
+    @parameterized.named_parameters(
+        (f"{family_name}_{sampler}_{coordinate}", family_name, sampler, coordinate)
+        for family_name, sampler in (
+            *_FAMILY_SAMPLERS,
+            ("empirical_beta", "equal_rvs"),
+            ("empirical_beta", "interval_rvs"),
+            ("student_t", "equal_rvs"),
+        )
+        for coordinate in ("seed", "trial")
+    )
+    def test_batch_of_four_is_each_value_alone(self, family_name, sampler, coordinate):
+        """A seed or an HDR trial batched four wide: each slice as if alone."""
+        _assert_batch_is_each_member_alone(
+            self,
+            self.samplers[family_name, sampler],
+            [
+                _batch_member_params(coordinate, value, size=_SIZE)
+                for value in _WIDE_BATCH_VALUES
+            ],
+        )
+
+
+class SampleDerivativeTest(parameterized.TestCase):
+    """Samples are differentiable through a marginal's coefficients.
+
+    The first coefficient of an unbounded metalog is its location, so each
+    sample of that variable moves one for one with it, and the sum of the
+    column's ``_BATCH_SIZE`` samples has derivative ``_BATCH_SIZE``.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Fits one model of each family on the same data and IDs."""
+        super().setUpClass()
+        data = _data(len(_IDS))
+        cls.models = {
+            name: _fit_family(family, data, _IDS) for name, family in _FAMILIES
+        }
+
+    @parameterized.named_parameters(*((name, name) for name, _ in _FAMILIES))
+    def test_reverse_and_forward_mode_agree_on_the_location(self, family_name):
+        """Both modes give the location's derivative, one per sample."""
+        model = self.models[family_name]
+        coefficients = model.marginals[0].a
+        total = functools.partial(_first_column_sum, model)
+        reverse = np.asarray(jax.grad(total)(coefficients))
+        forward = np.asarray(jax.jacfwd(total)(coefficients))
+        np.testing.assert_allclose(reverse[0], _BATCH_SIZE, rtol=1e-12)
+        np.testing.assert_allclose(forward, reverse, rtol=1e-9)
 
 
 if __name__ == "__main__":

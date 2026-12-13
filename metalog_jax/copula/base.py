@@ -62,6 +62,8 @@ Functions:
     _safe_logits: Replace the infinite and NaN logits by 0 (private).
     _cdf_from_logits: Run the copula CDF kernel on logits that may be infinite.
     _clamp_bound: The clamp of FR-019 on the logit scale (private).
+    _map_members: Run a sampler on each member of a batch, one at a time (private).
+    _each_member_alone: Make jax.vmap of a sampler map each batch member alone (private).
     _evaluate: Run a tile function over the query tiles, under jax.jit (private).
     _sample_logits: A family's sample logits, clamped by FR-019 (private).
     _sample_values: Clamped sample logits through each marginal (private).
@@ -84,9 +86,14 @@ Functions:
     _load_conditions: Parse a saved scenario's modes and bounds (private).
     _load_bounds: Parse one saved bound list, null as an infinity (private).
 
-Every family's sampler draws its uniforms from ``_stream_uniforms``: variable j
-from the stream of its ID, never of its column, so reordering or adding
-variables leaves the other variables' draws unchanged (research.md R14).
+Every family's sampler draws its uniforms from ``_stream_uniforms``, and from
+nowhere else: variable j from the stream of its ID, never of its column, so
+reordering or adding variables leaves the other variables' draws unchanged
+(research.md R14). The stream is the HDR generator's or jax.random's, by the
+type of ``rv_params.prng_params``. The three sampling entry points,
+``_sample_values``, ``_sample_uniforms`` and ``_conditional_sample_values``,
+carry the batching rule of ``_each_member_alone``, so ``jax.vmap`` over seeds
+or HDR coordinates gives each member's own samples bit for bit (FR-016).
 
 Example:
     >>> from metalog_jax.copula.base import _validate_stream_ids
@@ -620,6 +627,130 @@ def _clamp_bound() -> float:
     return math.log1p(-eps) - math.log(eps)
 
 
+@functools.partial(jax.jit, static_argnames=("sample", "tree", "in_batched"))
+def _map_members(
+    sample: Callable[..., jax.Array],
+    tree: Any,
+    in_batched: tuple[bool, ...],
+    leaves: tuple[Any, ...],
+) -> jax.Array:
+    """Run a sampler on each member of a batch of its arguments, one at a time.
+
+    The batching rule of ``_each_member_alone``. ``lax.map`` gives each member
+    its own slice of the batched leaves, and the other leaves whole, so the
+    sampler sees the shapes of a call outside ``jax.vmap``. It is compiled
+    once per sampler, argument structure and pattern of batched leaves.
+
+    Args:
+        sample: The sampler to call on each member. Static.
+        tree: The structure of the sampler's arguments. Static.
+        in_batched: Whether each leaf carries the leading batch axis. Static.
+        leaves: The leaves of the sampler's arguments.
+
+    Returns:
+        jax.Array: The (B, ...) samples, one slice per member.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> leaves = (jnp.array([1.0, 2.0]), jnp.array([1.0, 10.0]))
+        >>> tree = jax.tree.structure(leaves)
+        >>> _map_members(jnp.multiply, tree, (False, True), leaves).tolist()
+        [[1.0, 2.0], [10.0, 20.0]]
+    """
+
+    def member(moving: list[jax.Array]) -> jax.Array:
+        remaining = iter(moving)
+        merged = [
+            next(remaining) if is_batched else leaf
+            for leaf, is_batched in zip(leaves, in_batched, strict=True)
+        ]
+        return sample(*jax.tree.unflatten(tree, merged))
+
+    mapped = [
+        leaf for leaf, is_batched in zip(leaves, in_batched, strict=True) if is_batched
+    ]
+    return lax.map(member, mapped)
+
+
+def _each_member_alone(sampler: Callable[..., jax.Array]) -> Callable[..., jax.Array]:
+    """Make ``jax.vmap`` of a sampler run each batch member through it alone.
+
+    XLA compiles a kernel for the static shapes it is given, and its optimized
+    code for one shape can round an elementwise step's last bits differently
+    from its code for another. Plain ``jax.vmap`` adds the batch axis to every
+    array, so the sampler's kernels would run on shapes they never have for a
+    member sampled alone: the inverse beta's tile of
+    ``_Blocks.SPECIAL_FUNCTION`` points becomes one of (B, SPECIAL_FUNCTION),
+    and at B = 4 about 1 sample in 100 came out a few ulps away.
+
+    The returned sampler has its own batching rule (``jax.custom_batching``),
+    ``_map_members``: ``lax.map`` over the batch, each member going through
+    the sampler with the shapes it has alone, so a batched result is bit for
+    bit the member's own on one backend (research.md R22, FR-016), at the cost
+    of the members running one after another. The rule maps the returned sampler,
+    not the bare one, so a nested ``jax.vmap`` is treated the same way at every
+    level. Whatever is batched is mapped: the seed, the HDR coordinates, or the
+    leaves of a batch of models or scenarios. A call outside ``jax.vmap`` runs
+    the sampler as it is.
+
+    Derivatives are the bare sampler's: ``custom_vmap`` has no reverse mode, so
+    a ``jax.custom_jvp`` rule differentiates the sampler without the batching
+    rule. A batch taken inside a derivative is therefore a plain ``jax.vmap``,
+    equal to its members alone within rounding, not bit for bit.
+
+    The rules are given the arguments' leaves, not the arguments:
+    ``custom_vmap`` rebuilds what it is given with booleans for leaves, which a
+    marginal's parameter checks would reject.
+
+    Args:
+        sampler: A function of pytrees that returns the samples as one array.
+
+    Returns:
+        Callable[..., jax.Array]: The sampler, with the batching rule.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> @_each_member_alone
+        ... def scaled(values, factor):
+        ...     return values * factor
+        >>> jax.vmap(scaled, in_axes=(None, 0))(
+        ...     jnp.array([1.0, 2.0]), jnp.array([1.0, 10.0])
+        ... ).tolist()
+        [[1.0, 2.0], [10.0, 20.0]]
+        >>> jax.grad(lambda factor: scaled(jnp.array([1.0, 2.0]), factor).sum())(3.0)
+        Array(3., dtype=float64, weak_type=True)
+    """
+
+    @functools.wraps(sampler)
+    def sample(*args: Any) -> jax.Array:
+        leaves, tree = jax.tree.flatten(args)
+
+        def bare(*own: Any) -> jax.Array:
+            return sampler(*jax.tree.unflatten(tree, own))
+
+        @jax.custom_batching.custom_vmap
+        def alone(*own: Any) -> jax.Array:
+            return bare(*own)
+
+        @alone.def_vmap
+        def each_member(
+            axis_size: int, in_batched: Sequence[bool], *own: Any
+        ) -> tuple[jax.Array, bool]:
+            del axis_size
+            return _map_members(sample, tree, tuple(in_batched), own), True
+
+        @jax.custom_jvp
+        def differentiable(*own: Any) -> jax.Array:
+            return alone(*own)
+
+        differentiable.defjvp(
+            lambda primals, tangents: jax.jvp(bare, primals, tangents)
+        )
+        return differentiable(*leaves)
+
+    return sample
+
+
 @jax.jit
 def _sample_logits(
     model: "MetalogCopula", rv_params: MetalogRandomVariableParameters
@@ -637,6 +768,7 @@ def _sample_logits(
     return jnp.clip(model._copula_sample_logits(rv_params), -bound, bound)
 
 
+@_each_member_alone
 @jax.jit
 def _sample_values(
     model: "MetalogCopula", rv_params: MetalogRandomVariableParameters
@@ -653,6 +785,7 @@ def _sample_values(
     return model._marginal_values(_sample_logits(model, rv_params))
 
 
+@_each_member_alone
 @jax.jit
 def _sample_uniforms(
     model: "MetalogCopula", rv_params: MetalogRandomVariableParameters
@@ -886,6 +1019,7 @@ def _conditional_clamp(
     return jnp.where(interval, low, -clamp), jnp.where(interval, high, clamp)
 
 
+@_each_member_alone
 @jax.jit
 def _conditional_sample_values(
     scenario: "ConditionalMetalogCopula", rv_params: MetalogRandomVariableParameters
@@ -1251,7 +1385,25 @@ class MetalogCopula:
     (size, d) logits. The evaluators take (..., d) points and return (...);
     the samplers return (size, d). A new number of query points or a new
     ``size`` may compile anew, and so may a new type of ``prng_params``; new
-    values, seeds and IDs don't (FR-012).
+    values, seeds, HDR coordinates and IDs don't (FR-012).
+
+    Sampling streams (FR-016 to FR-018). ``rvs`` and ``copula_rvs`` take
+    ``JaxUniformDistributionParameters`` or ``HDRPRNGParameters``:
+
+    - HDR: variable j draws the stream whose ``variable`` coordinate is
+      ``variable_ids[j]``, and draw i uses trial ``trial + i``; the entity,
+      time and agent are as given, and the ``variable`` given is ignored.
+    - jax.random: variable j draws from the key
+      ``fold_in(PRNGKey(seed), variable_ids[j])``.
+    - Identical uniforms give identical samples with either PRNG.
+    - Adding a variable, or reordering the variables, changes no other
+      variable's stream. Whether the samples change is the family's to say.
+    - ``jax.vmap`` over the seed or the HDR coordinates, with ``size``
+      static, gives each slice the samples of its own parameters alone. The
+      slices are drawn one after another, not side by side.
+
+    "Identical" is bit for bit, on one backend, platform and set of library
+    versions (research.md R22).
 
     Attributes:
         marginals: The d fitted metalog marginals, one per variable, in column
@@ -1391,7 +1543,9 @@ class MetalogCopula:
 
         Every family overrides this kernel. It draws its uniforms from the
         streams keyed by ``variable_ids`` (and, for the empirical beta family,
-        the row stream), and returns each sample's d logits. ``rvs`` and
+        the row stream), through ``_stream_uniforms`` and with no other source
+        of randomness, so it serves jax.random and HDR parameters alike. It
+        returns each sample's d logits. ``rvs`` and
         ``copula_rvs`` clamp them to +-logit(``_UniformClamp.EPS``) before they
         go any further (FR-019), so the kernel needn't. Variable j's logit may
         depend on another column only as the family's documentation allows
@@ -1778,10 +1932,21 @@ class MetalogCopula:
         clamped to +-logit(``_UniformClamp.EPS``) (FR-019) and mapped through
         each marginal's quantile at the logit (research.md R20), so no sample
         is infinite. A new ``size`` or a new type of ``prng_params`` compiles
-        anew; a new seed doesn't (FR-012).
+        anew; a new seed or HDR coordinate doesn't (FR-012).
+
+        Streams: with ``HDRPRNGParameters`` variable j draws the HDR stream
+        whose ``variable`` coordinate is ``variable_ids[j]``, draw i at trial
+        ``trial + i``; with ``JaxUniformDistributionParameters`` it draws
+        from the key ``fold_in(PRNGKey(seed), variable_ids[j])``. Identical
+        uniforms give identical samples with either. Adding or reordering
+        variables changes no other variable's stream; the family's class
+        says what that means for the samples. Under ``jax.vmap`` over the
+        seed or the HDR coordinates, each slice is the sample of its own
+        parameters alone, bit for bit on one backend (FR-016 to FR-018).
 
         Args:
-            rv_params: The sampling parameters; ``size`` is static.
+            rv_params: The sampling parameters, jax.random or HDR; ``size`` is
+                static.
 
         Returns:
             jax.Array: The (size, d) samples, column j on variable j's scale.
@@ -1799,10 +1964,14 @@ class MetalogCopula:
         The family's kernel gives the logits, which are clamped to
         +-logit(``_UniformClamp.EPS``) and returned as uniforms in
         [EPS, 1 - EPS] (FR-019). A new ``size`` or a new type of
-        ``prng_params`` compiles anew; a new seed doesn't (FR-012).
+        ``prng_params`` compiles anew; a new seed or HDR coordinate doesn't
+        (FR-012). The streams, and a batch under ``jax.vmap``, are as ``rvs``
+        says: these are the copula-scale values ``rvs`` maps through the
+        marginals.
 
         Args:
-            rv_params: The sampling parameters; ``size`` is static.
+            rv_params: The sampling parameters, jax.random or HDR; ``size`` is
+                static.
 
         Returns:
             jax.Array: The (size, d) uniforms.
@@ -2063,9 +2232,13 @@ class ConditionalMetalogCopula:
     Around them the base class converts values to logits and back, masks the
     conditioned support, sets the ``EQUAL`` columns (a step at the value in
     ``cdf``, the value itself in ``ppf`` and ``rvs``, ignored in ``logpdf``),
-    and clamps each logit as ``_conditional_clamp`` says. Only the uniform
-    streams are guaranteed under a reordering of the variables, not the
-    samples (research.md R14).
+    and clamps each logit as ``_conditional_clamp`` says.
+
+    ``rvs`` uses the model's streams, with jax.random or HDR parameters: each
+    non-``EQUAL`` variable draws the stream of its ID, and no sample depends
+    on an ``EQUAL`` variable's stream or ID. Only the uniform streams are
+    guaranteed under a reordering of the variables, not the samples
+    (research.md R14).
 
     Attributes:
         parent: The conditioned model, of the family's ``MetalogCopula``
@@ -2180,8 +2353,11 @@ class ConditionalMetalogCopula:
         """Return the copula-scale logits of ``rv_params.size`` samples.
 
         Every family overrides this kernel. Each non-``EQUAL`` variable draws
-        from its ID's stream through ``_stream_uniforms``, and an ``EQUAL``
-        variable draws nothing (FR-021). ``rvs`` clamps each column as
+        from its ID's stream through ``_stream_uniforms``, the kernel's only
+        source of randomness, with jax.random or HDR parameters. The modes
+        are traced, so the kernel computes every variable's stream; it must
+        let an ``EQUAL`` variable's uniforms reach no other column, which is
+        how that variable draws nothing (FR-021). ``rvs`` clamps each column as
         ``_conditional_clamp`` says, maps it through the marginal's
         ``_ppf_logit``, and replaces the ``EQUAL`` columns by their values, so
         the kernel's ``EQUAL`` columns are ignored.
@@ -2412,16 +2588,26 @@ class ConditionalMetalogCopula:
     def rvs(self, rv_params: MetalogRandomVariableParameters) -> jax.Array:
         """Draw samples given the conditions.
 
-        Each non-``EQUAL`` variable draws from its ID's stream, and an
-        ``EQUAL`` variable draws nothing and repeats its value (FR-021). The
+        Each non-``EQUAL`` variable draws from its ID's stream, as the
+        model's ``rvs`` does: the HDR ``variable`` coordinate equal to the ID
+        with draw i at trial ``trial + i``, or the jax.random key folded with
+        the ID. An ``EQUAL`` variable repeats its value and draws nothing, in
+        this sense: the modes are traced, so its stream is computed with the
+        others, but no sample depends on it or on its ID (FR-021). The
         copula-scale logits are clamped as ``_conditional_clamp`` says before
-        each marginal's quantile, so no sample is infinite. Only the uniform
-        streams, not the samples, are guaranteed under a reordering of the
-        variables (research.md R14). A new ``size`` or a new type of
-        ``prng_params`` compiles anew; a new seed doesn't (FR-012).
+        each marginal's quantile, so no sample is infinite.
+
+        Adding or reordering variables changes no stream. Only the uniform
+        streams, not the samples, are guaranteed under a reordering
+        (research.md R14). Under ``jax.vmap`` over the seed or the HDR
+        coordinates, each slice is the sample of its own parameters alone,
+        bit for bit on one backend (FR-016). A new ``size`` or a new type of
+        ``prng_params`` compiles anew; a new seed or HDR coordinate doesn't
+        (FR-012).
 
         Args:
-            rv_params: The sampling parameters; ``size`` is static.
+            rv_params: The sampling parameters, jax.random or HDR; ``size`` is
+                static.
 
         Returns:
             jax.Array: The (size, d) samples, column j on variable j's scale.

@@ -18,6 +18,12 @@ hand-edited file go through the same checks (FR-026).
 row weights given the conditions, cached with each variable's cumulative
 weights along its rank lattice (research.md R7, R21).
 
+Sampling picks a row with the uniform stream of ``row_stream_id``, then takes
+variable j's beta quantile of that row at a uniform from the stream of
+``variable_ids[j]``. The streams are jax.random's or the HDR generator's, by
+the type of ``rv_params.prng_params``, and every one of them comes from
+``_stream_uniforms`` (research.md R14).
+
 Classes:
     EmpiricalBetaMetalogCopula: Metalog marginals joined by the empirical beta copula.
     EmpiricalBetaConditionalMetalogCopula: An empirical beta model conditioned on a scenario.
@@ -1745,6 +1751,29 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
     doesn't compile anew; the true row count is a traced leaf. Real rows come
     first and padded rows last, so a sampled row index below n is a real row.
 
+    ``rvs`` and ``copula_rvs`` take either PRNG, and key every stream by an
+    ID, never by a column position (FR-018):
+
+    - ``HDRPRNGParameters``: variable j draws the HDR stream whose
+      ``variable`` coordinate is ``variable_ids[j]``, and the row choice the
+      one whose ``variable`` is ``row_stream_id``. Draw i uses trial
+      ``trial + i``, and the entity, time and agent are as given. The
+      ``variable`` given in the parameters is ignored.
+    - ``JaxUniformDistributionParameters``: the same, with the key
+      ``fold_in(PRNGKey(seed), ID)`` for each ID.
+
+    Draw i's row is min(floor(u_row n), n - 1), and its value of variable j is
+    the Beta(R_ij, n + 1 - R_ij) quantile at u_j. Identical uniforms give
+    identical samples with either PRNG (FR-017). Reordering the variables
+    (same data, IDs and row stream ID) changes no stream and gives the same
+    samples with the columns reordered. Adding a variable changes no other
+    variable's stream; the samples can still change, because the default
+    ``row_stream_id`` moves when the new ID is the largest, and it is
+    ``row_stream_id`` given at the fit that keeps the row choices. Under
+    ``jax.vmap`` over the seed or the HDR coordinates each slice is the sample
+    of its own parameters alone. "Identical" and "the same" are bit for bit,
+    on one backend (research.md R22).
+
     Attributes:
         num_padded_rows: The padded row count n_pad, a power of two at or above
             ``_RankPadding.MIN_ROWS``. Static.
@@ -1779,6 +1808,44 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         ... )
         >>> model.num_padded_rows, model.ranks.shape, int(model.mask.sum())
         (64, (64, 2), 3)
+
+        Sampling with the HDR generator. Draw i uses trial ``trial + i``, so
+        sampling from trial 2 gives the draws after the first from trial 1:
+
+        >>> from metalog_jax.base import MetalogRandomVariableParameters
+        >>> from metalog_jax.utils import HDRPRNGParameters
+        >>> from metalog_jax.utils import JaxUniformDistributionParameters
+        >>> def hdr(trial):
+        ...     prng_params = HDRPRNGParameters(trial=trial, entity=3)
+        ...     return MetalogRandomVariableParameters(prng_params=prng_params, size=4)
+        >>> samples = model.rvs(hdr(1))
+        >>> samples.shape
+        (4, 2)
+        >>> bool(jnp.allclose(model.rvs(hdr(2))[:3], samples[1:], rtol=1e-12))
+        True
+
+        The first draw's row comes from the stream of ``row_stream_id``, 206,
+        and its variable 0 from the stream of that variable's ID, 101: the
+        Beta(R, n + 1 - R) quantile of the row's rank R, with n = 3:
+
+        >>> from metalog_jax.utils import hdrprng
+        >>> def first_uniform(stream_id):
+        ...     coordinates = HDRPRNGParameters(trial=1, entity=3, variable=stream_id)
+        ...     return hdrprng(coordinates)
+        >>> rank = model.ranks[int(first_uniform(206) * 3), 0]
+        >>> u = first_uniform(101)
+        >>> quantile, _ = betaincinv(rank, 4.0 - rank, u, 1.0 - u)
+        >>> sample = model.copula_rvs(hdr(1))[0, 0]
+        >>> bool(jnp.isclose(sample, quantile, rtol=1e-12, atol=0.0))
+        True
+
+        Sampling with jax.random, from the key folded with each ID:
+
+        >>> seeded = MetalogRandomVariableParameters(
+        ...     prng_params=JaxUniformDistributionParameters(seed=7), size=4
+        ... )
+        >>> model.copula_rvs(seeded).shape
+        (4, 2)
 
     See Also:
         metalog_jax.copula.base.MetalogCopula: The evaluators and samplers.
@@ -2039,6 +2106,14 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         ``betaincinv`` as the pair (x, 1 - x), and the logit is
         log(x) - log(1 - x); ``rvs`` and ``copula_rvs`` clamp it (FR-019).
 
+        All d + 1 streams come from one call of ``_stream_uniforms`` with the
+        IDs ``variable_ids`` and ``row_stream_id``, which is the kernel's only
+        source of randomness. With ``HDRPRNGParameters`` a stream is the HDR
+        generator's at the ``variable`` coordinate equal to the ID, draw i at
+        trial ``trial + i``; with ``JaxUniformDistributionParameters`` it is
+        jax.random's from the key ``fold_in(PRNGKey(seed), ID)``. Identical
+        uniforms give identical logits with either (FR-017).
+
         Variable j's sample depends only on the row choice, its own rank, its
         own uniform and, in ``rvs``, its own marginal: nothing sums over the
         variables. The columns go through ``lax.map`` one at a time, so each
@@ -2059,8 +2134,6 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
             jax.Array: The (size, d) logits of the copula samples.
 
         Raises:
-            NotImplementedError: If ``rv_params.prng_params`` is
-                ``HDRPRNGParameters``.
             chex.AssertionError: If ``size`` isn't positive or exceeds
                 ``max_draws``.
 
@@ -2165,6 +2238,17 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
     intervals, finite densities, CDFs in [0, 1] and non-decreasing) and
     accuracy is best-effort. A condition below 1e-300 is rejected.
 
+    ``rvs`` uses the model's streams, with either PRNG: the row choice draws
+    the stream of the parent's ``row_stream_id``, now over the conditional row
+    weights, and each ``FREE`` or ``INTERVAL`` variable the stream of its own
+    ID (the HDR ``variable`` coordinate, draw i at trial ``trial + i``, or the
+    jax.random key folded with the ID). No sample depends on an ``EQUAL``
+    variable's stream or ID: its stream is computed, because the modes are
+    traced, and then not used. Adding or reordering variables changes no
+    stream. The samples themselves aren't promised under a reordering: the row
+    weights are summed over the variables in column order, so a rounding
+    difference can move a row choice (FR-018).
+
     Attributes:
         log_weights: The (n_pad,) log row weights given every condition:
             log(1/n), plus the log beta densities at the ``EQUAL`` values,
@@ -2216,6 +2300,20 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         0.5
         >>> scenario.lattice_weights.shape
         (2, 129)
+
+        Sampling with the HDR generator: variable 0 stays above its median,
+        and trial 2 gives the draws after the first from trial 1:
+
+        >>> from metalog_jax.base import MetalogRandomVariableParameters
+        >>> from metalog_jax.utils import HDRPRNGParameters
+        >>> def hdr(trial):
+        ...     prng_params = HDRPRNGParameters(trial=trial, entity=3)
+        ...     return MetalogRandomVariableParameters(prng_params=prng_params, size=4)
+        >>> samples = scenario.rvs(hdr(1))
+        >>> samples.shape, bool(jnp.all(samples[:, 0] > 0.0))
+        ((4, 2), True)
+        >>> bool(jnp.allclose(scenario.rvs(hdr(2))[:3], samples[1:], rtol=1e-12))
+        True
 
     See Also:
         metalog_jax.copula.base.ConditionalMetalogCopula: The evaluators.
@@ -2372,12 +2470,20 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         u_k, the uniform of its own ID's stream: truncated to its interval
         for ``INTERVAL`` (``_truncated_beta_quantile_logits``), and plain for
         ``FREE``, whose interval is the whole line (research.md R7, R14). The
-        modes are traced, so every variable's stream is read and an
-        ``EQUAL`` variable's uniform is left unused: its column depends on
-        nothing it draws, and ``rvs`` replaces it by the value, so its ID
-        moves no sample (FR-021). The columns go through ``lax.map`` one at
-        a time, as the model's sampler does. ``rvs`` clamps each column as
-        ``_conditional_clamp`` says.
+        columns go through ``lax.map`` one at a time, as the model's sampler
+        does. ``rvs`` clamps each column as ``_conditional_clamp`` says.
+
+        The streams are the model's sampler's: one call of
+        ``_stream_uniforms`` with the IDs ``variable_ids`` and
+        ``row_stream_id``, HDR or jax.random by the type of
+        ``rv_params.prng_params``, and nothing else is random. The modes are
+        traced, so that call computes every variable's stream, an ``EQUAL``
+        variable's included. An ``EQUAL`` variable's uniforms are then used
+        for nothing that is kept: its column here is its chosen row's plain
+        beta quantile at them, which reaches no other column, and ``rvs``
+        replaces that column by the value. So no sample depends on an
+        ``EQUAL`` variable's stream or ID, which is the sense in which it
+        draws nothing (FR-021).
 
         Only the uniform streams, not the samples, are guaranteed under a
         reordering of the variables (research.md R14): the row weights sum
@@ -2391,8 +2497,6 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
             jax.Array: The (size, d) logits of the samples.
 
         Raises:
-            NotImplementedError: If ``rv_params.prng_params`` is
-                ``HDRPRNGParameters``.
             chex.AssertionError: If ``size`` isn't positive or exceeds
                 ``max_draws``.
         """  # noqa: DOC502 -- _stream_uniforms raises these

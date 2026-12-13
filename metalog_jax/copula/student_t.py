@@ -915,10 +915,21 @@ class StudentTMetalogCopula(MetalogCopula):
     which both call ``from_correlation``.
 
     ``rvs`` and ``copula_rvs`` draw by the sequential exact construction
-    (research.md R10), one uniform per variable from its ID's stream.
-    Reordering the variables (same data and IDs) keeps every variable's
-    uniform stream but may change the samples, because the construction
-    depends on variable order (FR-018).
+    (research.md R10), one uniform per variable from its ID's stream and no
+    other randomness. They take either PRNG. With ``HDRPRNGParameters``
+    variable j draws the HDR stream whose ``variable`` coordinate is
+    ``variable_ids[j]``: draw i uses trial ``trial + i``, the entity, time
+    and agent are as given, and the ``variable`` given in the parameters is
+    ignored. With ``JaxUniformDistributionParameters`` variable j draws from
+    the key ``fold_in(PRNGKey(seed), variable_ids[j])``. Identical uniforms
+    give identical samples with either (FR-017), and under ``jax.vmap`` over
+    the seed or the HDR coordinates each slice is the sample of its own
+    parameters alone, bit for bit on one backend (research.md R22).
+
+    Adding a variable changes no other variable's uniform stream, and neither
+    does reordering the variables (same data and IDs). The samples may change
+    all the same, because the construction depends on variable order
+    (FR-018).
 
     ``condition`` takes ``EQUAL`` and ``FREE`` modes and returns a
     ``StudentTConditionalMetalogCopula``; any ``INTERVAL`` mode is rejected.
@@ -962,6 +973,31 @@ class StudentTMetalogCopula(MetalogCopula):
         ('STUDENT_T', 'KENDALL_TAU_B', 'FIXED')
         >>> model.cholesky.round(2).tolist()
         [[1.0, 0.0], [0.6, 0.8]]
+
+        Sampling with the HDR generator. The first variable's copula sample
+        is its own uniform, within rounding: the stream of its ID, 101, with
+        draw i at trial ``trial + i``:
+
+        >>> from metalog_jax.base import MetalogRandomVariableParameters
+        >>> from metalog_jax.utils import HDRPRNGParameters, hdrprng
+        >>> from metalog_jax.utils import JaxUniformDistributionParameters
+        >>> hdr = MetalogRandomVariableParameters(
+        ...     prng_params=HDRPRNGParameters(trial=1, entity=3), size=4
+        ... )
+        >>> model.rvs(hdr).shape
+        (4, 2)
+        >>> third = hdrprng(HDRPRNGParameters(trial=3, entity=3, variable=101))
+        >>> u = model.copula_rvs(hdr)
+        >>> bool(jnp.isclose(u[2, 0], third, rtol=1e-9, atol=0.0))
+        True
+
+        Sampling with jax.random, from the key folded with each ID:
+
+        >>> seeded = MetalogRandomVariableParameters(
+        ...     prng_params=JaxUniformDistributionParameters(seed=7), size=4
+        ... )
+        >>> model.copula_rvs(seeded).shape
+        (4, 2)
 
     See Also:
         metalog_jax.copula.base.MetalogCopula: The evaluators and samplers.
@@ -1275,10 +1311,18 @@ class StudentTMetalogCopula(MetalogCopula):
         ``rvs`` and ``copula_rvs`` clamp it (FR-019) and ``rvs`` passes it to
         the marginal's quantile at the logit.
 
-        Reordering the variables (same data and IDs) keeps every variable's
-        uniform stream, but may change the samples: z_k depends on the
-        variables before it and, through its nu + k degrees of freedom, on
-        its position (FR-018).
+        The d streams come from one call of ``_stream_uniforms`` with the IDs
+        ``variable_ids``, the kernel's only source of randomness. With
+        ``HDRPRNGParameters`` a stream is the HDR generator's at the
+        ``variable`` coordinate equal to the ID, draw i at trial
+        ``trial + i``; with ``JaxUniformDistributionParameters`` it is
+        jax.random's from the key ``fold_in(PRNGKey(seed), ID)``. Identical
+        uniforms give identical logits with either (FR-017).
+
+        Adding a variable, or reordering the variables (same data and IDs),
+        keeps every other variable's uniform stream, but may change the
+        samples: z_k depends on the variables before it and, through its
+        nu + k degrees of freedom, on its position (FR-018).
 
         Args:
             rv_params: The sampling parameters; ``size`` is static.
@@ -1287,8 +1331,6 @@ class StudentTMetalogCopula(MetalogCopula):
             jax.Array: The (size, d) logits of the copula samples.
 
         Raises:
-            NotImplementedError: If ``rv_params.prng_params`` is
-                ``HDRPRNGParameters``.
             chex.AssertionError: If ``size`` isn't positive or exceeds
                 ``max_draws``.
 
@@ -1567,9 +1609,13 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
     variables over their t_nu marginal densities, plus the metalog log
     densities, and ``rvs`` the sequential construction of research.md R10 on
     the conditional law, with each free variable's uniform from its ID's
-    stream. Only the streams, not the samples, are guaranteed under a
-    reordering of the variables (FR-018). The cached leaves are never saved:
-    loading a scenario computes them again.
+    stream: the HDR ``variable`` coordinate equal to the ID, draw i at trial
+    ``trial + i``, or the jax.random key folded with the ID, as for the
+    model. No sample depends on an ``EQUAL`` variable's stream or ID: its
+    stream is computed, because the modes are traced, and then not used.
+    Adding or reordering variables changes no stream; only the streams, not
+    the samples, are guaranteed under a reordering (FR-018). The cached
+    leaves are never saved: loading a scenario computes them again.
 
     Attributes:
         location: The (d,) conditional location on the t scale; the free
@@ -1611,6 +1657,18 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
         >>> # 4 / 5 * (1 - 0.6^2) on the free variable
         >>> round(float(scenario.scale_cholesky[1, 1] ** 2), 12)
         0.512
+
+        Sampling with the HDR generator: the ``EQUAL`` column repeats its
+        value, and the free one draws the stream of its ID, 205:
+
+        >>> from metalog_jax.base import MetalogRandomVariableParameters
+        >>> from metalog_jax.utils import HDRPRNGParameters
+        >>> hdr = MetalogRandomVariableParameters(
+        ...     prng_params=HDRPRNGParameters(trial=1, entity=3), size=4
+        ... )
+        >>> samples = scenario.rvs(hdr)
+        >>> samples.shape, samples[:, 0].tolist()
+        ((4, 2), [0.0, 0.0, 0.0, 0.0])
         >>> model.condition(
         ...     [ConditionMode.INTERVAL, ConditionMode.FREE], [0.0, 0.0], [1.0, 0.0]
         ... )
@@ -1728,10 +1786,18 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
         only, in column order, with nu + k degrees of freedom, gives a
         standard multivariate t vector z with 0 on the ``EQUAL`` entries;
         X = location + L z with the cached ``scale_cholesky`` L, and the
-        copula-scale logit is logit t_nu(X), from ``t_cdf_logit``. Every
-        variable's stream is read, the modes being traced, and an ``EQUAL``
-        variable's uniform is left unused, so its ID moves no sample
-        (FR-021). ``rvs`` clamps the logits and sets the ``EQUAL`` columns.
+        copula-scale logit is logit t_nu(X), from ``t_cdf_logit``. ``rvs``
+        clamps the logits and sets the ``EQUAL`` columns.
+
+        The streams are the model's sampler's: one call of
+        ``_stream_uniforms`` with the IDs ``variable_ids``, HDR or jax.random
+        by the type of ``rv_params.prng_params``, and nothing else is random.
+        The modes are traced, so that call computes every variable's stream,
+        an ``EQUAL`` variable's included. ``_sequential_t_variates`` then
+        replaces an ``EQUAL`` variable's uniforms by 1/2, so they reach no
+        variate, and ``rvs`` replaces its column here by the value. So no
+        sample depends on an ``EQUAL`` variable's stream or ID, which is the
+        sense in which it draws nothing (FR-021).
 
         Only the uniform streams, not the samples, are guaranteed under a
         reordering of the variables: the construction depends on the order
@@ -1744,8 +1810,6 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
             jax.Array: The (size, d) logits of the samples.
 
         Raises:
-            NotImplementedError: If ``rv_params.prng_params`` is
-                ``HDRPRNGParameters``.
             chex.AssertionError: If ``size`` isn't positive or exceeds
                 ``max_draws``.
 

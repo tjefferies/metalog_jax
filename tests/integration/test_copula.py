@@ -42,9 +42,8 @@ conditioned scenarios, ``ConditionalMetalogCopula``
    row stream ID kept, IDs 101, 205 and 330 sample as before; refitted with
    the columns reordered, it gives the same samples with the columns
    reordered. ``jax.vmap`` of ``rvs`` over 4 seeds is the 4 seeds one at a
-   time, which this model doesn't deliver bit-for-bit yet, so that test is an
-   expected failure. A saved file edited to repeat a variable ID, or to hold row stream ID
-   -1, fails to load, the second with the error ``fit_copula`` gives for
+   time, bit for bit. A saved file edited to repeat a variable ID, or to hold
+   row stream ID -1, fails to load, the second with the error ``fit_copula`` gives for
    ``row_stream_id=-1``. Only the public API is used, and it takes no
    uniforms, so "the same uniforms give the same samples" is checked where the
    uniforms are known to agree: a scenario with every variable ``EQUAL`` draws
@@ -117,7 +116,6 @@ import itertools
 import json
 import pathlib
 import tempfile
-import unittest
 from typing import NamedTuple
 
 import jax
@@ -2416,11 +2414,6 @@ class StreamsScenarioTest(parameterized.TestCase):
         """No stream is drawn, so HDR and jax.random give the same samples."""
         _assert_every_equal_scenario_ignores_the_source(self.model)
 
-    # Known gap, not an HDR one: at this model's 5,000 rows a seed batch differs
-    # from the seeds taken alone in the last bits of about 1 value in 100, on
-    # the copula scale already. FR-016 asks for bit-for-bit, so the test states
-    # that, and stops being an expected failure once the sampler delivers it.
-    @unittest.expectedFailure
     def test_vmap_of_rvs_over_four_seeds_is_each_seed_alone(self):
         """A batch over 4 jax.random seeds is bit-for-bit the 4 seeds one at a time."""
         _assert_seed_batch_matches_each_seed(self.model)
