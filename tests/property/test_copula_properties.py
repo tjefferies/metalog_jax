@@ -35,8 +35,9 @@ Sampling streams (US5) add two, under HDR sampling with drawn coordinates:
   permutes an empirical beta model's sample columns bit for bit (FR-018).
 
 A stream isn't an output, so these record every call of the uniform provider,
-``metalog_jax.copula.base._stream_uniforms``, and compare what it returned with
-the public ``hdrprng`` at the stream's ID.
+``metalog_jax.copula.base._stream_uniforms``, with the recorder the unit sampling
+tests use (``tests/unit/copula/uniform_streams.py``), and compare what it
+returned with the public ``hdrprng`` at the stream's ID.
 
 Conditions come from ``strategies.copula_conditions()``, whose levels sit on the
 copula scale and are mapped onto each variable's scale by its fitted marginal.
@@ -58,8 +59,6 @@ A failure shrinks to a minimal counterexample; pin it with ``@example`` and, if 
 a real bug, add a regression test in tests/unit/copula or tests/integration.
 """
 
-import contextlib
-import importlib
 import itertools
 from unittest import mock
 
@@ -94,6 +93,7 @@ from metalog_jax.utils import (
     hdrprng,
 )
 from tests.property import strategies
+from tests.unit.copula import uniform_streams
 
 # A fifth of the profile's examples, as tests/property/test_properties.py gives
 # properties that fit several models per example: each example here fits d
@@ -207,9 +207,6 @@ _NUM_STREAM_DRAWS = 64
 
 # Each family's joint and copula-scale samplers; both draw the same streams
 _SAMPLERS = ("rvs", "copula_rvs")
-
-# The modules that hold the uniform provider under its own name
-_PROVIDER_MODULES = ("base", "empirical_beta", "student_t")
 
 # HDR coordinates away from their defaults, so a coordinate the provider dropped
 # or reset would move every stream. ``variable`` is absent: the provider sets it
@@ -632,65 +629,6 @@ def _hdr_stream(coordinates, stream_id):
     return np.clip(np.asarray(jax.vmap(draw)(trials)), eps, 1.0 - eps)
 
 
-@contextlib.contextmanager
-def _recorded_streams():
-    """Record every stream the samplers draw, keyed by its ID.
-
-    Wraps the uniform provider wherever a family module holds it, so each call
-    records its IDs and the uniforms it returns. The recording goes through
-    ``jax.debug.callback``, so it works under the samplers' ``jax.jit``, whose
-    cached traces would skip the wrapper: the caches are cleared on entry, and
-    on exit so no trace of the wrapper outlives the context.
-
-    Yields:
-        dict[int, np.ndarray]: Filled with each drawn stream's (size,) uniforms
-            by ID. A stream drawn twice must give identical uniforms both times.
-    """
-    streams = {}
-    modules = [
-        importlib.import_module(f"metalog_jax.copula.{name}")
-        for name in _PROVIDER_MODULES
-    ]
-    provider = modules[0]._stream_uniforms
-
-    def store(stream_ids, uniforms):
-        for stream_id, column in zip(
-            np.asarray(stream_ids).tolist(), np.asarray(uniforms).T, strict=True
-        ):
-            if stream_id in streams:
-                np.testing.assert_array_equal(column, streams[stream_id])
-            streams[stream_id] = column
-
-    def record(prng_params, stream_ids, size, **options):
-        uniforms = provider(prng_params, stream_ids, size, **options)
-        jax.debug.callback(store, stream_ids, uniforms)
-        return uniforms
-
-    with contextlib.ExitStack() as stack:
-        stack.callback(jax.clear_caches)
-        for module in modules:
-            stack.enter_context(mock.patch.object(module, "_stream_uniforms", record))
-        jax.clear_caches()
-        yield streams
-
-
-def _sampled_with_streams(streams, sample):
-    """One sampling call's samples and the streams it draws.
-
-    Args:
-        streams: The dict ``_recorded_streams`` yielded; emptied first.
-        sample: A function of no arguments that samples.
-
-    Returns:
-        tuple[np.ndarray, dict[int, np.ndarray]]: The samples, and each drawn
-            stream's (size,) uniforms by ID.
-    """
-    streams.clear()
-    samples = np.asarray(jax.block_until_ready(sample()))
-    jax.effects_barrier()
-    return samples, dict(streams)
-
-
 def _assert_streams_are_hdr(drawn, coordinates):
     """Each recorded stream is the HDR stream of its ID, bit for bit.
 
@@ -1075,7 +1013,7 @@ class StreamInvariantsTest(_BoundedCompileCacheTestCase):
     def setUpClass(cls):
         """Record the streams every sampler draws, for the life of the class."""
         super().setUpClass()
-        cls.streams = cls.enterClassContext(_recorded_streams())
+        cls.streams = cls.enterClassContext(uniform_streams.recorded_streams())
 
     @FEW
     @given(
@@ -1112,10 +1050,10 @@ class StreamInvariantsTest(_BoundedCompileCacheTestCase):
         after = _fit_columns(dataset, entries, range(dim), family, row_stream_id)
         rv_params = _hdr_rv_params(coordinates)
         for method in _SAMPLERS:
-            samples, drawn = _sampled_with_streams(
+            samples, drawn = uniform_streams.sampled_with_streams(
                 self.streams, lambda m=method: getattr(before, m)(rv_params)
             )
-            extended, drawn_extended = _sampled_with_streams(
+            extended, drawn_extended = uniform_streams.sampled_with_streams(
                 self.streams, lambda m=method: getattr(after, m)(rv_params)
             )
             self.assertCountEqual(drawn, _stream_ids(before), msg=method)
@@ -1152,10 +1090,10 @@ class StreamInvariantsTest(_BoundedCompileCacheTestCase):
         reordered = _fit_columns(dataset, entries, permutation, family)
         rv_params = _hdr_rv_params(coordinates)
         for method in _SAMPLERS:
-            samples, drawn = _sampled_with_streams(
+            samples, drawn = uniform_streams.sampled_with_streams(
                 self.streams, lambda m=method: getattr(model, m)(rv_params)
             )
-            moved, drawn_moved = _sampled_with_streams(
+            moved, drawn_moved = uniform_streams.sampled_with_streams(
                 self.streams, lambda m=method: getattr(reordered, m)(rv_params)
             )
             self.assertCountEqual(drawn, _stream_ids(model), msg=method)

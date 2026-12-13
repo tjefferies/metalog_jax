@@ -146,7 +146,7 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
 ### Tests
 
 - **Layout:**
-  - `tests/unit/` mirrors the package, with `base/`, `regression/` and `copula/` subdirectories. `tests/unit/copula/` mirrors `metalog_jax/copula/`, and its `reference.py` holds the copula's test-only references (see [Copula numerics](#copula-numerics)).
+  - `tests/unit/` mirrors the package, with `base/`, `regression/` and `copula/` subdirectories. `tests/unit/copula/` mirrors `metalog_jax/copula/`, its `reference.py` holds the copula's test-only references (see [Copula numerics](#copula-numerics)), and its `uniform_streams.py` records the uniform streams the samplers draw, for the unit and property tests alike.
   - `tests/integration/` covers end-to-end fitting, grid search and Kolmogorov-Smirnov goodness of fit.
   - `tests/feasibility/` covers `metalog_jax.feasibility`.
   - `tests/property/` holds the property-based tests: invariants that every feasible metalog satisfies, checked with Hypothesis.

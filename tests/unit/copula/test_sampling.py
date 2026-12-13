@@ -57,8 +57,6 @@ forward and in reverse mode.
 
 import contextlib
 import functools
-import importlib
-from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -82,6 +80,7 @@ from metalog_jax.utils import (
     JaxUniformDistributionParameters,
     hdrprng,
 )
+from tests.unit.copula import uniform_streams
 
 _SEED = 20261211
 _SAMPLE_SEED = 7
@@ -386,71 +385,6 @@ def _assert_trees_identical(first, second):
 
 
 @contextlib.contextmanager
-def _patched_provider(wrap):
-    """Replaces ``_stream_uniforms`` wherever a family module holds it.
-
-    The samplers run under module-level ``jax.jit``, whose cached traces would
-    skip the replacement, so the caches are cleared on entry, and on exit so no
-    trace of the replacement outlives the context. The Student-t module is
-    imported here, not at the top, so the other tests run without it.
-
-    Args:
-        wrap: A function from the real provider to its replacement.
-
-    Yields:
-        None: While the replacement is in place.
-    """
-    modules = [
-        importlib.import_module(f"metalog_jax.copula.{name}")
-        for name in ("base", "empirical_beta", "student_t")
-    ]
-    replacement = wrap(modules[0]._stream_uniforms)
-    with contextlib.ExitStack() as stack:
-        stack.callback(jax.clear_caches)
-        for module in modules:
-            if hasattr(module, "_stream_uniforms"):
-                stack.enter_context(
-                    mock.patch.object(module, "_stream_uniforms", replacement)
-                )
-        jax.clear_caches()
-        yield
-
-
-@contextlib.contextmanager
-def _recorded_streams():
-    """Records every stream a sampler draws, keyed by its ID.
-
-    Wraps the provider so each call records its IDs and the uniforms it
-    returns. The recording goes through ``jax.debug.callback``, so it works
-    traced or eager.
-
-    Yields:
-        dict[int, np.ndarray]: Filled with each drawn stream's (size,) uniforms
-        by ID. A stream drawn twice must give identical uniforms both times.
-    """
-    streams = {}
-
-    def store(stream_ids, uniforms):
-        for stream_id, column in zip(
-            np.asarray(stream_ids).tolist(), np.asarray(uniforms).T, strict=True
-        ):
-            if stream_id in streams:
-                np.testing.assert_array_equal(column, streams[stream_id])
-            streams[stream_id] = column
-
-    def recording(original):
-        def record(prng_params, stream_ids, size, **options):
-            uniforms = original(prng_params, stream_ids, size, **options)
-            jax.debug.callback(store, stream_ids, uniforms)
-            return uniforms
-
-        return record
-
-    with _patched_provider(recording):
-        yield streams
-
-
-@contextlib.contextmanager
 def _replayed_streams(streams):
     """Feeds recorded streams to every sampler, whatever its PRNG parameters.
 
@@ -480,7 +414,7 @@ def _replayed_streams(streams):
 
         return replay
 
-    with _patched_provider(replaying):
+    with uniform_streams.patched_provider(replaying):
         yield
 
 
@@ -494,10 +428,8 @@ def _sampled_with_streams(sample):
         tuple: The samples as an np.ndarray, and each drawn stream's (size,)
         uniforms by ID.
     """
-    with _recorded_streams() as streams:
-        samples = np.asarray(jax.block_until_ready(sample()))
-        jax.effects_barrier()
-    return samples, dict(streams)
+    with uniform_streams.recorded_streams() as streams:
+        return uniform_streams.sampled_with_streams(streams, sample)
 
 
 def _streams_drawn(sample):
