@@ -50,6 +50,9 @@ with each column mapped onto the support of its own boundedness type, so shapes
 column's fit method is drawn from ``strategies.FIT_METHODS``; an OLS or Lasso fit
 that isn't certified feasible is replaced by Feasible, as ``fit_certified`` does
 for single metalogs. Every fit, draw and evaluation within an example is reused.
+The batch-of-conditions property is the exception: its datasets have one column
+of each boundedness type, fitted by Feasible, so it compiles once per family and
+term order.
 
 A failure shrinks to a minimal counterexample; pin it with ``@example`` and, if it's
 a real bug, add a regression test in tests/unit/copula or tests/integration.
@@ -186,6 +189,17 @@ _EXAMPLES_RUN = itertools.count(1)
 
 # The number K of conditions in a batch; one size bounds compilation
 _NUM_CONDITIONS = 3
+
+# The batch property's datasets: one column of each boundedness type, each fitted
+# by Feasible, at one row count. Whether a batch matches its conditions one at a
+# time doesn't depend on the marginals' static fields, but each new mix of them
+# compiled every batched and single-condition function anew: with drawn mixes
+# the ci profile took about 350 s. Fixed, the functions compile once per family
+# and term order and the property keeps its caches, which took about 80 s; it
+# still draws the data, dependence, IDs, term order, family and conditions.
+_BATCH_BOUNDEDNESS = strategies.BOUNDEDNESS
+_BATCH_METHODS = (MetalogFitMethod.Feasible,) * len(_BATCH_BOUNDEDNESS)
+_BATCH_NUM_ROWS = min(strategies.COPULA_SAMPLE_SIZES)
 
 # Stream comparisons are bit for bit, and a moved stream moves every draw, so a
 # few draws show it. One fixed size, so the samplers compile once per (n_pad, d).
@@ -975,15 +989,24 @@ class ConditionalInvariantsTest(_BoundedCompileCacheTestCase):
             ).pvalue
             self.assertGreater(pvalue, _KS_ALPHA, msg=f"column {j}")
 
+
+class BatchedConditionsTest(parameterized.TestCase):
+    """A batch of conditions matches its conditions one at a time (US3, FR-022).
+
+    Its marginals' static fields are fixed (_BATCH_BOUNDEDNESS), so it compiles a
+    bounded set of functions and, unlike the other classes, keeps JAX's caches.
+    """
+
     @FEW
     @given(
-        dataset=strategies.copula_datasets(),
-        methods=_METHODS,
+        dataset=strategies.copula_datasets(
+            num_rows=_BATCH_NUM_ROWS, boundedness=_BATCH_BOUNDEDNESS
+        ),
         family=strategies.copula_families(),
         data=st.data(),
     )
     def test_batch_of_conditions_matches_conditions_one_at_a_time(
-        self, dataset, methods, family, data
+        self, dataset, family, data
     ):
         """Slice k of a (K, d) scenario matches conditioning on condition k alone.
 
@@ -992,7 +1015,7 @@ class ConditionalInvariantsTest(_BoundedCompileCacheTestCase):
         scenario's leaves all carry the leading K axis (data-model.md), so it's
         evaluated through jax.vmap, as the contract says a batch is used.
         """
-        model = _fit_dataset(dataset, methods, family)
+        model = _fit_dataset(dataset, _BATCH_METHODS, family)
         dim = len(dataset.boundedness)
         conditions = data.draw(
             st.lists(

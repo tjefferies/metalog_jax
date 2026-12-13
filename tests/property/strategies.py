@@ -622,7 +622,7 @@ def copula_variable_ids(draw, dim):
 
 
 @st.composite
-def copula_datasets(draw, dim=None, num_rows=None, dependence=None):
+def copula_datasets(draw, dim=None, num_rows=None, dependence=None, boundedness=None):
     """Seeded Gaussian copula data with per-column metalog settings and stream IDs.
 
     Draws n rows from a Gaussian copula with dependence_correlation(), then maps
@@ -633,19 +633,26 @@ def copula_datasets(draw, dim=None, num_rows=None, dependence=None):
 
     Args:
         draw: Hypothesis's draw function.
-        dim: Number of variables, or None to draw from COPULA_DIMS.
+        dim: Number of variables, or None to draw from COPULA_DIMS; ignored when
+            boundedness is given.
         num_rows: Number of rows, or None to draw from COPULA_SAMPLE_SIZES.
         dependence: Correlation, or None to draw from DEPENDENCE.
+        boundedness: Each column's MetalogBoundedness, or None to draw each from
+            BOUNDEDNESS. A fixed mix keeps the marginals' static fields fixed.
 
     Returns:
         A CopulaDataset.
     """
-    dim = draw(st.sampled_from(COPULA_DIMS)) if dim is None else dim
+    if boundedness is not None:
+        dim = len(boundedness)
+    elif dim is None:
+        dim = draw(st.sampled_from(COPULA_DIMS))
     if num_rows is None:
         num_rows = draw(st.sampled_from(COPULA_SAMPLE_SIZES))
     if dependence is None:
         dependence = draw(st.sampled_from(DEPENDENCE))
-    boundedness = tuple(draw(st.sampled_from(BOUNDEDNESS)) for _ in range(dim))
+    if boundedness is None:
+        boundedness = tuple(draw(st.sampled_from(BOUNDEDNESS)) for _ in range(dim))
     correlation = dependence_correlation(dim, dependence)
     rng = np.random.default_rng(draw(st.integers(0, 2**32 - 1)))
     z = rng.multivariate_normal(np.zeros(dim), correlation, size=num_rows)
