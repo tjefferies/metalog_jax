@@ -4,7 +4,7 @@
 The conditional tests compare the library against
 ``EmpiricalBetaConditionalCopula`` and ``EmpiricalBetaConditionalReference``,
 so the reference has to be trustworthy first. These tests check it against
-identities that hold whatever the implementation (research.md R7, R19):
+identities that hold whatever the implementation:
 
 - every mode ``FREE`` gives the unconditional copula, with uniform margins on
   data without ties;
@@ -59,13 +59,14 @@ _EQUAL_LOGIT = 0.7
 # without ties the margins are exactly uniform, so P is exactly 1e-12.
 _TAIL_PROBABILITY = 1e-12
 _TAIL_LOGIT = math.log1p(-_TAIL_PROBABILITY) - math.log(_TAIL_PROBABILITY)
-# FR-023's range of p, where the quantile is held to a relative 1e-8.
+# The range of p, 0.001 to 0.999, where the conditional quantile is held to a
+# relative 1e-8.
 _PROBABILITIES = np.array([0.001, 0.01, 0.5, 0.9, 0.99, 0.999])
 
 # Agreement of two evaluations of one formula, or of formulas equal in exact
 # arithmetic: a few ulps of each log term, summed over 40 rows.
 _IDENTITY_ATOL = 1e-12
-# Uniform margins, G(t) = sigmoid(t) on tie-free data: the contract's absolute
+# Uniform margins, G(t) = sigmoid(t) on tie-free data: the copula's absolute
 # 1e-10 for C(1, ..., u, ..., 1) = u, which the reference meets at 1e-15.
 _MARGIN_ATOL = 1e-10
 # A tail row mass against its binomial sum: scipy's betainc keeps a relative
@@ -82,9 +83,9 @@ _ROUND_TRIP_RTOL = 1e-10
 _DERIVATIVE_STEP = 1e-5
 _DERIVATIVE_RTOL = 1e-6
 _DERIVATIVE_POINTS = np.array([0.1, 0.35, 0.6, 0.9])
-# The value-scale log density against one composed from the public marginal
-# cdf and logpdf: absolute 1e-8, the contract's log-density tolerance, which
-# also holds _logpdf_logit to logpdf in the marginal's own tests.
+# The value-scale log density against one composed from the public marginal cdf
+# and logpdf: absolute 1e-8, the copula's log-density tolerance, which also
+# holds _logpdf_logit to logpdf in the marginal's own tests.
 _LOG_DENSITY_ATOL = 1e-8
 
 
@@ -411,7 +412,7 @@ _CONVERGED_TOLERANCE = 1e-14
 # A projection that changes nothing: one eigendecomposition and its
 # reconstruction, a few ulps of each entry.
 _PROJECTION_ATOL = 1e-14
-# The library's eigenvalue floor (research.md R8, _Floors.EIGENVALUE).
+# The library's eigenvalue floor (_Floors.EIGENVALUE).
 _EIGENVALUE_FLOOR = 1e-10
 _POSITIVE_DEFINITE = np.array([[1.0, 0.5, 0.2], [0.5, 1.0, -0.3], [0.2, -0.3, 1.0]])
 # Pairwise correlations no correlation matrix can have together.

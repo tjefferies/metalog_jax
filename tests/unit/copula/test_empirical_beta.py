@@ -1,9 +1,8 @@
 # Copyright: Travis Jefferies 2026
 """Tests for the empirical beta metalog copula's evaluators and sampler.
 
-``EmpiricalBetaMetalogCopula`` (data-model.md § EmpiricalBetaMetalogCopula)
-evaluates the empirical beta copula of Segers, Sibuya & Tsukahara (2017) and
-joins it to metalog marginals (contracts/python-api.md § MetalogCopula):
+``EmpiricalBetaMetalogCopula`` evaluates the empirical beta copula of Segers,
+Sibuya & Tsukahara (2017) and joins it to metalog marginals:
 
 - ``copula_logpdf``, ``copula_pdf`` and ``copula_cdf`` take (m, d) uniforms;
 - ``logpdf``, ``pdf`` and ``cdf`` take (m, d) values, mapped to the copula by
@@ -17,22 +16,21 @@ normalizers ``log_beta_norm`` and ``lattice_log_norm``. The marginals are four
 cheap fits, one per boundedness type, made once and shared, so the tests don't
 pay for fitting.
 
-They compare with the NumPy reference of ``tests/unit/copula/reference.py``
-for d in {2, 4}, independent, +0.8 and -0.6 dependence, with and without ties,
-and check padding and tiling against the default evaluation, working memory
-(FR-015), the support (FR-014), the CDF's range and monotonicity, the uniform
-margins and unit mass of SC-003, the sampler (FR-019) and the transforms of
-research.md R16.
+They compare with the NumPy reference of ``tests/unit/copula/reference.py`` for
+d in {2, 4}, independent, +0.8 and -0.6 dependence, with and without ties, and
+check padding and tiling against the default evaluation, working memory, the
+support, the CDF's range and monotonicity, the uniform margins and unit mass of
+the copula, the sampler, and the model under jax.jit and jax.vmap.
 
 Tuning Enums are patched by setting a member's ``_value_``, which is what
 ``.value`` reads, and JAX's caches are cleared around each patch so that every
 kernel is traced again with the patched value. The library must read each
 tuning value through ``.value`` when it traces, never at import.
 
-"Identical" means bit-for-bit, asserted with ``numpy.testing.assert_array_equal``
-(research.md R22). Padded against unpadded and tiled against untiled are held
-to the tolerances table instead, because a new tile or padding changes the
-shapes that sums reduce over.
+"Identical" means bit-for-bit, asserted with
+``numpy.testing.assert_array_equal``. Padded against unpadded and tiled against
+untiled are held to tolerances instead, because a new tile or padding changes
+the shapes that sums reduce over.
 """
 
 import contextlib
@@ -95,14 +93,14 @@ _DENSITIES = ("copula_logpdf", "logpdf")
 _CDFS = ("copula_cdf", "cdf")
 _SAMPLERS = ("rvs", "copula_rvs")
 
-# contracts/python-api.md § Tolerances, one entry per evaluator:
+# Tolerances, one entry per evaluator:
 # - log densities: absolute 1e-8 against the NumPy reference (scipy.stats.beta);
 #   the joint log density adds each marginal's log density, which the library
 #   takes from the logit scale and the reference from logpdf, held to the same
 #   1e-8 by the marginal's own tests;
 # - densities: a relative 1e-8, what an absolute 1e-8 on the log means;
-# - CDFs: absolute 1e-10 against scipy.special.betainc row by row.
-# Padded and tiled evaluation are held to the same values (research.md R22).
+# - CDFs: absolute 1e-10 against scipy.special.betainc row by row. Padded and
+# tiled evaluation are held to the same values.
 _TOLERANCES = {
     "copula_logpdf": {"atol": 1e-8, "rtol": 0.0},
     "logpdf": {"atol": 1e-8, "rtol": 0.0},
@@ -113,15 +111,15 @@ _TOLERANCES = {
 }
 
 # Uniform copula margins, C(1, ..., u, ..., 1) = u on tie-free data: absolute
-# 1e-10 (contracts/python-api.md § Tolerances).
+# 1e-10.
 _MARGIN_ATOL = 1e-10
 _MARGIN_POINTS = 25
 
-# Unit mass of the d = 2 density: absolute 1e-6, set by the quadrature
-# (contracts/python-api.md § Tolerances). Tie-free densities with n = 20 are
-# polynomials of degree 19 per coordinate, which 200 Gauss-Legendre nodes
-# integrate exactly. Half ranks bring u^(1/2)-type factors at the edges, where
-# the NumPy reference measured an error of 2.5e-7 at 200 nodes on this data.
+# Unit mass of the d = 2 density: absolute 1e-6, set by the quadrature.
+# Tie-free densities with n = 20 are polynomials of degree 19 per coordinate,
+# which 200 Gauss-Legendre nodes integrate exactly. Half ranks bring
+# u^(1/2)-type factors at the edges, where the NumPy reference measured an
+# error of 2.5e-7 at 200 nodes on this data.
 _MASS_ATOL = 1e-6
 _MASS_ROWS = 20
 _QUADRATURE_NODES = 200
@@ -150,20 +148,20 @@ _TILED_QUERIES = 37
 # Padding: n = 200 pads to 256 by default and to 1,024 under this minimum.
 _LARGE_MIN_ROWS = 1024
 
-# Working memory (FR-015, research.md R6 and R21), measured at d = 2 on
-# compiled code only: nothing at these sizes is allocated or run.
+# Working memory, measured at d = 2 on compiled code only: nothing at these
+# sizes is allocated or run.
 _MEMORY_DIM = 2
 _SMALL_PADDED_ROWS = 2**12
 _LARGE_PADDED_ROWS = 2**16
 _FEW_QUERIES = 2**10
 _MANY_QUERIES = 2**14
-# A rank-lattice window holds WINDOW x sqrt(n_pad) points, so the CDF's
-# working memory may grow by sqrt(2**16 / 2**12) = 4 and no more (R21).
+# A rank-lattice window holds WINDOW x sqrt(n_pad) points, so the CDF's working
+# memory may grow by sqrt(2**16 / 2**12) = 4 and no more.
 _CDF_MEMORY_GROWTH = 4
 
 # Sampling: the support check draws enough to reach far into the tails; the
-# Kendall's tau check uses the sizes of the tolerances table, where tau of the
-# samples is within 0.03 of the data's at 5,000 rows and 10,000 draws.
+# Kendall's tau check uses the sizes the tolerance is stated for, where tau of
+# the samples is within 0.03 of the data's at 5,000 rows and 10,000 draws.
 _SUPPORT_DRAWS = 10_000
 _TAU_ROWS = 5_000
 _TAU_DRAWS = 10_000
@@ -505,7 +503,7 @@ class ReferenceTest(parameterized.TestCase):
 
 
 class PaddingTest(parameterized.TestCase):
-    """A larger padding band matches the default one (research.md R22)."""
+    """A larger padding band matches the default one."""
 
     @parameterized.named_parameters(*_band_cases())
     def test_larger_padding_matches_default(self, dim, ties, method):
@@ -523,7 +521,7 @@ class PaddingTest(parameterized.TestCase):
 
 
 class TilingTest(parameterized.TestCase):
-    """Many query and row tiles match one tile of each (FR-015, R22)."""
+    """Many query and row tiles match one tile of each."""
 
     @parameterized.named_parameters(*_band_cases())
     def test_small_tiles_match_one_tile(self, dim, ties, method):
@@ -614,7 +612,7 @@ class WorkingMemoryTest(parameterized.TestCase):
 
 
 class SupportTest(parameterized.TestCase):
-    """Densities are positive inside the support and zero outside (FR-014)."""
+    """Densities are positive inside the support and zero outside."""
 
     @classmethod
     def setUpClass(cls):
@@ -681,11 +679,11 @@ class CdfValidityTest(parameterized.TestCase):
 
 
 class SklarInvariantTest(parameterized.TestCase):
-    """Uniform margins on tie-free data, and unit mass either way (SC-003)."""
+    """Uniform margins on tie-free data, and unit mass either way."""
 
     @parameterized.named_parameters(("d2", 2), ("d4", 4))
     def test_copula_margins_are_uniform_without_ties(self, dim):
-        """C(1, ..., u, ..., 1) = u for every column on tie-free data (R6)."""
+        """C(1, ..., u, ..., 1) = u for every column on tie-free data."""
         model = _model(_ranks(dim, dependence=0.8, ties=False))
         u = np.linspace(_POINT_LOW, _POINT_HIGH, _MARGIN_POINTS)
         for column in range(dim):
@@ -716,8 +714,8 @@ class SamplingTest(parameterized.TestCase):
         """10,000 draws of d = 4: shape (size, 4), finite, inside each support.
 
         The supports are checked closed: near a nonzero bound such as 1 a value
-        can round onto the bound (research.md R20), and the clamp of FR-019
-        keeps every value finite.
+        can round onto the bound, and the safe-range clamp keeps every value
+        finite.
         """
         model = _model(_ranks(4, dependence=0.8, ties=False))
         samples = np.asarray(model.rvs(_jax_params(_SUPPORT_DRAWS)))
@@ -749,7 +747,7 @@ class SamplingTest(parameterized.TestCase):
 
 
 class TransformTest(parameterized.TestCase):
-    """Evaluators and samplers under jax.jit, jax.vmap and jax.eval_shape (R16).
+    """Evaluators and samplers under jax.jit, jax.vmap and jax.eval_shape.
 
     The model is a jit argument, so its marginals' feasibility checks are
     traced, and the jitted call is functionalized with ``checkify.checkify``,

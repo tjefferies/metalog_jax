@@ -2,32 +2,31 @@
 """Tests for ``fit_copula``: 2-D data, and (B, n, d) batches of both families.
 
 ``fit_copula(data, marginals, variable_ids, *, family, df, row_stream_id)``
-(contracts/python-api.md § Fitting) fits one metalog marginal per column and
-the empirical beta copula from the data's average ranks. Each column's entry
-(data-model.md § Marginal entry) is a ``MetalogParameters``, fitted with the
-existing ``fit`` from ``MetalogInputData.from_values(column, DEFAULT_Y,
-False)``; an ``SPTMetalogParameters``, fitted with ``fit_spt_metalog``; or a
-fitted ``Metalog`` or ``SPTMetalog``, used unchanged. A single entry broadcasts
-to every column (research.md R13).
+fits one metalog marginal per column and the empirical beta copula from the
+data's average ranks. Each column's entry is a ``MetalogParameters``, fitted
+with the existing ``fit`` from ``MetalogInputData.from_values(column,
+DEFAULT_Y, False)``; an ``SPTMetalogParameters``, fitted with
+``fit_spt_metalog``; or a fitted ``Metalog`` or ``SPTMetalog``, used unchanged.
+A single entry broadcasts to every column.
 
 The tests cover each entry kind, the variable IDs and the default row stream
-ID (research.md R14), the shared and empirical beta rows of the Raises table,
-the constant-column rule (FR-010), determinism on tied data (FR-007), and the
-transforms of research.md R16: ``checkify.checkify(jax.jit(...))`` and
-``jax.vmap`` over the data. Error messages that the contract says name the
-column are matched against ``column <j>``, with j the zero-based column index.
+ID, the shared and empirical beta rows of the Raises table, the constant-column
+rule, determinism on tied data, and the transforms:
+``checkify.checkify(jax.jit(...))`` and ``jax.vmap`` over the data. Error
+messages that the docstrings say name the column are matched against ``column
+<j>``, with j the zero-based column index.
 
-"Identical" means bit-for-bit, asserted with ``numpy.testing.assert_array_equal``
-(research.md R22). Batched and jitted fits are held to the Feasible solver's
-tolerance on marginal coefficients, as contracts/python-api.md § Tolerances
-states for batched fits, and the copula parameters are identical.
+"Identical" means bit-for-bit, asserted with
+``numpy.testing.assert_array_equal``. Batched and jitted fits are held to the
+Feasible solver's tolerance on marginal coefficients, as for every batched fit,
+and the copula parameters are identical.
 
 The batch tests fit 8 datasets of 1,000 rows and 3 columns in one call, for the
-empirical beta and the Student-t family (FR-011): each slice against the same
-dataset fitted alone and against ``jax.vmap`` of the 2-D fit, ``jax.vmap`` of
+empirical beta and the Student-t family: each slice against the same dataset
+fitted alone and against ``jax.vmap`` of the 2-D fit, ``jax.vmap`` of
 ``logpdf`` and ``rvs`` over the batched model, the all-or-nothing errors, and
 ``dumps``. The compilation tests read ``jax.log_compiles`` across a second fit
-in the same power-of-two band of n (FR-012, SC-007).
+in the same power-of-two band of n.
 """
 
 import contextlib
@@ -74,8 +73,7 @@ _SPT_ALPHA = 0.1
 
 # Marginal coefficients of a jitted or batched fit agree with the eager single
 # fit to within 1e-7 of the largest coefficient: the existing Feasible solver's
-# tolerance across batch sizes and compilations (contracts/python-api.md
-# § Tolerances, "Batched fit against single fits").
+# tolerance across batch sizes and compilations.
 _COEFFICIENT_RELATIVE_TOLERANCE = 1e-7
 
 # The empirical beta's precomputed normalizers (log_beta_norm,
@@ -128,8 +126,8 @@ _FAMILIES = (
 )
 
 # The leaves each family's copula is made of, which a batched or jitted fit
-# gives bit for bit (research.md R22): ranks and tau-b come from sorts and
-# integer counts, and nu from an argmax. The static fields come with them.
+# gives bit for bit: ranks and tau-b come from sorts and integer counts, and nu
+# from an argmax. The static fields come with them.
 _COPULA_LEAVES = {
     CopulaFamily.EMPIRICAL_BETA: (
         "ranks",
@@ -164,9 +162,9 @@ _SAMPLE_SIZE = 64
 _SAMPLE_SEED = 7
 
 # The joint log density of a batched fit against the same dataset fitted
-# alone: the absolute 1e-8 the contract gives every log density
-# (contracts/python-api.md § Tolerances). The coefficient difference doesn't
-# call for more: a naive jax.vmap of the 2-D fit differed by 5e-13.
+# alone: the absolute 1e-8 every log density is held to. The coefficient
+# difference doesn't call for more: a naive jax.vmap of the 2-D fit differed by
+# 5e-13.
 _LOGPDF_ATOL = 1e-8
 
 # A sample is its marginal's quantile function at the copula-scale uniform,
@@ -681,7 +679,7 @@ class TiedAndConstantColumnTest(parameterized.TestCase):
         )
 
     def test_two_fits_of_tied_data_are_identical(self):
-        """Fitting the same tied data twice gives identical models (FR-007)."""
+        """Fitting the same tied data twice gives identical models."""
         first = fit_copula(self.tied, _UNBOUNDED, _IDS)
         second = fit_copula(self.tied, _UNBOUNDED, _IDS)
         _assert_trees_identical(first, second)
@@ -824,7 +822,7 @@ class FitCopulaRaisesTest(parameterized.TestCase):
 
 
 class FitCopulaTransformsTest(parameterized.TestCase):
-    """fit_copula under checkify.checkify(jax.jit(...)) and jax.vmap (R16)."""
+    """fit_copula under checkify.checkify(jax.jit(...)) and jax.vmap."""
 
     @classmethod
     def setUpClass(cls):
@@ -989,8 +987,8 @@ class BatchedFitTest(parameterized.TestCase):
     def test_marginal_coefficients_match_the_individual_fits(self, family):
         """Each slice's coefficients are within 1e-7 of the largest coefficient."""
         batched = _batched_fit(family)
-        # The existing Feasible solver's tolerance across batch sizes (FR-011):
-        # the solver's iterations round differently when it runs B fits at once
+        # The existing Feasible solver's tolerance across batch sizes: the
+        # solver's iterations round differently when it runs B fits at once
         for b, single in enumerate(_single_fits(family)):
             _assert_coefficients_match(_member(batched, b).marginals, single.marginals)
 
@@ -1134,7 +1132,7 @@ _FAILING_BATCHES = (
 
 
 class BatchedFitRaisesTest(parameterized.TestCase):
-    """A batched fit is all or nothing (FR-011)."""
+    """A batched fit is all or nothing."""
 
     @parameterized.named_parameters(
         (f"{family_name}_{case_name}", family, *case)
@@ -1194,7 +1192,7 @@ _COMPILATION_CASES = tuple(
 
 
 class SameBandCompilationTest(parameterized.TestCase):
-    """What a fit in an already-seen band of n compiles (FR-012, SC-007).
+    """What a fit in an already-seen band of n compiles.
 
     Each case fits at n = 1,000 and uses the model, then fits new data values
     and IDs at n = 1,000, then fits at n = 1,010, which pads to the same 1,024
@@ -1233,8 +1231,8 @@ class SameBandCompilationTest(parameterized.TestCase):
     ):
         """Each fitted column's quantile step does compile for the new n."""
         compiled = _same_band_compilations(family, batch_shape).new_row_count
-        # The recorded exception to compiled shapes the data can't extend
-        # (plan.md § Complexity Tracking): the existing marginal fit takes its
+        # The one exception to compiled shapes the data can't extend: each
+        # column goes through the existing marginal fit, which takes its
         # quantiles of the unpadded column, so that step compiles once per n
         quantile_steps = [
             message

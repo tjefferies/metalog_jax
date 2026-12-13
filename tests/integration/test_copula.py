@@ -1,11 +1,10 @@
 # Copyright: Travis Jefferies 2026
 """Integration tests for the metalog copula's two families, end to end.
 
-These tests turn quickstart.md's manual scenarios 1 to 4 and 6 to 8, and the
-empirical beta parts of 2 and 5, into automated checks of ``fit_copula``
-(contracts/python-api.md § Fitting), the fitted ``MetalogCopula`` and its
-conditioned scenarios, ``ConditionalMetalogCopula``
-(contracts/python-api.md § ConditionalMetalogCopula):
+These tests turn eight end-to-end scenarios (all of 1 to 4 and 6 to 8, and the
+empirical beta parts of 2 and 5) into automated checks of ``fit_copula``, the
+fitted ``MetalogCopula`` and its conditioned scenarios,
+``ConditionalMetalogCopula``:
 
 1. **Fit and sample.** 5,000 rows of a 3-variable ``scipy.stats.multivariate_t``
    (shape correlation 0.6, 5 degrees of freedom), mapped through exp, logistic
@@ -22,10 +21,9 @@ conditioned scenarios, ``ConditionalMetalogCopula``
    from ``dumps``, and by ``MetalogCopula.load`` from a file ``save`` wrote,
    gives identical ``logpdf``, ``cdf`` and ``rvs`` (same seed). The JSON holds
    the ranks but no data value, and each marginal in the existing metalog JSON
-   format (contracts/json-format.md § Joint model). Scenario 5's conditioned
-   scenario, reloaded the same two ways, gives identical ``logpdf``, ``cdf``,
-   ``ppf`` and ``rvs``; its JSON holds the model, the modes, and the bounds as
-   given with ``null`` for ±∞ (contracts/json-format.md § Conditioned scenario).
+   format. Scenario 5's conditioned scenario, reloaded the same two ways, gives
+   identical ``logpdf``, ``cdf``, ``ppf`` and ``rvs``; its JSON holds the
+   model, the modes, and the bounds as given with ``null`` for ±∞.
 5. **Conditioning.** Scenario 1's model with column 0 ``EQUAL`` at 14, column 1
    an ``INTERVAL`` above its 0.9 quantile and column 2 ``FREE``: every sample
    satisfies the condition, ``cdf(ppf(p))`` is p for column 2 within 1e-10, and
@@ -63,19 +61,19 @@ conditioned scenarios, ``ConditionalMetalogCopula``
    the Student-t conditions are ``EQUAL`` ones, as in scenario 5.
 
 A cross-product covers the four boundedness types, the three fit methods and
-both term orders (Principle VI) at d = 2: each sampled column lies inside its
-marginal's support and passes a KS test against it. Each boundedness type maps
-the multivariate t data into its support, as tests/integration/test_metalog_ks.py
+both term orders at d = 2: each sampled column lies inside its marginal's
+support and passes a KS test against it. Each boundedness type maps the
+multivariate t data into its support, as tests/integration/test_metalog_ks.py
 fits each boundedness type to a distribution on its support. Scenario 5's mixed
-condition runs on each boundedness type in turn, with every column of that type,
-so the type is both conditioned and queried; the scenario's ``ppf``, ``cdf`` and
-``logpdf`` are held to the NumPy reference of tests/unit/copula/reference.py
-(SC-002) within contracts/python-api.md § Tolerances, and its samples satisfy
-the condition (SC-004).
+condition runs on each boundedness type in turn, with every column of that
+type, so the type is both conditioned and queried; the scenario's ``ppf``,
+``cdf`` and ``logpdf`` are held to the NumPy reference of
+tests/unit/copula/reference.py within the copula's tolerances, and its samples
+satisfy the condition.
 
-The empirical beta copula's margins are exactly uniform for tie-free data
-(SC-003), and every column here is continuous, so each sampled column follows
-its marginal exactly and the KS null hypothesis holds. Every seed is fixed.
+The empirical beta copula's margins are exactly uniform for tie-free data, and
+every column here is continuous, so each sampled column follows its marginal
+exactly and the KS null hypothesis holds. Every seed is fixed.
 
 The Student-t family (``family=CopulaFamily.STUDENT_T``, nu by profile
 likelihood) has its own parts:
@@ -102,7 +100,7 @@ likelihood) has its own parts:
   back the stream of its first free variable through its conditional ``cdf``,
   in every order. Repeated draws, the seed batch, the repeated variable ID and
   the every-``EQUAL`` scenario are checked as for the empirical beta family.
-- **The R19 matrix.** Every boundedness type, fit method and term order, at
+- **The coverage matrix.** Every boundedness type, fit method and term order, at
   d = 2 and 4, on data with no, +0.8 and -0.6 dependence: the correlation is
   sin(pi tau_b / 2) of the data and nu a grid value, samples lie inside the
   support, each sampled column passes KS against its marginal, each pair's
@@ -113,7 +111,7 @@ likelihood) has its own parts:
   quantile and columns 1 and 2 ``FREE``, every column of one type, so the type
   is conditioned and queried at once: ``ppf``, ``cdf`` and ``logpdf`` against
   the index-sliced NumPy reference of tests/unit/copula/reference.py, mapped to
-  each variable's scale through its marginal (SC-002).
+  each variable's scale through its marginal.
 
 The t copula's margins are exactly uniform too, so its KS tests share the
 module's Bonferroni split. The ``metalog_jax.copula.student_t`` module is
@@ -170,7 +168,7 @@ _CROSS_PRODUCT_DATA_SEED = 20261212
 _SAMPLE_SEED = 7
 _POINTS_SEED = 11
 
-# The multivariate t of quickstart.md scenario 1
+# The multivariate t of scenario 1
 _SHAPE_CORRELATION = 0.6
 _DEGREES_OF_FREEDOM = 5
 
@@ -198,7 +196,6 @@ _INTERIOR_HIGH = 0.95
 _PROBABILITY_STEP = 0.02
 
 # Sampling error at fixed seeds: tau within 0.03 at 5,000 rows and 10,000 draws
-# (contracts/python-api.md § Tolerances, "Statistical checks").
 _TAU_TOLERANCE = 0.03
 
 # The family-wise false-failure rate of this module's KS tests, split evenly
@@ -208,8 +205,8 @@ _TAU_TOLERANCE = 0.03
 _KS_FAMILY_ALPHA = 1e-3
 
 # The empirical beta cdf and copula_cdf are within an absolute 1e-10 of their
-# reference (contracts/python-api.md § Tolerances), so a decrease smaller than
-# that as a coordinate grows is rounding, not a decreasing CDF.
+# reference, so a decrease smaller than that as a coordinate grows is rounding,
+# not a decreasing CDF.
 _CDF_MONOTONE_ATOL = 1e-10
 
 _FREE = ConditionMode.FREE.value
@@ -230,9 +227,10 @@ _EQUAL_LEVEL = 0.75
 _CONDITIONING_DATA_SEED = 20261213
 _CONDITIONING_NUM_ROWS = 1_000
 
-# FR-023's range of p, with 0.9 for scenario 5's cdf(ppf(p)) check; interior
-# probabilities whose reference quantiles lie inside the conditioned support;
-# and marginal levels that fall below, inside and above column 1's interval.
+# The range of p the conditional ppf's accuracy covers, 0.001 to 0.999, with
+# 0.9 for scenario 5's cdf(ppf(p)) check; interior probabilities whose
+# reference quantiles lie inside the conditioned support; and marginal levels
+# that fall below, inside and above column 1's interval.
 _PROBABILITIES = np.array([0.001, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999])
 _INTERIOR_PROBABILITIES = np.array([0.05, 0.3, 0.6, 0.95])
 _GRID_LEVELS = np.array([0.02, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9, 0.98])
@@ -253,17 +251,17 @@ _BATCH_CONDITIONS = (
 _BELOW_SUPPORT = -0.2
 _INTERVAL_TOP = 5.0
 # The far-tail interval lies above column 1's 1 - 1e-12 quantile; at
-# p = 1 - 1e-6 its ppf is only promised valid (FR-023).
+# p = 1 - 1e-6 its ppf is only promised valid.
 _FAR_TAIL_PROBABILITY = 1e-12
 _EXTREME_PROBABILITY = 1.0 - 1e-6
 # A copula-scale logit whose upper tail has probability e^-400, about 1e-174
 _TAIL_LOGIT = 400.0
 
-# contracts/python-api.md § Tolerances, empirical beta conditionals (FR-023):
-# ppf a relative 1e-8 for p from 0.001 to 0.999, cdf an absolute 1e-10, and
-# logpdf an absolute 1e-8 on the log density. A scenario with every mode FREE,
-# or whole-line intervals, is held to the same values against the model, and so
-# is a Student-t EQUAL conditional against its index-sliced reference.
+# The empirical beta conditionals' tolerances: ppf a relative 1e-8 for p from
+# 0.001 to 0.999, cdf an absolute 1e-10, and logpdf an absolute 1e-8 on the log
+# density. A scenario with every mode FREE, or whole-line intervals, is held to
+# the same values against the model, and so is a Student-t EQUAL conditional
+# against its index-sliced reference.
 _CONDITIONAL_PPF_RTOL = 1e-8
 _CONDITIONAL_CDF_ATOL = 1e-10
 _CONDITIONAL_LOGPDF_ATOL = 1e-8
@@ -331,7 +329,7 @@ _BOUNDEDNESS_CASES = tuple(
     (boundedness.name.lower(), boundedness) for boundedness in MetalogBoundedness
 )
 
-# The Student-t R19 matrix: the cross-product above at d = 2 and 4, on data
+# The Student-t coverage matrix: the cross-product above at d = 2 and 4, on data
 # drawn with every pair independent, every pair at +0.8, or neighbouring columns
 # at -0.6 and columns two apart at +0.6 (an equicorrelation of -0.6 isn't
 # positive definite at d = 4). Its sizes are the cross-product's: 1,000 rows and
@@ -370,9 +368,8 @@ _RHO_ATOL = 1e-14
 # a 1e-3 family-wise rate over 504 comparisons is 4.8 standard errors, 0.072.
 _STUDENT_T_TAU_TOLERANCE = 0.075
 
-# contracts/python-api.md § Tolerances, "Student-t copula_logpdf and logpdf":
-# an absolute 1e-8 on the log density against scipy.stats.multivariate_t with t
-# marginals.
+# The Student-t copula_logpdf and logpdf: an absolute 1e-8 on the log density
+# against scipy.stats.multivariate_t with t marginals.
 _STUDENT_T_LOGPDF_ATOL = 1e-8
 
 # Quickstart.md scenario 7. HDR draws start at trial 1, with the entity, time
@@ -405,8 +402,8 @@ _REORDERED_SAMPLERS = tuple(
 # A stream read back from a Student-t model's samples went through a t quantile
 # and a t CDF, and for a conditioned scenario through the marginal's quantile
 # and the conditional CDF too. The round trip returns the uniform within an
-# absolute 1e-10, the tolerance of the conditional cdf (contracts/python-api.md
-# § Tolerances); the stream of another ID differs by about 1/3 on average.
+# absolute 1e-10, the tolerance of the conditional cdf; the stream of another
+# ID differs by about 1/3 on average.
 _STREAM_ATOL = 1e-10
 
 # Quickstart.md scenario 8: 8 datasets of 1,000 rows of scenario 1's kind, and
@@ -434,8 +431,7 @@ _COPULA_PARAMETERS = {
 }
 # Marginal coefficients of a batched fit agree with the single fit to within
 # 1e-7 of the largest coefficient: the existing Feasible solver's tolerance
-# across batch sizes (contracts/python-api.md § Tolerances, "Batched fit
-# against single fits").
+# across batch sizes.
 _COEFFICIENT_RELATIVE_TOLERANCE = 1e-7
 # One condition per fit, as marginal levels of that fit, the patterns taken in
 # turn: scenario 5's and two more for the empirical beta family, and two EQUAL
@@ -518,7 +514,7 @@ def _map_columns(rows, boundedness_types):
 
 @functools.cache
 def _scenario_data():
-    """Draw quickstart.md scenario 1's data once.
+    """Draw scenario 1's data once.
 
     Returns:
         np.ndarray: The (5,000, 3) mapped data.
@@ -529,7 +525,7 @@ def _scenario_data():
 
 @functools.cache
 def _scenario_fit():
-    """Fit quickstart.md scenario 1's data once, for every test that uses it.
+    """Fit scenario 1's data once, for every test that uses it.
 
     Returns:
         tuple: The (5,000, 3) mapped data and the fitted model.
@@ -861,7 +857,7 @@ class SaveAndReloadScenarioTest(parameterized.TestCase):
 
 
 def _scenario_condition(model, equal_value):
-    """Return quickstart.md scenario 5's mixed condition on a 3-variable model.
+    """Return scenario 5's mixed condition on a 3-variable model.
 
     Column 0 is EQUAL at equal_value, column 1 an INTERVAL above its marginal's
     0.9 quantile, and column 2 FREE.
@@ -1079,7 +1075,7 @@ class ConditioningScenarioTest(parameterized.TestCase):
         cls.scenario = cls.model.condition(*cls.condition)
 
     def test_samples_satisfy_the_condition(self):
-        """Every row has column 0 equal to 14 and column 1 above q90 (SC-004)."""
+        """Every row has column 0 equal to 14 and column 1 above q90."""
         samples = np.asarray(self.scenario.rvs(_rv_params(_NUM_DRAWS)))
         self.assertEqual(samples.shape, (_NUM_DRAWS, len(_IDS)))
         _assert_samples_satisfy(self, samples, *self.condition)
@@ -1089,8 +1085,7 @@ class ConditioningScenarioTest(parameterized.TestCase):
         probabilities = _probability_rows(_PROBABILITIES, len(_IDS))
         quantiles = self.scenario.ppf(probabilities)
         recovered = np.asarray(self.scenario.cdf(quantiles))
-        # Empirical beta conditional cdf: an absolute 1e-10 (contracts/python-api.md
-        # § Tolerances, "Empirical beta conditional cdf")
+        # Empirical beta conditional cdf: an absolute 1e-10
         np.testing.assert_allclose(
             recovered[:, _FREE_COLUMN],
             probabilities[:, _FREE_COLUMN],
@@ -1203,7 +1198,6 @@ class ConditioningEdgesScenarioTest(parameterized.TestCase):
         )
         # A scenario with every mode FREE, or whole-line intervals: logpdf an
         # absolute 1e-8, cdf an absolute 1e-10, ppf a relative 1e-8
-        # (contracts/python-api.md § Tolerances)
         np.testing.assert_allclose(
             np.asarray(scenario.logpdf(self.points)),
             np.asarray(self.model.logpdf(self.points)),
@@ -1234,11 +1228,10 @@ class ConditioningEdgesScenarioTest(parameterized.TestCase):
     def test_far_tail_interval_keeps_accurate_quantiles(self):
         """Column 1 above its 1 - 1e-12 quantile: ppf matches the reference.
 
-        The interval's probability is 1e-12, the edge of FR-023's accuracy
-        promise, so p from 0.001 to 0.999 is held to a relative 1e-8 (contracts/
-        python-api.md § Tolerances, "Empirical beta conditional ppf"). At
-        p = 1 - 1e-6 the quantile is only promised valid: finite and inside the
-        interval.
+        The interval's probability is 1e-12, the edge of the conditional
+        accuracy promise, so p from 0.001 to 0.999 is held to a relative 1e-8.
+        At p = 1 - 1e-6 the quantile is only promised valid: finite and inside
+        the interval.
         """
         dim = len(_IDS)
         far_tail = float(
@@ -1276,8 +1269,8 @@ class ConditioningEdgesScenarioTest(parameterized.TestCase):
     def test_batch_of_conditions_matches_conditions_one_at_a_time(self):
         """(4, 3) arrays give a scenario whose slice k matches condition k alone.
 
-        FR-022 promises "matches", so each output is held to its row of
-        contracts/python-api.md § Tolerances: logpdf an absolute 1e-8, cdf an
+        A batch of conditions is promised to match, not to be identical, so each
+        output is held to its tolerance: logpdf an absolute 1e-8, cdf an
         absolute 1e-10, ppf and rvs a relative 1e-8. A batched scenario's leaves
         carry the leading axis, so it's evaluated through jax.vmap.
         """
@@ -1402,7 +1395,7 @@ class ConditioningBoundednessTest(parameterized.TestCase):
 
     Every column of a case shares its boundedness type, so the type is
     conditioned (column 0 EQUAL, column 1 INTERVAL) and queried (column 1
-    INTERVAL, column 2 FREE) at once (SC-002).
+    INTERVAL, column 2 FREE) at once.
     """
 
     @classmethod
@@ -1451,7 +1444,7 @@ class ConditioningBoundednessTest(parameterized.TestCase):
 
     @parameterized.named_parameters(*_BOUNDEDNESS_CASES)
     def test_samples_satisfy_the_condition(self, boundedness):
-        """EQUAL repeats its value and INTERVAL lies in (lower, upper] (SC-004)."""
+        """EQUAL repeats its value and INTERVAL lies in (lower, upper]."""
         case = self.cases[boundedness]
         samples = np.asarray(case.scenario.rvs(_rv_params(_CROSS_PRODUCT_NUM_DRAWS)))
         self.assertEqual(samples.shape, (_CROSS_PRODUCT_NUM_DRAWS, len(_IDS)))
@@ -1463,7 +1456,6 @@ class ConditioningBoundednessTest(parameterized.TestCase):
         case = self.cases[boundedness]
         probabilities = _probability_rows(_PROBABILITIES, len(_IDS))
         # Empirical beta conditional ppf: a relative 1e-8 for p in [0.001, 0.999]
-        # (contracts/python-api.md § Tolerances)
         _assert_quantiles_match(
             case.scenario.ppf(probabilities), case.expected.ppf(probabilities)
         )
@@ -1473,8 +1465,7 @@ class ConditioningBoundednessTest(parameterized.TestCase):
         """Each variable's conditional CDF, 0 below the interval and 1 above it."""
         case = self.cases[boundedness]
         points = self._grid_points(case)
-        # Empirical beta conditional cdf: an absolute 1e-10 (contracts/python-api.md
-        # § Tolerances)
+        # Empirical beta conditional cdf: an absolute 1e-10
         np.testing.assert_allclose(
             np.asarray(case.scenario.cdf(points)),
             case.expected.cdf(points),
@@ -1488,7 +1479,7 @@ class ConditioningBoundednessTest(parameterized.TestCase):
         case = self.cases[boundedness]
         points = self._grid_points(case)
         # Empirical beta conditional logpdf: an absolute 1e-8 on the log density
-        # (contracts/python-api.md § Tolerances); both are -inf at the same points
+        # Both are -inf at the same points.
         np.testing.assert_allclose(
             np.asarray(case.scenario.logpdf(points)),
             case.expected.logpdf(points),
@@ -1497,8 +1488,8 @@ class ConditioningBoundednessTest(parameterized.TestCase):
         )
 
 
-# Student-t family: quickstart.md scenarios 2, 4 and 5, the R19 matrix, and
-# EQUAL conditioning on each boundedness type
+# Student-t family: scenarios 2, 4 and 5, the coverage matrix, and EQUAL
+# conditioning on each boundedness type
 
 
 def _dependence_matrix(dim, dependence):
@@ -1680,9 +1671,9 @@ class _StudentTValueReference:
 
     Values become t-scale points through each marginal's ``_cdf_logit`` and
     t_nu^-1, and t-scale quantiles become values through t_nu and
-    ``_ppf_logit`` (research.md R20). Between them is
-    ``reference.StudentTConditionalReference``, the index-sliced conditional
-    of Kotz & Nadarajah (2004), on the model's own correlation and nu.
+    ``_ppf_logit``. Between them is ``reference.StudentTConditionalReference``,
+    the index-sliced conditional of Kotz & Nadarajah (2004), on the model's own
+    correlation and nu.
 
     Attributes:
         marginals: The model's marginals.
@@ -2013,7 +2004,7 @@ class StudentTConditioningScenarioTest(parameterized.TestCase):
             )
 
     def test_samples_satisfy_the_condition(self):
-        """Every row has column 0 equal to 14 (SC-004)."""
+        """Every row has column 0 equal to 14."""
         samples = np.asarray(self.scenario.rvs(_rv_params(_NUM_DRAWS)))
         self.assertEqual(samples.shape, (_NUM_DRAWS, len(_IDS)))
         _assert_samples_satisfy(self, samples, *self.condition)
@@ -2022,8 +2013,7 @@ class StudentTConditioningScenarioTest(parameterized.TestCase):
         """cdf(ppf(p)) is p for the free columns 1 and 2, at p = 0.9 among others."""
         probabilities = _probability_rows(_PROBABILITIES, len(_IDS))
         recovered = np.asarray(self.scenario.cdf(self.scenario.ppf(probabilities)))
-        # Student-t EQUAL conditional cdf: an absolute 1e-10 (contracts/
-        # python-api.md § Tolerances)
+        # Student-t EQUAL conditional cdf: an absolute 1e-10
         np.testing.assert_allclose(
             recovered[:, 1:], probabilities[:, 1:], rtol=0, atol=_CONDITIONAL_CDF_ATOL
         )
@@ -2059,7 +2049,7 @@ class StudentTConditioningScenarioTest(parameterized.TestCase):
 
 
 class StudentTBoundednessMethodTermOrderTest(parameterized.TestCase):
-    """The R19 matrix for Student-t: every marginal kind, d and dependence."""
+    """The coverage matrix for Student-t: every marginal kind, d and dependence."""
 
     @parameterized.named_parameters(*_STUDENT_T_CASES)
     def test_fit_takes_rho_from_tau_and_nu_from_the_grid(self, *case):
@@ -2190,9 +2180,9 @@ class StudentTConditioningBoundednessTest(parameterized.TestCase):
     """An EQUAL condition on each boundedness type, against the reference.
 
     Every column of a case shares its boundedness type, so the type is
-    conditioned (column 0 EQUAL) and queried (columns 1 and 2 FREE) at once
-    (SC-002). The tolerances are contracts/python-api.md § Tolerances,
-    "Student-t EQUAL conditional cdf, ppf and logpdf".
+    conditioned (column 0 EQUAL) and queried (columns 1 and 2 FREE) at once.
+    The tolerances are those of the Student-t EQUAL conditionals: cdf an
+    absolute 1e-10, ppf a relative 1e-8 and logpdf an absolute 1e-8.
     """
 
     def _grid_points(self, case):
@@ -2252,7 +2242,7 @@ class StudentTConditioningBoundednessTest(parameterized.TestCase):
 
 
 def _hdr_rv_params(size=_STREAM_NUM_DRAWS):
-    """Return quickstart.md scenario 7's HDR sampling parameters.
+    """Return scenario 7's HDR sampling parameters.
 
     Args:
         size: The number of draws.
@@ -2270,7 +2260,7 @@ def _hdr_stream(variable_id):
     """Return the HDR uniform stream of one variable ID, from its definition.
 
     Draw i is the public ``hdrprng`` at trial 1 + i with the ID as the HDR
-    ``variable`` coordinate (contracts/python-api.md § Sampling streams).
+    ``variable`` coordinate.
 
     Args:
         variable_id: The variable's stable ID.
@@ -2329,7 +2319,7 @@ def _extended_fit(family):
     """Refit scenario 1's data with a 4th variable, ID 400, added after the others.
 
     The empirical beta refit passes the row stream ID of scenario 1's model: the
-    default would move to 401, and the row choices with it (FR-018).
+    default would move to 401, and the row choices with it.
 
     Args:
         family: The copula family.
@@ -2387,7 +2377,7 @@ def _assert_every_equal_scenario_ignores_the_source(model):
     """Assert an every-EQUAL scenario samples identically from HDR and jax.random.
 
     Such a scenario draws nothing from any stream, so both sources feed it the
-    same uniforms, none, and must give the same samples (FR-017).
+    same uniforms, none, and must give the same samples.
 
     Args:
         model: The fitted copula.
@@ -2442,7 +2432,7 @@ class StreamsScenarioTest(parameterized.TestCase):
 
     @parameterized.named_parameters(*_SAMPLERS)
     def test_sampling_twice_gives_identical_draws(self, method):
-        """The same HDR parameters give the same sample table (FR-016)."""
+        """The same HDR parameters give the same sample table."""
         _assert_hdr_draws_repeat(getattr(self.model, method))
 
     def test_conditioned_scenario_sampled_twice_gives_identical_draws(self):
@@ -2473,7 +2463,7 @@ class StreamsScenarioTest(parameterized.TestCase):
     def test_reordered_refit_gives_the_samples_with_columns_reordered(
         self, order, method
     ):
-        """Same IDs and row stream ID, columns reordered: the same samples (FR-018)."""
+        """Same IDs and row stream ID, columns reordered: the same samples."""
         reordered = _reordered_fit(order, CopulaFamily.EMPIRICAL_BETA)
         self.assertEqual(reordered.variable_ids.tolist(), [_IDS[j] for j in order])
         self.assertEqual(int(reordered.row_stream_id), int(self.model.row_stream_id))
@@ -2511,12 +2501,12 @@ class StudentTStreamsScenarioTest(parameterized.TestCase):
     """Quickstart.md scenario 7, Student-t: reproducible HDR streams.
 
     The t sampler's first variable is the t quantile of its uniform, mapped
-    back by the t CDF (research.md R10), so the first copula-scale column of a
-    model is its first variable's uniform stream. Fitting with each ID first in
-    turn shows each ID's stream, whatever the order. A scenario conditioned on
-    ``EQUAL`` values samples its free variables the same way from the
-    conditional t, so its conditional ``cdf`` at its samples gives back the
-    stream of its first free variable.
+    back by the t CDF, so the first copula-scale column of a model is its first
+    variable's uniform stream. Fitting with each ID first in turn shows each
+    ID's stream, whatever the order. A scenario conditioned on ``EQUAL`` values
+    samples its free variables the same way from the conditional t, so its
+    conditional ``cdf`` at its samples gives back the stream of its first free
+    variable.
     """
 
     @classmethod
@@ -2527,7 +2517,7 @@ class StudentTStreamsScenarioTest(parameterized.TestCase):
 
     @parameterized.named_parameters(*_SAMPLERS)
     def test_sampling_twice_gives_identical_draws(self, method):
-        """The same HDR parameters give the same sample table (FR-016)."""
+        """The same HDR parameters give the same sample table."""
         _assert_hdr_draws_repeat(getattr(self.model, method))
 
     @parameterized.named_parameters(*_ORDERS)
@@ -2535,7 +2525,7 @@ class StudentTStreamsScenarioTest(parameterized.TestCase):
         """Whichever variable is fitted first draws its ID's stream, trial 1 + i.
 
         The stream is the public ``hdrprng``'s, so a refit with the columns
-        reordered leaves every variable's stream unchanged (FR-018).
+        reordered leaves every variable's stream unchanged.
         """
         model = _reordered_fit(order, _STUDENT_T)
         self.assertEqual(model.variable_ids.tolist(), [_IDS[j] for j in order])
@@ -2610,7 +2600,7 @@ def _datasets(seed, num_rows):
 
 @functools.cache
 def _batch_data():
-    """Draw quickstart.md scenario 8's (8, 1000, 3) batch once.
+    """Draw scenario 8's (8, 1000, 3) batch once.
 
     Returns:
         np.ndarray: The 8 datasets.
@@ -2826,7 +2816,7 @@ class BatchingScenarioTest(parameterized.TestCase):
 
     @parameterized.named_parameters(*_FAMILIES)
     def test_new_row_count_compiles_the_marginal_quantile_step(self, family):
-        """Each column's quantile step does compile for the new n (FR-012)."""
+        """Each column's quantile step does compile for the new n."""
         compiled = _same_band_compilations(family)
         quantile_steps = [
             m for m in compiled if _QUANTILE_STEP.search(m) and _takes_same_band_rows(m)
@@ -2870,9 +2860,9 @@ class BatchingScenarioTest(parameterized.TestCase):
 
         Each slice of the batched scenario is held to that fit of the batch,
         conditioned alone on its own condition: ``ppf`` and ``rvs`` within the
-        relative 1e-8 of a batch of conditions (contracts/python-api.md
-        § Tolerances), and every sample satisfying the condition. The batched
-        scenario's leaves carry the batch axis, so it's used through jax.vmap.
+        relative 1e-8 of a batch of conditions, and every sample satisfying the
+        condition. The batched scenario's leaves carry the batch axis, so it's
+        used through jax.vmap.
         """
         batched = _batched_fit(family)
         make_condition = _per_fit_conditions if per_fit else _shared_condition

@@ -2,8 +2,7 @@
 """Tests for the empirical beta conditioned scenario.
 
 ``MetalogCopula.condition(modes, lower, upper)`` returns the family's
-``ConditionalMetalogCopula`` (contracts/python-api.md § ConditionalMetalogCopula,
-data-model.md § EmpiricalBetaConditionalMetalogCopula):
+``ConditionalMetalogCopula``:
 
 - ``modes``, ``lower`` and ``upper`` are (d,) arrays or lists; ``modes`` holds
   ``ConditionMode`` values, ``EQUAL`` reads its value from ``lower``, and
@@ -16,26 +15,25 @@ data-model.md § EmpiricalBetaConditionalMetalogCopula):
   probabilities, and both return (..., d).
 
 The scenarios are compared with the NumPy reference of
-``tests/unit/copula/reference.py`` (research.md R7) for d in {2, 4}, with and
-without ties, on mixes of ``EQUAL``, ``INTERVAL`` and ``FREE`` that put each of
-the four boundedness types in each mode. The other classes check the samples,
-the special cases of FR-021, the conditioned support, the output shapes, the
-random streams (FR-018, FR-021, research.md R14), one compiled function for
-two patterns (FR-022), working memory (FR-015) and ``jax.eval_shape``. The tail
-and boundary classes at the end check the support at the bounds, partial
-overlap, rejected conditions (FR-025), and accuracy and validity under tail
-intervals (FR-023). The batch classes last check (K, d) conditions against
+``tests/unit/copula/reference.py`` for d in {2, 4}, with and without ties, on
+mixes of ``EQUAL``, ``INTERVAL`` and ``FREE`` that put each of the four
+boundedness types in each mode. The other classes check the samples, the
+special cases (a step CDF and the value as quantile for an EQUAL variable, and
+an every-EQUAL scenario), the conditioned support, the output shapes, the
+random streams, one compiled function for two patterns, working memory and
+``jax.eval_shape``. The tail and boundary classes at the end check the support
+at the bounds, partial overlap, rejected conditions, and accuracy and validity
+under tail intervals. The batch classes last check (K, d) conditions against
 the K conditions one at a time, and (d,) and (B, d) conditions on a batched
-model of B fits against each fit conditioned alone (FR-022, FR-011), then the
-batched model's errors, shapes, checkified jax.jit route and compilations
-(FR-011, FR-012, FR-025), and a (K, d) batch under a checkified jax.jit and
-with one bad row (FR-022, FR-025).
+model of B fits against each fit conditioned alone, then the batched model's
+errors, shapes, checkified jax.jit route and compilations, and a (K, d) batch
+under a checkified jax.jit and with one bad row.
 
 Row weights are compared after normalization, log_weights - log_normalizer:
 the reference's raw weights include log(1/n), and the scenario's needn't.
 
-"Identical" means bit-for-bit, asserted with ``numpy.testing.assert_array_equal``
-(research.md R22).
+"Identical" means bit-for-bit, asserted with
+``numpy.testing.assert_array_equal``.
 """
 
 import dataclasses
@@ -91,10 +89,10 @@ _TIE_GRID = 2.0
 
 _FLOAT64 = jnp.float64
 
-# contracts/python-api.md § Tolerances, for the empirical beta conditionals:
-# - ppf: a relative 1e-8 against the brentq reference (FR-023);
-# - cdf: an absolute 1e-10 against the reference, and for cdf(ppf(p)) = p
-#   (spec US3 scenario 3);
+# Tolerances, for the empirical beta conditionals:
+# - ppf: a relative 1e-8 against the brentq reference;
+# - cdf: an absolute 1e-10 against the reference, and for cdf(ppf(p)) = p at a
+#   mixed condition's 90th percentile;
 # - logpdf: an absolute 1e-8 on the log density; pdf: the relative 1e-8 that
 #   an absolute 1e-8 on its log means.
 # The same values hold a scenario with every mode FREE, or with whole-line
@@ -113,9 +111,9 @@ _LOG_WEIGHT_ATOL = 1e-8
 # two.
 _LOGIT_RTOL = 1e-12
 
-# FR-023's range of p, with 0.9 for spec US3 scenario 3, and interior
-# probabilities whose reference quantiles are query points inside the
-# conditioned support.
+# The range of p the ppf's accuracy covers, 0.001 to 0.999, with 0.9 for the
+# 90th-percentile check, and interior probabilities whose reference quantiles
+# are query points inside the conditioned support.
 _PROBABILITIES = np.array([0.001, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999])
 _INTERIOR_PROBABILITIES = np.array([0.05, 0.3, 0.6, 0.95])
 # Copula-scale points mapped through each marginal's quantile: they fall below,
@@ -180,10 +178,10 @@ _STREAM_LOGIT_ATOL = 1e-6
 # Output shapes: the leading shapes of the query arrays.
 _LEADING_SHAPES = (("point", ()), ("rows", (5,)), ("grid", (2, 3)))
 
-# Working memory (FR-015, research.md R21), at d = 2 with modes
-# (INTERVAL, FREE), on compiled code only: nothing at these sizes is allocated
-# or run. A rank-lattice window holds WINDOW x sqrt(n_pad) points, so the CDF's
-# and quantile's working memory may grow by sqrt(2**16 / 2**12) = 4 and no more.
+# Working memory, at d = 2 with modes (INTERVAL, FREE), on compiled code only:
+# nothing at these sizes is allocated or run. A rank-lattice window holds
+# WINDOW x sqrt(n_pad) points, so the CDF's and quantile's working memory may
+# grow by sqrt(2**16 / 2**12) = 4 and no more.
 _MEMORY_DIM = 2
 _SMALL_PADDED_ROWS = 2**12
 _LARGE_PADDED_ROWS = 2**16
@@ -452,7 +450,7 @@ def _reference_cases():
 
 
 class ReferenceTest(parameterized.TestCase):
-    """Mixed conditions match the NumPy reference of research.md R7."""
+    """Mixed conditions match the NumPy reference."""
 
     @parameterized.named_parameters(*_reference_cases())
     def test_stores_the_condition_as_given(self, name, ties):
@@ -586,7 +584,7 @@ class SamplingTest(absltest.TestCase):
         """The FREE column, bounded on [0, 1], varies inside its support.
 
         The support is checked closed: near a nonzero bound such as 1 a value
-        can round onto the bound (research.md R20).
+        can round onto the bound.
         """
         values = self.samples[:, 2]
         self.assertGreater(np.unique(values).size, 1)
@@ -594,7 +592,7 @@ class SamplingTest(absltest.TestCase):
 
 
 class SpecialCasesTest(absltest.TestCase):
-    """Every mode FREE, whole-line intervals and every mode EQUAL (FR-021)."""
+    """Every mode FREE, whole-line intervals and every mode EQUAL."""
 
     @classmethod
     def setUpClass(cls):
@@ -606,8 +604,8 @@ class SpecialCasesTest(absltest.TestCase):
     def test_all_free_matches_the_unconditional_model(self):
         """The densities are the model's; cdf and ppf are the marginals'.
 
-        The data is tie-free, so each copula margin is exactly uniform (R6),
-        and each variable's conditional CDF and quantile are its marginal's.
+        The data is tie-free, so each copula margin is exactly uniform, and
+        each variable's conditional CDF and quantile are its marginal's.
         """
         model = self.tie_free
         scenario = _condition_model(model, _ALL_FREE)
@@ -700,8 +698,8 @@ class SpecialCasesTest(absltest.TestCase):
 class SupportTest(absltest.TestCase):
     """logpdf is finite inside the conditioned support and -inf outside it.
 
-    The condition is column 0 EQUAL, column 1 in (lower, upper], column 2
-    FREE on [0, 1] and column 3 in (-inf, upper] (FR-014, FR-021).
+    The condition is column 0 EQUAL, column 1 in (lower, upper], column 2 FREE
+    on [0, 1] and column 3 in (-inf, upper].
     """
 
     _SPEC = ((_EQUAL, 0.4), (_INTERVAL, 0.2, 0.75), (_FREE,), (_INTERVAL, 0.0, 0.6))
@@ -768,7 +766,7 @@ class SupportTest(absltest.TestCase):
 
 
 class OutputShapeTest(parameterized.TestCase):
-    """Output shapes follow data-model.md § Output shapes."""
+    """Conditions are stored as (d,) arrays, samples are (size, d), densities (...)."""
 
     @classmethod
     def setUpClass(cls):
@@ -861,10 +859,9 @@ def _beta_quantile_logit(a, b, u):
 def _truncated_beta_quantile_logit(a, b, lower_logit, upper_logit, u):
     """The logit of the Beta(a, b) quantile at u truncated to (lower, upper].
 
-    The truncated quantile is I^-1(I_lo + u (I_hi - I_lo)) (research.md R7).
-    Where I_lo is above 1/2 it's taken through the upper tails, as
-    1 - I^-1_{S_lo - u (S_lo - S_hi)}(b, a) with S = 1 - I, so the target
-    doesn't round toward 1.
+    The truncated quantile is I^-1(I_lo + u (I_hi - I_lo)). Where I_lo is above
+    1/2 it's taken through the upper tails, as 1 - I^-1_{S_lo - u
+    (S_lo - S_hi)}(b, a) with S = 1 - I, so the target doesn't round toward 1.
 
     Args:
         a: First beta parameters.
@@ -895,10 +892,10 @@ def _expected_logits_from_streams(scenario, size=_STREAM_SIZE):
     The row of draw i is the first whose cumulative normalized weight exceeds
     u_row, the row stream's uniform; variable k's logit is then its chosen
     row's beta quantile at u_k, its own stream's uniform, truncated to its
-    interval for INTERVAL (research.md R7, R14). The weights come from the
-    NumPy reference. The logits are clamped to the safe range of FR-019:
-    +-L for FREE, with L = logit(1 - EPS), and for INTERVAL that range widened
-    to take in the interval, [min(-L, lower), max(L, upper)] capped at
+    interval for INTERVAL. The weights come from the NumPy reference. The
+    logits are clamped to the safe range that keeps samples finite: +-L for
+    FREE, with L = logit(1 - EPS), and for INTERVAL that range widened to take
+    in the interval, [min(-L, lower), max(L, upper)] capped at
     +-_LogitScale.BOUND, so a tail interval past L keeps its samples inside.
 
     Args:
@@ -952,7 +949,7 @@ def _assert_samples_follow_streams(scenario, size=_STREAM_SIZE):
 
     Each non-EQUAL sample is mapped back to the copula scale with its
     marginal's ``_cdf_logit``, which inverts ``_ppf_logit`` to a relative
-    1e-12 (contracts/python-api.md § Tolerances).
+    1e-12.
 
     Args:
         scenario: The conditioned scenario, with unbounded marginals.
@@ -997,7 +994,7 @@ def _stream_model(variable_ids=_STREAM_IDS, row_stream_id=_ROW_STREAM_ID):
 
 
 class StreamTest(absltest.TestCase):
-    """Conditional sampling uses the ID and row streams (FR-018, FR-021, R14).
+    """Conditional sampling uses the ID and row streams.
 
     The marginals are unbounded, so every sample maps back to a finite logit.
     """
@@ -1051,11 +1048,11 @@ class StreamTest(absltest.TestCase):
 
 
 class ReorderingTest(parameterized.TestCase):
-    """Reordering keeps a scenario's streams; its samples aren't compared (R14).
+    """Reordering keeps a scenario's streams; its samples aren't compared.
 
     A conditioned scenario's row weights are summed in column order, so its
-    samples may change under a reordering (FR-018). Only the uniform streams
-    are guaranteed: each scenario must draw from the same streams, by ID.
+    samples may change under a reordering. Only the uniform streams are
+    guaranteed: each scenario must draw from the same streams, by ID.
     """
 
     @parameterized.named_parameters(
@@ -1100,7 +1097,7 @@ class ReorderingTest(parameterized.TestCase):
 
 
 class CompilationTest(absltest.TestCase):
-    """Two conditioning patterns share one compiled function (FR-022)."""
+    """Two conditioning patterns share one compiled function."""
 
     def test_two_patterns_share_one_compiled_function(self):
         """A jitted condition-and-evaluate compiles once for two patterns."""
@@ -1157,7 +1154,7 @@ def _use_every_evaluator(scenario, model):
 
 
 class EagerCompilationTest(absltest.TestCase):
-    """A direct call with new values compiles nothing (FR-012, SC-007).
+    """A direct call with new values compiles nothing.
 
     Each test runs a direct call once, then again with a new pattern of modes
     and new values, and reads ``jax.log_compiles`` across the second call.
@@ -1281,7 +1278,7 @@ class WorkingMemoryTest(parameterized.TestCase):
 
 
 class TransformTest(absltest.TestCase):
-    """condition() under jax.eval_shape (research.md R16)."""
+    """condition() under jax.eval_shape."""
 
     def test_eval_shape_on_condition(self):
         """jax.eval_shape gives the scenario's fields and cached leaves' shapes."""
@@ -1321,11 +1318,10 @@ class TransformTest(absltest.TestCase):
         self.assertEqual(scenario.parent.ranks.shape, (num_padded_rows, 4))
 
 
-# Tail and boundary cases (research.md R7, R19, R20) use the tie-free d = 4
-# model, whose supports are (0, +inf) for column 0, the real line for column 1,
-# (0, 1) for column 2 and (-inf, 0) for column 3. A condition is one
-# (mode, lower, upper) triple per column; a bound is a value, or a _Logit
-# mapped through the column's marginal.
+# Tail and boundary cases use the tie-free d = 4 model, whose supports are (0,
+# +inf) for column 0, the real line for column 1, (0, 1) for column 2 and
+# (-inf, 0) for column 3. A condition is one (mode, lower, upper) triple per
+# column; a bound is a value, or a _Logit mapped through the column's marginal.
 _TAIL_DIM = 4
 
 
@@ -1375,7 +1371,7 @@ def _with_column(column, entry):
 # probability P. The data is tie-free, so each copula margin is exactly uniform
 # and the interval probability is P itself; the reference confirms it. Column
 # 2's upper tail is left out: its values approach the bound 1 and round onto
-# it (research.md R20).
+# it.
 _UPPER = "upper"
 _LOWER = "lower"
 _TAILS = (
@@ -1387,8 +1383,8 @@ _TAILS = (
     (_LOWER, 2),
     (_LOWER, 3),
 )
-# FR-023's accuracy holds from P = 1e-2 down to 1e-12; below that, down to the
-# 1e-300 limit, only validity does.
+# The conditional accuracy holds from P = 1e-2 down to 1e-12; below that, down
+# to the 1e-300 limit, only validity does.
 _ACCURACY_EXPONENTS = (-2, -4, -8, -12)
 _SMALLEST_ACCURATE_EXPONENT = -12
 _VALIDITY_EXPONENTS = (-50, -150, -250)
@@ -1398,8 +1394,8 @@ _TARGET_LOG_PROBABILITY_ATOL = 1e-6
 _LOG_SMALLEST_ACCURATE_PROBABILITY = math.log(1e-12)
 
 # The probabilities p at which the tail checks evaluate ppf and cdf, inside
-# FR-023's 0.001 to 0.999, and that range widened by 1e-6 at each end, where
-# only validity is required.
+# 0.001 to 0.999, where the accuracy holds, and that range widened by 1e-6 at
+# each end, where only validity is required.
 _TAIL_PROBABILITIES = np.array([0.001, 0.01, 0.5, 0.9, 0.99, 0.999])
 _EXTREME_PROBABILITIES = np.array(
     [1e-6, 0.001, 0.01, 0.5, 0.9, 0.99, 0.999, 1.0 - 1e-6]
@@ -1414,8 +1410,7 @@ _VALIDITY_SAMPLE_SIZE = 500
 _JOINT_TAIL_LOGIT = 100.0
 _JOINT_BELOW_LIMIT_LOGIT = 200.0
 _JOINT_EQUAL_PROBABILITY = 0.4
-# A deep-tail EQUAL value: logits up to 600 round-trip through the marginals
-# (research.md R20).
+# A deep-tail EQUAL value: logits up to 600 round-trip through the marginals.
 _DEEP_EQUAL_LOGIT = 600.0
 
 
@@ -1519,7 +1514,7 @@ _DEEP_EQUAL = (
     _FREE_COLUMN,
 )
 
-# Conditions condition() rejects (FR-025), each a name and its triples.
+# Conditions condition() rejects, each a name and its triples.
 _INVALID_CONDITIONS = {
     "equal_below_column_0": _with_column(0, (_EQUAL, -1.0, 0.0)),
     "equal_on_the_lower_bound_of_column_0": _with_column(0, (_EQUAL, 0.0, 0.0)),
@@ -1756,7 +1751,7 @@ def _without_numbers(message):
 
 
 class BoundaryTest(parameterized.TestCase):
-    """Conditions at and past the supports' bounds (FR-025, research.md R7)."""
+    """Conditions at and past the supports' bounds."""
 
     @classmethod
     def setUpClass(cls):
@@ -1784,8 +1779,8 @@ class BoundaryTest(parameterized.TestCase):
     def test_equal_on_a_bound_raises_the_outside_error(self, on_bound, outside):
         """A value on a bound fails as a value past it does, numbers aside.
 
-        No message wording is given by the contracts, so the two messages are
-        compared with their numbers (the values) left out.
+        No message wording is promised, so the two messages are compared with
+        their numbers (the values) left out.
         """
         self.assertEqual(
             _without_numbers(str(self._condition_error(on_bound))),
@@ -1864,7 +1859,7 @@ class BoundaryTest(parameterized.TestCase):
 
 
 class RejectionTest(parameterized.TestCase):
-    """A rejected condition never returns a scenario (FR-025).
+    """A rejected condition never returns a scenario.
 
     A direct call raises ValueError; under jax.jit the checkified call returns
     an error, and under jax.vmap a batch with one bad row raises a checkify
@@ -1991,7 +1986,7 @@ class ShapeTest(parameterized.TestCase):
 
 
 class TailAccuracyTest(parameterized.TestCase):
-    """Accuracy under tail intervals of probability 1e-2 to 1e-12 (FR-023).
+    """Accuracy under tail intervals of probability 1e-2 to 1e-12.
 
     Each test first checks that the reference reaches the target probability.
     """
@@ -2044,7 +2039,7 @@ class TailQuantileRangeTest(parameterized.TestCase):
 
 
 class TailValidityTest(parameterized.TestCase):
-    """Between 1e-12 and 1e-300, results stay valid (FR-023).
+    """Between 1e-12 and 1e-300, results stay valid.
 
     The samples come from the same seed for every case.
     """
@@ -2100,9 +2095,9 @@ class TailValidityTest(parameterized.TestCase):
         self.assertTrue(np.all(np.diff(cdf, axis=0) >= 0.0))
 
 
-# Batches of conditions (FR-022, contracts/python-api.md § condition): K = 3
-# conditions on the d = 4 model, each with its own pattern of modes, so every
-# column is EQUAL, INTERVAL or FREE in some row of the batch.
+# Batches of conditions: K = 3 conditions on the d = 4 model, each with its own
+# pattern of modes, so every column is EQUAL, INTERVAL or FREE in some row of
+# the batch.
 _BATCH_CONDITIONS = (
     "d4_equal_interval_free_free",
     "d4_free_free_interval_equal",
@@ -2110,14 +2105,13 @@ _BATCH_CONDITIONS = (
 )
 _BATCH_DIM = 4
 _BATCH_SIZE = len(_BATCH_CONDITIONS)
-# R22 promises batched conditions "match", not identical: each slice is held to
-# the tolerances table's rows for the empirical beta conditionals, the values
-# the reference tests above use (_LOG_DENSITY_ATOL for logpdf, _CDF_ATOL for
-# cdf, _PPF_RTOL for ppf and rvs, _LOG_WEIGHT_ATOL and _LOGIT_RTOL for the
-# cached leaves). Quantiles, samples included, are held to a relative 1e-8 of
-# each column's largest magnitude, as the batch property test holds them: a
-# value near 0 in an unbounded column has no meaningful relative error of its
-# own.
+# Batched conditions are promised to match, not to be identical: each slice is
+# held to the tolerances for the empirical beta conditionals, the values the
+# reference tests above use (_LOG_DENSITY_ATOL for logpdf, _CDF_ATOL for cdf,
+# _PPF_RTOL for ppf and rvs, _LOG_WEIGHT_ATOL and _LOGIT_RTOL for the cached
+# leaves). Quantiles, samples included, are held to a relative 1e-8 of each
+# column's largest magnitude, as the batch property test holds them: a value
+# near 0 in an unbounded column has no meaningful relative error of its own.
 _BATCH_TIES = (("tie_free", False), ("tied", True))
 
 
@@ -2244,9 +2238,8 @@ class BatchTest(parameterized.TestCase):
     """A (K, d) batch of conditions matches the K conditions one at a time.
 
     Every leaf of the batched scenario, the parent's included, carries the
-    leading K axis (data-model.md § Output shapes, "Batches"), so the batch is
-    used through ``jax.vmap`` directly, as a ``jax.vmap`` of the
-    single-condition path gives it.
+    leading K axis, so the batch is used through ``jax.vmap`` directly, as a
+    ``jax.vmap`` of the single-condition path gives it.
     """
 
     @parameterized.named_parameters(*_BATCH_TIES)
@@ -2399,17 +2392,17 @@ class BatchEdgeCaseTest(absltest.TestCase):
         self._assert_slices_match(batched, _BATCH_CONDITIONS, self.singles)
 
 
-# Batched models (FR-022, FR-011, contracts/python-api.md § condition): B = 3
-# datasets of 200 rows and d = 3 columns, fitted into one model whose leaves
-# carry a leading B axis. Column 0 is normal and column 1 lognormal, each
-# fitted per dataset, so their coefficients differ from fit to fit; column 2
-# is normal and takes a supplied marginal, the same for every fit.
+# Batched models: B = 3 datasets of 200 rows and d = 3 columns, fitted into one
+# model whose leaves carry a leading B axis. Column 0 is normal and column 1
+# lognormal, each fitted per dataset, so their coefficients differ from fit to
+# fit; column 2 is normal and takes a supplied marginal, the same for every
+# fit.
 _FIT_BATCH_SEED = 20261213
 _FIT_BATCH_SIZE = 3
 _FIT_BATCH_DIM = 3
 _LOGNORMAL_COLUMN = 1
-# The two documented ways to a batched model (research.md R16): fit_copula on
-# (B, n, d) data, and jax.vmap of the 2-D fit over the data.
+# The two documented ways to a batched model: fit_copula on (B, n, d) data, and
+# jax.vmap of the 2-D fit over the data.
 _BATCH_FIT = "fit_copula_batch"
 _VMAPPED_FIT = "vmapped_fit"
 # Conditions on each variable's own scale, valid for every fit. Row b is fit
@@ -2430,9 +2423,8 @@ _FIT_BATCH_CASES = tuple(
     )
 )
 # A slice of a batched model is held to its dataset fitted alone within the
-# tolerances FR-011 gives a batched fit (contracts/python-api.md § Tolerances,
-# "Batched fit against single fits"), not within the conditionals' own rows:
-# the marginal coefficients agree only to 1e-7 of the largest coefficient.
+# tolerances of a batched fit, not within the conditionals' own rows: the
+# marginal coefficients agree only to 1e-7 of the largest coefficient.
 # - logpdf: the absolute 1e-8 of every log density, _LOG_DENSITY_ATOL;
 # - ppf and rvs: a quantile is linear in its marginal's coefficients, so it
 #   follows them: 1e-7 of the column's largest magnitude, times 10 for the sum
@@ -2696,7 +2688,7 @@ class BatchedModelTest(parameterized.TestCase):
         self.assertEqual(samples.shape, (_FIT_BATCH_SIZE, _STREAM_SIZE, _FIT_BATCH_DIM))
         for b in range(_FIT_BATCH_SIZE):
             with self.subTest(b=b):
-                # jax.vmap samples each member alone (research.md R22)
+                # jax.vmap samples each member alone
                 np.testing.assert_array_equal(
                     samples[b], _batch_slice(batched, b).rvs(rv_params)
                 )
@@ -2758,9 +2750,9 @@ class BatchedModelChecksTest(parameterized.TestCase):
     """A batched model's condition: its shapes, its errors, jit and compiling.
 
     A bad row fails the whole batch with the error that fit gives alone and
-    returns no scenario (FR-011, FR-025); a shape that is neither (d,) nor
-    (B, d) is a ValueError naming both, even under jax.jit; the call works under
-    a checkified jax.jit; and new condition values compile nothing (FR-012).
+    returns no scenario; a shape that is neither (d,) nor (B, d) is a
+    ValueError naming both, even under jax.jit; the call works under a
+    checkified jax.jit; and new condition values compile nothing.
     """
 
     @classmethod
@@ -2896,11 +2888,10 @@ def _tail_batch(*rows):
 class BatchChecksTest(parameterized.TestCase):
     """A (K, d) batch of conditions under a checkified jax.jit, and a bad row.
 
-    Under checkify(jax.jit(...)) the conditions are taken one after another,
-    as a batched model's fits are, and give the direct call's scenario
-    (FR-022). One bad row fails the batch with the message that row gives
-    alone, directly or as the batch's checkify error, and returns no scenario
-    (FR-025).
+    Under checkify(jax.jit(...)) the conditions are taken one after another, as
+    a batched model's fits are, and give the direct call's scenario. One bad
+    row fails the batch with the message that row gives alone, directly or as
+    the batch's checkify error, and returns no scenario.
     """
 
     @classmethod

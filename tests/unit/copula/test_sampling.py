@@ -2,7 +2,7 @@
 """Tests for the copula's random streams, keyed by stable variable IDs.
 
 Each variable's uniforms come from its own stream, keyed by its ID and never by
-its column position (research.md R14, spec FR-018):
+its column position:
 
 - With jax.random, variable j draws
   ``_jax_uniforms(jax.random.fold_in(PRNGKey(seed), variable_ids[j]), size)``.
@@ -10,8 +10,8 @@ its column position (research.md R14, spec FR-018):
   ``variable_ids[j]``, and draw i uses trial ``trial + i``; the entity, time and
   agent coordinates are the caller's.
 - The empirical beta row choice draws from the stream of ``row_stream_id`` in
-  the same way, and picks row min(floor(u_row * n), n - 1) (research.md R6).
-- Every uniform is clamped to [``_UniformClamp.EPS``, 1 - EPS] (FR-019).
+  the same way, and picks row min(floor(u_row * n), n - 1).
+- Every uniform is clamped to [``_UniformClamp.EPS``, 1 - EPS].
 
 The streams are observed through the private uniform provider of
 ``metalog_jax.copula.base``, ``_stream_uniforms(prng_params, stream_ids, size)``,
@@ -24,26 +24,26 @@ identical with the columns permuted.
 
 The Student-t sampler draws exactly d uniforms per draw, one from each
 variable's ID stream, the same streams an empirical beta model of the same IDs
-draws, and no stream for a mixing variable (research.md R10). Its copula sample
-is the sequential construction of R10 applied to those uniforms. The streams it
-draws are also recorded, by wrapping the provider, so a refit with the columns
-reordered can be shown to draw identical streams, for the joint model and for
-an EQUAL-conditioned scenario. Its samples may change under a reordering
-(FR-018), so they aren't compared.
+draws, and no stream for a mixing variable. Its copula sample is the sequential
+exact construction applied to those uniforms. The streams it draws are also
+recorded, by wrapping the provider, so a refit with the columns reordered can
+be shown to draw identical streams, for the joint model and for an
+EQUAL-conditioned scenario. Its samples may change under a reordering, so they
+aren't compared.
 
 The HDR streams are checked against the public ``hdrprng`` evaluated at each
 draw's coordinates, not against the provider. Identical uniforms must give
-identical samples with either generator (FR-017): the streams an HDR sampling
-call draws are recorded and replayed into the same call made with jax.random
-parameters, and the two sample tables are compared. A conditioned scenario
-keys each non-``EQUAL`` variable by its ID, and an ``EQUAL`` variable draws
+identical samples with either generator: the streams an HDR sampling call draws
+are recorded and replayed into the same call made with jax.random parameters,
+and the two sample tables are compared. A conditioned scenario keys each
+non-``EQUAL`` variable by its ID, and an ``EQUAL`` variable draws
 nothing: its column repeats its value, and changing its ID moves no sample.
 
 The seed and the HDR coordinates are leaves of the sampling parameters, and
 ``size`` is static, so ``jax.vmap`` of ``rvs`` or ``copula_rvs`` over stacked
-parameters draws a batch (FR-016). Each slice of the batch must be identical to
-sampling with that slice's parameters alone, for both families, joint and
-conditional. A batch of four slices of 500 draws is checked as well as a small
+parameters draws a batch. Each slice of the batch must be identical to sampling
+with that slice's parameters alone, for both families, joint and conditional. A
+batch of four slices of 500 draws is checked as well as a small
 one: XLA's code for a kernel depends on the kernel's shape, and that batch is
 one whose shapes rounded about 1 empirical beta sample in 100 differently from
 the slice alone, before each slice was mapped through the sampler on its own.
@@ -52,7 +52,7 @@ The batching rule that does this must not cost the samplers their derivatives:
 the samples are still differentiated through the marginals' coefficients, in
 forward and in reverse mode.
 
-"Identical" is bit-for-bit, on one backend (research.md R22).
+"Identical" is bit-for-bit, on one backend.
 """
 
 import contextlib
@@ -93,17 +93,17 @@ _CORRELATION = 0.6
 
 # The model returns its copula samples from logits, logit(v) = log(v) - log(1 - v)
 # taken from the two-sided inverse beta, mapped back to v at the edge, so v can
-# differ from betaincinv's x by a few ulps. A wrong row moves a rank by at least
-# 1 and v by about 1 / n; a wrong stream moves every value. 1e-12 relative is
-# the inverse beta's own accuracy target (research.md R1) and catches both.
+# differ from betaincinv's x by a few ulps. A wrong row moves a rank by at least 1
+# and v by about 1 / n; a wrong stream moves every value. 1e-12 relative is the
+# inverse beta's own accuracy target and catches both.
 _COPULA_SAMPLE_RTOL = 1e-12
 
 # Student-t: nu is fixed, so the fit doesn't profile it.
 _STUDENT_T_DF = 5.0
-# The Student-t copula samples against R10's construction rebuilt with scipy's t
-# quantile and CDF. The two t implementations differ by a few ulps per step,
-# compounded through the sequential construction and the Cholesky product; a
-# wrong stream moves every value by order 1.
+# The Student-t copula samples against the sequential construction rebuilt with
+# scipy's t quantile and CDF. The two t implementations differ by a few ulps
+# per step, compounded through the sequential construction and the Cholesky
+# product; a wrong stream moves every value by order 1.
 _STUDENT_T_SAMPLE_RTOL = 1e-8
 # The EQUAL-conditioned scenario: the middle variable is held at the value of
 # its marginal's quantile here; the others are FREE.
@@ -471,7 +471,7 @@ def _assert_streams_identical(actual, expected):
 
 
 def _expected_empirical_beta_copula_samples(model, uniforms=None):
-    """The empirical beta copula samples the streams determine, from R6.
+    """The empirical beta copula samples the streams determine.
 
     Args:
         model: A fitted empirical beta model.
@@ -498,7 +498,7 @@ def _expected_empirical_beta_copula_samples(model, uniforms=None):
 
 
 def _expected_student_t_copula_samples(model, uniforms=None):
-    """The Student-t copula samples the ID streams determine, from R10.
+    """The Student-t copula samples the ID streams determine.
 
     With the Cholesky factor L of P and variable k's uniform u_k from its ID's
     stream: z_1 = t_nu^-1(u_1), z_k = sqrt((nu + sum_{i<k} z_i^2) / (nu + k - 1))
@@ -779,7 +779,7 @@ class EmpiricalBetaStreamTest(parameterized.TestCase):
         """With the row stream fixed, the other variables' samples are identical.
 
         Each column's ranks and marginal come from that column alone, and each
-        variable's sample from its own rank, uniform and marginal (R6, R14).
+        variable's sample from its own rank, uniform and marginal.
         """
         model_two = _fit(self.data[:, :2], _IDS[:2], _FIXED_ROW_STREAM_ID)
         two = np.asarray(getattr(model_two, method)(_jax_params()))
@@ -832,7 +832,7 @@ class StudentTStreamTest(absltest.TestCase):
         cls.empirical_beta = _fit(cls.data, _IDS)
 
     def test_copula_rvs_follow_the_construction_on_the_id_streams(self):
-        """Variable k's uniform is its ID's stream, fed through R10 in order."""
+        """Variable k's uniform is its ID's stream, fed through the construction."""
         np.testing.assert_allclose(
             np.asarray(self.model.copula_rvs(_jax_params())),
             _expected_student_t_copula_samples(self.model),
@@ -860,11 +860,11 @@ class StudentTStreamTest(absltest.TestCase):
 
 
 class StudentTReorderingTest(parameterized.TestCase):
-    """Reordering keeps every Student-t stream; samples aren't compared (R14).
+    """Reordering keeps every Student-t stream; samples aren't compared.
 
     The sequential construction depends on variable order, so the samples may
-    change (FR-018). Only the uniform streams are guaranteed: each refit must
-    draw the same streams, by ID.
+    change. Only the uniform streams are guaranteed: each refit must draw the
+    same streams, by ID.
     """
 
     def _models(self, permutation):
@@ -973,7 +973,7 @@ class HdrSamplingTest(parameterized.TestCase):
         )
 
     def test_student_t_copula_rvs_follow_the_construction(self):
-        """Variable k's uniform is its ID's HDR stream, fed through R10 in order."""
+        """Variable k's HDR uniform is its ID's stream, fed through the construction."""
         np.testing.assert_allclose(
             np.asarray(self.student_t.copula_rvs(_hdr_params())),
             _expected_student_t_copula_samples(
@@ -1042,7 +1042,7 @@ class HdrConditionalTest(parameterized.TestCase):
 
 
 class IdenticalUniformsTest(parameterized.TestCase):
-    """Identical uniforms give identical samples with either PRNG (FR-017)."""
+    """Identical uniforms give identical samples with either PRNG."""
 
     @classmethod
     def setUpClass(cls):
@@ -1082,7 +1082,7 @@ class IdenticalUniformsTest(parameterized.TestCase):
 
 
 class HdrReorderingTest(parameterized.TestCase):
-    """Reordering the columns keeps every HDR stream (FR-018).
+    """Reordering the columns keeps every HDR stream.
 
     The empirical beta joint samples are also identical with the columns
     permuted. A conditioned scenario's samples may change, so only its streams
@@ -1127,7 +1127,7 @@ class HdrReorderingTest(parameterized.TestCase):
 
 
 class ParameterBatchTest(parameterized.TestCase):
-    """Sampling mapped over a batch of seeds or HDR coordinates (FR-016).
+    """Sampling mapped over a batch of seeds or HDR coordinates.
 
     The batch is the documented route: the seed and the HDR coordinates are
     leaves of the sampling parameters and ``size`` is static, so the sampler is
@@ -1181,7 +1181,7 @@ class ParameterBatchTest(parameterized.TestCase):
 
 
 class WideParameterBatchTest(parameterized.TestCase):
-    """Four slices of ``_SIZE`` draws, joint and conditional (FR-016).
+    """Four slices of ``_SIZE`` draws, joint and conditional.
 
     Plain ``jax.vmap`` gave the empirical beta samplers' kernels the shapes of
     this batch, and about 1 sample in 100 a last bit or two away from the slice

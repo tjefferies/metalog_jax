@@ -3,9 +3,8 @@
 
 A fitted model serializes with ``model.dumps()`` and ``model.save(path)``, and
 loads with the classmethods ``MetalogCopula.loads(s)`` and
-``MetalogCopula.load(path)``, which dispatch on the saved ``family``
-(contracts/python-api.md § MetalogCopula). The file is the joint model object
-of contracts/json-format.md § Joint model:
+``MetalogCopula.load(path)``, which dispatch on the saved ``family``. The file
+is the joint model object:
 
 - ``format`` ``"metalog_jax.copula"``, ``format_version`` 1, and the enums
   ``family`` and ``estimator`` by integer value;
@@ -14,26 +13,23 @@ of contracts/json-format.md § Joint model:
 - for ``EMPIRICAL_BETA``, ``parameters`` holding exactly ``num_rows``, the
   unpadded ``ranks`` in row order, and ``row_stream_id``.
 
-The tests cover the round trip (FR-007, FR-026), what the file holds and
-leaves out (SC-005), reloading after ``_RankPadding.MIN_ROWS`` changes
-(FR-028), the loading rules of contracts/json-format.md § Loading rules (key
-checks, re-certified marginals, stream IDs checked as the fit checks them
-(FR-018), and ranks checked by the model's constructor), and the batched-model
-rejection.
+The tests cover the round trip, what the file holds and leaves out, reloading
+after ``_RankPadding.MIN_ROWS`` changes, the loading rules (key checks,
+re-certified marginals, stream IDs checked as the fit checks them, and ranks
+checked by the model's constructor), and the batched-model rejection.
 
 A conditioned scenario serializes with ``scenario.dumps()`` and
 ``scenario.save(path)``, and loads with ``ConditionalMetalogCopula.loads(s)``
 and ``ConditionalMetalogCopula.load(path)``, which dispatch on the saved
-``parent.family``. The file is the object of contracts/json-format.md
-§ Conditioned scenario: ``format`` ``"metalog_jax.copula.conditional"``,
-``format_version`` 1, the ``parent`` joint model object, the ``modes`` by
-integer value, and ``lower`` and ``upper`` as given, with ``null`` for an
-infinite bound. The scenario tests cover the round trip, what the file holds
-and leaves out (no cached leaf, no NaN), the dispatch, conditions edited in the
-file failing with the error ``condition`` raises (FR-026), the reload after
-``_RankPadding.MIN_ROWS`` and ``_RankLattice.WINDOW`` change (FR-028), and the
-batched-scenario rejection. The conditional classes are looked up on their
-modules when a test runs, so this module imports without them.
+``parent.family``. The file holds ``format``
+``"metalog_jax.copula.conditional"``, ``format_version`` 1, the ``parent``
+joint model object, the ``modes`` by integer value, and ``lower`` and ``upper``
+as given, with ``null`` for an infinite bound. The scenario tests cover the
+round trip, what the file holds and leaves out (no cached leaf, no NaN), the
+dispatch, conditions edited in the file failing with the error ``condition``
+raises, the reload after ``_RankPadding.MIN_ROWS`` and ``_RankLattice.WINDOW``
+change, and the batched-scenario rejection. The conditional classes are looked
+up on their modules when a test runs, so this module imports without them.
 
 The Student-t cases mirror these. The model's ``parameters`` block holds
 exactly ``correlation``, ``df``, ``df_method`` and ``projected``; the Cholesky
@@ -45,25 +41,25 @@ stream IDs checked as the fit checks them; ``EQUAL`` scenarios round-tripped,
 with their cached leaves recomputed; an ``INTERVAL`` mode in a file rejected
 with ``condition()``'s error; and the reload after ``_Higham.ITERATIONS``,
 ``_DfGrid.VALUES`` and ``_Blocks.QUERY`` change, and after
-``_Floors.EIGENVALUE`` goes down, the only way it may move (FR-028). The
-Student-t module is imported when a test runs, so these cases fail on their
-own while it is missing.
+``_Floors.EIGENVALUE`` goes down, the only way it may move. The Student-t
+module is imported when a test runs, so these cases fail on their own while it
+is missing.
 
-The Student-t joint CDFs (``cdf``, ``copula_cdf`` and the two
-``_with_error`` methods, FR-024 and FR-024a) are numerical: a lattice
-integration with a fixed seed, of the model's ``df`` and ``correlation``. A
-reloaded model holds both bit for bit, so its CDFs and their error estimates
-are identical too, and the round trips assert that. A reload after the
-integration's own settings change (``_MvtCdf`` and ``_Blocks.LATTICE_QUERIES``)
-integrates on another lattice, and is held to the CDF's accuracy, an absolute
-1e-4.
+The Student-t joint CDFs (``cdf``, ``copula_cdf`` and the two ``_with_error``
+methods) are numerical: a lattice integration with a fixed seed, of the model's
+``df`` and ``correlation``. A reloaded model holds both bit for bit, so its
+CDFs and their error estimates are identical too, and the round trips assert
+that. A reload after the integration's own settings change (``_MvtCdf`` and
+``_Blocks.LATTICE_QUERIES``) integrates on another lattice, and is held to the
+CDF's accuracy, an absolute 1e-4.
 
 Tuning Enums are patched by setting a member's ``_value_``, which is what
 ``.value`` reads, with JAX's caches cleared around each patch.
 
-"Identical" means bit-for-bit, asserted with ``numpy.testing.assert_array_equal``
-(research.md R22). A reload under a new padding is held to the tolerances table
-instead, because a new padding changes the shapes that sums reduce over.
+"Identical" means bit-for-bit, asserted with
+``numpy.testing.assert_array_equal``. A reload under a new padding is held to
+tolerances instead, because a new padding changes the shapes that sums reduce
+over.
 """
 
 import contextlib
@@ -142,11 +138,11 @@ _JOINT_METHODS = ("logpdf", "pdf", "cdf")
 _EVALUATORS = _COPULA_METHODS + _JOINT_METHODS
 _SAMPLERS = ("rvs", "copula_rvs")
 
-# contracts/python-api.md § Tolerances, for a reload after a tuning Enum
-# changed (FR-028), which isn't bit-for-bit (research.md R22):
-# - "Empirical beta copula_logpdf and logpdf": absolute 1e-8 on the log density;
+# Tolerances, for a reload after a tuning Enum changed, which isn't
+# bit-for-bit:
+# - empirical beta copula_logpdf and logpdf: absolute 1e-8 on the log density;
 # - densities: a relative 1e-8, what an absolute 1e-8 on the log means;
-# - "Empirical beta copula_cdf and cdf": absolute 1e-10.
+# - empirical beta copula_cdf and cdf: absolute 1e-10.
 _TOLERANCES = {
     "copula_logpdf": {"atol": 1e-8, "rtol": 0.0},
     "logpdf": {"atol": 1e-8, "rtol": 0.0},
@@ -215,7 +211,7 @@ def _outputs(model, data, *, evaluators=_EVALUATORS):
 
 
 def _assert_outputs_identical(actual, expected):
-    """Assert every output bit for bit (research.md R22)."""
+    """Assert every output bit for bit."""
     for name, value in expected.items():
         np.testing.assert_array_equal(actual[name], value, err_msg=name)
 
@@ -299,7 +295,7 @@ class _FittedModelTestCase(parameterized.TestCase):
 
 
 class RoundTripTest(_FittedModelTestCase):
-    """A reloaded model gives identical outputs (FR-007, FR-026, SC-005)."""
+    """A reloaded model gives identical outputs."""
 
     @classmethod
     def setUpClass(cls):
@@ -343,7 +339,7 @@ class RoundTripTest(_FittedModelTestCase):
 
 
 class FileContentsTest(_FittedModelTestCase):
-    """What the file holds, and what it leaves out (contracts/json-format.md)."""
+    """What the file holds, and what it leaves out."""
 
     def setUp(self):
         """Parse the saved JSON."""
@@ -398,11 +394,11 @@ class FileContentsTest(_FittedModelTestCase):
 
 
 class TuningChangeTest(_FittedModelTestCase):
-    """A file still loads after _RankPadding changes (FR-028, research.md R22)."""
+    """A file still loads after _RankPadding changes."""
 
     @parameterized.named_parameters(*((name, name) for name in _EVALUATORS))
     def test_reload_under_a_new_padding_matches(self, method):
-        """Loading under a larger MIN_ROWS repads, within the tolerances table."""
+        """Loading under a larger MIN_ROWS repads, within tolerance."""
         expected = _outputs(self.model, self.data)[method]
         with _patched_value(_RankPadding.MIN_ROWS, _LARGE_MIN_ROWS):
             loaded = MetalogCopula.loads(self.text)
@@ -471,7 +467,7 @@ class EnvelopeErrorsTest(_FittedModelTestCase):
 
 
 class MarginalCertificationTest(_FittedModelTestCase):
-    """Loaded marginals are re-certified (contracts/json-format.md)."""
+    """Loaded marginals are re-certified."""
 
     def test_infeasible_marginal_fails_its_certificate_on_load(self):
         """A marginal edited to a decreasing quantile fails as the fit fails."""
@@ -485,7 +481,7 @@ class MarginalCertificationTest(_FittedModelTestCase):
 
 
 class StreamIdErrorsTest(_FittedModelTestCase):
-    """Bad stream IDs fail to load with the fit's ValueError (FR-018, FR-026)."""
+    """Bad stream IDs fail to load with the fit's ValueError."""
 
     @parameterized.named_parameters(
         ("repeated_id", {"variable_ids": [101, 205, 101]}),
@@ -538,7 +534,7 @@ _RANK_EDITS = (
 
 
 class RankErrorsTest(_FittedModelTestCase):
-    """Edited ranks fail to load with ValueError (FR-026)."""
+    """Edited ranks fail to load with ValueError."""
 
     @parameterized.named_parameters(*_RANK_EDITS)
     def test_invalid_rank_raises_value_error(self, changes, message):
@@ -571,7 +567,7 @@ class RankErrorsTest(_FittedModelTestCase):
 
 
 class BatchedModelTest(parameterized.TestCase):
-    """A batched model can't be serialized (contracts/json-format.md)."""
+    """A batched model can't be serialized."""
 
     def test_dumps_on_a_vmapped_fit_raises_value_error(self):
         """Saving a model from jax.vmap(fit_copula) raises ValueError."""
@@ -584,12 +580,12 @@ class BatchedModelTest(parameterized.TestCase):
             batched.dumps()
 
 
-# Conditioned scenarios (contracts/json-format.md § Conditioned scenario)
+# Conditioned scenarios
 
 _CONDITIONAL_FORMAT = "metalog_jax.copula.conditional"
 _CONDITIONAL_KEYS = ("format", "format_version", "parent", "modes", "lower", "upper")
-# The cached leaves of data-model.md EmpiricalBetaConditionalMetalogCopula,
-# recomputed on load and never written
+# The cached leaves of EmpiricalBetaConditionalMetalogCopula, recomputed on
+# load and never written
 _CACHED_LEAVES = (
     "log_weights",
     "log_normalizer",
@@ -618,7 +614,7 @@ _CONDITIONAL_ENTRIES = (_UNBOUNDED, _LOWER_BOUNDED, _SPT)
 
 # Each scenario's (modes, lower, upper). Ignored entries are infinite, so every
 # one of them is written as null whether the file keeps ignored entries as
-# given or nulls them (contracts/json-format.md: FREE entries are null).
+# given or nulls them (FREE entries are null).
 _SCENARIOS = {
     # EQUAL at 0.3; the interval's lower end, -5, lies below the support (0,
     # +inf), and is kept as given
@@ -647,11 +643,11 @@ _TAIL_LOGIT = 400.0
 # minimum, and a wider window keeps the lattice chain at least as accurate.
 _LARGE_WINDOW = 32
 
-# contracts/python-api.md § Tolerances, for a reload after tuning Enums
-# changed (FR-028), which isn't bit-for-bit (research.md R22). The scenario's
-# interval probability is near 0.58, above 1e-12, and the ppf queries are from
-# 0.01 to 0.99, inside 0.001 to 0.999, so the FR-023 values apply:
-# - "Empirical beta conditional logpdf": absolute 1e-8 on the log density;
+# Tolerances, for a reload after tuning Enums changed, which isn't bit-for-bit.
+# The scenario's interval probability is near 0.58, above 1e-12, and the ppf
+# queries are from 0.01 to 0.99, inside 0.001 to 0.999, so the conditional
+# accuracy applies:
+# - empirical beta conditional logpdf: absolute 1e-8 on the log density;
 # - pdf: a relative 1e-8, what an absolute 1e-8 on the log means;
 # - "Empirical beta conditional cdf": absolute 1e-10;
 # - "Empirical beta conditional ppf": relative 1e-8.
@@ -810,7 +806,7 @@ class _ConditionedScenarioTestCase(parameterized.TestCase):
 
 
 class ConditionalRoundTripTest(_ConditionedScenarioTestCase):
-    """A reloaded scenario gives identical outputs (FR-007, FR-026)."""
+    """A reloaded scenario gives identical outputs."""
 
     @parameterized.named_parameters(*((name, name) for name in _SCENARIOS))
     def test_dumps_then_loads_gives_identical_outputs(self, name):
@@ -1010,7 +1006,7 @@ _INVALID_CONDITIONS = (
 
 
 class ConditionErrorsOnLoadTest(_ConditionedScenarioTestCase):
-    """Edited conditions fail to load with condition()'s error (FR-026)."""
+    """Edited conditions fail to load with condition()'s error."""
 
     @parameterized.named_parameters(*_INVALID_CONDITIONS)
     def test_invalid_condition_raises_the_condition_error(self, modes, lower, upper):
@@ -1038,7 +1034,7 @@ class ConditionErrorsOnLoadTest(_ConditionedScenarioTestCase):
 
 
 class ConditionalTuningChangeTest(_ConditionedScenarioTestCase):
-    """A scenario reloads after the tuning Enums change (FR-028, R22)."""
+    """A scenario reloads after the tuning Enums change."""
 
     @parameterized.named_parameters(*((name, name) for name in _CONDITIONAL_EVALUATORS))
     def test_reload_under_a_new_padding_and_window_matches(self, method):
@@ -1056,7 +1052,7 @@ class ConditionalTuningChangeTest(_ConditionedScenarioTestCase):
 
 
 class BatchedScenarioTest(parameterized.TestCase):
-    """A batched scenario can't be serialized (contracts/json-format.md)."""
+    """A batched scenario can't be serialized."""
 
     def test_dumps_on_a_batch_of_conditions_raises_value_error(self):
         """Saving the scenario from (K, d) conditions raises ValueError."""
@@ -1068,8 +1064,7 @@ class BatchedScenarioTest(parameterized.TestCase):
             batched.dumps()
 
 
-# Student-t models and scenarios (contracts/json-format.md § parameters for
-# STUDENT_T)
+# Student-t models and scenarios
 
 _STUDENT_T_MODULE = "metalog_jax.copula.student_t"
 _STUDENT_T_PARAMETER_KEYS = ("correlation", "df", "df_method", "projected")
@@ -1093,15 +1088,15 @@ _REVERSED_BLOCK = 60
 # of several seconds, so they are compared apart from these, once per case
 # rather than once per evaluator (see ``_student_t_cdfs``).
 _STUDENT_T_EVALUATORS = ("copula_logpdf", "copula_pdf", "logpdf", "pdf")
-# Each CDF and the method that returns it with its error estimate (FR-024a)
+# Each CDF and the method that returns it with its error estimate
 _STUDENT_T_CDFS = {
     "copula_cdf": "copula_cdf_with_error",
     "cdf": "cdf_with_error",
 }
 
-# contracts/python-api.md § Tolerances, for a reload after a tuning Enum
-# changed (FR-028), which isn't bit-for-bit (research.md R22):
-# - "Student-t copula_logpdf and logpdf": absolute 1e-8 on the log density;
+# Tolerances, for a reload after a tuning Enum changed, which isn't
+# bit-for-bit:
+# - Student-t copula_logpdf and logpdf: absolute 1e-8 on the log density;
 # - densities: a relative 1e-8, what an absolute 1e-8 on the log means.
 _STUDENT_T_TOLERANCES = {
     "copula_logpdf": {"atol": 1e-8, "rtol": 0.0},
@@ -1109,17 +1104,16 @@ _STUDENT_T_TOLERANCES = {
     "copula_pdf": {"atol": 0.0, "rtol": 1e-8},
     "pdf": {"atol": 0.0, "rtol": 1e-8},
 }
-# contracts/python-api.md § Tolerances, "Student-t cdf and copula_cdf,
-# 2 <= d <= 20": absolute 1e-4 (FR-024), for a reload after the integration's
-# settings changed. The saved and the reloaded model then integrate the same
-# parameters on different lattices, each to that accuracy. The error estimates
-# are held to the same value: each is between 0 and the 1e-4 a query stops at.
-# Measured here, the probabilities move by up to 6.6e-5 and the estimates by
-# up to 3.8e-5.
+# Student-t cdf and copula_cdf, 2 <= d <= 20: absolute 1e-4, for a reload after
+# the integration's settings changed. The saved and the reloaded model then
+# integrate the same parameters on different lattices, each to that accuracy.
+# The error estimates are held to the same value: each is between 0 and the
+# 1e-4 a query stops at. Measured here, the probabilities move by up to 6.6e-5
+# and the estimates by up to 3.8e-5.
 _STUDENT_T_CDF_TOLERANCE = {"atol": 1e-4, "rtol": 0.0}
-# contracts/python-api.md § Tolerances, "Student-t EQUAL conditional cdf, ppf
-# and logpdf": cdf absolute 1e-10, ppf relative 1e-8, logpdf absolute 1e-8 on
-# the log density, and pdf a relative 1e-8, what that means for the density.
+# Student-t EQUAL conditional cdf, ppf and logpdf: cdf absolute 1e-10, ppf
+# relative 1e-8, logpdf absolute 1e-8 on the log density, and pdf a relative
+# 1e-8, what that means for the density.
 _STUDENT_T_CONDITIONAL_TOLERANCES = {
     "logpdf": {"atol": 1e-8, "rtol": 0.0},
     "pdf": {"atol": 0.0, "rtol": 1e-8},
@@ -1134,7 +1128,7 @@ _STUDENT_T_CONDITIONAL_TOLERANCES = {
 _FEW_HIGHAM_ITERATIONS = 7
 _COARSE_DF_GRID = (3.0, 30.0)
 _SMALL_QUERY_BLOCK = 8
-# The eigenvalue floor may only go down (FR-028)
+# The eigenvalue floor may only go down
 _LOWER_EIGENVALUE_FLOOR = 1e-12
 # Settings of the joint CDF's integration a later release might choose. None
 # is read on load, and each changes the lattice a query is integrated on or
@@ -1146,9 +1140,9 @@ _LARGE_FIRST_STAGE = 2048
 _TWO_CONFIRMING_STAGES = 2
 _SMALL_LATTICE_TILE = 4
 
-# The cached leaves of data-model.md StudentTConditionalMetalogCopula,
-# recomputed on load and never written. The conditional df isn't checked as
-# absent by name, because the parent's parameters hold a "df" key.
+# The cached leaves of StudentTConditionalMetalogCopula, recomputed on load and
+# never written. The conditional df isn't checked as absent by name, because
+# the parent's parameters hold a "df" key.
 _STUDENT_T_CACHED_LEAVES = ("location", "scale_cholesky", "df")
 _STUDENT_T_UNWRITTEN_LEAVES = ("location", "scale_cholesky")
 
@@ -1391,7 +1385,7 @@ class _StudentTModelTestCase(_FittedModelTestCase):
 
 
 class StudentTRoundTripTest(parameterized.TestCase):
-    """A reloaded Student-t model gives identical outputs (FR-007, FR-026)."""
+    """A reloaded Student-t model gives identical outputs."""
 
     def test_the_fits_cover_both_df_methods_and_a_projection(self):
         """The fits the round trips use are the kinds their names say."""
@@ -1518,7 +1512,7 @@ class StudentTFileContentsTest(_StudentTModelTestCase):
 
 
 class StudentTParameterErrorsTest(_StudentTModelTestCase):
-    """Bad Student-t parameter blocks fail to load with ValueError (FR-026)."""
+    """Bad Student-t parameter blocks fail to load with ValueError."""
 
     @parameterized.named_parameters(*((key, key) for key in _STUDENT_T_PARAMETER_KEYS))
     def test_missing_parameter_key_raises_value_error(self, key):
@@ -1540,7 +1534,7 @@ class StudentTParameterErrorsTest(_StudentTModelTestCase):
 
     @parameterized.named_parameters(("zero", 0.0), ("negative", -1.0))
     def test_df_at_or_below_zero_raises_value_error(self, df):
-        """The degrees of freedom must be positive (data-model.md)."""
+        """The degrees of freedom must be positive."""
         text = self._edited(lambda p: p["parameters"].update(df=df))
         with self.assertRaises(ValueError):
             MetalogCopula.loads(text)
@@ -1571,7 +1565,7 @@ class StudentTParameterErrorsTest(_StudentTModelTestCase):
 
 
 class StudentTStreamIdErrorsTest(_StudentTModelTestCase):
-    """Bad variable IDs fail to load with the fit's ValueError (FR-018, FR-026)."""
+    """Bad variable IDs fail to load with the fit's ValueError."""
 
     @parameterized.named_parameters(
         ("repeated_id", [101, 205, 101]),
@@ -1593,7 +1587,7 @@ class StudentTStreamIdErrorsTest(_StudentTModelTestCase):
 
 
 class StudentTTuningChangeTest(_StudentTModelTestCase):
-    """A Student-t file still loads after tuning changes (FR-028, R22)."""
+    """A Student-t file still loads after tuning changes."""
 
     @parameterized.named_parameters(*((name, name) for name in _STUDENT_T_EVALUATORS))
     def test_reload_under_new_fit_tuning_matches(self, method):
@@ -1672,7 +1666,7 @@ class _StudentTScenarioTestCase(_ConditionedScenarioTestCase):
 
 
 class StudentTConditionalRoundTripTest(_StudentTScenarioTestCase):
-    """A reloaded Student-t scenario gives identical outputs (FR-007, FR-026)."""
+    """A reloaded Student-t scenario gives identical outputs."""
 
     @parameterized.named_parameters(*((name, name) for name in _STUDENT_T_SCENARIOS))
     def test_dumps_then_loads_gives_identical_outputs(self, name):
@@ -1753,7 +1747,7 @@ class StudentTConditionalFileContentsTest(_StudentTScenarioTestCase):
 
 
 class StudentTConditionErrorsOnLoadTest(_StudentTScenarioTestCase):
-    """Edited conditions fail to load with condition()'s error (FR-026)."""
+    """Edited conditions fail to load with condition()'s error."""
 
     @parameterized.named_parameters(*_STUDENT_T_INVALID_CONDITIONS)
     def test_invalid_condition_raises_the_condition_error(self, modes, lower, upper):
@@ -1762,7 +1756,7 @@ class StudentTConditionErrorsOnLoadTest(_StudentTScenarioTestCase):
 
 
 class StudentTConditionalTuningChangeTest(_StudentTScenarioTestCase):
-    """A Student-t scenario reloads after tuning changes (FR-028, R22)."""
+    """A Student-t scenario reloads after tuning changes."""
 
     @parameterized.named_parameters(*((name, name) for name in _CONDITIONAL_EVALUATORS))
     def test_reload_under_new_fit_tuning_matches(self, method):

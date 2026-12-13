@@ -22,8 +22,8 @@ in {1, 1.5, ..., n}. Row i and variable j define the beta distribution
 Beta(R_ij, n + 1 - R_ij); with ties, the half-integer average ranks define it
 the same way.
 
-Empirical beta conditionals (research.md R7), written from R7's formulas with
-``scipy.special.betainc``, one evaluation per data row:
+Empirical beta conditionals, written from the closed-form conditional formulas
+with ``scipy.special.betainc``, one evaluation per data row:
 
 - ``EmpiricalBetaConditionalCopula(ranks, modes, lower_logit, upper_logit)``:
   the conditioned copula, with conditions and query points given as
@@ -41,7 +41,7 @@ A condition is a ``ConditionMode`` per variable: ``FREE`` ignores ``lower`` and
 small side, 1 - I_u(a, b) as I_{1 - u}(b, a) from the logit, so a mass of 1e-12
 in either tail keeps its relative accuracy.
 
-Student-t copula (research.md R8, R11, R12), each written from its paper:
+Student-t copula, each written from its paper:
 
 - ``higham_nearest_correlation(matrix, iterations=..., tolerance=...)``: the
   nearest correlation matrix in the Frobenius norm, by Higham's (2002)
@@ -172,7 +172,7 @@ def empirical_beta_rvs_from_uniforms(
 
     The row is i = min(floor(u_row * n), n - 1), and variable j's value is the
     Beta(R_ij, n + 1 - R_ij) quantile at u_vars[:, j] (Segers, Sibuya &
-    Tsukahara 2017; research.md R6 § Sampling).
+    Tsukahara 2017).
 
     Args:
         ranks: Average ranks, shape (n, d).
@@ -299,11 +299,11 @@ def _log_interval_mass(
 ) -> np.ndarray:
     """Return log P(sigmoid(lower) < U <= sigmoid(upper)) for U ~ Beta(a, b).
 
-    The mass is taken on whichever side keeps precision (research.md R7): the
-    difference of two lower tails when the upper end's lower tail is at most
-    1/2, the difference of two upper tails when the lower end's upper tail is
-    at most 1/2, and otherwise 1 minus both small tails. Each tail comes from
-    the logit, and the differences stay in log space.
+    The mass is taken on whichever side keeps precision: the difference of two
+    lower tails when the upper end's lower tail is at most 1/2, the difference
+    of two upper tails when the lower end's upper tail is at most 1/2, and
+    otherwise 1 minus both small tails. Each tail comes from the logit, and the
+    differences stay in log space.
 
     Args:
         a: First beta parameters, broadcastable with the bounds.
@@ -331,7 +331,7 @@ def _log_interval_mass(
 
 
 class EmpiricalBetaConditionalCopula:
-    """The conditioned empirical beta copula on the logit scale (R7).
+    """The conditioned empirical beta copula on the logit scale.
 
     Row i's log weight is log(1/n), plus the log beta density of each
     ``EQUAL`` variable at its value, plus the log mass of each ``INTERVAL``
@@ -554,7 +554,7 @@ class EmpiricalBetaConditionalCopula:
 
 
 class EmpiricalBetaConditionalReference:
-    """The conditioned empirical beta model on the value scale (R7, R20).
+    """The conditioned empirical beta model on the value scale.
 
     Values become copula-scale logits through each marginal's ``_cdf_logit``,
     and quantile logits become values through its ``_ppf_logit``. Everything
@@ -750,9 +750,9 @@ def higham_nearest_correlation(
 def floor_eigenvalues(matrix: np.ndarray, floor: float) -> np.ndarray:
     """Clip a symmetric matrix's eigenvalues to a floor, then restore a unit diagonal.
 
-    The repair research.md R8 runs after the Higham projection: eigenvalues
-    below ``floor`` are raised to it, and the result D M D, with
-    D = diag(M)^(-1/2), has a unit diagonal again.
+    The repair the library runs after the Higham projection: eigenvalues below
+    ``floor`` are raised to it, and the result D M D, with D = diag(M)^(-1/2),
+    has a unit diagonal again.
 
     Args:
         matrix: A symmetric matrix, shape (d, d).
@@ -948,9 +948,9 @@ class StudentTConditionalReference:
                    * (P_FF - P_FS P_SS^-1 P_SF)).
 
     Everything is on the t scale, q = t_nu^-1(u), and computed from
-    index-sliced submatrices with ``numpy.linalg.solve``, independently of
-    the library's masked full-size matrices (research.md R11). Modes are
-    ``ConditionMode`` values; anything that isn't ``EQUAL`` counts as free.
+    index-sliced submatrices with ``numpy.linalg.solve``, independently of the
+    library's masked full-size matrices. Modes are ``ConditionMode`` values;
+    anything that isn't ``EQUAL`` counts as free.
 
     Attributes:
         correlation: The correlation matrix P, shape (d, d).

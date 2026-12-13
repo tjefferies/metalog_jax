@@ -1,21 +1,21 @@
 # Copyright: Travis Jefferies 2026
 """Property-based tests of the metalog copulas: Sklar's invariants.
 
-Constitution Principle VI asks every copula family for the Sklar invariants
-(Sklar 1959; Segers, Sibuya & Tsukahara 2017; Demarta & McNeil 2005), and
-research.md R19 lists them. Those that hold whatever the marginals are here (the
-joint samples' KS tests against their marginals are in
+Every copula family is held to the Sklar invariants (Sklar 1959; Segers, Sibuya
+& Tsukahara 2017; Demarta & McNeil 2005). Those that hold whatever the
+marginals are here (the joint samples' KS tests against their marginals are in
 test_copula_marginal_properties.py):
 
-- copula samples have uniform margins on data without ties (SC-003, R6);
+- copula samples have uniform margins on data without ties;
 - the copula is invariant under strictly increasing transforms of the columns,
   because both families depend on the data only through their ranks;
 - fitting a model's own samples recovers its dependence within sampling error;
-- outputs with a different row padding match (R22: "matches", not identical).
+- outputs with a different row padding match, within tolerance rather than bit
+  for bit.
 
 The Student-t family adds self-fit recovery: on multivariate t data with a known
-correlation and degrees of freedom, ``fit_copula`` recovers rho as
-sin(pi tau_b / 2) (R8) and nu by profile likelihood over its grid (R9).
+correlation and degrees of freedom, ``fit_copula`` recovers rho as sin(pi tau_b
+/ 2) and nu by profile likelihood over its grid.
 
 copula_helpers.py describes the datasets, fits and shared settings.
 """
@@ -73,24 +73,24 @@ _TAU_STANDARD_ERRORS = 4.5
 # power of two (256 and 512), so patching it changes every dataset's n_pad
 _LARGER_MIN_ROWS = 1024
 
-# Padded against unpadded evaluation is held to the tolerances table (R22):
-# absolute 1e-10 on the empirical beta CDFs and 1e-8 on the log density
-# (contracts/python-api.md § Tolerances). A new padding changes the shapes that
-# sums reduce over and the size of the rank-lattice window, so only rounding
-# and the window's truncation (below 1e-30 per term, R21) may differ. The
-# Student-t copula_cdf never sees the padding, so it's held bit-for-bit instead.
+# Padded against unpadded evaluation is held to tolerances: absolute 1e-10 on
+# the empirical beta CDFs and 1e-8 on the log density. A new padding changes
+# the shapes that sums reduce over and the size of the rank-lattice window, so
+# only rounding and the window's truncation (below 1e-30 per term) may differ.
+# The Student-t copula_cdf never sees the padding, so it's held bit-for-bit
+# instead.
 _CDF_ATOL = 1e-10
 _LOGPDF_ATOL = 1e-8
 
-# Student-t self-fit recovery (research.md R8, R9). The fitted rho is
-# sin(pi tau_b / 2) of the data: tau-b is a ratio of integer pair counts, so
-# the model and scipy.stats.kendalltau agree to rounding, and 1e-12 leaves room
-# for the sine. The other two are sampling error at the STUDENT_T_SAMPLE_SIZE
-# rows of strategies.student_t_copula_datasets(), measured by a NumPy replica
-# of the R8 and R9 fit over 200 seeds of every STUDENT_T_DF, DEPENDENCE and
-# COPULA_DIMS case. On the tau scale each entry's error had a standard
-# deviation of at most 0.0106 (nu = 3, independence), so 0.055 is over 5
-# standard deviations. log(nu-hat / nu) had one of at most 0.18 (nu = 10,
+# Student-t self-fit recovery. The fitted rho is sin(pi tau_b / 2) of the data:
+# tau-b is a ratio of integer pair counts, so the model and
+# scipy.stats.kendalltau agree to rounding, and 1e-12 leaves room for the sine.
+# The other two are sampling error at the STUDENT_T_SAMPLE_SIZE rows of
+# strategies.student_t_copula_datasets(), measured by a NumPy replica of the
+# correlation and profile-likelihood fit over 200 seeds of every STUDENT_T_DF,
+# DEPENDENCE and COPULA_DIMS case. On the tau scale each entry's error had a
+# standard deviation of at most 0.0106 (nu = 3, independence), so 0.055 is over
+# 5 standard deviations. log(nu-hat / nu) had one of at most 0.18 (nu = 10,
 # d = 2), its widest seen 0.51, so nu-hat within a factor 2.5 of nu is over 5.
 _ESTIMATOR_ATOL = 1e-12
 _RECOVERED_TAU_ATOL = 0.055
@@ -192,7 +192,7 @@ def _tau_tolerance(num_rows):
 
 
 class SklarInvariantsTest(parameterized.TestCase):
-    """Sklar's invariants that hold whatever the marginals (Principle VI).
+    """Sklar's invariants that hold whatever the marginals.
 
     The copula sees the data only through their ranks, so these fit the fixed
     marginal mix (_FIXED_BOUNDEDNESS) and keep JAX's caches.
@@ -203,8 +203,8 @@ class SklarInvariantsTest(parameterized.TestCase):
     def test_copula_samples_have_uniform_margins(self, dataset, family):
         """Each copula_rvs column passes a KS test against U(0, 1) on tie-free data."""
         # copula_datasets() rejects ties, so each column's ranks are 1..n and every
-        # empirical beta margin is exactly uniform (SC-003, R6); a Student-t
-        # copula's margins are uniform by construction (R10)
+        # empirical beta margin is exactly uniform; a Student-t copula's margins
+        # are uniform by construction
         model = _fit_dataset(dataset, _FIXED_METHODS, family)
         samples = np.asarray(model.copula_rvs(_rv_params(_SAMPLE_SEED)))
         self.assertEqual(samples.shape, (_NUM_DRAWS, len(dataset.boundedness)))
@@ -221,8 +221,8 @@ class SklarInvariantsTest(parameterized.TestCase):
         correlation comes from Kendall's tau-b and its degrees of freedom from
         the pseudo-observations R / (n + 1), both functions of the ranks alone.
         The Student-t copula_cdf is a fixed-seed lattice integration of those
-        parameters at each point (R12): deterministic, so identical parameters
-        give identical bits, whatever its integration error is.
+        parameters at each point: deterministic, so identical parameters give
+        identical bits, whatever its integration error is.
         """
         model = _fit_dataset(dataset, _FIXED_METHODS, family)
         uniforms = jnp.asarray(_interior_uniforms(len(dataset.boundedness)))
@@ -246,8 +246,8 @@ class SklarInvariantsTest(parameterized.TestCase):
         """A refit on n of the model's samples keeps its pairwise Kendall's tau.
 
         A Student-t refit's population tau, (2 / pi) arcsin rho, is the tau-b of
-        the rows it saw (R8), unless Higham's projection moved rho, so it's held
-        to the same sampling error.
+        the rows it saw, unless Higham's projection moved rho, so it's held to
+        the same sampling error.
         """
         model = _fit_dataset(dataset, _FIXED_METHODS, family)
         draws = np.asarray(model.rvs(_rv_params(_SAMPLE_SEED)))
@@ -266,7 +266,7 @@ class SklarInvariantsTest(parameterized.TestCase):
 
 
 class PaddingInvariantsTest(parameterized.TestCase):
-    """Outputs don't depend on how far the ranks are padded (R22)."""
+    """Outputs don't depend on how far the ranks are padded."""
 
     @FEW
     @given(dataset=_FIXED_MIX_DATASETS, family=strategies.copula_families())
@@ -274,9 +274,9 @@ class PaddingInvariantsTest(parameterized.TestCase):
         """A larger n_pad gives the same parameters and matching copula_cdf and logpdf.
 
         The Student-t fit ranks over padded rows too, with the padding mask
-        excluding them from its pseudo-observations (R9). Its tau-b comes from
-        sorts and integer counts and its nu from an argmax, so its parameters
-        are held identical, as the ranks are.
+        excluding them from its pseudo-observations. Its tau-b comes from sorts
+        and integer counts and its nu from an argmax, so its parameters are
+        held identical, as the ranks are.
         """
         entries = _certified_entries(dataset.data, dataset, _FIXED_METHODS)
         model = _fit(dataset.data, dataset, entries, family)
@@ -300,9 +300,9 @@ class PaddingInvariantsTest(parameterized.TestCase):
         if family == CopulaFamily.STUDENT_T:
             # The Student-t model keeps no padded ranks: its copula_cdf is a
             # fixed-seed lattice integration of the identical correlation and
-            # nu at the same points, in tiles of one fixed size (R12, R22), so
-            # padding can't reach it. Its 1e-4 integration error is against the
-            # true value, and is the same error on both sides.
+            # nu at the same points, in tiles of one fixed size, so padding
+            # can't reach it. Its 1e-4 integration error is against the true
+            # value, and is the same error on both sides.
             np.testing.assert_array_equal(padded_cdf, expected_cdf)
         else:
             np.testing.assert_allclose(padded_cdf, expected_cdf, rtol=0, atol=_CDF_ATOL)
@@ -312,7 +312,7 @@ class PaddingInvariantsTest(parameterized.TestCase):
 
 
 class StudentTRecoveryTest(_BoundedCompileCacheTestCase):
-    """A Student-t fit of multivariate t data recovers its rho and nu (R8, R9)."""
+    """A Student-t fit of multivariate t data recovers its rho and nu."""
 
     @FEW
     @given(dataset=strategies.student_t_copula_datasets())
@@ -322,10 +322,10 @@ class StudentTRecoveryTest(_BoundedCompileCacheTestCase):
         The copula depends on the data only through their ranks, so one
         pre-fitted real-line marginal serves every column and no marginal is
         fitted. Kendall's tau-b of the data, mapped by sin(pi tau / 2), is the
-        estimator itself (R8), held to rounding unless Higham's projection
-        repaired it; against the true rho it's held to sampling error on the
-        tau scale. nu, chosen by profile likelihood over the grid, is held to
-        sampling error on the log scale.
+        estimator itself, held to rounding unless Higham's projection repaired
+        it; against the true rho it's held to sampling error on the tau scale.
+        nu, chosen by profile likelihood over the grid, is held to sampling
+        error on the log scale.
         """
         dim = dataset.correlation.shape[0]
         model = fit_copula(

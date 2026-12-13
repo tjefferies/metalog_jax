@@ -2,36 +2,34 @@
 """Tests for the Student-t conditioned scenario.
 
 ``MetalogCopula.condition(modes, lower, upper)`` on a Student-t model returns a
-``StudentTConditionalMetalogCopula`` (contracts/python-api.md §
-ConditionalMetalogCopula, data-model.md § StudentTConditionalMetalogCopula):
+``StudentTConditionalMetalogCopula``:
 
 - ``EQUAL`` reads its value from ``lower``; ``FREE`` ignores both bounds; any
-  ``INTERVAL`` mode is rejected, whatever its bounds (FR-021, FR-023);
+  ``INTERVAL`` mode is rejected, whatever its bounds;
 - the scenario stores ``parent``, ``modes``, ``lower`` and ``upper`` as given,
   and caches ``location`` (d,), ``scale_cholesky`` (d, d) and ``df``, the
-  conditional degrees of freedom nu + k (research.md R11).
+  conditional degrees of freedom nu + k.
 
 The scenarios are compared with the index-sliced NumPy reference of
 ``tests/unit/copula/reference.py`` (Kotz & Nadarajah 2004, section 1.11), which
 works on the t scale, q = t_nu^-1(F(x)). The test-local ``_ValueReference``
 maps values to that scale through each marginal's ``_cdf_logit`` and back
-through ``_ppf_logit``, as the empirical beta reference does (research.md R20).
-Only the free variables' entries of ``location`` and of the scale are compared:
-the masked matrices' ``EQUAL`` entries are the implementation's own.
+through ``_ppf_logit``, as the empirical beta reference does. Only the free
+variables' entries of ``location`` and of the scale are compared: the masked
+matrices' ``EQUAL`` entries are the implementation's own.
 
 The classes check the cached leaves and the per-dimension ``cdf`` and ``ppf``,
 ``logpdf`` and ``pdf`` against the reference, the samples, every mode ``FREE``
-and every mode ``EQUAL`` (FR-021), rejected conditions (FR-023, FR-025), (K, d)
-batches against the conditions one at a time (FR-022), a batched model of B
-fits conditioned on (d,) arrays, shared by every fit, and on (B, d) arrays, one
-per fit (FR-011, FR-022), one compiled function for every mask (FR-022), and
-working memory (FR-015). The last two classes check the batched model's
-errors, its checkified jax.jit route and its compilations (FR-011, FR-012,
-FR-025), and a (K, d) batch under a checkified jax.jit and with one bad row
-(FR-022, FR-025).
+and every mode ``EQUAL``, rejected conditions, (K, d) batches against the
+conditions one at a time, a batched model of B fits conditioned on (d,) arrays,
+shared by every fit, and on (B, d) arrays, one per fit, one compiled function
+for every mask, and working memory. The last two classes check the batched
+model's errors, its checkified jax.jit route and its compilations, and a (K, d)
+batch under a checkified jax.jit and with one bad row.
 
-"Identical" means bit-for-bit, asserted with ``numpy.testing.assert_array_equal``
-(research.md R22); "matches" means within a contracts § Tolerances tolerance.
+"Identical" means bit-for-bit, asserted with
+``numpy.testing.assert_array_equal``; "matches" means within the copula's
+stated tolerance.
 """
 
 import functools
@@ -89,11 +87,11 @@ _DATA_CLAMP = 1e-6
 
 _FLOAT64 = jnp.float64
 
-# contracts/python-api.md § Tolerances, for the Student-t EQUAL conditionals
-# against the index-sliced reference: cdf absolute 1e-10, ppf relative 1e-8,
-# logpdf absolute 1e-8; pdf the relative 1e-8 that an absolute 1e-8 on its log
-# means. The same values hold a scenario with every mode FREE to the
-# unconditional model and its marginals.
+# Tolerances, for the Student-t EQUAL conditionals against the index-sliced
+# reference: cdf absolute 1e-10, ppf relative 1e-8, logpdf absolute 1e-8; pdf
+# the relative 1e-8 that an absolute 1e-8 on its log means. The same values
+# hold a scenario with every mode FREE to the unconditional model and its
+# marginals.
 _CDF_ATOL = 1e-10
 _PPF_RTOL = 1e-8
 _LOG_DENSITY_ATOL = 1e-8
@@ -104,8 +102,8 @@ _DENSITY_RTOL = 1e-8
 # log density by 1e-8.
 _PARAMETER_ATOL = 1e-12
 
-# FR-023's range of p for the quantile, and interior probabilities whose
-# reference quantiles are query points for the densities.
+# The range of p the quantile's accuracy covers, 0.001 to 0.999, and interior
+# probabilities whose reference quantiles are query points for the densities.
 _PROBABILITIES = np.array([0.001, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999])
 _INTERIOR_PROBABILITIES = np.array([0.05, 0.3, 0.6, 0.95])
 # Copula-scale points mapped through each marginal's quantile, for the CDFs.
@@ -136,17 +134,17 @@ _EQUAL_STEP = 1e-3
 # Sampling: two FREE columns and two EQUAL ones. Each FREE column's t-scale
 # samples are compared with its conditional t law by KS, and the pair's
 # Kendall's tau with (2 / pi) arcsin of its conditional correlation, which
-# holds for every elliptical law. At 10,000 draws tau's standard error is
-# about 0.006, so 0.03 is the contract's sampling-error bound with room; a KS
-# p-value below 1e-3 at a fixed seed would mean a wrong law.
+# holds for every elliptical law. At 10,000 draws tau's standard error is about
+# 0.006, so 0.03 is the copula's sampling-error bound with room; a KS p-value
+# below 1e-3 at a fixed seed would mean a wrong law.
 _SAMPLE_CONDITION = "d4_free_equal_free_equal"
 _SAMPLE_SIZE = 10_000
 _KS_MIN_P_VALUE = 1e-3
 _TAU_ATOL = 0.03
 _STREAM_SIZE = 500
 
-# Working memory (FR-015, measured as in the joint model's tests): the
-# compiled conditional evaluators at 2**10 and 2**14 query rows.
+# Working memory (measured as in the joint model's tests): the compiled
+# conditional evaluators at 2**10 and 2**14 query rows.
 _FEW_QUERIES = 2**10
 _MANY_QUERIES = 2**14
 _MEMORY_CONDITION = "d4_free_equal_free_equal"
@@ -181,8 +179,8 @@ _EQUAL_OUTSIDE = {
     "on_the_upper_bound_of_column_3": _with_column(3, (_EQUAL, 0.0, 0.0)),
     "above_column_3": _with_column(3, (_EQUAL, 1.0, 0.0)),
 }
-# INTERVAL modes whose bounds the empirical beta family would accept: every
-# one is rejected for the t family (FR-023), the whole line included.
+# INTERVAL modes whose bounds the empirical beta family would accept: every one
+# is rejected for the t family, the whole line included.
 _INTERVALS = {
     "whole_line": _with_column(1, (_INTERVAL, -np.inf, np.inf)),
     "bounded": _with_column(1, (_INTERVAL, -0.5, 0.5)),
@@ -234,11 +232,11 @@ _PER_FIT_CONDITIONS = (
     ((_FREE,), (_FREE,), (_EQUAL, 0.6)),
 )
 _FIT_CONDITION_KINDS = (("shared", "shared"), ("per_fit", "per_fit"))
-# Against the same dataset fitted alone, the fitted marginals' coefficients
-# are only within 1e-7 of the largest coefficient (FR-011). The log density
-# keeps the contract's absolute 1e-8. A sample is its marginal's quantile
-# function, which is linear in the coefficients: within 1e-7 of the largest
-# sample in size, times 10 for the sum of the five basis terms.
+# Against the same dataset fitted alone, the fitted marginals' coefficients are
+# only within 1e-7 of the largest coefficient. The log density keeps the
+# copula's absolute 1e-8. A sample is its marginal's quantile function, which
+# is linear in the coefficients: within 1e-7 of the largest sample in size,
+# times 10 for the sum of the five basis terms.
 _SAMPLE_RELATIVE_TOLERANCE = 1e-6
 
 
@@ -426,7 +424,7 @@ def _t_scale(logits, df):
 
 
 class _ValueReference:
-    """The reference conditional on the value scale (research.md R20).
+    """The reference conditional on the value scale.
 
     Values become t-scale points through ``_cdf_logit`` and t_nu^-1; t-scale
     quantiles become values through t_nu and ``_ppf_logit``. Everything
@@ -634,7 +632,7 @@ _REFERENCE_CASES = tuple((name, name) for name in _CONDITIONS)
 
 
 class CachedLeavesTest(parameterized.TestCase):
-    """The condition is stored as given; location, scale and df match R11."""
+    """The condition is stored as given; location, scale and df match NumPy."""
 
     @parameterized.named_parameters(*_REFERENCE_CASES)
     def test_stores_the_condition_as_given(self, name):
@@ -791,7 +789,7 @@ class SamplingTest(absltest.TestCase):
 
 
 class SpecialCasesTest(absltest.TestCase):
-    """Every mode FREE and every mode EQUAL (FR-021)."""
+    """Every mode FREE and every mode EQUAL."""
 
     @classmethod
     def setUpClass(cls):
@@ -926,7 +924,7 @@ _INTERVAL_CASES = tuple((name, name) for name in _INTERVALS)
 
 
 class RejectionTest(parameterized.TestCase):
-    """Rejected conditions never return a scenario (FR-023, FR-025).
+    """Rejected conditions never return a scenario.
 
     A direct call raises ValueError; under jax.jit the checkified call returns
     an error, and under jax.vmap a batch with one bad row raises a checkify
@@ -1054,7 +1052,7 @@ class BatchTest(absltest.TestCase):
     """A (K, d) batch of conditions matches the K conditions one at a time.
 
     Every leaf of the batched scenario, the parent's included, carries the
-    leading K axis, so the batch is used through ``jax.vmap`` (FR-022).
+    leading K axis, so the batch is used through ``jax.vmap``.
     """
 
     @classmethod
@@ -1279,7 +1277,7 @@ class BatchedModelTest(parameterized.TestCase):
     The model comes from ``fit_copula`` on (B, n, d) data. It takes (d,)
     arrays, shared by every fit, or (B, d) arrays, one per fit; either way
     every leaf of the scenario carries the leading B axis, and its methods are
-    called through ``jax.vmap`` (FR-011, FR-022).
+    called through ``jax.vmap``.
     """
 
     @parameterized.named_parameters(*_FIT_CONDITION_KINDS)
@@ -1421,7 +1419,7 @@ def _masks(dim):
 
 
 class CompilationTest(absltest.TestCase):
-    """Every mask shares one compiled function (FR-022)."""
+    """Every mask shares one compiled function."""
 
     def test_every_mask_shares_one_compiled_function(self):
         """A jitted condition-and-evaluate compiles once for all 16 masks."""
@@ -1478,7 +1476,7 @@ def _use_every_evaluator(scenario, model):
 
 
 class EagerCompilationTest(absltest.TestCase):
-    """A direct call with new values compiles nothing (FR-012, SC-007).
+    """A direct call with new values compiles nothing.
 
     Each test runs a direct call once, then again with a new pattern of modes
     and new values, and reads ``jax.log_compiles`` across the second call.
@@ -1525,8 +1523,8 @@ class WorkingMemoryTest(parameterized.TestCase):
     """The conditional evaluators' working memory doesn't grow with queries.
 
     Each case compiles the evaluation on ``jax.ShapeDtypeStruct`` queries and
-    reads ``memory_analysis().temp_size_in_bytes``, as the joint model's
-    memory tests do; nothing is run at these sizes (FR-015).
+    reads ``memory_analysis().temp_size_in_bytes``, as the joint model's memory
+    tests do; nothing is run at these sizes.
     """
 
     @classmethod
@@ -1598,10 +1596,10 @@ class BatchedModelChecksTest(parameterized.TestCase):
     """A batched model's condition: one bad fit, jit and compiling.
 
     A rejected row fails the whole batch with the error that fit gives alone
-    and returns no scenario (FR-011, FR-025). Under a checkified jax.jit the
-    fits are conditioned one after another, since checkify can't take a
-    jax.vmap of the t quantile's while-loop, and give the direct call's
-    scenario. New condition values compile nothing (FR-012).
+    and returns no scenario. Under a checkified jax.jit the fits are
+    conditioned one after another, since checkify can't take a jax.vmap of the
+    t quantile's while-loop, and give the direct call's scenario. New condition
+    values compile nothing.
     """
 
     @classmethod
@@ -1707,9 +1705,9 @@ class BatchChecksTest(parameterized.TestCase):
 
     Under checkify(jax.jit(...)) the conditions are taken one after another,
     since checkify can't take a jax.vmap of the t quantile's while-loop, and
-    give the direct call's scenario (FR-022). One bad row fails the batch with
-    the message that row gives alone, directly or as the batch's checkify
-    error, and returns no scenario (FR-025).
+    give the direct call's scenario. One bad row fails the batch with the
+    message that row gives alone, directly or as the batch's checkify error,
+    and returns no scenario.
     """
 
     @classmethod

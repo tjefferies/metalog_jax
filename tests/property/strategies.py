@@ -48,9 +48,10 @@ TERM_ORDERS = tuple(TermOrder)
 # Gaussian copula correlations: independence, strong positive, negative dependence
 DEPENDENCE = (0.0, 0.8, -0.6)
 # Student-t copula degrees of freedom: heavy tails, and moderate ones. Both lie on
-# the profile likelihood's grid (research.md R9).
+# the profile likelihood's grid.
 STUDENT_T_DF = (3.0, 10.0)
-# Rows of a Student-t recovery dataset: the size research.md R9 recovers nu at
+# Rows of a Student-t recovery dataset: enough for the profile likelihood to
+# recover nu within sampling error
 STUDENT_T_SAMPLE_SIZE = 5000
 # Small and large stream IDs, up to the largest int32, so ID handling is exercised
 COPULA_VARIABLE_IDS = (0, 1, 2, 7, 1_000, 65_536, 2**31 - 2, 2**31 - 1)
@@ -58,7 +59,7 @@ COPULA_VARIABLE_IDS = (0, 1, 2, 7, 1_000, 65_536, 2**31 - 2, 2**31 - 1)
 COPULA_FAMILIES = (CopulaFamily.EMPIRICAL_BETA, CopulaFamily.STUDENT_T)
 CONDITION_MODES = tuple(ConditionMode)
 # The modes each family conditions on: Student-t takes exact values only, and
-# rejects every interval, a whole-line one included (FR-021, FR-023)
+# rejects every interval, a whole-line one included
 FAMILY_CONDITION_MODES = {
     CopulaFamily.EMPIRICAL_BETA: CONDITION_MODES,
     CopulaFamily.STUDENT_T: (ConditionMode.FREE, ConditionMode.EQUAL),

@@ -3,7 +3,7 @@
 
 The copula package is opt-in: ``import metalog_jax`` must not load it, so the
 existing library keeps its import cost and behavior. Importing it explicitly
-must work, and it must export exactly the names of the public API contract.
+must work, and it must export exactly the names of the public API.
 """
 
 import subprocess

@@ -3,14 +3,14 @@
 
 ``metalog_jax.copula.base`` holds what both copula families share:
 
-- ``MetalogCopula``, an abstract ``flax.struct.dataclass`` with the fields of
-  data-model.md § MetalogCopula. ``marginals`` is a pytree node, ``dim``,
-  ``family`` and ``estimator`` are static, and ``variable_ids`` is an int64
-  leaf. Its constructor checks the static invariants (d >= 2, and
-  ``len(marginals) == dim == variable_ids.shape[-1]``), and accepts tracers,
-  ``None`` and ``jax.ShapeDtypeStruct`` leaves.
+- ``MetalogCopula``, an abstract ``flax.struct.dataclass`` with the fields of a
+  joint model. ``marginals`` is a pytree node, ``dim``, ``family`` and
+  ``estimator`` are static, and ``variable_ids`` is an int64 leaf. Its
+  constructor checks the static invariants (d >= 2, and ``len(marginals) == dim
+  == variable_ids.shape[-1]``), and accepts tracers, ``None`` and
+  ``jax.ShapeDtypeStruct`` leaves.
 - ``_validate_stream_ids(variable_ids, row_stream_id=None)``, the one check of
-  research.md R14 that ``fit_copula`` and ``loads`` share: the IDs are distinct
+  the stream IDs that ``fit_copula`` and ``loads`` share: the IDs are distinct
   and non-negative, and the row stream ID is non-negative and equals none of
   them. A direct call raises ``ValueError``, and under
   ``checkify.checkify(jax.jit(...))`` the error comes back through ``err.get()``.
@@ -18,39 +18,40 @@
 The base class is abstract, so the tests use ``_Concrete``, a minimal subclass
 with no fields of its own.
 
-The marginal plumbing of research.md R20 is tested through ``_Independence``,
-the independence copula written as the three logit-scale kernels a family
+The logit-scale plumbing between the marginals and the copula is tested through
+``_Independence``, the independence copula written as the three logit-scale
+kernels a family
 supplies: copula log density 0, copula CDF the product of the uniforms, and
 samples whose logits are standard logistic draws. With it the joint evaluators
 reduce to the marginals' own ``cdf`` and ``logpdf``, so the tests check the
 conversion between values, logits and uniforms, the support, the CDF's range,
-shapes, transforms, fixed-size query tiles and working memory (FR-015), and the
-sampler's clamp (FR-019), all without a fitted dependence.
+shapes, transforms, fixed-size query tiles and working memory, and the
+sampler's clamp, all without a fitted dependence.
 
-The saved-file envelope of contracts/json-format.md is tested through
-``_Serializable``, a subclass whose parameters block is one string, put in
-``_FAMILY_LOADERS`` for the test in place of the empirical beta family. The
-tests cover the round trip, the envelope's key, format, family, estimator, ID
-and marginal checks, the batched-model rejection, and the two parameters hooks
-that each family implements.
+The saved-file envelope is tested through ``_Serializable``, a subclass whose
+parameters block is one string, put in ``_FAMILY_LOADERS`` for the test in
+place of the empirical beta family. The tests cover the round trip, the
+envelope's key, format, family, estimator, ID and marginal checks, the
+batched-model rejection, and the two parameters hooks that each family
+implements.
 
 Conditioning is tested through ``_Conditionable``, the independence model whose
 ``_condition_single`` hook wraps the condition in ``_IndependentScenario``: the
 independence copula given its conditions, written as the four conditional
 kernels a family supplies. Under independence each variable's conditional law
 is its marginal truncated to its interval, so the tests check
-``MetalogCopula.condition`` (its dtype and shape checks, the shared rules of
-data-model.md § Validation directly, under jax.jit and under jax.vmap, the
-arrays stored as given, and the (K, d) batch as a jax.vmap) and the scenario's
+``MetalogCopula.condition`` (its dtype and shape checks, the condition rules
+every family shares directly, under jax.jit and under jax.vmap, the arrays
+stored as given, and the (K, d) batch as a jax.vmap) and the scenario's
 evaluators around the kernels: the EQUAL columns, the conditioned support, the
 per-variable clamp, shapes and query tiles.
 
-The scenario's saved-file envelope (contracts/json-format.md § Conditioned
-scenario) is tested through ``_SavableConditionable``, the conditionable model
-with ``_Serializable``'s parameters block, put in ``_FAMILY_LOADERS``: the round
-trip, the bounds as given with infinities and ignored NaNs as null, the
-dispatch to the family's scenario class, the envelope's checks, the conditions
-checked again with ``condition``'s messages, and the batched-scenario rejection.
+The scenario's saved-file envelope is tested through ``_SavableConditionable``,
+the conditionable model with ``_Serializable``'s parameters block, put in
+``_FAMILY_LOADERS``: the round trip, the bounds as given with infinities and
+ignored NaNs as null, the dispatch to the family's scenario class, the
+envelope's checks, the conditions checked again with ``condition``'s messages,
+and the batched-scenario rejection.
 """
 
 import contextlib
@@ -302,7 +303,7 @@ _SAMPLERS = ("rvs", "copula_rvs")
 _JOINT = ("logpdf", "pdf", "cdf")
 
 # Tiles far smaller than the defaults, and a query count that is a multiple of
-# neither, so the last tile overlaps the one before it (FR-015).
+# neither, so the last tile overlaps the one before it.
 _SMALL_QUERY_TILE = 8
 _SMALL_CDF_QUERY_TILE = 4
 
@@ -310,7 +311,7 @@ _SMALL_CDF_QUERY_TILE = 4
 _FEW_QUERIES = 2**10
 _MANY_QUERIES = 2**14
 
-# A logit far outside the clamp of FR-019, which is about +-36.7.
+# A logit far outside the safe-range clamp, which is about +-36.7.
 _HUGE_LOGIT = 1.0e3
 
 
@@ -588,7 +589,7 @@ class SupportAndRangeTest(parameterized.TestCase):
 
 
 class ShapesAndTransformsTest(parameterized.TestCase):
-    """(..., d) inputs, jax.jit and jax.vmap (research.md R16, R22)."""
+    """(..., d) inputs, jax.jit and jax.vmap."""
 
     @classmethod
     def setUpClass(cls):
@@ -715,7 +716,7 @@ class ShapesAndTransformsTest(parameterized.TestCase):
 
 
 class QueryTileTest(parameterized.TestCase):
-    """Fixed-size query tiles: small tiles match, memory doesn't grow (FR-015)."""
+    """Fixed-size query tiles: small tiles match, memory doesn't grow."""
 
     @classmethod
     def setUpClass(cls):
@@ -1257,11 +1258,11 @@ class ParametersHooksTest(absltest.TestCase):
             )
 
 
-# Conditioning (data-model.md § ConditionalMetalogCopula, § Validation). The
-# base is tested through _IndependentScenario, the independence copula given
-# its conditions, written as the four kernels a family supplies: under
-# independence each variable's conditional law is its marginal, truncated to
-# its interval, so the scenario's evaluators reduce to the marginals'.
+# Conditioning. The base is tested through _IndependentScenario, the
+# independence copula given its conditions, written as the four kernels a
+# family supplies: under independence each variable's conditional law is its
+# marginal, truncated to its interval, so the scenario's evaluators reduce to
+# the marginals'.
 _FREE = ConditionMode.FREE.value
 _EQUAL = ConditionMode.EQUAL.value
 _INTERVAL = ConditionMode.INTERVAL.value
@@ -1321,8 +1322,8 @@ _BAD_SHAPES = (
     ("batch_of_a_single_argument", (2, _DIM)),
 )
 _CONDITION_FIELDS = ("modes", "lower", "upper")
-# A logit beyond the clamp of FR-019, and the copula-scale logit of the
-# tail interval's lower end in the clamp tests.
+# A logit beyond the safe-range clamp, and the copula-scale logit of the tail
+# interval's lower end in the clamp tests.
 _TAIL_LOGIT = 100.0
 _CONDITIONAL_EVALUATORS = ("logpdf", "pdf", "cdf", "ppf")
 # The batch: K = 3 conditions, one per row.
@@ -1567,7 +1568,7 @@ class ConditionShapeTest(parameterized.TestCase):
 
 
 class ConditionValidationTest(parameterized.TestCase):
-    """A rejected condition never returns a scenario (FR-025)."""
+    """A rejected condition never returns a scenario."""
 
     @classmethod
     def setUpClass(cls):
@@ -1643,7 +1644,7 @@ _TWO_BAD_ROWS = (
 
 
 class DirectBatchErrorTest(parameterized.TestCase):
-    """A direct (K, d) batch with a bad row raises that row's own error (FR-025).
+    """A direct (K, d) batch with a bad row raises that row's own error.
 
     Whether the row breaks a shared rule or the family's own check, the first
     bad row in order raises the error it raises alone, of the same type and
@@ -1906,7 +1907,7 @@ class ConditionalEvaluatorTest(parameterized.TestCase):
 
 
 class ConditionalClampTest(absltest.TestCase):
-    """The clamp of FR-019, widened to reach an INTERVAL in a far tail."""
+    """The safe-range clamp, widened to reach an INTERVAL in a far tail."""
 
     def test_clamp_bounds_per_mode(self):
         """FREE and EQUAL keep +-L; INTERVAL reaches its ends, capped at 700."""
@@ -1989,7 +1990,7 @@ class FamilyLoaderTest(absltest.TestCase):
         self.assertTrue(issubclass(model_class, MetalogCopula))
 
 
-# The scenario envelope (contracts/json-format.md § Conditioned scenario)
+# The scenario envelope
 _CONDITIONAL_FORMAT = "metalog_jax.copula.conditional"
 # The mixed condition's bounds as the file writes them: its ignored NaNs are null
 _MIXED_LOWER_JSON = [-1.0, 1.5, None]

@@ -1,18 +1,16 @@
 # Copyright: Travis Jefferies 2026
 """Tests for building ``EmpiricalBetaMetalogCopula`` from unpadded ranks.
 
-``EmpiricalBetaMetalogCopula.from_ranks`` (data-model.md
-§ EmpiricalBetaMetalogCopula) pads the ranks, builds the row mask and the
-per-model constants, and checks the ranks and stream IDs through
-``assert_condition`` (FR-026). ``test_empirical_beta.py`` covers the kernels;
-these tests cover the constructor alone: the field values, the padding, and
-each check, on a direct call and under ``checkify.checkify(jax.jit(...))``.
-One more test covers the density kernel's row tiles where the tile size
-doesn't divide the padded row count, which the kernel tests don't reach. The
-last class checks the layout of a conditioned scenario's cached
-``log_weights`` and ``lattice_weights`` (data-model.md
-§ EmpiricalBetaConditionalMetalogCopula), which the conditional tests compare
-only after normalization or not at all.
+``EmpiricalBetaMetalogCopula.from_ranks`` pads the ranks, builds the row mask
+and the per-model constants, and checks the ranks and stream IDs through
+``assert_condition``. ``test_empirical_beta.py`` covers the kernels; these
+tests cover the constructor alone: the field values, the padding, and each
+check, on a direct call and under ``checkify.checkify(jax.jit(...))``. One more
+test covers the density kernel's row tiles where the tile size doesn't divide
+the padded row count, which the kernel tests don't reach. The last class checks
+the layout of a conditioned scenario's cached ``log_weights`` and
+``lattice_weights``, which the conditional tests compare only after
+normalization or not at all.
 """
 
 import contextlib
@@ -286,7 +284,7 @@ def _cumulative_by_rank(ranks, weights, num_padded_rows):
 
 
 class ConditionLeavesTest(absltest.TestCase):
-    """A scenario's cached row and lattice weights follow data-model.md."""
+    """A scenario's cached row and lattice weights have the documented layout."""
 
     def test_all_free_weights_are_one_over_n(self):
         """log_weights is log(1/n) on real rows, and each lattice sums to 1."""

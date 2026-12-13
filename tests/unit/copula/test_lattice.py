@@ -1,11 +1,11 @@
 # Copyright: Travis Jefferies 2026
 """Tests for the rank-lattice recurrence in metalog_jax.copula._lattice.
 
-The empirical beta CDF kernels need I_u(R, n + 1 - R), the CDF of
-Beta(R, n + 1 - R) at u, for every average rank R of a column (research.md
-R21). Average ranks are multiples of 1/2, so they lie on the lattice
-a = 1 + j/2, j = 0, ..., 2n - 2: integer ranks at even j, the half-integer
-ranks that ties give at odd j. The helpers under test:
+The empirical beta CDF kernels need I_u(R, n + 1 - R), the CDF of Beta(R,
+n + 1 - R) at u, for every average rank R of a column. Average ranks are
+multiples of 1/2, so they lie on the lattice a = 1 + j/2, j = 0, ..., 2n - 2:
+integer ranks at even j, the half-integer ranks that ties give at odd j. The
+helpers under test:
 
 - ``window_size(num_padded_rows)`` is the static window length,
   min(2 n_pad, ceil(``_RankLattice.WINDOW`` x sqrt(n_pad))) lattice points.
@@ -50,7 +50,7 @@ from metalog_jax.copula._lattice import (
 )
 from metalog_jax.copula.enums import _RankLattice
 
-# research.md R21 holds the lattice's tolerance against scipy. Its prototype
+# The lattice is held to a tolerance against scipy. A throwaway prototype
 # agreed with betainc and betaincc to a relative 2e-12 at n = 1e5. Each chain
 # term is exp(a log u + (b - 1) log(1 - u) - log a - betaln(a, b)), whose parts
 # reach about 1e5 in magnitude at n_pad = 131,072, where the float64 spacing is
@@ -62,11 +62,11 @@ from metalog_jax.copula.enums import _RankLattice
 # or chain end, each of which moves the result by far more.
 _RTOL = 1e-10
 
-# The window drops lattice points whose I_u is within 1e-30 of 0 or 1
-# (research.md R21: 12 sub-Gaussian standard deviations either side of u), so
-# a value near the window's edge may be off by that much absolutely. It also
-# absorbs values that underflow float64, such as u**n at u = 1e-12, which
-# scipy and the chain may round to 0 or to different subnormals.
+# The window drops lattice points whose I_u is within 1e-30 of 0 or 1 (12
+# sub-Gaussian standard deviations either side of u), so a value near the
+# window's edge may be off by that much absolutely. It also absorbs values that
+# underflow float64, such as u**n at u = 1e-12, which scipy and the chain may
+# round to 0 or to different subnormals.
 _WINDOW_ATOL = 1e-30
 
 # The window-edge bound applied to the reference: outside the window, scipy's

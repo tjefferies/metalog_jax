@@ -5,8 +5,7 @@ Their checks depend on each column's support, so these draw every column's
 boundedness and fit method:
 
 - each column of joint samples follows its metalog marginal (Kolmogorov-Smirnov);
-- conditional samples satisfy their conditions and their marginals' supports
-  (SC-004, FR-021).
+- conditional samples satisfy their conditions and their marginals' supports.
 
 copula_helpers.py describes the datasets, conditions, fits and shared settings.
 """
@@ -44,7 +43,7 @@ def _inside_support(column, marginal):
     """Whether every value is finite and inside the marginal's closed support.
 
     The support is checked closed: near a nonzero bound such as 1 a value can
-    round onto the bound (research.md R20), as in the unit sampling tests.
+    round onto the bound, as in the unit sampling tests.
 
     Args:
         column: The samples of one variable.
@@ -62,7 +61,7 @@ def _inside_support(column, marginal):
 
 
 class MarginalLawsTest(_BoundedCompileCacheTestCase):
-    """Samples follow each drawn mix of marginals and their supports (SC-004).
+    """Samples follow each drawn mix of marginals and their supports.
 
     Their checks depend on each column's boundedness, so these draw every
     column's settings and clear JAX's caches every few examples.
@@ -97,7 +96,7 @@ class MarginalLawsTest(_BoundedCompileCacheTestCase):
     def test_conditional_samples_satisfy_their_conditions(
         self, dataset, methods, family, data
     ):
-        """EQUAL columns repeat, INTERVAL columns lie in (lower, upper] (SC-004)."""
+        """EQUAL columns repeat, INTERVAL columns lie in (lower, upper]."""
         model = _fit_dataset(dataset, methods, family)
         dim = len(dataset.boundedness)
         condition = data.draw(

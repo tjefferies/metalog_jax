@@ -394,8 +394,8 @@ class MetalogLogitScaleTest(parameterized.TestCase):
 
     t = logit(y) on the probability scale. _ppf_logit(t) is the quantile at
     sigmoid(t), and _logpdf_logit(t) the log density of the value at that quantile.
-    Tolerances follow contracts/python-api.md § Tolerances: a relative 1e-8 on
-    quantiles and an absolute 1e-8 on log densities.
+    Tolerances: a relative 1e-8 on quantiles and an absolute 1e-8 on log
+    densities.
     """
 
     @parameterized.named_parameters(*_LOGIT_CASES)
@@ -404,7 +404,7 @@ class MetalogLogitScaleTest(parameterized.TestCase):
         model, _, _ = _logit_model(boundedness, term_order)
         y = np.asarray(_INTERIOR_Y)
         t = np.log(y) - np.log1p(-y)
-        # Relative 1e-8, the quantile tolerance (contracts § Tolerances)
+        # Relative 1e-8, the quantile tolerance
         np.testing.assert_allclose(
             model._ppf_logit(jnp.asarray(t)), model.ppf(jnp.asarray(y)), rtol=1e-8
         )
@@ -415,7 +415,7 @@ class MetalogLogitScaleTest(parameterized.TestCase):
         model, _, _ = _logit_model(boundedness, term_order)
         y = np.asarray(_INTERIOR_Y)
         t = np.log(y) - np.log1p(-y)
-        # Absolute 1e-8 on the log density (contracts § Tolerances)
+        # Absolute 1e-8 on the log density
         np.testing.assert_allclose(
             model._logpdf_logit(jnp.asarray(t)),
             model.logpdf(jnp.asarray(y)),
@@ -428,7 +428,7 @@ class MetalogLogitScaleTest(parameterized.TestCase):
         """In the tails, where y rounds, _ppf_logit matches the NumPy reference."""
         model, _, _ = _logit_model(boundedness, term_order)
         expected, _ = _reference_at_logit(boundedness, term_order, _TAIL_T)
-        # Relative 1e-8, the quantile tolerance (contracts § Tolerances)
+        # Relative 1e-8, the quantile tolerance
         np.testing.assert_allclose(
             model._ppf_logit(jnp.asarray(_TAIL_T)), expected, rtol=1e-8
         )
@@ -438,7 +438,7 @@ class MetalogLogitScaleTest(parameterized.TestCase):
         """In the tails, where y rounds, _logpdf_logit matches the NumPy reference."""
         model, _, _ = _logit_model(boundedness, term_order)
         _, expected = _reference_at_logit(boundedness, term_order, _TAIL_T)
-        # Absolute 1e-8 on the log density (contracts § Tolerances)
+        # Absolute 1e-8 on the log density
         np.testing.assert_allclose(
             model._logpdf_logit(jnp.asarray(_TAIL_T)), expected, rtol=0.0, atol=1e-8
         )

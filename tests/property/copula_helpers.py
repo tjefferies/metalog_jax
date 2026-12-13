@@ -24,7 +24,7 @@ Conditions come from ``strategies.copula_conditions()``, whose levels sit on the
 copula scale and are mapped onto each variable's scale by its fitted marginal.
 Each family's conditions use only the modes it accepts
 (``strategies.FAMILY_CONDITION_MODES``): the Student-t family conditions on exact
-values alone and rejects every interval, a whole-line one included (FR-023).
+values alone and rejects every interval, a whole-line one included.
 
 The test files import these names as they are: Hypothesis seeds a derandomized
 test method from its source, so a property whose source names stay the same keeps

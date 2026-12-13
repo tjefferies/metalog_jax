@@ -1,17 +1,16 @@
 # Copyright: Travis Jefferies 2026
 """Tests for the Student-t metalog copula's fit, densities, CDFs and sampler.
 
-``fit_copula(..., family=CopulaFamily.STUDENT_T, df=...)`` (contracts/python-api.md
-§ Fitting) returns a ``StudentTMetalogCopula`` (data-model.md
-§ StudentTMetalogCopula) with:
+``fit_copula(..., family=CopulaFamily.STUDENT_T, df=...)`` returns a
+``StudentTMetalogCopula`` with:
 
 - ``correlation``: rho = sin(pi tau_b / 2) from exact Kendall's tau-b, repaired
   by Higham's (2002) projection when it isn't positive definite against
-  ``_Floors.EIGENVALUE`` (research.md R8), with ``projected`` saying so;
+  ``_Floors.EIGENVALUE``, with ``projected`` saying so;
 - ``cholesky``: its lower Cholesky factor;
 - ``df``: a fixed nu (``df_method`` ``FIXED``), or the argmax of the profile
   likelihood over ``_DfGrid.VALUES`` on the pseudo-observations R / (n + 1)
-  (``PROFILE_LIKELIHOOD``, research.md R9).
+  (``PROFILE_LIKELIHOOD``).
 
 The densities are compared with ``scipy.stats.multivariate_t`` divided by its
 t marginals, the copula density of Demarta & McNeil (2005), and the joint
@@ -19,24 +18,23 @@ density adds each metalog marginal's log density. Samples are checked by KS
 against their marginals, by Kendall's tau against (2/pi) arcsin rho, and by the
 upper and lower tail dependence against its closed form.
 
-The CDFs are numerical (research.md R12), so they are held to an absolute 1e-4
-for 2 to 20 variables (FR-024): against Dunnett & Sobel's (1954) closed form at
-d = 2 and ``scipy.stats.multivariate_t.cdf`` on a raised lattice above it.
+The CDFs are numerical, so they are held to an absolute 1e-4 for 2 to 20
+variables: against Dunnett & Sobel's (1954) closed form at d = 2 and
+``scipy.stats.multivariate_t.cdf`` on a raised lattice above it.
 ``cdf_with_error`` and ``copula_cdf_with_error`` return the same probabilities
-with their error estimates (FR-024a). The CDF models are built from a
-correlation matrix with ``StudentTMetalogCopula.from_correlation``, so no CDF
-test pays for a fit.
+with their error estimates. The CDF models are built from a correlation matrix
+with ``StudentTMetalogCopula.from_correlation``, so no CDF test pays for a fit.
 
 Most models are fitted on data drawn from a t copula and mapped through four
 supplied marginals, one per boundedness type, so the data lie inside every
-support and no test pays for fitting marginals. Messages that the contract says
-name the column are matched against ``column <j>``, with j the zero-based
+support and no test pays for fitting marginals. Messages that the docstrings
+say name the column are matched against ``column <j>``, with j the zero-based
 column index.
 
-"Identical" means bit-for-bit, asserted with ``numpy.testing.assert_array_equal``
-(research.md R22). Jitted and batched fits are held to the Feasible solver's
-tolerance on fitted marginal coefficients, as contracts/python-api.md
-§ Tolerances states for batched fits, and the copula parameters are identical.
+"Identical" means bit-for-bit, asserted with
+``numpy.testing.assert_array_equal``. Jitted and batched fits are held to the
+Feasible solver's tolerance on fitted marginal coefficients, as for every
+batched fit, and the copula parameters are identical.
 """
 
 import functools
@@ -117,12 +115,11 @@ _PLAIN_CDFS = ("cdf", "copula_cdf")
 _CDFS_WITH_ERROR = ("cdf_with_error", "copula_cdf_with_error")
 _CDFS = _PLAIN_CDFS + _CDFS_WITH_ERROR
 
-# contracts/python-api.md § Tolerances: the Student-t copula_logpdf and logpdf
-# within an absolute 1e-8 of scipy.stats.multivariate_t with t marginals; the
-# densities to a relative 1e-8, what an absolute 1e-8 on the log means. The
-# joint log density adds each marginal's log density, which the library takes
-# from the logit scale and the reference from logpdf, held to the same 1e-8 by
-# the marginal's own tests.
+# Tolerances: the Student-t copula_logpdf and logpdf within an absolute 1e-8 of
+# scipy.stats.multivariate_t with t marginals; the densities to a relative
+# 1e-8, what an absolute 1e-8 on the log means. The joint log density adds each
+# marginal's log density, which the library takes from the logit scale and the
+# reference from logpdf, held to the same 1e-8 by the marginal's own tests.
 _TOLERANCES = {
     "copula_logpdf": {"atol": 1e-8, "rtol": 0.0},
     "logpdf": {"atol": 1e-8, "rtol": 0.0},
@@ -173,51 +170,51 @@ _REPAIRED_RHO = {
 # below the 1e-10 floor by far more than rounding
 _BELOW_FLOOR_RHO = 1.0 - 1e-11
 
-# Recovering nu: 5,000 rows of a d = 3 t copula with nu = 5 (research.md R9).
-# Over six seeds the reference profile's argmax was 5 each time, with the
-# neighbours 4 and 6 at least 1.7 log units lower. The test accepts the
-# neighbouring grid values, the sampling error of the argmax.
+# Recovering nu: 5,000 rows of a d = 3 t copula with nu = 5. Over six seeds the
+# reference profile's argmax was 5 each time, with the neighbours 4 and 6 at
+# least 1.7 log units lower. The test accepts the neighbouring grid values, the
+# sampling error of the argmax.
 _RECOVERY_ROWS = 5_000
 _RECOVERY_CORRELATION = np.array([[1.0, 0.5, -0.3], [0.5, 1.0, 0.2], [-0.3, 0.2, 1.0]])
 _RECOVERY_DF_RANGE = (4.0, 6.0)
 
 # The profile likelihood sums one copula log density per row, each held to the
-# Student-t log density's absolute 1e-8 (contracts/python-api.md § Tolerances),
-# so the sum over n rows is held to n x 1e-8. Measured: about 1e-10 at n = 300.
+# Student-t log density's absolute 1e-8, so the sum over n rows is held to n x
+# 1e-8. Measured: about 1e-10 at n = 300.
 _PROFILE_ATOL_PER_ROW = 1e-8
 
 # Values written into padded rows' ranks, which the mask must ignore.
 _PADDING_JUNK = 7.5
 
 # Interior points for strictly positive densities, and copula coordinates deep
-# in the tails where the log density must stay finite (FR-014).
+# in the tails where the log density must stay finite.
 _INTERIOR_LOW = 0.01
 _INTERIOR_HIGH = 0.99
 _COPULA_TAILS = (1e-12, 1.0 - 1e-12)
 
-# Working memory (FR-015), measured at d = 2 on compiled code only: nothing at
-# these sizes is allocated or run. The CDFs are measured at fewer queries, one
-# query tile of ``_Blocks.CDF_QUERY`` points against sixteen.
+# Working memory, measured at d = 2 on compiled code only: nothing at these
+# sizes is allocated or run. The CDFs are measured at fewer queries, one query
+# tile of ``_Blocks.CDF_QUERY`` points against sixteen.
 _FEW_QUERIES = 2**10
 _MANY_QUERIES = 2**14
 _FEW_CDF_QUERIES = 2**6
 _MANY_CDF_QUERIES = 2**10
 
-# contracts/python-api.md § Tolerances (FR-024): the Student-t cdf and
-# copula_cdf within an absolute 1e-4 of the reference for 2 <= d <= 20, and
-# research.md R12 holds the error estimate to the same number. Against the
-# closed form the whole tolerance belongs to the library. Against scipy it also
-# covers the reference's own error, see _SCIPY_REFERENCE_ERROR.
+# Tolerances: the Student-t cdf and copula_cdf within an absolute 1e-4 of the
+# reference for 2 <= d <= 20, and the integration's stopping rule holds the
+# error estimate to the same number. Against the closed form the whole
+# tolerance belongs to the library. Against scipy it also covers the
+# reference's own error, see _SCIPY_REFERENCE_ERROR.
 _CDF_ATOL = 1e-4
 
 # The CDF cases, as (name, d, dependence, nu): the correlation matrix is
 # ``_dependence_matrix(d, dependence)``, so a negative dependence alternates the
-# variables' signs, and nu is an integer, as the closed form needs. They cover
-# d in {2, 3, 5, 10, 20}, correlations of 0.5 and 0.95 in size and nu in
-# {2, 4, 10, 50}, the range research.md R12 sizes the lattice for. Each is a
-# case of the special-function tests' grid, where the reference's error was
-# measured. A scipy reference at d = 20 costs about five seconds a case, so
-# d = 20 has two cases only.
+# variables' signs, and nu is an integer, as the closed form needs. They cover d
+# in {2, 3, 5, 10, 20}, correlations of 0.5 and 0.95 in size and nu in {2, 4,
+# 10, 50}, the range the lattice is sized for. Each is a case of the
+# special-function tests' grid, where the reference's error was measured. A
+# scipy reference at d = 20 costs about five seconds a case, so d = 20 has two
+# cases only.
 _CDF_CASES = (
     ("d2_positive_0_95_df2", 2, 0.95, 2),
     ("d2_negative_0_95_df10", 2, -0.95, 10),
@@ -268,20 +265,20 @@ _ERROR_BOUND_FACTOR = 2.0
 _EDGE_CASE = (2, 0.95, 2)
 _KERNEL_ATOL = 1e-12
 
-# FR-024 above d = 20: the result is returned and repeatable, and its accuracy
-# is best-effort, so the d = 25 checks don't compare it with anything.
+# Above d = 20 the result is returned and repeatable, and its accuracy is
+# best-effort, so the d = 25 checks don't compare it with anything.
 _BEST_EFFORT_CASE = (25, 0.5, 4)
 
-# A point alone against the same point in a batch (FR-024, research.md R22):
-# the batch is one query tile and part of another, and the rows compared are
-# the first, the first of the second tile and the last, at d = 5.
+# A point alone against the same point in a batch: the batch is one query tile
+# and part of another, and the rows compared are the first, the first of the
+# second tile and the last, at d = 5.
 _BATCH_CASE = (5, -0.95, 4)
 _BATCH_QUERIES = _Blocks.CDF_QUERY.value + 6
 _ALONE_ROWS = (0, _Blocks.CDF_QUERY.value, _BATCH_QUERIES - 1)
 
 # Sampling. The support check draws enough to reach into the tails. The tau
-# check uses the sizes of the tolerances table: tau within 0.03 at 10,000 draws.
-# KS of each margin is rejected below a p-value of 1e-3, at fixed seeds.
+# check uses the sizes the tolerance is stated for: tau within 0.03 at 10,000
+# draws. KS of each margin is rejected below a p-value of 1e-3, at fixed seeds.
 _SUPPORT_DRAWS = 10_000
 _TAU_DRAWS = 10_000
 _TAU_ATOL = 0.03
@@ -301,8 +298,7 @@ _TAIL_QUANTILE = 0.99
 _TAIL_ATOL = 0.05
 
 # Marginal coefficients of a jitted or batched fit agree with the eager single
-# fit to within 1e-7 of the largest coefficient (contracts/python-api.md
-# § Tolerances, "Batched fit against single fits").
+# fit to within 1e-7 of the largest coefficient.
 _COEFFICIENT_RELATIVE_TOLERANCE = 1e-7
 
 _COPULA_PARAMETERS = ("correlation", "cholesky", "df", "projected", "variable_ids")
@@ -515,7 +511,7 @@ def _profile_log_likelihood(data, correlation):
     """The profile log likelihood of every grid nu, evaluated cell by cell.
 
     The pseudo-observations are R / (n + 1) with average ranks R, and each
-    cell's t quantile is computed on its own (research.md R9).
+    cell's t quantile is computed on its own.
 
     Args:
         data: The (n, d) data.
@@ -869,7 +865,7 @@ class StudentTModelTest(parameterized.TestCase):
 
 
 class CorrelationTest(parameterized.TestCase):
-    """rho = sin(pi tau_b / 2), and Higham's repair when it isn't PD (R8)."""
+    """rho = sin(pi tau_b / 2), and Higham's repair when it isn't PD."""
 
     @parameterized.named_parameters(("tie_free", False), ("tied", True))
     def test_correlation_is_the_sine_of_tau_b(self, ties):
@@ -915,8 +911,8 @@ class CorrelationTest(parameterized.TestCase):
 class CorrelationEstimateTest(parameterized.TestCase):
     """The estimate's functions directly: rho, the floor check and the repair.
 
-    fit_copula and loads both go through these (research.md R8), so they are
-    held to the reference here without a fit.
+    fit_copula and loads both go through these, so they are held to the
+    reference here without a fit.
     """
 
     @staticmethod
@@ -1032,7 +1028,7 @@ class CorrelationEstimateTest(parameterized.TestCase):
 
 
 class ProfileLikelihoodTest(parameterized.TestCase):
-    """nu by profile likelihood over the grid recovers a known nu (R9)."""
+    """nu by profile likelihood over the grid recovers a known nu."""
 
     @classmethod
     def setUpClass(cls):
@@ -1061,7 +1057,7 @@ class ProfileLikelihoodTest(parameterized.TestCase):
 
 
 class DfProfileTest(parameterized.TestCase):
-    """The profile likelihood function directly, without a fit (research.md R9)."""
+    """The profile likelihood function directly, without a fit."""
 
     @staticmethod
     def _inputs(data, num_padded_rows=None):
@@ -1169,7 +1165,7 @@ class ReferenceTest(parameterized.TestCase):
 
 
 class SupportTest(parameterized.TestCase):
-    """Densities are positive inside the support (FR-014), zero outside."""
+    """Densities are positive inside the support, zero outside."""
 
     @classmethod
     def setUpClass(cls):
@@ -1216,7 +1212,7 @@ class SupportTest(parameterized.TestCase):
 
 
 class WorkingMemoryTest(parameterized.TestCase):
-    """No evaluator's working memory grows with the queries (FR-015).
+    """No evaluator's working memory grows with the queries.
 
     Measured as the empirical beta's is: the evaluation is compiled on
     ``jax.ShapeDtypeStruct`` queries and ``memory_analysis().temp_size_in_bytes``
@@ -1279,8 +1275,8 @@ class SamplingTest(parameterized.TestCase):
         """10,000 draws of d = 4: shape (size, 4), finite, inside each support.
 
         The supports are checked closed: near a nonzero bound such as 1 a value
-        can round onto the bound (research.md R20), and the clamp of FR-019
-        keeps every value finite.
+        can round onto the bound, and the safe-range clamp keeps every value
+        finite.
         """
         samples = np.asarray(self.model.rvs(_jax_params(_SUPPORT_DRAWS)))
         self.assertEqual(samples.shape, (_SUPPORT_DRAWS, 4))
@@ -1482,7 +1478,7 @@ class SavedScalarTypesTest(parameterized.TestCase):
 
 
 class CdfTest(parameterized.TestCase):
-    """The numerical CDFs against their references for 2 <= d <= 20 (FR-024)."""
+    """The numerical CDFs against their references for 2 <= d <= 20."""
 
     @parameterized.named_parameters(*_cdf_cases(_PLAIN_CDFS))
     def test_cdf_matches_reference(self, dim, dependence, df, method):
@@ -1523,7 +1519,7 @@ class CdfTest(parameterized.TestCase):
 
 
 class CdfDeterminismTest(parameterized.TestCase):
-    """The CDFs are deterministic at every d (FR-024, research.md R22)."""
+    """The CDFs are deterministic at every d."""
 
     @parameterized.named_parameters(*((method, method) for method in _PLAIN_CDFS))
     def test_point_alone_is_identical_to_the_point_in_a_batch(self, method):
@@ -1638,7 +1634,7 @@ class TransformTest(parameterized.TestCase):
 
     The model is a jit argument, so its marginals' feasibility checks are
     traced, and the jitted call is functionalized with ``checkify.checkify``,
-    as for the marginal library's own methods (research.md R16).
+    as for the marginal library's own methods.
     """
 
     @classmethod

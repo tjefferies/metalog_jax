@@ -1,8 +1,7 @@
 # Copyright: Travis Jefferies 2026
 """Tests for the private rank helpers in metalog_jax.copula._ranks.
 
-The helpers turn a data matrix into what both copula families fit from
-(research.md R4 and R5):
+The helpers turn a data matrix into what both copula families fit from:
 
 - ``padded_row_count(num_rows)`` is the static padded row count n_pad: the next
   power of two at or above max(n, ``_RankPadding.MIN_ROWS``).

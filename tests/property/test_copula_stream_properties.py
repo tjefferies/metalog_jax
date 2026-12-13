@@ -1,13 +1,13 @@
 # Copyright: Travis Jefferies 2026
-"""Property-based tests of the metalog copulas: sampling streams (US5).
+"""Property-based tests of the metalog copulas: sampling streams.
 
 Under HDR sampling with drawn coordinates:
 
 - each variable's uniform stream is unchanged when another variable is added,
   and with the row stream ID kept so are an empirical beta model's samples of
-  the other variables (FR-017);
+  the other variables;
 - reordering the variables leaves both families' uniform streams unchanged, and
-  permutes an empirical beta model's sample columns bit for bit (FR-018).
+  permutes an empirical beta model's sample columns bit for bit.
 
 A stream isn't an output, so these record every call of the uniform provider,
 ``metalog_jax.copula.base._stream_uniforms``, with the recorder the unit sampling
@@ -120,8 +120,7 @@ def _hdr_stream(coordinates, stream_id):
     """The clamped HDR stream of one ID, computed from its definition.
 
     Draw i is the public ``hdrprng`` at trial ``trial + i`` and variable
-    ``stream_id``, clamped to [EPS, 1 - EPS] (contracts/python-api.md
-    § Sampling streams).
+    ``stream_id``, clamped to [EPS, 1 - EPS].
 
     Args:
         coordinates: The HDR trial, entity, time and agent, by name.
@@ -167,7 +166,7 @@ def _assert_streams_kept(actual, expected):
 
 
 class StreamInvariantsTest(parameterized.TestCase):
-    """A variable's HDR stream depends on its ID alone (US5, FR-016 to FR-018).
+    """A variable's HDR stream depends on its ID alone.
 
     A stream never sees the marginals, so these fit the fixed marginal mix
     (_FIXED_BOUNDEDNESS) and keep JAX's caches.
@@ -189,15 +188,15 @@ class StreamInvariantsTest(parameterized.TestCase):
     def test_adding_a_variable_leaves_the_other_streams_unchanged(
         self, dataset, family, coordinates, data
     ):
-        """The other IDs draw the same HDR streams with a variable added (FR-017).
+        """The other IDs draw the same HDR streams with a variable added.
 
         The variable is added at a drawn position, and its ID may be the
         largest. That would move an empirical beta model's default row stream
         ID, one above the largest variable ID, so both fits are given one drawn
         row stream ID. With the row choices kept, the other variables' samples
-        are identical too: each comes from its own ranks, uniform and marginal
-        (R6, R14). A Student-t model's samples aren't compared, because its
-        dependence is refitted.
+        are identical too: each comes from its own ranks, uniform and marginal.
+        A Student-t model's samples aren't compared, because its dependence is
+        refitted.
         """
         dim = len(dataset.boundedness)
         added = data.draw(st.integers(0, dim - 1), label="added column")
@@ -238,12 +237,12 @@ class StreamInvariantsTest(parameterized.TestCase):
     def test_reordering_the_variables_keeps_streams_and_permutes_samples(
         self, dataset, family, coordinates, data
     ):
-        """Same data, IDs and row stream ID, columns reordered (FR-018).
+        """Same data, IDs and row stream ID, columns reordered.
 
         Both families draw the same HDR streams, by ID. An empirical beta
         model's samples are identical too, with the columns reordered. A
         Student-t model's samples aren't compared: its sampling construction
-        depends on variable order, so they may change (R14).
+        depends on variable order, so they may change.
         """
         dim = len(dataset.boundedness)
         permutation = data.draw(st.permutations(range(dim)), label="permutation")

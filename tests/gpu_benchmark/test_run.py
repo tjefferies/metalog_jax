@@ -355,7 +355,7 @@ class CopulaPhaseTest(absltest.TestCase):
         return run.Runner(config, PLAN)
 
     def test_both_plans_hold_the_same_copula_phase(self):
-        """The grid and lines of SC-011, the same on a CPU and a GPU but for the share."""
+        """Both plans hold the copula phase's grid and lines; only the shares differ."""
         gpu, cpu = (
             next(p for p in plan["phases"] if p["name"] == "copula")
             for plan in (PLAN, CPU_PLAN)
@@ -397,7 +397,7 @@ class CopulaPhaseTest(absltest.TestCase):
         )
         for shares in gpu["operations"].values():
             self.assertAlmostEqual(sum(shares.values()), 1.0)
-        # One batched fit per family, reported with no limit (spec.md SC-011)
+        # One batched fit per family, reported with no limit
         self.assertEqual(gpu["batch_sizes"], {"fit_batched": 8})
         self.assertEqual(
             gpu["points"],

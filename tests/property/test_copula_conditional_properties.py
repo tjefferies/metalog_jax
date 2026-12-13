@@ -1,9 +1,9 @@
 # Copyright: Travis Jefferies 2026
-"""Property-based tests of the metalog copulas: conditioned scenarios (US3).
+"""Property-based tests of the metalog copulas: conditioned scenarios.
 
 - a scenario with every mode FREE, or with whole-line intervals, matches the
-  unconditional model and its marginals (FR-021);
-- a batch of conditions matches the conditions taken one at a time (FR-022).
+  unconditional model and its marginals;
+- a batch of conditions matches the conditions taken one at a time.
 
 That conditional samples satisfy their conditions is checked in
 test_copula_marginal_properties.py, because it draws each column's support.
@@ -37,11 +37,11 @@ from tests.property.copula_helpers import (
 )
 
 # A scenario with every mode FREE or whole-line intervals, and a batched
-# scenario's slices, are held to the tolerances table's row for them
-# (contracts/python-api.md § Tolerances): absolute 1e-8 on logpdf, absolute
-# 1e-10 on each per-variable cdf and relative 1e-8 on each per-variable ppf.
-# A quantile that crosses 0 (an unbounded column) has no relative accuracy to
-# keep, so the ppf tolerance is relative to the column's largest magnitude.
+# scenario's slices, are held to the conditional tolerances: absolute 1e-8 on
+# logpdf, absolute 1e-10 on each per-variable cdf and relative 1e-8 on each
+# per-variable ppf. A quantile that crosses 0 (an unbounded column) has no
+# relative accuracy to keep, so the ppf tolerance is relative to the column's
+# largest magnitude.
 _CONDITIONAL_LOGPDF_ATOL = 1e-8
 _CONDITIONAL_CDF_ATOL = 1e-10
 _CONDITIONAL_PPF_RTOL = 1e-8
@@ -90,7 +90,7 @@ def _assert_quantiles_match(actual, expected, err_msg=""):
 
 
 class ConditionalInvariantsTest(parameterized.TestCase):
-    """Conditioned scenarios reduce to the model and to single conditions (US3).
+    """Conditioned scenarios reduce to the model and to single conditions.
 
     Neither check depends on the marginals' static fields, so these fit the
     fixed marginal mix (_FIXED_BOUNDEDNESS) and keep JAX's caches.
@@ -103,16 +103,16 @@ class ConditionalInvariantsTest(parameterized.TestCase):
     def test_unconstrained_scenario_matches_the_model(self, dataset, family, data):
         """Every mode FREE or a whole-line INTERVAL gives the model's outputs.
 
-        What's compared follows what FR-021 and the contract promise: "equals the
-        unconditional model within the documented tolerances", so logpdf against
-        the model's, and each variable's cdf and ppf against its marginal's, each
-        within the tolerances table's row. The samples are not compared bit for
+        What's compared follows the promise that such a scenario equals the
+        unconditional model within tolerance: logpdf against the model's, and
+        each variable's cdf and ppf against its marginal's, each within its
+        tolerance. The samples are not compared bit for
         bit: the conditional rvs picks a row by a categorical draw over
-        cumulative weights (R7) where the model takes floor(u_row n) (R14), so a
-        row choice may differ, and only the samples' law is promised. Each
-        sample column is therefore tested against its marginal by KS, as the
-        model's own samples are. A Student-t variable is unconstrained only when
-        FREE, because the family rejects whole-line intervals (FR-021).
+        cumulative weights where the model takes floor(u_row n), so a row
+        choice may differ, and only the samples' law is promised. Each sample
+        column is therefore tested against its marginal by KS, as the model's
+        own samples are. A Student-t variable is unconstrained only when FREE,
+        because the family rejects whole-line intervals.
         """
         model = _fit_dataset(dataset, _FIXED_METHODS, family)
         dim = len(dataset.boundedness)
@@ -169,10 +169,10 @@ class ConditionalInvariantsTest(parameterized.TestCase):
     ):
         """Slice k of a (K, d) scenario matches conditioning on condition k alone.
 
-        FR-022 and R22 promise "matches", not identical, so each output is held
-        to the tolerances table's row for conditional results. A batched
-        scenario's leaves all carry the leading K axis (data-model.md), so it's
-        evaluated through jax.vmap, as the contract says a batch is used.
+        A batch of conditions is promised to match, not to be identical, so
+        each output is held to the tolerance for conditional results. A batched
+        scenario's leaves all carry the leading K axis, so it's evaluated
+        through jax.vmap, as a batch is used.
         """
         model = _fit_dataset(dataset, _BATCH_METHODS, family)
         dim = len(dataset.boundedness)
