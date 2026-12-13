@@ -1298,6 +1298,58 @@ class WideParameterBatchTest(parameterized.TestCase):
         )
 
 
+class PlainJitSamplingTest(parameterized.TestCase):
+    """The samplers under a caller's plain ``jax.jit``, the model closed over.
+
+    The model's fits are known when the call is traced, so the marginals'
+    feasibility check runs then, and the jitted sampler needs no
+    ``checkify.checkify``.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Fits one model of each family, and conditions each."""
+        super().setUpClass()
+        data = _data(len(_IDS))
+        models = {name: _fit_family(family, data, _IDS) for name, family in _FAMILIES}
+        cls.samplers = {
+            (name, method): getattr(model, method)
+            for name, model in models.items()
+            for method in ("rvs", "copula_rvs")
+        }
+        for name, model in models.items():
+            scenario = _equal_condition(
+                model, _IDS, _IDS[_EQUAL_COLUMN], _equal_value(model)
+            )
+            cls.samplers[name, "equal_rvs"] = scenario.rvs
+
+    @parameterized.named_parameters(
+        (f"{family_name}_{sampler}", family_name, sampler)
+        for family_name, _ in _FAMILIES
+        for sampler in ("rvs", "copula_rvs", "equal_rvs")
+    )
+    def test_jit_is_identical_to_eager(self, family_name, sampler):
+        """jax.jit of the bound sampler gives the eager samples."""
+        sample = self.samplers[family_name, sampler]
+        params = _batch_member_params("seed", _SAMPLE_SEED)
+        np.testing.assert_array_equal(jax.jit(sample)(params), sample(params))
+
+    @parameterized.named_parameters(
+        (f"{family_name}_{sampler}", family_name, sampler)
+        for family_name, _ in _FAMILIES
+        for sampler in ("rvs", "equal_rvs")
+    )
+    def test_jit_of_vmap_over_seeds_is_each_seed_alone(self, family_name, sampler):
+        """jax.jit of jax.vmap over seeds: each slice as its seed alone."""
+        sample = self.samplers[family_name, sampler]
+        members = [_batch_member_params("seed", value) for value in _BATCH_VALUES]
+        mapped = np.asarray(jax.jit(jax.vmap(sample))(_stacked(members)))
+        self.assertEqual(mapped.shape, (len(members), _BATCH_SIZE, len(_IDS)))
+        for index, member in enumerate(members):
+            with self.subTest(member=index):
+                np.testing.assert_array_equal(mapped[index], sample(member))
+
+
 class SampleDerivativeTest(parameterized.TestCase):
     """Samples are differentiable through a marginal's coefficients.
 

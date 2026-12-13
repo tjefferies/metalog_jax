@@ -655,10 +655,61 @@ class ShapesAndTransformsTest(parameterized.TestCase):
     @parameterized.named_parameters(*((m, m) for m in _JOINT))
     def test_infeasible_marginal_is_reported_under_checkify(self, method):
         """The joint evaluators check each marginal's fit, as cdf does."""
-        bad = self.model.marginals[0].replace(a=jnp.asarray([0.0, -1.0]))
-        model = self.model.replace(marginals=(bad, *self.model.marginals[1:]))
         error, _ = checkify.checkify(jax.jit(lambda m, x: getattr(m, method)(x)))(
-            model, self._points(method)
+            self._infeasible_model(), self._points(method)
+        )
+        self.assertIsNotNone(error.get())
+
+    def _infeasible_model(self):
+        """The model with its first marginal's slope negative: an infeasible fit."""
+        bad = self.model.marginals[0].replace(a=jnp.asarray([0.0, -1.0]))
+        return self.model.replace(marginals=(bad, *self.model.marginals[1:]))
+
+    def _argument(self, method):
+        """The method's argument: the (37, 3) points or the sampling parameters."""
+        return _params() if method in _SAMPLERS else self._points(method)
+
+    @parameterized.named_parameters(*((m, m) for m in (*_EVALUATORS, *_SAMPLERS)))
+    def test_plain_jit_of_a_bound_method_is_identical_to_eager(self, method):
+        """jax.jit of the bound method, the model's fits known: the eager bits."""
+        argument = self._argument(method)
+        np.testing.assert_array_equal(
+            jax.jit(getattr(self.model, method))(argument),
+            getattr(self.model, method)(argument),
+        )
+
+    def test_plain_jit_of_vmapped_rvs_over_seeds_is_each_seed_alone(self):
+        """jax.jit of jax.vmap of rvs over seeds: each seed's eager samples."""
+        seeds = jnp.arange(_SEED, _SEED + 3)
+
+        def sample(seed):
+            return self.model.rvs(
+                MetalogRandomVariableParameters(
+                    prng_params=JaxUniformDistributionParameters(seed=seed),
+                    size=_NUM_DRAWS,
+                )
+            )
+
+        mapped = jax.jit(jax.vmap(sample))(seeds)
+        for index, seed in enumerate(seeds):
+            with self.subTest(seed=int(seed)):
+                np.testing.assert_array_equal(mapped[index], sample(seed))
+
+    @parameterized.named_parameters(*((m, m) for m in (*_JOINT, "rvs")))
+    def test_plain_jit_of_an_infeasible_model_raises_the_eager_error(self, method):
+        """The fits are known when the call is traced, so the eager error is raised."""
+        model = self._infeasible_model()
+        argument = self._argument(method)
+        with self.assertRaises(checkify.JaxRuntimeError) as eager:
+            getattr(model, method)(argument)
+        with self.assertRaises(checkify.JaxRuntimeError) as jitted:
+            jax.jit(getattr(model, method))(argument)
+        self.assertEqual(str(jitted.exception), str(eager.exception))
+
+    def test_infeasible_marginal_is_reported_by_rvs_under_checkify(self):
+        """A traced model's rvs checks each marginal's fit through checkify."""
+        error, _ = checkify.checkify(jax.jit(lambda m, p: m.rvs(p)))(
+            self._infeasible_model(), _params()
         )
         self.assertIsNotNone(error.get())
 
@@ -1708,6 +1759,20 @@ class ConditionalEvaluatorTest(parameterized.TestCase):
         error.throw()
         np.testing.assert_array_equal(jitted[0], self.scenario.logpdf(self.x))
         np.testing.assert_array_equal(jitted[1], self.scenario.rvs(_params()))
+
+    @parameterized.named_parameters(
+        *((m, m) for m in (*_CONDITIONAL_EVALUATORS, "rvs"))
+    )
+    def test_plain_jit_of_a_bound_method_is_identical_to_eager(self, method):
+        """jax.jit of the scenario's bound method: the eager bits."""
+        if method == "rvs":
+            argument = _params()
+        else:
+            argument = jnp.asarray(_uniforms() if method == "ppf" else self.x)
+        np.testing.assert_array_equal(
+            jax.jit(getattr(self.scenario, method))(argument),
+            getattr(self.scenario, method)(argument),
+        )
 
     @parameterized.named_parameters(
         *((m, m) for m in (*_CONDITIONAL_EVALUATORS, "rvs"))

@@ -25,6 +25,16 @@ What compiles anew, and what never does, is stated once, in full, in the
 module docstring of ``metalog_jax.copula.fit`` (FR-012). Each method's note
 here says which of those arguments apply to it and cites FR-012.
 
+The joint evaluators and ``rvs``, and every evaluator and ``rvs`` of a
+scenario, check each marginal's fit first, in ``_assert_marginals_fitted``.
+When the model's fits are known as the call is traced, as they are when a
+caller's ``jax.jit`` or ``jax.vmap`` closes over the model or its bound
+method, the check runs then: ``jax.jit(model.rvs)`` needs no
+``checkify.checkify``, and an infeasible fit raises the direct call's error
+as the call is traced. When the model itself is an argument of the caller's
+``jax.jit``, its fits are traced, and the check is a ``checkify.check`` that
+needs the caller's ``checkify.checkify``.
+
 A model saves as the JSON of contracts/json-format.md § Joint model. The
 envelope here writes and checks what every family shares: the format name and
 version, the family and estimator, the variable IDs, and each marginal as its
@@ -1913,14 +1923,23 @@ class MetalogCopula:
     def _assert_marginals_fitted(self) -> None:
         """Check each marginal's fit, as its ``_checked_cdf_logit`` does.
 
-        The check runs once per call, outside the query tiles.
+        The check runs once per call, outside the query tiles. It is decided
+        when the call is traced whenever it can be: a marginal whose leaves are
+        concrete, as they are when a caller's ``jax.jit`` or ``jax.vmap``
+        closes over the model, is checked there and then, so the call compiles
+        with no check inside it and an infeasible fit raises the error of a
+        direct call. A marginal whose leaves are traced, as they are when the
+        model is an argument of the transform, is checked by its
+        ``checkify.check``, which under ``jax.jit`` needs the caller's
+        ``checkify.checkify``.
 
         Raises:
             NotFittedError: If a marginal has no coefficients.
             checkify.JaxRuntimeError: If a marginal's fit is infeasible.
         """  # noqa: DOC502 -- assert_fitted raises these on the caller's behalf
-        for marginal in self.marginals:
-            marginal.assert_fitted()
+        with jax.ensure_compile_time_eval():
+            for marginal in self.marginals:
+                marginal.assert_fitted()
 
     def _marginal_logits(self, x: jax.Array) -> jax.Array:
         """Return each marginal's CDF logit of its column, for one tile.
@@ -2184,6 +2203,11 @@ class MetalogCopula:
         says what that means for the samples. Under ``jax.vmap`` over the
         seed or the HDR coordinates, each slice is the sample of its own
         parameters alone, bit for bit on one backend (FR-016 to FR-018).
+
+        ``jax.jit(model.rvs)`` and ``jax.jit(jax.vmap(model.rvs))`` check the
+        marginals' fits as they trace, so they need no ``checkify.checkify``;
+        with the model an argument of the caller's ``jax.jit``, they do (see
+        the module docstring).
 
         Args:
             rv_params: The sampling parameters, jax.random or HDR; ``size`` is
