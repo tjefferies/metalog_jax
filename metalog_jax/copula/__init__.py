@@ -20,17 +20,41 @@ The package is not imported by ``import metalog_jax``; import
 ``metalog_jax.copula`` explicitly.
 
 Classes:
-    None exported yet.
+    MetalogCopula: Base class of the fitted copula models, with loads and load.
+    EmpiricalBetaMetalogCopula: Metalog marginals with an empirical beta copula.
+    StudentTMetalogCopula: Metalog marginals with a Student-t copula.
+    ConditionalMetalogCopula: Base class of the conditioned scenarios of a model.
+    EmpiricalBetaConditionalMetalogCopula: A conditioned empirical beta model.
+    StudentTConditionalMetalogCopula: A conditioned Student-t model.
+    CopulaFamily: Copula families (EMPIRICAL_BETA, STUDENT_T).
+    DependenceEstimator: Dependence estimators (EMPIRICAL_RANKS, KENDALL_TAU_B).
+    DegreesOfFreedomMethod: Student-t degrees of freedom (FIXED, PROFILE_LIKELIHOOD).
+    ConditionMode: How a variable is conditioned (FREE, EQUAL, INTERVAL).
 
 Functions:
-    None exported yet.
+    fit_copula: Fit metalog marginals and a copula to a sample or a batch of samples.
 
 Example:
-    >>> import metalog_jax.copula
-    >>> metalog_jax.copula.__all__
-    []
+    >>> import numpy as np
+    >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+    >>> from metalog_jax.base import MetalogParameters
+    >>> from metalog_jax.copula import CopulaFamily, MetalogCopula, fit_copula
+    >>> data = np.random.default_rng(0).standard_normal((200, 2))
+    >>> params = MetalogParameters(
+    ...     boundedness=MetalogBoundedness.UNBOUNDED,
+    ...     method=MetalogFitMethod.Feasible,
+    ...     lower_bound=0.0, upper_bound=0.0, num_terms=3
+    ... )
+    >>> model = fit_copula(data, params, [0, 1], family=CopulaFamily.STUDENT_T)
+    >>> isinstance(model, MetalogCopula), model.family.name, model.dim
+    (True, 'STUDENT_T', 2)
 
 See Also:
+    metalog_jax.copula.fit: fit_copula and the marginal entries it accepts.
+    metalog_jax.copula.base: The model and conditioned-scenario base classes.
+    metalog_jax.copula.empirical_beta: The empirical beta family.
+    metalog_jax.copula.student_t: The Student-t family.
+    metalog_jax.copula.enums: The public enums.
     metalog_jax.metalog: Fitting the univariate metalog marginals.
     metalog_jax.base.core: The marginal distribution classes.
 
@@ -46,4 +70,33 @@ References:
     https://doi.org/10.1111/j.1751-5823.2005.tb00254.x
 """
 
-__all__: list[str] = []
+from metalog_jax.copula.base import ConditionalMetalogCopula, MetalogCopula
+from metalog_jax.copula.empirical_beta import (
+    EmpiricalBetaConditionalMetalogCopula,
+    EmpiricalBetaMetalogCopula,
+)
+from metalog_jax.copula.enums import (
+    ConditionMode,
+    CopulaFamily,
+    DegreesOfFreedomMethod,
+    DependenceEstimator,
+)
+from metalog_jax.copula.fit import fit_copula
+from metalog_jax.copula.student_t import (
+    StudentTConditionalMetalogCopula,
+    StudentTMetalogCopula,
+)
+
+__all__ = [
+    "ConditionMode",
+    "ConditionalMetalogCopula",
+    "CopulaFamily",
+    "DegreesOfFreedomMethod",
+    "DependenceEstimator",
+    "EmpiricalBetaConditionalMetalogCopula",
+    "EmpiricalBetaMetalogCopula",
+    "MetalogCopula",
+    "StudentTConditionalMetalogCopula",
+    "StudentTMetalogCopula",
+    "fit_copula",
+]
