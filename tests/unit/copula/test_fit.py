@@ -55,7 +55,12 @@ from metalog_jax.base import (
 from metalog_jax.copula import fit as fit_module
 from metalog_jax.copula._ranks import padded_row_count
 from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
-from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator
+from metalog_jax.copula.enums import (
+    ConditionMode,
+    CopulaFamily,
+    DegreesOfFreedomMethod,
+    DependenceEstimator,
+)
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import DEFAULT_TERM_ORDER
 from metalog_jax.metalog import Metalog, SPTMetalog, fit, fit_spt_metalog
@@ -501,6 +506,92 @@ class FitCopulaModelTest(parameterized.TestCase):
         """A row_stream_id distinct from the IDs is stored as given."""
         model = fit_copula(self.data, _UNBOUNDED, _IDS, row_stream_id=7)
         self.assertEqual(int(model.row_stream_id), 7)
+
+
+# A tiny fit for the repr tests: 12 rows of 2 columns, two-term OLS marginals
+_REPR_ROWS = 12
+_REPR_IDS = (101, 205)
+_REPR_MARGINALS = MetalogParameters(
+    boundedness=MetalogBoundedness.UNBOUNDED,
+    method=MetalogFitMethod.OLS,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    num_terms=2,
+)
+_REPR_MODES = (ConditionMode.EQUAL, ConditionMode.FREE)
+_REPR_ENUM_FIELDS = {
+    CopulaFamily.EMPIRICAL_BETA: (
+        "family=<CopulaFamily.EMPIRICAL_BETA: 0>",
+        "estimator=<DependenceEstimator.EMPIRICAL_RANKS: 0>",
+    ),
+    CopulaFamily.STUDENT_T: (
+        "family=<CopulaFamily.STUDENT_T: 1>",
+        "estimator=<DependenceEstimator.KENDALL_TAU_B: 1>",
+        f"df_method={DegreesOfFreedomMethod.PROFILE_LIKELIHOOD!r}",
+    ),
+}
+
+
+class ReprTest(parameterized.TestCase):
+    """A model's and a scenario's repr name their enum fields."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit a tiny model of each family and condition it on one value."""
+        super().setUpClass()
+        data = np.random.default_rng(_SEED).normal(size=(_REPR_ROWS, len(_REPR_IDS)))
+        cls.models = {
+            family: fit_copula(data, _REPR_MARGINALS, _REPR_IDS, family=family)
+            for _, family in _FAMILIES
+        }
+
+    def _scenario(self, family, modes):
+        """Condition the family's tiny model; each EQUAL variable is 0."""
+        zeros = np.zeros(np.shape(modes))
+        return self.models[family].condition(np.asarray(modes), zeros, zeros)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_model_repr_names_its_enum_fields(self, family):
+        """family, estimator and df_method show as enum members, not integers."""
+        shown = repr(self.models[family])
+        for field in _REPR_ENUM_FIELDS[family]:
+            self.assertIn(field, shown)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_scenario_repr_names_each_mode(self, family):
+        """A scenario's modes show as ConditionMode members."""
+        shown = repr(self._scenario(family, _REPR_MODES))
+        self.assertIn(f"modes={list(_REPR_MODES)!r}", shown)
+        self.assertIn(_REPR_ENUM_FIELDS[family][0], shown)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_batch_of_conditions_repr_names_each_mode(self, family):
+        """A (K, d) batch of conditions shows a list of modes per condition."""
+        modes = (_REPR_MODES, _REPR_MODES[::-1])
+        shown = repr(self._scenario(family, modes))
+        self.assertIn(f"modes={[list(row) for row in modes]!r}", shown)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_traced_scenario_repr_shows_the_traced_modes(self, family):
+        """Under jax.jit the modes are a tracer, and repr shows the tracer."""
+        shown = []
+
+        def show(scenario):
+            shown.append(repr(scenario))
+            return scenario.lower
+
+        jax.jit(show)(self._scenario(family, _REPR_MODES))
+        self.assertRegex(shown[0], r"modes=\w*Tracer")
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_repr_leaves_the_stored_modes_integers(self, family):
+        """Calling repr changes no stored value: modes stay an int64 array."""
+        scenario = self._scenario(family, _REPR_MODES)
+        repr(scenario)
+        self.assertEqual(scenario.modes.dtype, jnp.int64)
+        np.testing.assert_array_equal(
+            scenario.modes, [mode.value for mode in _REPR_MODES]
+        )
 
 
 class MarginalEntryTest(parameterized.TestCase):

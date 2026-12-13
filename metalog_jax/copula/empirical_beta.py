@@ -2246,7 +2246,8 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         )
 
 
-@struct.dataclass
+# repr=False keeps the base class's repr, which names the modes
+@struct.dataclass(repr=False)
 class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
     """An empirical beta model conditioned on a scenario.
 

@@ -104,6 +104,7 @@ Functions:
     _condition_each_row_alone: Condition each row alone, for its own error (private).
     _repeat_model: One model repeated as a batch of identical fits (private).
     _is_traced: Whether any leaf of the arguments is a JAX tracer (private).
+    _modes_repr: A scenario's concrete modes as ConditionMode members (private).
     _conditional_clamp: A scenario's per-variable logit clamp (private).
     _conditional_sample_values: A scenario's clamped samples (private).
     _is_json_int: Whether a parsed JSON value is an integer, not a bool (private).
@@ -143,6 +144,7 @@ References:
     https://doi.org/10.1007/0-387-28678-0
 """
 
+import dataclasses
 import functools
 import importlib
 import json
@@ -1255,6 +1257,36 @@ def _is_traced(*trees: object) -> bool:
         (False, [True])
     """
     return any(isinstance(leaf, Tracer) for leaf in jax.tree.leaves(trees))
+
+
+def _modes_repr(modes: object) -> str:
+    """Return a scenario's modes as ``ConditionMode`` members, for its repr.
+
+    Display only: the stored modes stay integers. A concrete integer array of
+    valid modes shows as a list of members, nested for a batch of conditions.
+    Anything else, such as a tracer inside ``jax.jit``, a ``ShapeDtypeStruct``
+    or an invalid mode, shows as its own repr.
+
+    Args:
+        modes: The scenario's ``modes`` leaf.
+
+    Returns:
+        str: The members' list, or the leaf's own repr.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> _modes_repr(jnp.array([1, 0]))
+        '[<ConditionMode.EQUAL: 1>, <ConditionMode.FREE: 0>]'
+        >>> _modes_repr(jnp.array([7]))
+        'Array([7], dtype=int64)'
+    """
+    if isinstance(modes, Tracer) or not isinstance(modes, (jax.Array, np.ndarray)):
+        return repr(modes)
+    values = np.asarray(modes)
+    valid = [mode.value for mode in ConditionMode]
+    if not np.issubdtype(values.dtype, np.integer) or not np.isin(values, valid).all():
+        return repr(modes)
+    return repr(np.vectorize(ConditionMode, otypes=[object])(values).tolist())
 
 
 def _conditional_clamp(
@@ -2689,6 +2721,7 @@ class ConditionalMetalogCopula:
         parent: The conditioned model, of the family's ``MetalogCopula``
             subclass.
         modes: The (d,) integer ``ConditionMode`` values, one per variable.
+            The repr shows them as members.
         lower: The (d,) float64 ``EQUAL`` values and ``INTERVAL`` lower ends,
             as given (-inf allowed); ignored for ``FREE``.
         upper: The (d,) float64 ``INTERVAL`` upper ends, as given (+inf
@@ -2720,6 +2753,25 @@ class ConditionalMetalogCopula:
                 "ConditionalMetalogCopula is abstract; build a scenario with "
                 "MetalogCopula.condition"
             )
+
+    def __repr__(self) -> str:
+        """Return the dataclass repr, with the modes as ``ConditionMode`` members.
+
+        Every field shows as the generated dataclass repr shows it, except
+        ``modes``, which ``_modes_repr`` names. Family subclasses keep this
+        repr by passing ``repr=False`` to ``struct.dataclass``.
+
+        Returns:
+            str: ``ClassName(field=value, ...)``.
+        """
+        shown = {
+            field.name: repr(getattr(self, field.name))
+            for field in dataclasses.fields(self)
+            if field.repr
+        }
+        shown["modes"] = _modes_repr(self.modes)
+        fields = ", ".join(f"{name}={value}" for name, value in shown.items())
+        return f"{type(self).__qualname__}({fields})"
 
     # Logit-scale kernels: each family overrides these four.
 

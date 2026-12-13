@@ -1674,7 +1674,8 @@ class StudentTMetalogCopula(MetalogCopula):
         return _cdf_with_error(self, self._points(u), _uniforms_to_logits)
 
 
-@struct.dataclass
+# repr=False keeps the base class's repr, which names the modes
+@struct.dataclass(repr=False)
 class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
     """A Student-t model conditioned on some of its variables being ``EQUAL``.
 
