@@ -239,17 +239,17 @@ def fit_copula(
 
     The function works under ``checkify.checkify(jax.jit(fit_copula,
     static_argnames=("family",)))`` and under ``jax.vmap`` over ``data``.
-    Shape checks raise ``ValueError``, and an entry of no accepted kind
-    ``TypeError``, when the call is traced, and value checks surface as
-    checkify errors (research.md R16). Under ``jax.jit`` a failed feasibility
-    certificate reports the library's own message, without the column, for a
-    fitted column and for a supplied marginal passed in as an argument. A
-    supplied marginal the jitted function closes over is certified when the
-    call is traced, and fails with a direct call's error, naming the column.
-    A batch inside a transform is fitted one dataset after another
-    (``lax.map``), because ``checkify`` can't functionalize a vmapped Feasible
-    or Lasso fit; its one error says that some dataset failed, with that
-    dataset's message.
+    Shape checks raise ``ValueError``, and ``marginals`` or an entry of no
+    accepted kind ``TypeError``, when the call is traced, and value checks
+    surface as checkify errors (research.md R16). Under ``jax.jit`` a failed
+    feasibility certificate reports the library's own message, without the
+    column, for a fitted column and for a supplied marginal passed in as an
+    argument. A supplied marginal the jitted function closes over is
+    certified when the call is traced, and fails with a direct call's error,
+    naming the column. A batch inside a transform is fitted one dataset after
+    another (``lax.map``), because ``checkify`` can't functionalize a vmapped
+    Feasible or Lasso fit; its one error says that some dataset failed, with
+    that dataset's message.
 
     Compilation (FR-012; the module docstring has the whole statement): the
     copula's kernels compile once per power-of-two band of n, and new data
@@ -294,7 +294,8 @@ def fit_copula(
             column is constant or lies outside a supplied marginal's support
             (naming the column). For a batch, the error of the first dataset
             that fails alone.
-        TypeError: If a marginal entry isn't a ``MetalogParameters``, an
+        TypeError: If ``marginals`` is neither an entry nor a sequence of
+            entries, or a marginal entry isn't a ``MetalogParameters``, an
             ``SPTMetalogParameters`` or a fitted metalog (naming the column),
             also when the call is traced.
         checkify.JaxRuntimeError: If a marginal fails its feasibility
@@ -641,16 +642,29 @@ def _column_entries(
 ) -> tuple[MarginalEntry, ...]:
     """Return one marginal entry per column, broadcasting a single entry.
 
+    Whether ``marginals`` is an entry or a sequence is static, so this runs
+    when the call is traced.
+
     Args:
         marginals: One entry, or a sequence of entries.
         dim: The number of columns d.
 
     Returns:
         tuple: The entries, one per column; a sequence is returned as given,
-        whatever its length, for the caller to check.
+        whatever its length and whatever its items, for the caller to check.
+
+    Raises:
+        TypeError: If ``marginals`` is neither an entry nor a sequence; a
+            string isn't taken as a sequence.
     """
     if isinstance(marginals, _ENTRY_KINDS):
         return (marginals,) * dim
+    if not isinstance(marginals, Sequence) or isinstance(marginals, str | bytes):
+        raise TypeError(
+            f"marginals is of type {type(marginals).__name__}; it must be a "
+            "MetalogParameters, SPTMetalogParameters or a fitted metalog "
+            "(MetalogBase), or a sequence of them, one per column"
+        )
     return tuple(marginals)
 
 

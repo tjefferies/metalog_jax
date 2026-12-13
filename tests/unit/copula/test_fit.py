@@ -703,6 +703,17 @@ class FitCopulaRaisesTest(parameterized.TestCase):
         with self.assertRaisesRegex(TypeError, rf"column 1\b.*{accepted}"):
             fit_copula(self.data, [_UNBOUNDED, entry, _UNBOUNDED], _IDS)
 
+    @parameterized.named_parameters(
+        ("none", None),
+        ("number", 0.5),
+        ("string", "unbounded"),
+    )
+    def test_marginals_of_the_wrong_type_raises_type_error(self, marginals):
+        """Neither an entry nor a sequence of entries: TypeError naming the kinds."""
+        accepted = r"MetalogParameters, SPTMetalogParameters or a fitted metalog"
+        with self.assertRaisesRegex(TypeError, rf"^marginals\b.*{accepted}"):
+            fit_copula(self.data, marginals, _IDS)
+
     def test_fewer_rows_than_num_terms_raises_naming_the_column(self):
         """Four rows can't fit a 5-term marginal: ValueError names the column."""
         data = self.data[:4, :2]

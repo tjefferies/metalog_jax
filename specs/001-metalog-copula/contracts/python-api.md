@@ -34,6 +34,8 @@ fit_copula(
 | `data.ndim` not 2 or 3, d < 2, `len(marginals)` ≠ d, `len(variable_ids)` ≠ d, IDs not distinct or negative, `row_stream_id` negative or equal to an ID, `df` given for `EMPIRICAL_BETA`, `row_stream_id` given for `STUDENT_T`, `df` ≤ 0 | `ValueError` (the same errors `loads` raises for a file with bad IDs) |
 | Non-finite data; a constant column (every row has the same value), for either family and for a fitted or a supplied marginal (the message names the column); data outside a supplied pre-fitted marginal's support (the message names the column) | `ValueError` on a direct call, through `assert_condition(..., error=ValueError)`, and a checkify error under `jax.jit` or `jax.vmap` |
 | Fewer rows than a fitted column's `num_terms`, or n < 2 | `ValueError` (the message names the column) |
+| `marginals` neither a `MarginalEntry` nor a sequence of them (for example `None`, a number or a string) | `TypeError`, also raised when the call is traced |
+| An entry of no accepted kind (not a `MetalogParameters`, `SPTMetalogParameters` or `MetalogBase`) | `TypeError` (the message names the column), also raised when the call is traced |
 | A marginal that fails the feasibility certificate (the message names the column) | the library's infeasibility error |
 
 ## `MetalogCopula` (both families)
