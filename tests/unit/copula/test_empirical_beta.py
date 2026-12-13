@@ -13,8 +13,9 @@ joins it to metalog marginals (contracts/python-api.md § MetalogCopula):
 Most tests build the model straight from unpadded average ranks with the
 constructor ``EmpiricalBetaMetalogCopula.from_ranks(ranks=..., marginals=...,
 variable_ids=..., row_stream_id=...)``, which pads the ranks and precomputes the
-normalizers (tasks.md T030). The marginals are four cheap fits, one per
-boundedness type, made once and shared, so the tests don't pay for fitting.
+normalizers ``log_beta_norm`` and ``lattice_log_norm``. The marginals are four
+cheap fits, one per boundedness type, made once and shared, so the tests don't
+pay for fitting.
 
 They compare with the NumPy reference of ``tests/unit/copula/reference.py``
 for d in {2, 4}, independent, +0.8 and -0.6 dependence, with and without ties,

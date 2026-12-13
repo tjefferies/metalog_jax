@@ -1397,8 +1397,9 @@ _VALIDITY_EXPONENTS = (-50, -150, -250)
 _TARGET_LOG_PROBABILITY_ATOL = 1e-6
 _LOG_SMALLEST_ACCURATE_PROBABILITY = math.log(1e-12)
 
-# The p of tasks.md for the tail checks, inside FR-023's 0.001 to 0.999, and
-# that range widened by 1e-6 at each end, where only validity is required.
+# The probabilities p at which the tail checks evaluate ppf and cdf, inside
+# FR-023's 0.001 to 0.999, and that range widened by 1e-6 at each end, where
+# only validity is required.
 _TAIL_PROBABILITIES = np.array([0.001, 0.01, 0.5, 0.9, 0.99, 0.999])
 _EXTREME_PROBABILITIES = np.array(
     [1e-6, 0.001, 0.01, 0.5, 0.9, 0.99, 0.999, 1.0 - 1e-6]

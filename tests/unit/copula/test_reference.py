@@ -162,7 +162,7 @@ class AllFreeTest(absltest.TestCase):
         )
 
     def test_logpdf_is_unconditional(self):
-        """The log density is the T018 reference's copula log density."""
+        """The log density is reference.py's unconditional copula log density."""
         t = _query_logits()
         expected = reference.empirical_beta_logpdf(_ranks(), special.expit(t))
         np.testing.assert_allclose(
