@@ -1,7 +1,7 @@
 # Copyright: Travis Jefferies 2026
 """Integration tests for the metalog copula's two families, end to end.
 
-These tests turn quickstart.md's manual scenarios 1 to 4, 6 and 7, and the
+These tests turn quickstart.md's manual scenarios 1 to 4 and 6 to 8, and the
 empirical beta parts of 2 and 5, into automated checks of ``fit_copula``
 (contracts/python-api.md § Fitting), the fitted ``MetalogCopula`` and its
 conditioned scenarios, ``ConditionalMetalogCopula``
@@ -50,6 +50,17 @@ conditioned scenarios, ``ConditionalMetalogCopula``
    none, and samples identically from HDR and from jax.random.
    tests/unit/copula/test_sampling.py replays one generator's uniforms into
    the other.
+8. **Batching and compilation.** 8 datasets of 1,000 rows of scenario 1's kind
+   fitted in one ``fit_copula`` call on (8, 1000, 3) data, for both families.
+   Each slice has the ranks, or the correlation and nu, of that dataset fitted
+   alone, bit for bit, and marginal coefficients within 1e-7 of the largest.
+   A batch of 1,010 rows fitted after it compiles nothing but steps that take
+   an array of 1,010 rows (``jax.log_compiles``), each column's marginal
+   quantile step among them. One NaN, or one constant column, in one dataset
+   fails the whole batch with the error that dataset gives alone. ``condition``
+   on the batched model takes one (3,) condition for all 8 fits, or an (8, 3)
+   array of one per fit, and each slice matches that fit conditioned alone;
+   the Student-t conditions are ``EQUAL`` ones, as in scenario 5.
 
 A cross-product covers the four boundedness types, the three fit methods and
 both term orders (Principle VI) at d = 2: each sampled column lies inside its
@@ -110,11 +121,14 @@ imported when a test runs, so the empirical beta tests collect and run while it
 is missing.
 """
 
+import contextlib
 import functools
 import importlib
 import itertools
 import json
+import logging
 import pathlib
+import re
 import tempfile
 from typing import NamedTuple
 
@@ -394,6 +408,64 @@ _REORDERED_SAMPLERS = tuple(
 # absolute 1e-10, the tolerance of the conditional cdf (contracts/python-api.md
 # § Tolerances); the stream of another ID differs by about 1/3 on average.
 _STREAM_ATOL = 1e-10
+
+# Quickstart.md scenario 8: 8 datasets of 1,000 rows of scenario 1's kind, and
+# 8 more of 1,010 rows, a row count in the same power-of-two band (513 to 1,024
+# rows pad to 1,024). One dataset of a batch is the one made to fail; 0.25 is
+# inside column 1's support (0, 1), so only its being constant is wrong.
+_FAMILIES = (
+    ("empirical_beta", CopulaFamily.EMPIRICAL_BETA),
+    ("student_t", _STUDENT_T),
+)
+_DATASETS_SEED = 20261216
+_SAME_BAND_DATASETS_SEED = 20261217
+_NUM_DATASETS = 8
+_DATASET_NUM_ROWS = 1_000
+_SAME_BAND_NUM_ROWS = 1_010
+_FAILING_DATASET = 5
+_NAN_ROW = 17
+_CONSTANT_COLUMN = 1
+_CONSTANT_VALUE = 0.25
+# The leaves scenario 8 names for each family: the ranks, or rho and nu. A
+# batched fit gives them bit for bit (sorts, integer counts and an argmax).
+_COPULA_PARAMETERS = {
+    CopulaFamily.EMPIRICAL_BETA: ("ranks",),
+    _STUDENT_T: ("correlation", "df"),
+}
+# Marginal coefficients of a batched fit agree with the single fit to within
+# 1e-7 of the largest coefficient: the existing Feasible solver's tolerance
+# across batch sizes (contracts/python-api.md § Tolerances, "Batched fit
+# against single fits").
+_COEFFICIENT_RELATIVE_TOLERANCE = 1e-7
+# One condition per fit, as marginal levels of that fit, the patterns taken in
+# turn: scenario 5's and two more for the empirical beta family, and two EQUAL
+# patterns for the Student-t family, which takes no INTERVAL.
+_UNCONDITIONED = (_FREE, 0.0, 1.0)
+_PER_FIT_PATTERNS = {
+    CopulaFamily.EMPIRICAL_BETA: (
+        (
+            (_EQUAL, _EQUAL_LEVEL, 1.0),
+            (_INTERVAL, _INTERVAL_LEVEL, 1.0),
+            _UNCONDITIONED,
+        ),
+        _SECOND_PATTERN,
+        ((_INTERVAL, 0.1, 0.6), _UNCONDITIONED, (_EQUAL, 0.3, 1.0)),
+    ),
+    _STUDENT_T: (
+        ((_EQUAL, _EQUAL_LEVEL, 1.0), _UNCONDITIONED, _UNCONDITIONED),
+        (_UNCONDITIONED, (_EQUAL, 0.5, 1.0), (_EQUAL, 0.3, 1.0)),
+    ),
+}
+_CONDITION_SHAPES = tuple(
+    (f"{family_name}_{shape_name}", family, per_fit)
+    for family_name, family in _FAMILIES
+    for shape_name, per_fit in (
+        ("one_condition_for_all", False),
+        ("one_condition_per_fit", True),
+    )
+)
+_COMPILE_MESSAGE = "Compiling "
+_QUANTILE_STEP = re.compile(r"\bquantile\b")
 
 _NUM_KS_TESTS = (
     len(_IDS)
@@ -2519,6 +2591,310 @@ class StudentTStreamsScenarioTest(parameterized.TestCase):
         edited = _with_repeated_variable_id(self.model.dumps())
         with self.assertRaisesRegex(ValueError, "variable_ids must be distinct"):
             MetalogCopula.loads(edited)
+
+
+def _datasets(seed, num_rows):
+    """Draw 8 datasets of scenario 1's kind: multivariate t rows, mapped.
+
+    Args:
+        seed: The NumPy generator seed.
+        num_rows: The number of rows n of each dataset.
+
+    Returns:
+        np.ndarray: The (8, num_rows, 3) mapped data.
+    """
+    rows = _multivariate_t_rows(seed, _NUM_DATASETS * num_rows, len(_IDS))
+    mapped = _map_columns(rows, _SCENARIO_BOUNDEDNESS)
+    return mapped.reshape(_NUM_DATASETS, num_rows, len(_IDS))
+
+
+@functools.cache
+def _batch_data():
+    """Draw quickstart.md scenario 8's (8, 1000, 3) batch once.
+
+    Returns:
+        np.ndarray: The 8 datasets.
+    """
+    return _datasets(_DATASETS_SEED, _DATASET_NUM_ROWS)
+
+
+def _fit_scenario_entries(data, family):
+    """Fit one dataset, or a batch, with scenario 1's entries and IDs.
+
+    Args:
+        data: The (n, 3) or (B, n, 3) data.
+        family: The copula family.
+
+    Returns:
+        MetalogCopula: The model, batched when the data is.
+    """
+    return fit_copula(data, _SCENARIO_ENTRIES, list(_IDS), family=family)
+
+
+@functools.cache
+def _batched_fit(family):
+    """Fit scenario 8's batch in one call, once for each family.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        MetalogCopula: The batched model of 8 fits.
+    """
+    return _fit_scenario_entries(_batch_data(), family)
+
+
+@functools.cache
+def _individual_fits(family):
+    """Fit each dataset of scenario 8's batch alone, once for each family.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        tuple[MetalogCopula, ...]: The 8 models, in the batch's order.
+    """
+    return tuple(_fit_scenario_entries(data, family) for data in _batch_data())
+
+
+def _member(batched, index):
+    """Return one fit of a batched model: every leaf at one index of its batch axis.
+
+    Args:
+        batched: The batched model.
+        index: The fit's position in the batch.
+
+    Returns:
+        MetalogCopula: That fit, as a model of its own.
+    """
+    return jax.tree.map(lambda leaf: leaf[index], batched)
+
+
+@contextlib.contextmanager
+def _compilations():
+    """Record what JAX compiles inside the block, from ``jax.log_compiles``.
+
+    Yields:
+        list[str]: The log message of each compilation, which names the
+            compiled function and its argument shapes; complete when the block
+            ends.
+    """
+    messages = []
+    handler = logging.Handler()
+    handler.emit = lambda record: messages.append(record.getMessage())
+    logger = logging.getLogger("jax")
+    logger.addHandler(handler)
+    try:
+        with jax.log_compiles():
+            yield messages
+    finally:
+        logger.removeHandler(handler)
+        messages[:] = [m for m in messages if m.startswith(_COMPILE_MESSAGE)]
+
+
+def _takes_same_band_rows(message):
+    """Tell whether a compilation's argument shapes hold the 1,010 rows.
+
+    Args:
+        message: One compilation's log message.
+
+    Returns:
+        bool: Whether an argument has an axis of ``_SAME_BAND_NUM_ROWS``.
+    """
+    return re.search(rf"[\[,]{_SAME_BAND_NUM_ROWS}[,\]]", message) is not None
+
+
+@functools.cache
+def _same_band_compilations(family):
+    """Fit a batch of 1,000 rows, then record what a batch of 1,010 rows compiles.
+
+    JAX's caches are cleared first, so the record doesn't depend on which
+    tests ran before: the marginal quantile step is the same for both
+    families, and would otherwise compile for the first one recorded only.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        tuple[str, ...]: The compilation messages of the second fit.
+    """
+    jax.clear_caches()
+    _fit_scenario_entries(_batch_data(), family)
+    same_band = _datasets(_SAME_BAND_DATASETS_SEED, _SAME_BAND_NUM_ROWS)
+    with _compilations() as compiled:
+        _fit_scenario_entries(same_band, family)
+    return tuple(compiled)
+
+
+def _with_one_nan(data):
+    """Put one NaN in one dataset of a batch.
+
+    Args:
+        data: The (8, n, 3) batch, changed in place.
+    """
+    data[_FAILING_DATASET, _NAN_ROW, -1] = np.nan
+
+
+def _with_one_constant_column(data):
+    """Make column 1 of one dataset of a batch constant.
+
+    Args:
+        data: The (8, n, 3) batch, changed in place.
+    """
+    data[_FAILING_DATASET, :, _CONSTANT_COLUMN] = _CONSTANT_VALUE
+
+
+def _shared_condition(family, batched):
+    """Return one (3,) condition for every fit of the batch: scenario 5's.
+
+    Args:
+        family: The copula family.
+        batched: The batched model.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: Column 0 EQUAL at 14 and, for
+            the empirical beta family, column 1 an INTERVAL above the first
+            fit's 0.9 quantile; for the Student-t family, columns 1 and 2 FREE.
+    """
+    if family == _STUDENT_T:
+        return _scenario_equal_condition()
+    return _scenario_condition(_member(batched, 0), _SCENARIO_EQUAL_VALUE)
+
+
+def _per_fit_conditions(family, batched):
+    """Return an (8, 3) condition: one per fit, at that fit's marginal levels.
+
+    Args:
+        family: The copula family, which sets the patterns taken in turn.
+        batched: The batched model.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: The modes, lower and upper
+            arrays ``condition`` takes, each of shape (8, 3).
+    """
+    patterns = itertools.cycle(_PER_FIT_PATTERNS[family])
+    conditions = [
+        _level_condition(_member(batched, b), next(patterns))
+        for b in range(_NUM_DATASETS)
+    ]
+    modes, lower, upper = (np.stack(parts) for parts in zip(*conditions, strict=True))
+    return modes, lower, upper
+
+
+class BatchingScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 8: 8 datasets fitted in one call, both families."""
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_each_slice_has_the_copula_parameters_of_its_own_fit(self, family):
+        """Each slice's ranks, or correlation and nu, are its dataset's, bit for bit."""
+        batched = _batched_fit(family)
+        for b, alone in enumerate(_individual_fits(family)):
+            for name in _COPULA_PARAMETERS[family]:
+                np.testing.assert_array_equal(
+                    getattr(batched, name)[b],
+                    getattr(alone, name),
+                    err_msg=f"{name} of dataset {b}",
+                )
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_each_slice_has_the_marginal_coefficients_of_its_own_fit(self, family):
+        """Each slice's coefficients are within 1e-7 of the largest coefficient."""
+        batched = _batched_fit(family)
+        for b, alone in enumerate(_individual_fits(family)):
+            for j, expected in enumerate(alone.marginals):
+                scale = float(jnp.max(jnp.abs(expected.a)))
+                np.testing.assert_allclose(
+                    batched.marginals[j].a[b],
+                    expected.a,
+                    rtol=0,
+                    atol=_COEFFICIENT_RELATIVE_TOLERANCE * scale,
+                    err_msg=f"column {j} of dataset {b}",
+                )
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_new_row_count_in_the_band_compiles_no_copula_kernel(self, family):
+        """A batch of 1,010 rows after one of 1,000 compiles no copula kernel.
+
+        The copula's kernels (ranks, tau-b, the profile likelihood) read the
+        rows padded to 1,024, so the fit at n = 1,000 compiled them. What may
+        compile takes an array of the unpadded 1,010 rows: the marginal
+        quantile step, and the steps on the data before it is padded.
+        """
+        compiled = _same_band_compilations(family)
+        reads_padded_rows = [m for m in compiled if not _takes_same_band_rows(m)]
+        self.assertEqual(reads_padded_rows, [])
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_new_row_count_compiles_the_marginal_quantile_step(self, family):
+        """Each column's quantile step does compile for the new n (FR-012)."""
+        compiled = _same_band_compilations(family)
+        quantile_steps = [
+            m for m in compiled if _QUANTILE_STEP.search(m) and _takes_same_band_rows(m)
+        ]
+        self.assertNotEmpty(quantile_steps)
+
+    @parameterized.named_parameters(
+        (f"{family_name}_{case_name}", family, spoil, message)
+        for family_name, family in _FAMILIES
+        for case_name, spoil, message in (
+            ("one_nan", _with_one_nan, "finite"),
+            (
+                "one_constant_column",
+                _with_one_constant_column,
+                rf"column {_CONSTANT_COLUMN}\b",
+            ),
+        )
+    )
+    def test_one_bad_dataset_fails_the_batch_with_its_own_error(
+        self, family, spoil, message
+    ):
+        """The batch raises what the bad dataset raises alone, and returns no model.
+
+        A constant column's error names the column, for both families.
+        """
+        data = _batch_data().copy()
+        spoil(data)
+        with self.assertRaisesRegex(ValueError, message) as alone:
+            _fit_scenario_entries(data[_FAILING_DATASET], family)
+        with self.assertRaisesRegex(ValueError, message) as in_batch:
+            _fit_scenario_entries(data, family)
+        # checkify.JaxRuntimeError is a ValueError too, so compare the exact
+        # types: the batch raises the plain ValueError the dataset raises alone
+        self.assertIs(type(in_batch.exception), type(alone.exception))
+
+    @parameterized.named_parameters(*_CONDITION_SHAPES)
+    def test_condition_on_the_batch_matches_each_fit_conditioned_alone(
+        self, family, per_fit
+    ):
+        """One (3,) condition, or an (8, 3) array of them, conditions all 8 fits.
+
+        Each slice of the batched scenario is held to that fit of the batch,
+        conditioned alone on its own condition: ``ppf`` and ``rvs`` within the
+        relative 1e-8 of a batch of conditions (contracts/python-api.md
+        § Tolerances), and every sample satisfying the condition. The batched
+        scenario's leaves carry the batch axis, so it's used through jax.vmap.
+        """
+        batched = _batched_fit(family)
+        make_condition = _per_fit_conditions if per_fit else _shared_condition
+        condition = make_condition(family, batched)
+        probabilities = jnp.asarray(
+            _probability_rows(_INTERIOR_PROBABILITIES, len(_IDS))
+        )
+        rv_params = _rv_params(_BATCH_NUM_DRAWS)
+
+        scenario = batched.condition(*condition)
+        quantiles = jax.vmap(lambda one: one.ppf(probabilities))(scenario)
+        samples = jax.vmap(lambda one: one.rvs(rv_params))(scenario)
+
+        each_fit = (
+            np.broadcast_to(part, (_NUM_DATASETS, len(_IDS))) for part in condition
+        )
+        for b, own in enumerate(zip(*each_fit, strict=True)):
+            alone = _member(batched, b).condition(*own)
+            message = f"dataset {b}"
+            _assert_quantiles_match(quantiles[b], alone.ppf(probabilities), message)
+            _assert_quantiles_match(samples[b], alone.rvs(rv_params), message)
+            _assert_samples_satisfy(self, np.asarray(samples[b]), *own)
 
 
 if __name__ == "__main__":
