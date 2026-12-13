@@ -1121,6 +1121,84 @@ class CompilationTest(absltest.TestCase):
         self.assertEqual(jitted._cache_size(), 1)
 
 
+def _eager_conditions(model, names):
+    """The (d,) arrays of named conditions, and the (K, d) batch of them all.
+
+    Args:
+        model: The model whose marginals map the conditions.
+        names: Keys of ``_CONDITIONS``, each for a d-column condition.
+
+    Returns:
+        tuple: One (modes, lower, upper) JAX triple per name, then the triple
+        of their (K, d) stack.
+    """
+    singles = [
+        tuple(jnp.asarray(array) for array in _condition(model.marginals, spec))
+        for spec in (_CONDITIONS[name] for name in names)
+    ]
+    return singles, tuple(jnp.stack(arrays) for arrays in zip(*singles, strict=True))
+
+
+def _use_every_evaluator(scenario, model):
+    """Run every conditional evaluator and the sampler on a scenario.
+
+    Args:
+        scenario: The conditioned scenario.
+        model: Its model, whose marginals map the query grid.
+
+    Returns:
+        list[jax.Array]: The results, computed.
+    """
+    x = jnp.asarray(_grid_values(model))
+    p = jnp.asarray(_probabilities(_PROBABILITIES, model.dim))
+    results = [scenario.logpdf(x), scenario.pdf(x), scenario.cdf(x), scenario.ppf(p)]
+    return jax.block_until_ready([*results, scenario.rvs(_jax_params(_STREAM_SIZE))])
+
+
+class EagerCompilationTest(absltest.TestCase):
+    """A direct call with new values compiles nothing (FR-012, SC-007).
+
+    Each test runs a direct call once, then again with a new pattern of modes
+    and new values, and reads ``jax.log_compiles`` across the second call.
+    """
+
+    _NAMES = (
+        "d4_equal_interval_free_free",
+        "d4_interval_equal_free_interval",
+        "d4_free_free_interval_equal",
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the tie-free d = 4 model and three of its conditions."""
+        super().setUpClass()
+        cls.model = _model(_ranks(4))
+        cls.singles, cls.batch = _eager_conditions(cls.model, cls._NAMES)
+
+    def test_second_condition_compiles_nothing(self):
+        """A second condition, new modes and values, compiles nothing."""
+        jax.block_until_ready(self.model.condition(*self.singles[0]))
+        with _compilations() as compiled:
+            jax.block_until_ready(self.model.condition(*self.singles[1]))
+        self.assertEqual(compiled, [])
+
+    def test_second_batch_of_conditions_compiles_nothing(self):
+        """A second (K, d) batch, its rows reordered, compiles nothing."""
+        jax.block_until_ready(self.model.condition(*self.batch))
+        rolled = tuple(jnp.roll(array, 1, axis=0) for array in self.batch)
+        with _compilations() as compiled:
+            jax.block_until_ready(self.model.condition(*rolled))
+        self.assertEqual(compiled, [])
+
+    def test_evaluators_on_a_second_scenario_compile_nothing(self):
+        """Every evaluator on a second scenario with new values compiles nothing."""
+        _use_every_evaluator(self.model.condition(*self.singles[0]), self.model)
+        second = self.model.condition(*self.singles[2])
+        with _compilations() as compiled:
+            _use_every_evaluator(second, self.model)
+        self.assertEqual(compiled, [])
+
+
 class WorkingMemoryTest(parameterized.TestCase):
     """Working memory doesn't grow with the queries, nor with rows for logpdf.
 

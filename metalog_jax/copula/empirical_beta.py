@@ -739,6 +739,7 @@ def _column_log_tails(
     return log_lower, log_upper
 
 
+@jax.jit
 def _log_beta_tails(
     model: "EmpiricalBetaMetalogCopula", t: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
@@ -749,6 +750,11 @@ def _log_beta_tails(
     log(1 - I_u) at its rank's lattice index 2 (R_ij - 1). An infinite logit
     gives the exact ends, log (0, 1) at -inf and log (1, 0) at +inf; the
     chain runs at the logit capped to +-``_LogitScale.BOUND``.
+
+    The function is compiled once per shape and kept, so a direct
+    ``condition`` with new values compiles nothing: ``lax.map`` compiles the
+    function it is given each time it is given a new one, and a function
+    defined inside an eager caller is a new one on every call.
 
     Args:
         model: The empirical beta model.
