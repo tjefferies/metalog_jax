@@ -25,7 +25,8 @@ two patterns (FR-022), working memory (FR-015) and ``jax.eval_shape``. The tail
 and boundary classes at the end check the support at the bounds, partial
 overlap, rejected conditions (FR-025), and accuracy and validity under tail
 intervals (FR-023). The batch classes last check (K, d) conditions against
-the K conditions one at a time (FR-022).
+the K conditions one at a time, and (d,) and (B, d) conditions on a batched
+model of B fits against each fit conditioned alone (FR-022, FR-011).
 
 Row weights are compared after normalization, log_weights - log_normalizer:
 the reference's raw weights include log(1/n), and the scenario's needn't.
@@ -2083,18 +2084,20 @@ def _batch_slice(batched, k):
     return jax.tree.map(lambda leaf: leaf[k], batched)
 
 
-def _assert_quantiles_match(actual, expected, err_msg=""):
-    """Quantiles within a relative 1e-8 of each column's largest magnitude.
+def _assert_quantiles_match(actual, expected, err_msg="", *, rtol=_PPF_RTOL):
+    """Quantiles within a relative tolerance of each column's largest magnitude.
 
     Args:
         actual: (..., d) quantiles.
         expected: (..., d) quantiles.
         err_msg: Context for a failure.
+        rtol: The tolerance, relative to the column's largest magnitude; the
+            conditional quantiles' 1e-8 by default.
     """
     expected = np.asarray(expected)
     scale = np.max(np.abs(expected.reshape(-1, expected.shape[-1])), axis=0)
     error = np.abs(np.asarray(actual) - expected)
-    bound = _PPF_RTOL * scale + np.finfo(np.float64).tiny
+    bound = rtol * scale + np.finfo(np.float64).tiny
     np.testing.assert_array_less(
         error, np.broadcast_to(bound, error.shape), err_msg=err_msg
     )
@@ -2310,6 +2313,316 @@ class BatchEdgeCaseTest(absltest.TestCase):
             with self.subTest(field=field):
                 np.testing.assert_array_equal(getattr(batched, field), given)
         self._assert_slices_match(batched, _BATCH_CONDITIONS, self.singles)
+
+
+# Batched models (FR-022, FR-011, contracts/python-api.md § condition): B = 3
+# datasets of 200 rows and d = 3 columns, fitted into one model whose leaves
+# carry a leading B axis. Column 0 is normal and column 1 lognormal, each
+# fitted per dataset, so their coefficients differ from fit to fit; column 2
+# is normal and takes a supplied marginal, the same for every fit.
+_FIT_BATCH_SEED = 20261213
+_FIT_BATCH_SIZE = 3
+_FIT_BATCH_DIM = 3
+_LOGNORMAL_COLUMN = 1
+# The two documented ways to a batched model (research.md R16): fit_copula on
+# (B, n, d) data, and jax.vmap of the 2-D fit over the data.
+_BATCH_FIT = "fit_copula_batch"
+_VMAPPED_FIT = "vmapped_fit"
+# Conditions on each variable's own scale, valid for every fit. Row b is fit
+# b's condition in the (B, d) case, and row 0 is the (d,) condition every fit
+# shares. Across the rows each column is EQUAL, INTERVAL and FREE. Entries a
+# mode ignores are 0.
+_FIT_BATCH_MODES = np.array(
+    [[_EQUAL, _INTERVAL, _FREE], [_FREE, _EQUAL, _INTERVAL], [_INTERVAL, _FREE, _EQUAL]]
+)
+_FIT_BATCH_LOWER = np.array([[0.3, 0.5, 0.0], [0.0, 1.2, -np.inf], [-0.5, 0.0, -0.2]])
+_FIT_BATCH_UPPER = np.array([[0.0, 2.0, 0.0], [0.0, 0.0, 0.4], [np.inf, 0.0, 0.0]])
+_SHARED = "shared"
+_PER_FIT = "per_fit"
+_FIT_BATCH_CASES = tuple(
+    (f"{route}_{shape}", route, shape)
+    for route, shape in itertools.product(
+        (_BATCH_FIT, _VMAPPED_FIT), (_SHARED, _PER_FIT)
+    )
+)
+# A slice of a batched model is held to its dataset fitted alone within the
+# tolerances FR-011 gives a batched fit (contracts/python-api.md § Tolerances,
+# "Batched fit against single fits"), not within the conditionals' own rows:
+# the marginal coefficients agree only to 1e-7 of the largest coefficient.
+# - logpdf: the absolute 1e-8 of every log density, _LOG_DENSITY_ATOL;
+# - ppf and rvs: a quantile is linear in its marginal's coefficients, so it
+#   follows them: 1e-7 of the column's largest magnitude, times 10 for the sum
+#   of the five basis terms;
+# - cdf: a conditional CDF reads the marginal's CDF, the inverse of that
+#   quantile function, so a probability moves as the quantiles do.
+# With jax.vmap of the 2-D fit and of the single-condition path, every output
+# differed from its fit conditioned alone by less than 1e-13.
+_FIT_BATCH_QUANTILE_RTOL = 1e-6
+_FIT_BATCH_CDF_ATOL = 1e-6
+
+
+@functools.cache
+def _fit_batch_data():
+    """The (B, n, d) batch of equicorrelated datasets, on the variables' scales.
+
+    Returns:
+        np.ndarray: Normal columns with correlation 0.8 between every pair in
+        each dataset, with column 1 exponentiated.
+    """
+    rng = np.random.default_rng(_FIT_BATCH_SEED)
+    shared = rng.standard_normal((_FIT_BATCH_SIZE, _NUM_ROWS, 1))
+    own = rng.standard_normal((_FIT_BATCH_SIZE, _NUM_ROWS, _FIT_BATCH_DIM))
+    data = np.sqrt(_DEPENDENCE) * shared + np.sqrt(1.0 - _DEPENDENCE) * own
+    data[..., _LOGNORMAL_COLUMN] = np.exp(data[..., _LOGNORMAL_COLUMN])
+    return data
+
+
+def _fit_batch_entries():
+    """The marginal entries of the batch's columns.
+
+    Returns:
+        tuple: Parameters to fit an unbounded and a lower-bounded marginal per
+        dataset, and the shared unbounded marginal, supplied to every fit.
+    """
+    return (
+        _marginal_parameters(MetalogBoundedness.UNBOUNDED),
+        _marginal_parameters(MetalogBoundedness.STRICTLY_LOWER_BOUND),
+        _marginals()[1],
+    )
+
+
+def _fit_one(data):
+    """Fit the empirical beta model of one (n, d) dataset of the batch.
+
+    Args:
+        data: The dataset.
+
+    Returns:
+        EmpiricalBetaMetalogCopula: The model.
+    """
+    return fit_copula(data, _fit_batch_entries(), _IDS[:_FIT_BATCH_DIM])
+
+
+@functools.cache
+def _fit_batch_model(route):
+    """The batched model of the B datasets, built once for each route.
+
+    Args:
+        route: ``_BATCH_FIT`` for ``fit_copula`` on the (B, n, d) data, or
+            ``_VMAPPED_FIT`` for ``jax.vmap`` of the 2-D fit over the data.
+
+    Returns:
+        EmpiricalBetaMetalogCopula: The model, every leaf with a leading B axis.
+    """
+    data = jnp.asarray(_fit_batch_data())
+    if route == _BATCH_FIT:
+        return fit_copula(data, _fit_batch_entries(), _IDS[:_FIT_BATCH_DIM])
+    return jax.vmap(_fit_one)(data)
+
+
+@functools.cache
+def _fit_batch_singles():
+    """Each dataset of the batch fitted alone, once.
+
+    Returns:
+        tuple[EmpiricalBetaMetalogCopula, ...]: The B models.
+    """
+    return tuple(_fit_one(jnp.asarray(data)) for data in _fit_batch_data())
+
+
+def _fit_batch_condition(shape):
+    """The condition arrays given to ``condition`` on the batched model.
+
+    Args:
+        shape: ``_SHARED`` for (d,) arrays, or ``_PER_FIT`` for (B, d) arrays.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: (modes, lower, upper).
+    """
+    arrays = (_FIT_BATCH_MODES, _FIT_BATCH_LOWER, _FIT_BATCH_UPPER)
+    return tuple(field[0] for field in arrays) if shape == _SHARED else arrays
+
+
+def _fit_batch_rows(shape):
+    """The condition of each fit: the given arrays, one row per fit.
+
+    Args:
+        shape: ``_SHARED`` or ``_PER_FIT``.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: (modes, lower, upper), each
+        (B, d); the shared condition is repeated for every fit.
+    """
+    return tuple(
+        np.broadcast_to(field, (_FIT_BATCH_SIZE, _FIT_BATCH_DIM))
+        for field in _fit_batch_condition(shape)
+    )
+
+
+@functools.cache
+def _fit_batch_scenario(route, shape):
+    """The batched model conditioned in one call, built once.
+
+    Args:
+        route: The batched model's route, as for ``_fit_batch_model``.
+        shape: ``_SHARED`` or ``_PER_FIT``.
+
+    Returns:
+        EmpiricalBetaConditionalMetalogCopula: The batched scenario.
+    """
+    modes, lower, upper = _fit_batch_condition(shape)
+    return _fit_batch_model(route).condition(
+        jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper)
+    )
+
+
+@functools.cache
+def _fit_batch_single_scenarios(shape):
+    """Each fit conditioned alone on its own (d,) condition, built once.
+
+    Args:
+        shape: ``_SHARED`` or ``_PER_FIT``.
+
+    Returns:
+        tuple[EmpiricalBetaConditionalMetalogCopula, ...]: The B scenarios.
+    """
+    rows = zip(*_fit_batch_rows(shape), strict=True)
+    return tuple(
+        single.condition(jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper))
+        for single, (modes, lower, upper) in zip(
+            _fit_batch_singles(), rows, strict=True
+        )
+    )
+
+
+@functools.cache
+def _fit_batch_points(shape):
+    """Each single scenario's quantiles at interior probabilities, stacked.
+
+    Args:
+        shape: ``_SHARED`` or ``_PER_FIT``.
+
+    Returns:
+        jax.Array: (B, m, d) points inside each fit's conditioned support.
+    """
+    p = jnp.asarray(_probabilities(_INTERIOR_PROBABILITIES, _FIT_BATCH_DIM))
+    return jnp.stack([single.ppf(p) for single in _fit_batch_single_scenarios(shape)])
+
+
+def _fit_batch_outputs():
+    """The evaluations compared between a batched scenario and each fit's.
+
+    The logpdf and cdf points differ per fit (each fit's own interior
+    quantiles), so they come as a second, batched argument; ppf and rvs share
+    their probabilities and their seed across the fits.
+
+    Returns:
+        dict[str, Callable]: Each output as a function of (scenario, points).
+    """
+    p = jnp.asarray(_probabilities(_PROBABILITIES, _FIT_BATCH_DIM))
+    rv_params = _jax_params(_STREAM_SIZE)
+    return {
+        "logpdf": lambda scenario, points: scenario.logpdf(points),
+        "cdf": lambda scenario, points: scenario.cdf(points),
+        "ppf": lambda scenario, _: scenario.ppf(p),
+        "rvs": lambda scenario, _: scenario.rvs(rv_params),
+    }
+
+
+class BatchedModelTest(parameterized.TestCase):
+    """A batched model of B fits conditioned in one call, against each fit alone.
+
+    ``condition`` takes (d,) arrays, one condition shared by every fit, or
+    (B, d) arrays, row b for fit b. Either way every leaf of the scenario, the
+    stored condition and the parent's included, carries the leading B axis, so
+    the scenario is used through ``jax.vmap`` over itself, and slice b matches
+    fit b conditioned alone on its (d,) condition.
+    """
+
+    @parameterized.named_parameters(*_FIT_BATCH_CASES)
+    def test_every_leaf_has_the_leading_fit_axis(self, route, shape):
+        """Each leaf is the single scenario's leaf with a leading B axis."""
+        batched = _fit_batch_scenario(route, shape)
+        self.assertIsInstance(
+            batched, empirical_beta.EmpiricalBetaConditionalMetalogCopula
+        )
+        single = _fit_batch_single_scenarios(shape)[0]
+        _assert_leading_axis(self, batched, single, _FIT_BATCH_SIZE)
+
+    @parameterized.named_parameters(*_FIT_BATCH_CASES)
+    def test_slices_store_their_condition_and_their_fit(self, route, shape):
+        """Slice b stores fit b's condition, as given, and fit b of the model."""
+        batched = _fit_batch_scenario(route, shape)
+        rows = _fit_batch_rows(shape)
+        for field, given in zip(_CONDITION_FIELDS, rows, strict=True):
+            with self.subTest(field=field):
+                np.testing.assert_array_equal(getattr(batched, field), given)
+        model = _fit_batch_model(route)
+        for b in range(_FIT_BATCH_SIZE):
+            with self.subTest(b=b):
+                _assert_trees_identical(
+                    _batch_slice(batched.parent, b), _batch_slice(model, b)
+                )
+
+    @parameterized.named_parameters(*_FIT_BATCH_CASES)
+    def test_vmapped_outputs_match_each_fit_conditioned_alone(self, route, shape):
+        """logpdf, cdf, ppf and rvs of slice b match fit b conditioned alone."""
+        batched = _fit_batch_scenario(route, shape)
+        points = _fit_batch_points(shape)
+        outputs = _fit_batch_outputs()
+        batched_outputs = {
+            name: np.asarray(jax.vmap(output)(batched, points))
+            for name, output in outputs.items()
+        }
+        for b, single in enumerate(_fit_batch_single_scenarios(shape)):
+            expected = {
+                name: np.asarray(output(single, points[b]))
+                for name, output in outputs.items()
+            }
+            with self.subTest(b=b, output="logpdf"):
+                self.assertTrue(np.all(np.isfinite(expected["logpdf"])))
+                np.testing.assert_allclose(
+                    batched_outputs["logpdf"][b],
+                    expected["logpdf"],
+                    rtol=0,
+                    atol=_LOG_DENSITY_ATOL,
+                )
+            with self.subTest(b=b, output="cdf"):
+                np.testing.assert_allclose(
+                    batched_outputs["cdf"][b],
+                    expected["cdf"],
+                    rtol=0,
+                    atol=_FIT_BATCH_CDF_ATOL,
+                )
+            for name in ("ppf", "rvs"):
+                with self.subTest(b=b, output=name):
+                    _assert_quantiles_match(
+                        batched_outputs[name][b],
+                        expected[name],
+                        err_msg=name,
+                        rtol=_FIT_BATCH_QUANTILE_RTOL,
+                    )
+
+    @parameterized.named_parameters(*_FIT_BATCH_CASES)
+    def test_vmapped_rvs_is_identical_to_each_slice_sampled_alone(self, route, shape):
+        """jax.vmap of rvs samples each slice as that slice samples alone."""
+        batched = _fit_batch_scenario(route, shape)
+        rv_params = _jax_params(_STREAM_SIZE)
+        samples = jax.vmap(lambda scenario: scenario.rvs(rv_params))(batched)
+        self.assertEqual(samples.shape, (_FIT_BATCH_SIZE, _STREAM_SIZE, _FIT_BATCH_DIM))
+        for b in range(_FIT_BATCH_SIZE):
+            with self.subTest(b=b):
+                # jax.vmap samples each member alone (research.md R22)
+                np.testing.assert_array_equal(
+                    samples[b], _batch_slice(batched, b).rvs(rv_params)
+                )
+
+    @parameterized.named_parameters(*_FIT_BATCH_CASES)
+    def test_dumps_of_the_batched_scenario_raises_value_error(self, route, shape):
+        """A scenario of a batched model can't be serialized."""
+        batched = _fit_batch_scenario(route, shape)
+        with self.assertRaises(ValueError):
+            batched.dumps()
 
 
 if __name__ == "__main__":
