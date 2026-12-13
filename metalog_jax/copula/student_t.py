@@ -32,9 +32,12 @@ Functions:
     _is_valid_correlation: The positive definiteness check that fit and load share (private).
     _higham_projection: Higham's nearest correlation matrix (private).
     _floor_eigenvalues: Raise eigenvalues to the floor, keep a unit diagonal (private).
+    _kept_correlation: A valid correlation matrix, unchanged (private).
+    _repaired_correlation: The Higham projection, then the eigenvalue floor (private).
     _estimate_correlation: The tau_b matrix to the stored correlation and ``projected`` (private).
     _multivariate_t_log_density: A centered multivariate t log density (private).
     _copula_log_density: The t copula log density at t quantiles (private).
+    _grid_log_likelihoods: The log likelihood of each grid nu from its quantiles (private).
     _df_profile: The profile log likelihood of every grid nu (private).
     _profile_df: nu-hat, the argmax of the profile likelihood (private).
     _limits_from_logits: The t-scale upper limits of a block of logits (private).
@@ -342,13 +345,41 @@ def _floor_eigenvalues(matrix: jax.Array) -> jax.Array:
     return _with_unit_diagonal((rescaled + rescaled.T) / 2)
 
 
+def _kept_correlation(matrix: jax.Array) -> jax.Array:
+    """Return a valid correlation matrix as it is: one branch of the repair.
+
+    Args:
+        matrix: The (d, d) correlation matrix.
+
+    Returns:
+        jax.Array: ``matrix``, unchanged.
+    """
+    return matrix
+
+
+def _repaired_correlation(matrix: jax.Array) -> jax.Array:
+    """Return the repair of a matrix that isn't a valid correlation matrix.
+
+    ``_higham_projection``, then ``_floor_eigenvalues`` (research.md R8).
+
+    Args:
+        matrix: The (d, d) symmetric matrix with a unit diagonal.
+
+    Returns:
+        jax.Array: The (d, d) repaired correlation matrix.
+    """
+    return _floor_eigenvalues(_higham_projection(matrix))
+
+
 def _estimate_correlation(tau: ArrayLike) -> tuple[jax.Array, jax.Array]:
     """Return the stored correlation estimate and ``projected`` from tau_b.
 
     rho = sin(pi tau_b / 2) is kept as it is if ``_is_valid_correlation``
-    passes. Otherwise it is repaired by ``_higham_projection`` and
-    ``_floor_eigenvalues``, chosen by ``lax.cond``, and ``projected`` is True.
-    Under ``jax.vmap`` both branches run and the right one is selected.
+    passes. Otherwise it is repaired by ``_repaired_correlation``, chosen by
+    ``lax.cond``, and ``projected`` is True. Under ``jax.vmap`` both branches
+    run and the right one is selected. The branches are module-level functions:
+    ``lax.cond`` compiles the functions it is given each time it is given new
+    ones, and a lambda written here would be a new one on every eager call.
 
     Args:
         tau: The (d, d) Kendall tau-b matrix, as ``_ranks.kendall_tau_b``
@@ -375,9 +406,7 @@ def _estimate_correlation(tau: ArrayLike) -> tuple[jax.Array, jax.Array]:
     """
     rho = _correlation_from_tau(tau)
     valid = _is_valid_correlation(rho)
-    correlation = lax.cond(
-        valid, lambda m: m, lambda m: _floor_eigenvalues(_higham_projection(m)), rho
-    )
+    correlation = lax.cond(valid, _kept_correlation, _repaired_correlation, rho)
     return correlation, jnp.logical_not(valid)
 
 
@@ -491,6 +520,46 @@ def _half_lattice_quantiles(
     return t_ppf(df_grid[:, None], u[None, :])
 
 
+@jax.jit
+def _grid_log_likelihoods(
+    grid: tuple[jax.Array, jax.Array],
+    half_index: jax.Array,
+    mirrored: jax.Array,
+    real: jax.Array,
+    cholesky: jax.Array,
+) -> jax.Array:
+    """Return the copula log likelihood of each grid nu from its t quantiles.
+
+    ``lax.map`` runs one nu at a time, so the working memory is O(n_pad d).
+    The function is compiled once per shape and kept, so a fit of new values
+    compiles nothing: ``lax.map`` compiles the function it is given each time
+    it is given a new one, and a function defined inside an eager caller is a
+    new one on every call.
+
+    Args:
+        grid: The (G,) degrees of freedom, and each one's (n_pad,) t quantiles
+            on the lower half lattice, as a (G, n_pad) array.
+        half_index: The (n_pad, d) index of each cell's quantile on the half
+            lattice.
+        mirrored: The (n_pad, d) booleans, True where a cell lies in the upper
+            half, whose quantile is the negative of the indexed one.
+        real: The (n_pad, 1) booleans, True on the real rows.
+        cholesky: The (d, d) lower Cholesky factor of the correlation.
+
+    Returns:
+        jax.Array: The (G,) float64 log likelihoods, in grid order.
+    """
+
+    def log_likelihood(pair: tuple[jax.Array, jax.Array]) -> jax.Array:
+        df, quantiles = pair
+        cells = quantiles[half_index]
+        cells = jnp.where(real, jnp.where(mirrored, -cells, cells), 0.0)
+        rows = _copula_log_density(cells, cholesky, df)
+        return jnp.sum(jnp.where(real[:, 0], rows, 0.0))
+
+    return lax.map(log_likelihood, grid)
+
+
 def _df_profile(
     ranks: ArrayLike, num_rows: ArrayLike, correlation: ArrayLike
 ) -> jax.Array:
@@ -539,14 +608,9 @@ def _df_profile(
     half_index = jnp.clip(half_index, 0, num_padded_rows - 1)
     real = (jnp.arange(num_padded_rows) < num_rows)[:, None]
     cholesky = jnp.linalg.cholesky(jnp.asarray(correlation, dtype=jnp.float64))
-
-    def log_likelihood(df: jax.Array, quantiles: jax.Array) -> jax.Array:
-        cells = quantiles[half_index]
-        cells = jnp.where(real, jnp.where(mirrored, -cells, cells), 0.0)
-        rows = _copula_log_density(cells, cholesky, df)
-        return jnp.sum(jnp.where(real[:, 0], rows, 0.0))
-
-    return lax.map(lambda pair: log_likelihood(*pair), (df_grid, half_quantiles))
+    return _grid_log_likelihoods(
+        (df_grid, half_quantiles), half_index, mirrored, real, cholesky
+    )
 
 
 def _profile_df(

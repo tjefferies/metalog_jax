@@ -35,6 +35,7 @@ import functools
 import logging
 import re
 from typing import NamedTuple
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -51,6 +52,7 @@ from metalog_jax.base import (
     MetalogRandomVariableParameters,
     SPTMetalogParameters,
 )
+from metalog_jax.copula import fit as fit_module
 from metalog_jax.copula._ranks import padded_row_count
 from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
 from metalog_jax.copula.enums import CopulaFamily, DependenceEstimator
@@ -864,6 +866,23 @@ class BatchedFitTest(parameterized.TestCase):
             _assert_copula_parameters_identical(sliced, expected)
             _assert_coefficients_match(sliced.marginals, expected.marginals)
 
+    def test_batch_under_vmap_over_df_matches_each_df(self):
+        """With only df traced, the batch is still each dataset's fit at that df."""
+        data = _batch_data()[:2, :_NUM_ROWS]
+        degrees = (3.0, 8.5)
+
+        def fit_at(df):
+            return fit_copula(
+                data, _batch_entries(), _IDS, family=CopulaFamily.STUDENT_T, df=df
+            )
+
+        mapped = jax.vmap(fit_at)(jnp.asarray(degrees))
+        for i, df in enumerate(degrees):
+            expected = fit_at(df)
+            for b in range(data.shape[0]):
+                sliced = _member(_member(mapped, i), b)
+                _assert_copula_parameters_identical(sliced, _member(expected, b))
+
     @parameterized.named_parameters(*_FAMILIES)
     def test_vmapped_logpdf_matches_each_fit(self, family):
         """jax.vmap of logpdf over the batched model gives each fit's density."""
@@ -966,6 +985,25 @@ class BatchedFitRaisesTest(parameterized.TestCase):
         # checkify.JaxRuntimeError is a ValueError, so compare the exact types:
         # a value check that raises ValueError alone raises it for the batch
         self.assertIs(type(in_batch.exception), type(alone.exception))
+
+    def test_a_batch_error_no_dataset_gives_alone_still_fails_the_batch(self):
+        """If every dataset passes alone, the batch's own error is raised."""
+        fit_marginals = fit_module._dataset_marginals
+
+        def failing_only_in_a_batch(data, entries):
+            # Stands for a certificate on its edge, which the solver's rounding
+            # in a batch can fail while the dataset alone passes
+            if isinstance(data, jax.core.Tracer):
+                raise checkify.JaxRuntimeError("fails only in a batch")
+            return fit_marginals(data, entries)
+
+        with (
+            mock.patch.object(
+                fit_module, "_dataset_marginals", failing_only_in_a_batch
+            ),
+            self.assertRaisesRegex(checkify.JaxRuntimeError, "fails only in a batch"),
+        ):
+            fit_copula(_batch_data(), _UNBOUNDED, _IDS)
 
     @parameterized.named_parameters(*_FAMILIES)
     def test_one_failing_dataset_is_a_checkify_error_under_jit(self, family):

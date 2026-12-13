@@ -9,9 +9,11 @@ power-of-two row count so every n in one band shares a compiled shape, and two
 per-model constants that the kernels read: each row's sum of log beta functions
 and the rank lattice's constants (research.md R6, R21).
 
-Every model is built through ``EmpiricalBetaMetalogCopula.from_ranks``, which
-``fit_copula`` and ``loads`` both call, so the ranks of a fit and of a
-hand-edited file go through the same checks (FR-026).
+Every model is built through one constructor: ``loads`` calls
+``EmpiricalBetaMetalogCopula.from_ranks`` with unpadded ranks, which pads them
+for ``_from_padded_ranks``, and ``fit_copula`` hands that one its padded ranks.
+So the ranks of a fit and of a hand-edited file go through the same checks
+(FR-026).
 
 ``EmpiricalBetaMetalogCopula.condition`` gives an
 ``EmpiricalBetaConditionalMetalogCopula``: the same mixture over the rows, with
@@ -38,7 +40,7 @@ Functions:
     _is_json_int: Whether a parsed JSON value is an integer, not a bool (private).
     _is_json_number: Whether a parsed JSON value is a number, not a bool (private).
     _check_saved_ranks_shape: Check saved ranks are num_rows rows of d numbers (private).
-    _validate_ranks: Check that unpadded ranks are average ranks (private).
+    _validate_ranks: Check that padded ranks are average ranks (private).
     _log_beta_norm: Each row's sum of betaln(R, n + 1 - R) over its columns (private).
     _fold_row_tiles: Fold a step over fixed-size tiles of a model's rows (private).
     _logsumexp_update: One step of an online logsumexp over row tiles (private).
@@ -204,17 +206,19 @@ def _check_saved_ranks_shape(ranks: object, num_rows: object, dim: int) -> None:
         )
 
 
-def _validate_ranks(ranks: jax.Array) -> None:
-    """Check that unpadded ranks are the average ranks of n rows of data.
+def _validate_ranks(ranks: jax.Array, num_rows: int) -> None:
+    """Check that padded ranks are the average ranks of n rows of data.
 
-    Each rank must be finite and a multiple of 1/2 from 1 to n, and each column
-    must sum to n(n + 1)/2, as average ranks do. Ranks that are multiples of 1/2
-    sum exactly in float64, so the column sums are compared exactly. The checks
-    go through ``assert_condition``, so they raise ``ValueError`` on a direct
-    call and surface as checkify errors under ``jax.jit`` or ``jax.vmap``.
+    Each real row's rank must be finite and a multiple of 1/2 from 1 to n, and
+    each column must sum to n(n + 1)/2 over the real rows, as average ranks do.
+    Ranks that are multiples of 1/2 sum exactly in float64, so the column sums
+    are compared exactly. The padded rows aren't read. The checks go through
+    ``assert_condition``, so they raise ``ValueError`` on a direct call and
+    surface as checkify errors under ``jax.jit`` or ``jax.vmap``.
 
     Args:
-        ranks: The (n, d) float64 ranks, unpadded.
+        ranks: The (n_pad, d) float64 ranks, real rows first.
+        num_rows: The true row count n.
 
     Raises:
         ValueError: If a rank isn't finite, isn't a multiple of 1/2 from 1 to n,
@@ -223,28 +227,28 @@ def _validate_ranks(ranks: jax.Array) -> None:
 
     Example:
         >>> import jax.numpy as jnp
-        >>> _validate_ranks(jnp.array([[1.0, 1.5], [2.0, 1.5]]))  # No error
-        >>> _validate_ranks(jnp.array([[1.0, 1.0], [2.0, 1.0]]))
+        >>> _validate_ranks(jnp.array([[1.0, 1.5], [2.0, 1.5], [0.0, 0.0]]), 2)
+        >>> _validate_ranks(jnp.array([[1.0, 1.0], [2.0, 1.0], [0.0, 0.0]]), 2)
         Traceback (most recent call last):
             ...
         ValueError: Each column of ranks must sum to n(n + 1)/2 = 3.0, got [3. 2.]
     """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
-    num_rows = ranks.shape[0]
+    real = (jnp.arange(ranks.shape[0]) < num_rows)[:, None]
     doubled = 2.0 * ranks
     assert_condition(
-        jnp.all(jnp.isfinite(ranks)),
+        jnp.all(jnp.isfinite(ranks) | ~real),
         "ranks must be finite",
         error=ValueError,
     )
     on_lattice = (doubled == jnp.round(doubled)) & (ranks >= 1) & (ranks <= num_rows)
     assert_condition(
-        jnp.all(on_lattice),
+        jnp.all(on_lattice | ~real),
         "ranks must be multiples of 1/2 from 1 to n = {}",
         num_rows,
         error=ValueError,
     )
     expected = num_rows * (num_rows + 1) / 2
-    sums = jnp.sum(ranks, axis=0)
+    sums = jnp.sum(jnp.where(real, ranks, 0.0), axis=0)
     assert_condition(
         jnp.all(sums == expected),
         "Each column of ranks must sum to n(n + 1)/2 = {}, got {}",
@@ -1737,9 +1741,10 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
     The copula is the mixture, with weight 1/n per row, of products of beta
     distributions: row i puts Beta(R_ij, n + 1 - R_ij) on variable j, where R_ij
     is the row's average rank in column j (Segers, Sibuya & Tsukahara 2017).
-    Build a model with ``fit_copula`` or ``loads``, which both call
-    ``from_ranks``; that constructor pads the ranks, builds the mask and the
-    per-model constants, and checks the ranks (FR-026).
+    Build a model with ``fit_copula`` or ``loads``, which both go through
+    ``_from_padded_ranks``, ``loads`` by way of ``from_ranks``; the constructor
+    checks the padded ranks and builds the mask and the per-model constants
+    (FR-026).
 
     With tied data the ranks are averages and can be halves, and the model is
     the average-rank empirical beta copula. Its density still integrates to 1
@@ -1917,11 +1922,54 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         ranks = jnp.asarray(ranks, dtype=jnp.float64)
         if ranks.ndim != _RANKS_NDIM:
             raise ValueError(f"ranks must be an (n, d) matrix, got shape {ranks.shape}")
-        num_rows, dim = ranks.shape
-        _validate_ranks(ranks)
+        num_rows = ranks.shape[0]
+        padded, _ = pad_rows(ranks, padded_row_count(num_rows))
+        return cls._from_padded_ranks(
+            padded,
+            num_rows,
+            marginals=marginals,
+            variable_ids=variable_ids,
+            row_stream_id=row_stream_id,
+        )
+
+    @classmethod
+    def _from_padded_ranks(
+        cls,
+        padded: jax.Array,
+        num_rows: int,
+        *,
+        marginals: Sequence[MetalogBase],
+        variable_ids: chex.Array | Sequence[int],
+        row_stream_id: chex.Numeric,
+    ) -> "EmpiricalBetaMetalogCopula":
+        """Build a model from ranks already padded, after checking them.
+
+        ``from_ranks`` pads and calls this, and ``fit_copula`` calls it with
+        the padded ranks its rank kernel gives, so a fit never slices the ranks
+        back to n rows: an eager slice is compiled once per distinct n, and
+        every step here reads the padded shape, compiled once per band of n.
+
+        Args:
+            padded: The (n_pad, d) float64 average ranks, real rows first, with
+                n_pad = ``padded_row_count(num_rows)``.
+            num_rows: The true row count n, a plain Python integer.
+            marginals: The d fitted metalog marginals, in column order.
+            variable_ids: The d distinct non-negative stream IDs.
+            row_stream_id: The non-negative stream ID of the row choice, equal
+                to no variable ID.
+
+        Returns:
+            EmpiricalBetaMetalogCopula: The model.
+
+        Raises:
+            ValueError: If the static sizes disagree, or (on a direct call) a
+                rank or stream ID check fails.
+            checkify.JaxRuntimeError: Under ``jax.vmap``, if a value check fails.
+        """  # noqa: DOC502, DOC503 -- assert_condition and the dataclass raise these
+        num_padded_rows, dim = padded.shape
+        _validate_ranks(padded, num_rows)
         _validate_stream_ids(variable_ids, row_stream_id)
-        num_padded_rows = padded_row_count(num_rows)
-        padded, mask = pad_rows(ranks, num_padded_rows)
+        mask = jnp.arange(num_padded_rows) < num_rows
         n = jnp.asarray(num_rows, dtype=jnp.int64)
         return cls(
             marginals=tuple(marginals),

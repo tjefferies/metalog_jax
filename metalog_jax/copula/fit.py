@@ -10,13 +10,28 @@ columns' average ranks, and the Student-t copula (Demarta & McNeil 2005) from
 the pairwise Kendall tau-b (Knight 1966), with its degrees of freedom given or
 chosen by profile likelihood.
 
+A (B, n, d) batch of samples is fitted in one call and gives a batched model.
+On a direct call the batch is ``jax.vmap`` of the fit of one dataset; inside a
+transform it is ``lax.map`` of that fit, one dataset after another. Either way
+the batch is all or nothing (FR-011).
+
 Every value check goes through ``assert_condition``, so a bad call raises an
 ordinary exception, and under ``jax.jit`` (inside ``checkify.checkify``) or
 ``jax.vmap`` the same checks surface as checkify errors (research.md R16).
 
+Classes:
+    _CopulaOptions: What a copula is fitted with beside data and entries (private).
+
 Functions:
-    fit_copula: Fit metalog marginals and a copula to an (n, d) sample.
-    _supported_family: Check the family and the data's shape (private).
+    fit_copula: Fit metalog marginals and a copula to a sample or a batch of samples.
+    _is_traced: Whether any leaf of the arguments is a JAX tracer (private).
+    _fit_dataset: Fit one (n, d) dataset (private).
+    _fit_batch: Fit a (B, n, d) batch on a direct call, vmapped (private).
+    _batch_marginals: Check and fit a batch's marginals, all or nothing (private).
+    _fit_batch_in_turn: Fit a (B, n, d) batch inside a transform (private).
+    _dataset_marginals: Check one dataset and fit its marginals (private).
+    _copula_model: Fit one checked dataset's copula (private).
+    _supported_family: Check the family and the data's dimensions (private).
     _check_family_options: Check df and row_stream_id suit the family (private).
     _column_entries: One marginal entry per column (private).
     _check_row_counts: Check there are enough rows for the ranks and fits (private).
@@ -66,10 +81,13 @@ References:
 
 import contextlib
 from collections.abc import Generator, Sequence
+from typing import NamedTuple
 
 import chex
 import jax
 import jax.numpy as jnp
+from jax import lax
+from jax.core import Tracer
 from jax.experimental import checkify
 from jax.typing import ArrayLike
 
@@ -124,7 +142,7 @@ def fit_copula(
     df: float | None = None,
     row_stream_id: chex.Numeric | None = None,
 ) -> EmpiricalBetaMetalogCopula | StudentTMetalogCopula:
-    """Fit metalog marginals and a copula to an (n, d) sample.
+    """Fit metalog marginals and a copula to an (n, d) sample, or a batch of them.
 
     Each column's marginal follows its entry (data-model.md § Marginal entry).
     A ``MetalogParameters`` is fitted with ``fit`` from
@@ -153,26 +171,49 @@ def fit_copula(
     marginal is fitted or certified the column must not be constant (every row
     equal), for a fitted or a supplied marginal (FR-010).
 
+    A (B, n, d) array is a batch of B datasets that share n and d, and gives
+    a batched model: the model of one dataset with a leading B axis on every
+    leaf. The entries, the IDs, ``df`` and ``row_stream_id`` are shared, and a
+    supplied marginal is repeated B times. Each slice is the fit of its dataset
+    alone: its copula parameters (the ranks, or the correlation and nu) are
+    identical, bit for bit on one backend, platform and set of library
+    versions, and its marginal coefficients are within 1e-7 of the largest
+    coefficient, the Feasible solver's tolerance across batch sizes (FR-011,
+    research.md R22). Call a batched model's methods through ``jax.vmap`` over
+    the model; it can't be serialized.
+
+    A batched fit is all or nothing. If any dataset fails a check or gives a
+    marginal that fails its certificate, the call raises the error that
+    dataset gives alone, of the same type and with the same message, and
+    returns no model. On a direct call the batch is ``jax.vmap`` of the fit of
+    one dataset; when it fails, the datasets are checked and their marginals
+    fitted one at a time until the first failing one raises.
+
     The function works under ``checkify.checkify(jax.jit(fit_copula,
     static_argnames=("family",)))`` and under ``jax.vmap`` over ``data``.
     Shape checks raise ``ValueError`` when the call is traced, and value checks
     surface as checkify errors (research.md R16). Under ``jax.jit`` a failed
     feasibility certificate reports the library's own message, without the
-    column.
+    column. A batch inside a transform is fitted one dataset after another
+    (``lax.map``), because ``checkify`` can't functionalize a vmapped Feasible
+    or Lasso fit; its one error says that some dataset failed, with that
+    dataset's message.
 
     Compilation (FR-012): the copula's rank and padding code compiles once per
     power-of-two band of n, and new data values, variable IDs and row stream
     IDs don't compile anew. Each column's marginal fit compiles as the existing
     single-variable fit does, so its quantile step compiles once per distinct
-    n. These choices may compile anew: d, the family, each column's entry kind
-    (``MetalogParameters``, ``SPTMetalogParameters`` or a fitted metalog), each
-    marginal's bounds type, number of terms, fit method and term order, and
-    whether ``df`` or ``row_stream_id`` is given. A new value of ``df`` doesn't
-    compile anew.
+    n, as do the single steps that read the data before they are padded (the
+    finite and constant-column checks, the column slices, the padding). These
+    choices may compile anew: d, the batch size B, the family, each column's
+    entry kind (``MetalogParameters``, ``SPTMetalogParameters`` or a fitted
+    metalog), each marginal's bounds type, number of terms, fit method and
+    term order, and whether ``df`` or ``row_stream_id`` is given. A new value
+    of ``df`` doesn't compile anew.
 
     Args:
-        data: The (n, d) finite sample, d >= 2. A (B, n, d) batch isn't
-            supported yet.
+        data: The (n, d) finite sample, d >= 2, or a (B, n, d) batch of B such
+            samples.
         marginals: One marginal entry, broadcast to every column, or a length-d
             sequence of entries, one per column.
         variable_ids: The d distinct non-negative stream IDs, as a list, a tuple
@@ -187,22 +228,22 @@ def fit_copula(
 
     Returns:
         EmpiricalBetaMetalogCopula | StudentTMetalogCopula: The fitted model of
-        ``family``.
+        ``family``; for a (B, n, d) batch, the batched model of the B fits.
 
     Raises:
-        NotImplementedError: If ``data`` is a (B, n, d) batch, not supported
-            yet.
-        ValueError: If ``data.ndim`` isn't 2, d < 2, the number of entries or
+        ValueError: If ``data.ndim`` isn't 2 or 3, d < 2, the number of entries or
             IDs isn't d, ``df`` is given for the empirical beta family,
             ``row_stream_id`` is given for the Student-t family, n < 2 or a
             fitted column has fewer rows than its number of terms (naming the
             column); or, on a direct call, if an ID or ``row_stream_id`` fails
             ``_validate_stream_ids``, ``df`` <= 0, the data aren't finite, or a
             column is constant or lies outside a supplied marginal's support
-            (naming the column).
+            (naming the column). For a batch, the error of the first dataset
+            that fails alone.
         checkify.JaxRuntimeError: If a marginal fails its feasibility
-            certificate (naming the column on a direct call), or under
-            ``jax.vmap`` if a value check fails.
+            certificate (naming the column on a direct call; for a batch, the
+            error of the first dataset that fails alone), or under ``jax.vmap``
+            if a value check fails.
 
     Example:
         >>> import numpy as np
@@ -233,6 +274,26 @@ def fit_copula(
         >>> float(model.df) in _DfGrid.VALUES.value
         True
 
+        A batch of 4 datasets in one call. Every leaf of the model has a
+        leading axis of 4, and ``jax.vmap`` over the model calls a method on
+        each fit:
+
+        >>> import jax
+        >>> batch = np.stack([data, data[::-1], 2.0 * data, data + 1.0])
+        >>> models = fit_copula(batch, params, (0, 1))
+        >>> models.ranks.shape, models.variable_ids.shape, models.marginals[0].a.shape
+        ((4, 512, 2), (4, 2), (4, 5))
+        >>> jax.vmap(lambda model: model.logpdf(data[:3]))(models).shape
+        (4, 3)
+
+        One bad dataset fails the whole batch, with the error it gives alone:
+
+        >>> batch[2, :, 1] = 0.25
+        >>> fit_copula(batch, params, (0, 1))
+        Traceback (most recent call last):
+            ...
+        ValueError: column 1 is constant: every row is 0.25
+
     References:
         Sklar, A. (1959). Fonctions de répartition à n dimensions et leurs
         marges. Publications de l'Institut de Statistique de l'Université de
@@ -251,7 +312,7 @@ def fit_copula(
     """  # noqa: DOC502, DOC503 -- helpers and the marginal fits raise most of these
     data = jnp.asarray(data)
     family = _supported_family(data, family)
-    num_rows, dim = data.shape
+    num_rows, dim = data.shape[-2:]
     entries = _column_entries(marginals, dim)
     ids = jnp.asarray(variable_ids, dtype=jnp.int64)
     _check_sizes(dim, len(entries), ())
@@ -259,31 +320,229 @@ def fit_copula(
         raise ValueError(f"variable_ids must hold d = {dim} IDs, got shape {ids.shape}")
     _check_family_options(family, df, row_stream_id)
     _check_row_counts(num_rows, entries)
-    student_t = family is CopulaFamily.STUDENT_T
-    row = jnp.max(ids) + 1 if row_stream_id is None else row_stream_id
-    _validate_stream_ids(ids, None if student_t else row)
+    row = None
+    if family is CopulaFamily.EMPIRICAL_BETA:
+        row = jnp.max(ids) + 1 if row_stream_id is None else row_stream_id
+    _validate_stream_ids(ids, row)
+    options = _CopulaOptions(family, df, ids, row)
+    if data.ndim == _DATA_NDIM:
+        return _fit_dataset(data, entries, options)
+    if _is_traced(data, entries, options):
+        return _fit_batch_in_turn(data, entries, options)
+    return _fit_batch(data, entries, options)
+
+
+class _CopulaOptions(NamedTuple):
+    """What a copula is fitted with, beside the data and the marginal entries.
+
+    Attributes:
+        family: The copula family.
+        df: Student-t only: a fixed nu, or None to choose it by profile
+            likelihood.
+        variable_ids: The (d,) int64 stream IDs.
+        row_stream_id: The empirical beta row stream ID; None for the
+            Student-t family.
+    """
+
+    family: CopulaFamily
+    df: chex.Numeric | None
+    variable_ids: jax.Array
+    row_stream_id: chex.Numeric | None
+
+
+def _is_traced(*trees: object) -> bool:
+    """Return whether any leaf of the pytrees is a JAX tracer.
+
+    Args:
+        *trees: The pytrees to look through.
+
+    Returns:
+        bool: True inside ``jax.jit``, ``jax.vmap`` or another transform of a
+        function that was given one of the leaves.
+    """
+    return any(isinstance(leaf, Tracer) for leaf in jax.tree.leaves(trees))
+
+
+def _fit_dataset(
+    data: jax.Array, entries: tuple[MarginalEntry, ...], options: _CopulaOptions
+) -> EmpiricalBetaMetalogCopula | StudentTMetalogCopula:
+    """Fit one (n, d) dataset: its marginals, then its copula.
+
+    Args:
+        data: The (n, d) data.
+        entries: The marginal entries, one per column.
+        options: The family and what it is fitted with.
+
+    Returns:
+        EmpiricalBetaMetalogCopula | StudentTMetalogCopula: The fitted model.
+
+    Raises:
+        ValueError: On a direct call, if a value check fails.
+        checkify.JaxRuntimeError: If a marginal fails its certificate, or under
+            a transform if a value check fails.
+    """  # noqa: DOC502 -- assert_condition and the marginal fits raise these
+    return _copula_model(data, _dataset_marginals(data, entries), options)
+
+
+def _fit_batch(
+    data: jax.Array, entries: tuple[MarginalEntry, ...], options: _CopulaOptions
+) -> EmpiricalBetaMetalogCopula | StudentTMetalogCopula:
+    """Fit a (B, n, d) batch on a direct call, as ``jax.vmap`` of the 2-D path.
+
+    The marginals come first, all or nothing (``_batch_marginals``). The
+    copulas then can't fail: the data are finite and no column is constant.
+
+    Args:
+        data: The (B, n, d) data, concrete.
+        entries: The marginal entries, one per column, shared by every dataset.
+        options: The family and what it is fitted with.
+
+    Returns:
+        EmpiricalBetaMetalogCopula | StudentTMetalogCopula: The batched model,
+        every leaf with a leading B axis.
+
+    Raises:
+        ValueError: If a dataset fails a value check, as that dataset alone.
+        checkify.JaxRuntimeError: If a dataset's marginal fails its
+            certificate, as that dataset alone.
+    """  # noqa: DOC502 -- _batch_marginals raises the failing dataset's error
+    fitted = _batch_marginals(data, entries)
+    return jax.vmap(lambda one, marginals: _copula_model(one, marginals, options))(
+        data, fitted
+    )
+
+
+def _batch_marginals(
+    data: jax.Array, entries: tuple[MarginalEntry, ...]
+) -> tuple[MetalogBase, ...]:
+    """Check every dataset of a batch and fit its marginals, all or nothing.
+
+    ``jax.vmap`` of ``_dataset_marginals`` runs every dataset's checks, fits
+    and certificates at once, and raises one checkify error if any of them
+    fails in any dataset. The datasets are then checked and fitted alone, in
+    order, so the first one that fails raises the error it gives alone, of the
+    same type and with the same message (FR-011). Only a failed batch pays for
+    that second pass.
+
+    Args:
+        data: The (B, n, d) data, concrete.
+        entries: The marginal entries, one per column.
+
+    Returns:
+        tuple[MetalogBase, ...]: The d marginals, every leaf with a leading B
+        axis; a supplied marginal is repeated B times.
+
+    Raises:
+        ValueError: If a dataset isn't finite, has a constant column or lies
+            outside a supplied marginal's support, as that dataset alone.
+        checkify.JaxRuntimeError: If a dataset's marginal fails its
+            certificate, as that dataset alone; or the batch's own error, if
+            no dataset fails alone.
+    """  # noqa: DOC502, DOC503 -- _dataset_marginals raises the failing dataset's error
+    try:
+        return jax.vmap(lambda one: _dataset_marginals(one, entries))(data)
+    except checkify.JaxRuntimeError:
+        for one in data:
+            _dataset_marginals(one, entries)
+        # The solver rounds a batch differently from one dataset, so a fit on
+        # the edge of its certificate can fail only here: still no partial batch
+        raise
+
+
+def _fit_batch_in_turn(
+    data: jax.Array, entries: tuple[MarginalEntry, ...], options: _CopulaOptions
+) -> EmpiricalBetaMetalogCopula | StudentTMetalogCopula:
+    """Fit a (B, n, d) batch inside a transform, one dataset after another.
+
+    ``checkify`` can't functionalize a ``jax.vmap`` of a ``lax.while_loop``,
+    and the Feasible and Lasso marginal fits are such loops, so a traced batch
+    isn't vmapped: ``lax.map`` runs the 2-D fit on each dataset in turn. Each
+    fit's checks are functionalized where they run, and one check after the
+    map fails if any dataset's did, so the caller's ``checkify.checkify`` gets
+    one error for the batch and no model is used without it (FR-011).
+
+    Args:
+        data: The (B, n, d) data.
+        entries: The marginal entries, one per column, shared by every dataset.
+        options: The family and what it is fitted with.
+
+    Returns:
+        EmpiricalBetaMetalogCopula | StudentTMetalogCopula: The batched model,
+        every leaf with a leading B axis.
+
+    Raises:
+        checkify.JaxRuntimeError: Through the caller's ``checkify.checkify``,
+            if any dataset fails a value check or a certificate.
+    """  # noqa: DOC502 -- check_error raises it once the caller functionalizes it
+    checked_fit = checkify.checkify(lambda one: _fit_dataset(one, entries, options))
+    error, model = lax.map(checked_fit, data)
+    checkify.check_error(error)
+    return model
+
+
+def _dataset_marginals(
+    data: jax.Array, entries: tuple[MarginalEntry, ...]
+) -> tuple[MetalogBase, ...]:
+    """Check one dataset is finite, then check and fit each column's marginal.
+
+    Args:
+        data: The (n, d) data.
+        entries: The marginal entries, one per column.
+
+    Returns:
+        tuple[MetalogBase, ...]: The d marginals, in column order.
+
+    Raises:
+        ValueError: On a direct call, if the data aren't finite, or a column is
+            constant or lies outside a supplied marginal's support.
+        checkify.JaxRuntimeError: If a marginal fails its certificate, or under
+            a transform if a value check fails.
+    """  # noqa: DOC502 -- assert_condition and the marginal fits raise these
     assert_condition(
         jnp.all(jnp.isfinite(data)), "data must be finite", error=ValueError
     )
-    fitted = tuple(
+    return tuple(
         _column_marginal(data[:, column], entry, column)
         for column, entry in enumerate(entries)
     )
-    # One padded shape per power-of-two band of n, so the copula's rank code
-    # compiles once per band (research.md R5)
+
+
+def _copula_model(
+    data: jax.Array, marginals: tuple[MetalogBase, ...], options: _CopulaOptions
+) -> EmpiricalBetaMetalogCopula | StudentTMetalogCopula:
+    """Fit the copula of one checked dataset and join it to its marginals.
+
+    The data are padded to one shape per power-of-two band of n, and every
+    step after the padding reads that shape with n as a value, so the copula's
+    own code compiles once per band (research.md R5).
+
+    Args:
+        data: The (n, d) finite data, no column constant.
+        marginals: The d fitted marginals, in column order.
+        options: The family and what it is fitted with.
+
+    Returns:
+        EmpiricalBetaMetalogCopula | StudentTMetalogCopula: The fitted model.
+
+    Raises:
+        ValueError: On a direct call, if ``df`` <= 0.
+        checkify.JaxRuntimeError: Under a transform, for the same value.
+    """  # noqa: DOC502 -- from_correlation raises these through assert_condition
+    num_rows = data.shape[0]
     padded, _ = pad_rows(data, padded_row_count(num_rows))
-    if student_t:
-        return _student_t_model(padded, num_rows, df, fitted, ids)
-    return EmpiricalBetaMetalogCopula.from_ranks(
-        ranks=average_ranks(padded, num_rows)[:num_rows],
-        marginals=fitted,
-        variable_ids=ids,
-        row_stream_id=row,
+    if options.family is CopulaFamily.STUDENT_T:
+        return _student_t_model(padded, num_rows, marginals, options)
+    return EmpiricalBetaMetalogCopula._from_padded_ranks(
+        average_ranks(padded, num_rows),
+        num_rows,
+        marginals=marginals,
+        variable_ids=options.variable_ids,
+        row_stream_id=options.row_stream_id,
     )
 
 
 def _supported_family(data: jax.Array, family: CopulaFamily) -> CopulaFamily:
-    """Check the family and the data's shape, which are static.
+    """Check the family and the data's number of dimensions, which are static.
 
     Args:
         data: The data array.
@@ -293,15 +552,15 @@ def _supported_family(data: jax.Array, family: CopulaFamily) -> CopulaFamily:
         CopulaFamily: The family as a member.
 
     Raises:
-        NotImplementedError: If ``data`` is a (B, n, d) batch.
         ValueError: If ``family`` isn't a ``CopulaFamily``, or ``data`` isn't an
-            (n, d) matrix.
+            (n, d) matrix or a (B, n, d) batch.
     """
     family = CopulaFamily(family)
-    if data.ndim == _BATCHED_NDIM:
-        raise NotImplementedError("fit_copula doesn't fit (B, n, d) batches yet")
-    if data.ndim != _DATA_NDIM:
-        raise ValueError(f"data must be an (n, d) matrix, got shape {data.shape}")
+    if data.ndim not in (_DATA_NDIM, _BATCHED_NDIM):
+        raise ValueError(
+            f"data must be an (n, d) matrix or a (B, n, d) batch, got shape "
+            f"{data.shape}"
+        )
     return family
 
 
@@ -477,22 +736,22 @@ def _assert_inside_support(
 def _student_t_model(
     padded: jax.Array,
     num_rows: int,
-    df: chex.Numeric | None,
     marginals: tuple[MetalogBase, ...],
-    variable_ids: jax.Array,
+    options: _CopulaOptions,
 ) -> StudentTMetalogCopula:
     """Fit the Student-t copula to padded data and join it to the marginals.
 
     The correlation comes from the tau-b matrix (research.md R8). A constant
     column would make it NaN, so the caller rejects constant columns first.
-    With ``df`` None, nu is the profile-likelihood choice (research.md R9).
+    With ``options.df`` None, nu is the profile-likelihood choice (research.md
+    R9).
 
     Args:
         padded: The (n_pad, d) padded data, real rows first.
         num_rows: The true row count n.
-        df: A fixed nu, or None to choose it by profile likelihood.
         marginals: The d fitted marginals, in column order.
-        variable_ids: The (d,) int64 stream IDs.
+        options: The stream IDs, and a fixed nu or None to choose it by profile
+            likelihood.
 
     Returns:
         StudentTMetalogCopula: The fitted model.
@@ -502,7 +761,7 @@ def _student_t_model(
         checkify.JaxRuntimeError: Under ``jax.vmap``, for the same value.
     """  # noqa: DOC502 -- from_correlation raises these through assert_condition
     correlation, projected = _estimate_correlation(kendall_tau_b(padded, num_rows))
-    df_method = DegreesOfFreedomMethod.FIXED
+    df, df_method = options.df, DegreesOfFreedomMethod.FIXED
     if df is None:
         df_method = DegreesOfFreedomMethod.PROFILE_LIKELIHOOD
         df, _ = _profile_df(average_ranks(padded, num_rows), num_rows, correlation)
@@ -512,5 +771,5 @@ def _student_t_model(
         df_method=df_method,
         projected=projected,
         marginals=marginals,
-        variable_ids=variable_ids,
+        variable_ids=options.variable_ids,
     )

@@ -20,6 +20,7 @@ power-of-two band run through one compiled function. Ranks are checked against
 """
 
 import itertools
+import logging
 
 import jax
 import numpy as np
@@ -253,6 +254,41 @@ class TracedRowCountTest(absltest.TestCase):
                     tau, _scipy_tau_b(data), rtol=_TAU_RTOL, atol=0.0
                 )
         self.assertEqual(rank_and_tau._cache_size(), 1)
+
+
+class EagerCompilationTest(absltest.TestCase):
+    """Eager calls of the rank kernels reuse what a first call compiled."""
+
+    def test_eager_calls_in_one_band_compile_once(self):
+        """After one eager call, new values and a new n in the band compile nothing."""
+        first, same_band = 100, 120
+        num_padded_rows = padded_row_count(first)
+        self.assertEqual(padded_row_count(same_band), num_padded_rows)
+
+        def padded_data(kind, num_rows):
+            return pad_rows(_data(kind, num_rows), num_padded_rows)[0]
+
+        inputs = (
+            (padded_data(_correlated_normals, first), first),
+            (padded_data(_heavily_tied, first), first),
+            (padded_data(_correlated_normals, same_band), same_band),
+        )
+        messages = []
+        handler = logging.Handler()
+        handler.emit = lambda record: messages.append(record.getMessage())
+        logger = logging.getLogger("jax")
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+
+        average_ranks(*inputs[0])
+        kendall_tau_b(*inputs[0])
+        with jax.log_compiles():
+            for padded, num_rows in inputs[1:]:
+                average_ranks(padded, num_rows)
+                kendall_tau_b(padded, num_rows)
+
+        compiled = [m for m in messages if m.startswith("Compiling ")]
+        self.assertEqual(compiled, [])
 
 
 if __name__ == "__main__":

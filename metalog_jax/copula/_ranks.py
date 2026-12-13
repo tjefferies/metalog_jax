@@ -341,6 +341,41 @@ def _pair_blocks(num_columns: int) -> tuple[np.ndarray, np.ndarray, int]:
     return first, second, num_pairs
 
 
+@jax.jit
+def _block_taus(
+    ranks: jax.Array,
+    ties: jax.Array,
+    num_rows: jax.Array,
+    first: jax.Array,
+    second: jax.Array,
+) -> jax.Array:
+    """Return the tau-b of every pair of columns, one block of pairs at a time.
+
+    The function is compiled once per shape and kept, so a call with new
+    values compiles nothing. ``lax.map`` compiles the function it is given
+    each time it is given a new one, and a function defined inside an eager
+    caller is a new one on every call.
+
+    Args:
+        ranks: The (d, n_pad) int64 dense ranks of the columns.
+        ties: The (d,) int64 number of pairs of real rows tied in each column.
+        num_rows: The traced true row count n.
+        first: The (blocks, block size) first column of each pair.
+        second: The (blocks, block size) second column of each pair.
+
+    Returns:
+        The (blocks, block size) float64 tau-b of the pairs.
+    """
+
+    def block_tau(pairs: tuple[jax.Array, jax.Array]) -> jax.Array:
+        i, j = pairs
+        return jax.vmap(_pair_tau_b, in_axes=(0, 0, 0, 0, None))(
+            ranks[i], ranks[j], ties[i], ties[j], num_rows
+        )
+
+    return lax.map(block_tau, (first, second))
+
+
 def kendall_tau_b(padded: ArrayLike, num_rows: ArrayLike) -> jax.Array:
     """Return the (d, d) matrix of exact Kendall tau-b over the real rows.
 
@@ -383,13 +418,6 @@ def kendall_tau_b(padded: ArrayLike, num_rows: ArrayLike) -> jax.Array:
     num_columns = padded.shape[1]
     ranks, ties = jax.vmap(_dense_ranks_and_ties, in_axes=(1, None))(padded, num_rows)
     first, second, num_pairs = _pair_blocks(num_columns)
-
-    def block_tau(pairs: tuple[jax.Array, jax.Array]) -> jax.Array:
-        i, j = pairs
-        return jax.vmap(_pair_tau_b, in_axes=(0, 0, 0, 0, None))(
-            ranks[i], ranks[j], ties[i], ties[j], num_rows
-        )
-
-    tau = lax.map(block_tau, (first, second)).ravel()[:num_pairs]
+    tau = _block_taus(ranks, ties, num_rows, first, second).ravel()[:num_pairs]
     rows, columns = np.triu_indices(num_columns, k=1)
     return jnp.eye(num_columns).at[rows, columns].set(tau).at[columns, rows].set(tau)
