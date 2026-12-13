@@ -53,7 +53,7 @@ Each scenario names the spec stories it proves, the inputs and the expected outc
    - **Expect:** refitting with an added 4th variable (ID 400) leaves the uniform streams of IDs 101, 205 and 330 unchanged.
    - **Expect:** jax.random and HDR fed the same uniforms give the same samples.
    - **Expect:** refitting with the columns reordered (same IDs, same row stream ID) gives identical empirical beta samples with the columns reordered. The t model's uniform streams are unchanged, and its samples may differ.
-   - **Expect:** `jax.vmap` of `rvs` over 4 seeds matches the 4 seeds sampled one at a time, exactly.
+   - **Expect:** `jax.vmap` of `rvs` over 4 seeds matches the 4 seeds sampled one at a time, exactly, outside a derivative. Inside `jax.jvp` or `jax.grad` they agree within rounding only (research.md R22).
    - **Expect:** a saved file edited to repeat a variable ID, or to hold a negative row stream ID, fails to load with `ValueError`, and `fit_copula` with `row_stream_id=-1` fails with the same error.
    - **Expect:** after the same reordering, a conditioned scenario's uniform streams are unchanged. Its samples aren't required to be identical.
 8. **Batching and compilation (US6).** `fit_copula` on (8, 1000, 3).

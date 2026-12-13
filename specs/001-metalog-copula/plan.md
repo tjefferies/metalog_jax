@@ -1,6 +1,6 @@
 # Implementation Plan: Copulas with Metalog Marginals
 
-**Branch**: `001-metalog-copula` (delivered as `feature/copula-*` branches, one per PR) | **Date**: 2026-12-09, revised 2026-12-10 | **Spec**: [spec.md](spec.md)
+**Branch**: `001-metalog-copula` (delivered as `feature/copula-*` branches, one per PR) | **Date**: 2026-12-09, revised 2026-12-10 and 2026-12-13 | **Spec**: [spec.md](spec.md)
 
 **Input**: Feature specification from `specs/001-metalog-copula/spec.md`
 
@@ -27,7 +27,7 @@ The spec's second and third clarification sessions (both on 2026-12-10) added re
 
 | Spec change | Plan response |
 |---|---|
-| "Identical" means bit-for-bit on one backend, platform and set of library versions (FR-007) | R22: where bit equality is promised, and fixed-size tiles so a batch can't change a result |
+| "Identical" means bit-for-bit on one backend, platform and set of library versions (FR-007) | R22: where bit equality is promised, fixed-size tiles for every sum that a promise covers, and samplers that sample each member of a caller's `jax.vmap` batch alone (`_each_member_alone`), because fixed tiles alone don't keep that batch bit-equal. Inside a derivative, a batch's samples agree with its members sampled alone within rounding only |
 | SC-011 limits seven operations, with a stated protocol and reference laptop | R18: the benchmark phase covers all seven. Measured costs showed the earlier design missed two of them by orders of magnitude, hence R21 |
 | Conditional accuracy must hold down to an interval probability of 1e-12 (FR-023) | R20: logit-scale exchange with the marginals, which adds two private methods to `MetalogBase` |
 | An exact value on a bound is rejected (FR-025) | R7: the check is on the value scale, against the bounds |
@@ -40,6 +40,8 @@ The spec's second and third clarification sessions (both on 2026-12-10) added re
 | A negative row stream ID is rejected, at fit and at load (FR-018, FR-026) | No design change: the contracts and data model already rejected it. R14's shared check and R19's load test now name it |
 
 A second consistency analysis the same day changed no algorithm. It moved each module's `automodule` entry into the PR that creates the module (Principle VII), named every benchmark harness file the copula phase touches (R18), ran the Student-t evaluators through query tiles (FR-015, R16), added load-time checks of the saved ranks and of the mode values (FR-026, R15), and made SC-008 a comparison of measurements.
+
+A revision on 2026-12-13 changed no design, and brought the documents into line with the code. Spec FR-012 now also lists the number of seeds or HDR coordinates in a batched sampling call, an input array's dtype or weak type, and the static `df_method` that giving `df` sets. The R22 row above now names the per-member sampling under a caller's `jax.vmap`, and the sampling contract and quickstart §7 promise that batch bit-equal outside a derivative only.
 
 ## Technical Context
 
