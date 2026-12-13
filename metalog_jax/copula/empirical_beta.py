@@ -1765,6 +1765,9 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
     of its own parameters alone. "Identical" and "the same" are bit for bit,
     on one backend (research.md R22).
 
+    ``condition`` returns an ``EmpiricalBetaConditionalMetalogCopula``, whose
+    docstring warns that conditions in the data's tails rest on few rows.
+
     Attributes:
         num_padded_rows: The padded row count n_pad, a power of two at or above
             ``_RankPadding.MIN_ROWS``. Static.
@@ -2271,6 +2274,19 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
     down to the 1e-300 limit, results stay valid (samples inside their
     intervals, finite densities, CDFs in [0, 1] and non-decreasing) and
     accuracy is best-effort. A condition below 1e-300 is rejected.
+
+    Conditions in the data's tails rest on few rows. The conditional is a
+    weighted mixture over the data's rows, and an ``EQUAL`` value or an
+    interval far out in the tails leaves weight on only the few rows whose
+    ranks lie near it, so its conditionals take the shape of those rows' beta
+    distributions: lumpy, and liable to move a good deal when the data are
+    resampled. That is the estimator, not a numerical error: the accuracy
+    above is measured against the mixture itself. The number of rows a
+    scenario rests on is about 1 / sum(w_i^2), with w = exp(``log_weights`` -
+    ``log_normalizer``). For example, on 2,000 rows of three equicorrelated
+    normals (correlation 0.5), ``EQUAL`` at one variable's median leaves
+    about 79 rows, and ``EQUAL`` at its 0.999 quantile with a second variable
+    in its top 10% about 3.5.
 
     ``rvs`` uses the model's streams, with either PRNG: the row choice draws
     the stream of the parent's ``row_stream_id``, now over the conditional row
