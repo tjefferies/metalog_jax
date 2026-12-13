@@ -19,7 +19,7 @@ fit_copula(
 ```
 
 - `MarginalEntry = MetalogParameters | SPTMetalogParameters | MetalogBase`. See [data-model.md](../data-model.md#marginal-entry-input-only).
-- **Batched input:** a (B, n, d) input returns a batched model whose leaves have a leading B axis. Pre-fitted marginals broadcast across B. A batched fit is all or nothing: if any dataset fails a check in the Raises table, the call raises the error that dataset gives alone, and no partly valid batch is returned.
+- **Batched input:** a (B, n, d) input returns a batched model whose leaves have a leading B axis. Pre-fitted marginals broadcast across B. A batched fit is all or nothing: if any dataset fails a check in the Raises table, the call raises the error that dataset gives alone, and no partly valid batch is returned. On a direct call the batch is `jax.vmap` of the 2-D marginal step and then of the copula step; when the batch fails, the datasets are checked and fitted alone, in order, and the first that fails raises its own error. Inside a transform the datasets are fitted one after another (`lax.map` of the checkified 2-D fit), and the caller's `checkify.checkify` gets one error for the batch. Each column's marginal is fitted by the same single-variable fit as in a 2-D fit, not through `fit_grid` (research.md R16).
 - **Estimator:** set by the family (`EMPIRICAL_RANKS` or `KENDALL_TAU_B`), and stored on the model.
 - **Determinism:** identical inputs give identical models, and no key is needed.
 - **Batch equality:** each slice of a batched fit has copula parameters (ranks, ρ, ν) identical to the individual fit, and marginal coefficients within 1e-7 of the largest coefficient.
