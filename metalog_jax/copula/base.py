@@ -14,16 +14,15 @@ with the same ``ValueError``. On load the envelope checks the variable IDs, and
 a family with a row stream checks its row stream ID in its parameters hook.
 
 The marginals and the copula exchange logits, t = logit(u), so both tails keep
-their precision (research.md R20). A value reaches the copula through its
-marginal's CDF on the logit scale, and a copula sample comes back through the
-marginal's quantile at a logit. Each family supplies three logit-scale kernels,
-and the evaluators run them, with the marginal conversions, through fixed-size
-query tiles (``_map_query_tiles``), so no temporary grows with the number of
-points (FR-015).
+their precision. A value reaches the copula through its marginal's CDF on the
+logit scale, and a copula sample comes back through the marginal's quantile at
+a logit. Each family supplies three logit-scale kernels, and the evaluators run
+them, with the marginal conversions, through fixed-size query tiles
+(``_map_query_tiles``), so no temporary grows with the number of points.
 
-What compiles anew, and what never does, is stated once, in full, in the
-module docstring of ``metalog_jax.copula.fit`` (FR-012). Each method's note
-here says which of those arguments apply to it and cites FR-012.
+What compiles anew, and what never does, is stated once, in full, in the module
+docstring of ``metalog_jax.copula.fit``. Each method's note here says which of
+those arguments apply to it.
 
 The joint evaluators and ``rvs``, and every evaluator and ``rvs`` of a
 scenario, check each marginal's fit first, in ``_assert_marginals_fitted``.
@@ -35,21 +34,20 @@ as the call is traced. When the model itself is an argument of the caller's
 ``jax.jit``, its fits are traced, and the check is a ``checkify.check`` that
 needs the caller's ``checkify.checkify``.
 
-A model saves as the JSON of contracts/json-format.md § Joint model. The
-envelope here writes and checks what every family shares: the format name and
-version, the family and estimator, the variable IDs, and each marginal as its
-own metalog JSON with a type tag. Each family writes and reads its own
-``parameters`` block through two hooks, ``_parameters_json`` and
-``_from_parameters_json``. ``MetalogCopula.loads`` finds the family's class in
-``_FAMILY_LOADERS``, which names its module, imported only when a file of that
-family loads, so this module never imports a family module.
+A model saves as JSON, with standard tokens only. The envelope here writes and
+checks what every family shares: the format name and version, the family and
+estimator, the variable IDs, and each marginal as its own metalog JSON with a
+type tag. Each family writes and reads its own ``parameters`` block through two
+hooks, ``_parameters_json`` and ``_from_parameters_json``.
+``MetalogCopula.loads`` finds the family's class in ``_FAMILY_LOADERS``, which
+names its module, imported only when a file of that family loads, so this
+module never imports a family module.
 
-A scenario saves as the JSON of contracts/json-format.md § Conditioned
-scenario: its own format name and version, the parent model's JSON, the modes
-by integer value, and the bounds as given, an infinite bound as ``null``. No
-cached leaf is saved: ``ConditionalMetalogCopula.loads`` loads the parent,
-checks the conditions as ``condition`` does, and calls the family's
-``_condition_single`` again, so every cached leaf is recomputed.
+A scenario saves as JSON too: its own format name and version, the parent
+model's JSON, the modes by integer value, and the bounds as given, an infinite
+bound as ``null``. No cached leaf is saved: ``ConditionalMetalogCopula.loads``
+loads the parent, checks the conditions as ``condition`` does, and calls the
+family's ``_condition_single`` again, so every cached leaf is recomputed.
 
 ``MetalogCopula.condition`` conditions a model on a scenario: each variable
 ``FREE``, ``EQUAL`` to a value, or in an ``INTERVAL``. It checks the arrays'
@@ -84,11 +82,12 @@ Functions:
     _mask_log_density: -inf outside the support, NaN where a logit is NaN.
     _safe_logits: Replace the infinite and NaN logits by 0 (private).
     _cdf_from_logits: Run the copula CDF kernel on logits that may be infinite.
-    _clamp_bound: The clamp of FR-019 on the logit scale (private).
+    _clamp_bound: The safe-range clamp on the logit scale (private).
     _map_members: Run a sampler on each member of a batch, one at a time (private).
     _each_member_alone: Make jax.vmap of a sampler map each batch member alone (private).
     _evaluate: Run a tile function over the query tiles, under jax.jit (private).
-    _sample_logits: A family's sample logits, clamped by FR-019 (private).
+    _sample_logits: A family's sample logits, clamped to the safe range
+    (private).
     _sample_values: Clamped sample logits through each marginal (private).
     _sample_uniforms: Clamped sample logits as uniforms (private).
     _support_ends: Each marginal's support ends on the value scale (private).
@@ -121,12 +120,12 @@ Functions:
 
 Every family's sampler draws its uniforms from ``_stream_uniforms``, and from
 nowhere else: variable j from the stream of its ID, never of its column, so
-reordering or adding variables leaves the other variables' draws unchanged
-(research.md R14). The stream is the HDR generator's or jax.random's, by the
-type of ``rv_params.prng_params``. The three sampling entry points,
-``_sample_values``, ``_sample_uniforms`` and ``_conditional_sample_values``,
-carry the batching rule of ``_each_member_alone``, so ``jax.vmap`` over seeds
-or HDR coordinates gives each member's own samples bit for bit (FR-016).
+reordering or adding variables leaves the other variables' draws unchanged. The
+stream is the HDR generator's or jax.random's, by the type of
+``rv_params.prng_params``. The three sampling entry points, ``_sample_values``,
+``_sample_uniforms`` and ``_conditional_sample_values``, carry the batching
+rule of ``_each_member_alone``, so ``jax.vmap`` over seeds or HDR coordinates
+gives each member's own samples bit for bit.
 
 Example:
     >>> from metalog_jax.copula.base import _validate_stream_ids
@@ -190,10 +189,10 @@ from metalog_jax.utils import (
 # The fewest variables a copula joins
 _MIN_DIM = 2
 
-# The saved-file format of a joint model (contracts/json-format.md)
+# The saved-file format of a joint model
 _FORMAT_NAME = "metalog_jax.copula"
 # The newest format_version this release writes. It reads every version from 1
-# up to this one (Principle VII).
+# up to this one.
 _FORMAT_VERSION = 1
 # The saved-file format of a conditioned scenario, and the newest version of it
 # this release writes and reads
@@ -300,10 +299,10 @@ def _validate_stream_ids(
     """Check that the stream IDs are distinct and non-negative.
 
     The variable IDs must be distinct and non-negative, and the row stream ID,
-    when given, must be non-negative and equal none of them (research.md R14).
-    The Student-t family has no row stream, so it passes None. ``fit_copula`` and
-    ``loads`` both call this function. The checks go through ``assert_condition``,
-    so they raise ``ValueError`` on a direct call, and under ``jax.jit`` (inside
+    when given, must be non-negative and equal none of them. The Student-t
+    family has no row stream, so it passes None. ``fit_copula`` and ``loads``
+    both call this function. The checks go through ``assert_condition``, so
+    they raise ``ValueError`` on a direct call, and under ``jax.jit`` (inside
     ``checkify.checkify``) or ``jax.vmap`` they surface as checkify errors.
 
     Args:
@@ -411,8 +410,8 @@ def _stream_uniforms(
     """Draw clamped uniforms from the random stream of each ID.
 
     Column k is the stream of ``stream_ids[k]``, the uniforms ``MetalogBase.rvs``
-    draws, clamped to [``_UniformClamp.EPS``, 1 - EPS] (research.md R14, FR-019).
-    The stream depends on the type of ``prng_params``:
+    draws, clamped to [``_UniformClamp.EPS``, 1 - EPS]. The stream depends on the
+    type of ``prng_params``:
 
     - ``JaxUniformDistributionParameters``: the key
       ``fold_in(PRNGKey(seed), stream_ids[k])``.
@@ -500,14 +499,14 @@ def _map_query_tiles(
 
     The kernel always sees a ``(tile, ...)`` block, so a point gets the same
     compiled kernel, with the same shape, whether it arrives alone or in a
-    batch (research.md R22). With fewer than ``tile`` points the block is the
-    points padded by repeating the last one. With more, a ``lax.fori_loop``
-    slices tile i out of the points in place, and the last tile ends at the
-    last point, overlapping the one before, so no padded copy of the points is
-    made. Each tile's results are written into the (M, ...) results, so no
-    temporary grows with the number of points M (FR-015). The kernel must work
-    point by point: a point's result may not depend on the other points in its
-    tile, because the overlapping tile computes some points twice.
+    batch. With fewer than ``tile`` points the block is the points padded by
+    repeating the last one. With more, a ``lax.fori_loop`` slices tile i out of
+    the points in place, and the last tile ends at the last point, overlapping
+    the one before, so no padded copy of the points is made. Each tile's
+    results are written into the (M, ...) results, so no temporary grows with
+    the number of points M. The kernel must work point by point: a point's
+    result may not depend on the other points in its tile, because the
+    overlapping tile computes some points twice.
 
     Args:
         kernel: Maps a ``(tile, *rest)`` block to a pytree of arrays, each with
@@ -654,10 +653,11 @@ def _evaluate(
 
 
 def _clamp_bound() -> float:
-    """The clamp of FR-019 on the logit scale, logit(1 - _UniformClamp.EPS).
+    """The safe-range clamp on the logit scale, logit(1 - _UniformClamp.EPS).
 
     Returns:
-        float: About 36.7; copula-scale logits are clamped to +- this value.
+        float: About 36.7; copula-scale logits are clamped to +- this value, so
+        no sample is infinite.
     """
     eps = _UniformClamp.EPS.value
     return math.log1p(-eps) - math.log(eps)
@@ -720,14 +720,14 @@ def _each_member_alone(sampler: Callable[..., jax.Array]) -> Callable[..., jax.A
     and at B = 4 about 1 sample in 100 came out a few ulps away.
 
     The returned sampler has its own batching rule (``jax.custom_batching``),
-    ``_map_members``: ``lax.map`` over the batch, each member going through
-    the sampler with the shapes it has alone, so a batched result is bit for
-    bit the member's own on one backend (research.md R22, FR-016), at the cost
-    of the members running one after another. The rule maps the returned sampler,
-    not the bare one, so a nested ``jax.vmap`` is treated the same way at every
-    level. Whatever is batched is mapped: the seed, the HDR coordinates, or the
-    leaves of a batch of models or scenarios. A call outside ``jax.vmap`` runs
-    the sampler as it is.
+    ``_map_members``: ``lax.map`` over the batch, each member going through the
+    sampler with the shapes it has alone, so a batched result is bit for bit
+    the member's own on one backend, at the cost of the members running one
+    after another. The rule maps the returned sampler, not the bare one, so a
+    nested ``jax.vmap`` is treated the same way at every level. Whatever is
+    batched is
+    mapped: the seed, the HDR coordinates, or the leaves of a batch of models
+    or scenarios. A call outside ``jax.vmap`` runs the sampler as it is.
 
     Derivatives are the bare sampler's: ``custom_vmap`` has no reverse mode, so
     a ``jax.custom_jvp`` rule differentiates the sampler without the batching
@@ -1028,17 +1028,17 @@ def _validate_condition(
 ) -> None:
     """Check a condition against the rules every family shares.
 
-    These are the checks of data-model.md § Validation that don't depend on the
-    family; ``condition`` and ``loads`` both call this function, so a bad call
-    and a hand-edited file fail alike (FR-026). Every mode must be ``FREE``,
-    ``EQUAL`` or ``INTERVAL``. An ``EQUAL`` value must lie strictly inside its
-    marginal's support, compared with the marginal's bounds on the value scale
-    (research.md R7): a value on a bound fails the same check, with the same
-    message, as a value past it on that side. An ``INTERVAL`` (lower, upper]
-    needs lower < upper and must overlap the support, so a bound of the support
-    is a valid end, and an interval ending on the lower bound, or starting on
-    the upper one, is rejected. NaN fails every check it enters. Entries a
-    mode ignores aren't checked. The checks go through ``assert_condition``.
+    These are the condition checks that don't depend on the family;
+    ``condition`` and ``loads`` both call this function, so a bad call and a
+    hand-edited file fail alike. Every mode must be ``FREE``, ``EQUAL`` or
+    ``INTERVAL``. An ``EQUAL`` value must lie strictly inside its marginal's
+    support, compared with the marginal's bounds on the value scale: a value on
+    a bound fails the same check, with the same message, as a value past it on
+    that side. An ``INTERVAL`` (lower, upper] needs lower < upper and must
+    overlap the support, so a bound of the support is a valid end, and an
+    interval ending on the lower bound, or starting on the upper one, is
+    rejected. NaN fails every check it enters. Entries a mode ignores aren't
+    checked. The checks go through ``assert_condition``.
 
     Args:
         marginals: The model's d marginals.
@@ -1115,8 +1115,8 @@ def _condition_one(
 # condition on a batched model of B fits, on a direct call: _condition_one on
 # each fit side by side, with (B, d) arrays, each fit's checks functionalized
 # where they run. It is jitted here, once, so new condition values never
-# compile anew (FR-012); a failed check comes back as an error that condition
-# turns into the failing fit's own error.
+# compile anew; a failed check comes back as an error that condition turns into
+# the failing fit's own error.
 _condition_fits = jax.jit(jax.vmap(checkify.checkify(_condition_one)))
 
 
@@ -1145,11 +1145,11 @@ def _condition_fits_in_turn(
     ``checkify`` can't functionalize a ``jax.vmap`` of a ``lax.while_loop``,
     and the Student-t quantile is such a loop, so a traced batch isn't
     vmapped: ``lax.map`` conditions one fit after another. A traced (K, d)
-    batch of conditions on one model comes here too, the model repeated K
-    times by ``_repeat_model``. Each fit's checks are functionalized where
-    they run, and one check after the map fails if any fit's did, so the
-    caller's ``checkify.checkify`` gets one error for the batch and no
-    scenario is used without it (FR-011, FR-025).
+    batch of conditions on one model comes here too, the model repeated K times
+    by ``_repeat_model``. Each fit's checks are functionalized where they run,
+    and one check after the map fails if any fit's did, so the caller's
+    ``checkify.checkify`` gets one error for the batch and no scenario is used
+    without it.
 
     Args:
         model: The batched model, every leaf with a leading B axis.
@@ -1177,7 +1177,7 @@ def _condition_each_fit_alone(
 
     ``condition`` calls this once ``_condition_fits`` has failed, so the first
     fit whose (d,) row fails raises the error that fit's ``condition`` gives
-    alone, of the same type and with the same message (FR-011, FR-025).
+    alone, of the same type and with the same message.
 
     Args:
         model: The batched model, every leaf with a leading B axis.
@@ -1203,7 +1203,7 @@ def _condition_each_row_alone(
 
     ``condition`` calls this once a direct (K, d) batch has failed a check, so
     the first row that fails raises the error that row's ``condition`` gives
-    alone, of the same type and with the same message (FR-022, FR-025).
+    alone, of the same type and with the same message.
 
     Args:
         model: One model, every leaf unbatched.
@@ -1294,11 +1294,11 @@ def _conditional_clamp(
 ) -> tuple[jax.Array, jax.Array]:
     """Return each variable's clamp on the copula-scale logit of a scenario.
 
-    A ``FREE`` (or ``EQUAL``) variable keeps the clamp of FR-019,
-    +-L with L = logit(1 - ``_UniformClamp.EPS``). An ``INTERVAL`` variable's
-    clamp widens to reach its interval, [min(-L, lower_logit), max(L,
-    upper_logit)], capped at +-``_LogitScale.BOUND``, so a sample or quantile
-    inside a tail interval beyond L isn't pulled out of it.
+    A ``FREE`` (or ``EQUAL``) variable keeps the safe-range clamp, +-L with
+    L = logit(1 - ``_UniformClamp.EPS``). An ``INTERVAL`` variable's clamp
+    widens to reach its interval, [min(-L, lower_logit), max(L, upper_logit)],
+    capped at +-``_LogitScale.BOUND``, so a sample or quantile inside a tail
+    interval beyond L isn't pulled out of it.
 
     Args:
         modes: The (d,) integer modes.
@@ -1684,19 +1684,19 @@ class MetalogCopula:
     ``loads`` through ``_validate_stream_ids``, so pytree transforms can rebuild
     the model with traced, placeholder or None leaves.
 
-    The evaluators and samplers live here, on the logit scale (research.md
-    R20). A family supplies three kernels: ``_copula_logpdf_logits`` and
+    The evaluators and samplers live here, on the logit scale. A family
+    supplies three kernels: ``_copula_logpdf_logits`` and
     ``_copula_cdf_logits``, each mapping one (T, d) tile of logits to (T,)
     results, and ``_copula_sample_logits``, mapping the sampling parameters to
-    (size, d) logits. The evaluators take (..., d) points and return (...);
-    the samplers return (size, d). A new shape of the points or a new
-    ``size`` may compile anew, and so may a new type of ``prng_params`` or a
-    new number of seeds under ``jax.vmap``. New values, seeds, HDR
-    coordinates and IDs compile nothing, and neither does a model fitted at a
-    new row count in a power-of-two band already seen (FR-012, stated in full
-    in ``metalog_jax.copula.fit``).
+    (size, d) logits. The evaluators take (..., d) points and return (...); the
+    samplers return (size, d). A new shape of the points or a new ``size`` may
+    compile anew, and so may a new type of ``prng_params`` or a new number of
+    seeds under ``jax.vmap``. New values, seeds, HDR coordinates and IDs
+    compile nothing, and neither does a model fitted at a new row count in a
+    power-of-two band already seen (stated in full in
+    ``metalog_jax.copula.fit``).
 
-    Sampling streams (FR-016 to FR-018). ``rvs`` and ``copula_rvs`` take
+    Sampling streams. ``rvs`` and ``copula_rvs`` take
     ``JaxUniformDistributionParameters`` or ``HDRPRNGParameters``:
 
     - HDR: variable j draws the stream whose ``variable`` coordinate is
@@ -1712,7 +1712,7 @@ class MetalogCopula:
       slices are drawn one after another, not side by side.
 
     "Identical" is bit for bit, on one backend, platform and set of library
-    versions (research.md R22).
+    versions.
 
     Attributes:
         marginals: The d fitted metalog marginals, one per variable, in column
@@ -1811,7 +1811,7 @@ class MetalogCopula:
         only: a point outside the support reaches it with its infinite logits
         replaced by 0, and its result is then masked to -inf. The kernel must
         work point by point, so a point's result doesn't depend on the other
-        points of its tile (research.md R22).
+        points of its tile.
 
         Args:
             t: The (T, d) finite logits of the uniforms, T = ``_Blocks.QUERY``.
@@ -1832,7 +1832,7 @@ class MetalogCopula:
         [-_LogitScale.BOUND, _LogitScale.BOUND]: u = 1 arrives as BOUND, where
         sigmoid rounds to 1. A point with a coordinate at u = 0 is set to 0
         afterwards, and the results are clipped to [0, 1], so the kernel needn't
-        handle either. It must work point by point (research.md R22).
+        handle either. It must work point by point.
 
         Args:
             t: The (T, d) logits of the uniforms, T = ``_Blocks.CDF_QUERY``.
@@ -1854,11 +1854,10 @@ class MetalogCopula:
         streams keyed by ``variable_ids`` (and, for the empirical beta family,
         the row stream), through ``_stream_uniforms`` and with no other source
         of randomness, so it serves jax.random and HDR parameters alike. It
-        returns each sample's d logits. ``rvs`` and
-        ``copula_rvs`` clamp them to +-logit(``_UniformClamp.EPS``) before they
-        go any further (FR-019), so the kernel needn't. Variable j's logit may
-        depend on another column only as the family's documentation allows
-        (research.md R14).
+        returns each sample's d logits. ``rvs`` and ``copula_rvs`` clamp them
+        to +-logit(``_UniformClamp.EPS``) before they go any further, so the
+        kernel needn't. Variable j's logit may depend on another column only as
+        the family's documentation allows.
 
         Args:
             rv_params: The sampling parameters; ``size`` is static.
@@ -1912,10 +1911,10 @@ class MetalogCopula:
         """Return the family's ``parameters`` block, as JSON-ready values.
 
         Every family overrides this hook, and ``dumps`` writes what it returns
-        as the file's ``parameters`` (contracts/json-format.md). It holds only
-        Python ints, floats, bools, lists and dicts, with no NaN or infinity,
-        and no tuning constant (FR-028). ``dumps`` has already rejected a
-        batched model, so the leaves are one model's.
+        as the file's ``parameters``. It holds only Python ints, floats, bools,
+        lists and dicts, with no NaN or infinity, and no tuning constant.
+        ``dumps`` has already rejected a batched model, so the leaves are one
+        model's.
 
         Returns:
             dict: The family's parameters block.
@@ -1940,8 +1939,8 @@ class MetalogCopula:
         block's keys with ``_check_json_keys``, so a missing or unknown key
         raises ``ValueError``, then the block's values and shapes, and builds
         the model through the constructor the fit uses, so a hand-edited file
-        fails as a bad fit would (FR-026). A family with a row stream checks
-        its ``row_stream_id`` with ``_validate_stream_ids(variable_ids,
+        fails as a bad fit would. A family with a row stream checks its
+        ``row_stream_id`` with ``_validate_stream_ids(variable_ids,
         row_stream_id)``, which gives ``fit_copula``'s exact messages.
 
         Args:
@@ -1959,7 +1958,7 @@ class MetalogCopula:
         """
         raise NotImplementedError(f"{cls.__name__} has no parameters block")
 
-    # The plumbing between values, logits and uniforms (research.md R20)
+    # The plumbing between values, logits and uniforms
 
     def _points(self, x: ArrayLike) -> jax.Array:
         """Return x as float64 points, after checking that its last axis is d.
@@ -2023,9 +2022,9 @@ class MetalogCopula:
     def _marginal_values(self, t: jax.Array) -> jax.Array:
         """Return each marginal's quantile at its column's copula-scale logit.
 
-        The way back from the copula to the values (research.md R20), the
-        inverse of ``_marginal_logits``. The samplers and the conditional
-        quantile clamp the logits before they get here.
+        The way back from the copula to the values, the inverse of
+        ``_marginal_logits``. The samplers and the conditional quantile clamp
+        the logits before they get here.
 
         Args:
             t: The (T, d) logits.
@@ -2115,12 +2114,12 @@ class MetalogCopula:
         """Return the joint log density at values x.
 
         Each value goes to the copula as its marginal's CDF logit, and the
-        marginal log densities are added on the logit scale (research.md R20):
-        log f(x) = log c(u) + sum_j log f_j(x_j). A point with any coordinate at
-        or outside its marginal's support gives -inf, without raising. The
-        conversions and the kernel run through query tiles of
-        ``_Blocks.QUERY`` points, so working memory doesn't grow with the
-        number of points (FR-015). A new shape of x compiles anew (FR-012).
+        marginal log densities are added on the logit scale: log f(x) = log
+        c(u) + sum_j log f_j(x_j). A point with any coordinate at or outside
+        its marginal's support gives -inf, without raising. The conversions and
+        the kernel run through query tiles of ``_Blocks.QUERY`` points, so
+        working memory doesn't grow with the number of points. A new shape of x
+        compiles anew.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
@@ -2143,8 +2142,8 @@ class MetalogCopula:
     def pdf(self, x: ArrayLike) -> jax.Array:
         """Return the joint density at values x, ``exp(logpdf(x))``.
 
-        Computed tile by tile, as ``logpdf`` is. A new shape of x compiles anew
-        (FR-012).
+        Computed tile by tile, as ``logpdf`` is. A new shape of x compiles
+        anew.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
@@ -2167,8 +2166,7 @@ class MetalogCopula:
         Each value goes to the copula as its marginal's CDF logit. Below a
         marginal's support its u is 0, so the CDF is 0; above it, u is 1. The
         conversions and the kernel run through query tiles of
-        ``_Blocks.CDF_QUERY`` points (FR-015). A new shape of x compiles anew
-        (FR-012).
+        ``_Blocks.CDF_QUERY`` points. A new shape of x compiles anew.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
@@ -2189,10 +2187,9 @@ class MetalogCopula:
         """Return the copula log density at uniforms u.
 
         u is converted to logits at the edge, so its tail precision is that of
-        the u given (research.md R20). A point with a coordinate at or off the
-        edges of (0, 1) gives -inf. Runs through query tiles of
-        ``_Blocks.QUERY`` points (FR-015). A new shape of u compiles anew
-        (FR-012).
+        the u given. A point with a coordinate at or off the edges of (0, 1)
+        gives -inf. Runs through query tiles of ``_Blocks.QUERY`` points. A new
+        shape of u compiles anew.
 
         Args:
             u: The (..., d) uniforms, in (0, 1).
@@ -2210,8 +2207,8 @@ class MetalogCopula:
     def copula_pdf(self, u: ArrayLike) -> jax.Array:
         """Return the copula density at uniforms u, ``exp(copula_logpdf(u))``.
 
-        Runs through query tiles of ``_Blocks.QUERY`` points (FR-015). A new
-        shape of u compiles anew (FR-012).
+        Runs through query tiles of ``_Blocks.QUERY`` points. A new shape of u
+        compiles anew.
 
         Args:
             u: The (..., d) uniforms, in (0, 1).
@@ -2231,8 +2228,7 @@ class MetalogCopula:
 
         A coordinate at 1 (or above) drops out, and a coordinate at 0 (or below)
         gives 0, as the CDF's definition says. Runs through query tiles of
-        ``_Blocks.CDF_QUERY`` points (FR-015). A new shape of u compiles anew
-        (FR-012).
+        ``_Blocks.CDF_QUERY`` points. A new shape of u compiles anew.
 
         Args:
             u: The (..., d) uniforms, in [0, 1].
@@ -2251,24 +2247,23 @@ class MetalogCopula:
         """Draw joint samples.
 
         The family's kernel gives the copula samples as logits, which are
-        clamped to +-logit(``_UniformClamp.EPS``) (FR-019) and mapped through
-        each marginal's quantile at the logit (research.md R20), so no sample
-        is infinite. A new ``size`` or a new type of ``prng_params`` compiles
-        anew; a new seed or HDR coordinate doesn't (FR-012).
+        clamped to +-logit(``_UniformClamp.EPS``) and mapped through each
+        marginal's quantile at the logit, so no sample is infinite. A new
+        ``size`` or a new type of ``prng_params`` compiles anew; a new seed or
+        HDR coordinate doesn't.
 
         Streams: with ``HDRPRNGParameters`` variable j draws the HDR stream
         whose ``variable`` coordinate is ``variable_ids[j]``, draw i at trial
-        ``trial + i``; with ``JaxUniformDistributionParameters`` it draws
-        from the key ``fold_in(PRNGKey(seed), variable_ids[j])``. Identical
-        uniforms give identical samples with either. Adding or reordering
-        variables changes no other variable's stream; the family's class
-        says what that means for the samples. In short, reordering the
-        variables (same data, IDs and row stream ID) leaves the empirical
-        beta samples identical, with the columns reordered, but may change
-        the Student-t samples, because their construction depends on
-        variable order. Under ``jax.vmap`` over the seed or the HDR
-        coordinates, each slice is the sample of its own parameters alone,
-        bit for bit on one backend (FR-016 to FR-018).
+        ``trial + i``; with ``JaxUniformDistributionParameters`` it draws from
+        the key ``fold_in(PRNGKey(seed), variable_ids[j])``. Identical uniforms
+        give identical samples with either. Adding or reordering variables
+        changes no other variable's stream; the family's class says what that
+        means for the samples. In short, reordering the variables (same data,
+        IDs and row stream ID) leaves the empirical beta samples identical,
+        with the columns reordered, but may change the Student-t samples,
+        because their construction depends on variable order. Under
+        ``jax.vmap`` over the seed or the HDR coordinates, each slice is the
+        sample of its own parameters alone, bit for bit on one backend.
 
         ``jax.jit(model.rvs)`` and ``jax.jit(jax.vmap(model.rvs))`` check the
         marginals' fits as they trace, so they need no ``checkify.checkify``;
@@ -2293,10 +2288,10 @@ class MetalogCopula:
         """Draw copula samples: uniforms with the fitted dependence.
 
         The family's kernel gives the logits, which are clamped to
-        +-logit(``_UniformClamp.EPS``) and returned as uniforms in
-        [EPS, 1 - EPS] (FR-019). A new ``size`` or a new type of
-        ``prng_params`` compiles anew; a new seed or HDR coordinate doesn't
-        (FR-012). The streams, and a batch under ``jax.vmap``, are as ``rvs``
+        +-logit(``_UniformClamp.EPS``) and returned as uniforms in [EPS,
+        1 - EPS]. A new ``size`` or a new type of ``prng_params`` compiles
+        anew; a new seed or HDR coordinate doesn't. The streams, and a batch
+        under ``jax.vmap``, are as ``rvs``
         says: these are the copula-scale values ``rvs`` maps through the
         marginals.
 
@@ -2324,8 +2319,8 @@ class MetalogCopula:
 
         The model decides what the arrays' shapes mean, never the arrays:
 
-        - One model takes (d,) arrays, one condition, or (K, d) arrays, a
-          batch of K conditions of this one model (FR-022).
+        - One model takes (d,) arrays, one condition, or (K, d) arrays, a batch
+          of K conditions of this one model.
         - A batched model of B fits, such as one from ``fit_copula`` on
           (B, n, d) data or ``jax.vmap`` of a fit, takes (d,) arrays, one
           condition shared by every fit, or (B, d) arrays, row b for fit b.
@@ -2333,37 +2328,37 @@ class MetalogCopula:
           as ``dumps`` tells it apart.
 
         A batched result has a leading batch axis, K or B, on every leaf, the
-        parent's and the stored ``modes``, ``lower`` and ``upper`` included
-        (a shared (d,) condition is stored as its row repeated B times), so
-        slice k or b matches conditioning that one model on that one
-        condition alone. Its methods are called through ``jax.vmap`` over the
-        scenario, and it can't be saved. Its memory is K or B times one
-        scenario's, the parent's leaves included: for the empirical beta family
-        each scenario caches d x (2 n_pad + 1) lattice weights, about 42 MB at
-        n_pad = 131,072 and d = 20 (research.md R21).
+        parent's and the stored ``modes``, ``lower`` and ``upper`` included (a
+        shared (d,) condition is stored as its row repeated B times), so slice
+        k or b matches conditioning that one model on that one condition alone.
+        Its methods are called through ``jax.vmap`` over the scenario, and it
+        can't be saved. Its memory is K or B times one scenario's, the parent's
+        leaves included: for the empirical beta family each scenario caches d x
+        (2 n_pad + 1) lattice weights, about 42 MB at n_pad = 131,072 and
+        d = 20.
 
-        A batched model is conditioned all or nothing (FR-011): if any fit's
-        condition fails a check, the call raises the error that fit's
-        condition gives alone, of the same type and with the same message, and
-        returns no scenario. That path is compiled once per B, d, family,
-        dtype of the arrays and set of the marginals' static fields, and a
-        shared (d,) condition takes the same compiled path as (B, d) arrays;
-        new values, bounds and patterns of modes don't compile anew (FR-012).
-        Under ``checkify.checkify(jax.jit(...))`` a failed fit comes back as
-        one checkify error for the batch. A (K, d) batch of conditions on one
-        model is all or nothing too (FR-025): on a direct call, if any row
-        fails a check, a rule every family shares or the family's own, the
-        call raises the error the first such row gives alone, of the same type
-        and with the same message, and returns no scenario. Inside a transform
-        the batch is conditioned one condition after another, as a batched
-        model's fits are, and a failed condition is one checkify error for
-        the batch, with that condition's message.
+        A batched model is conditioned all or nothing: if any fit's condition
+        fails a check, the call raises the error that fit's condition gives
+        alone, of the same type and with the same message, and returns no
+        scenario. That path is compiled once per B, d, family, dtype of the
+        arrays and set of the marginals' static fields, and a shared (d,)
+        condition takes the same compiled path as (B, d) arrays; new values,
+        bounds and patterns of modes don't compile anew. Under
+        ``checkify.checkify(jax.jit(...))`` a failed fit comes back as one
+        checkify error for the batch. A (K, d) batch of conditions on one model
+        is all or nothing too: on a direct call, if any row fails a check, a
+        rule every family shares or the family's own, the call raises the error
+        the first such row gives alone, of the same type and with the same
+        message, and returns no scenario. Inside a transform the batch is
+        conditioned one condition after another, as a batched model's fits are,
+        and a failed condition is one checkify error for the batch, with that
+        condition's message.
 
         ``modes`` is a traced leaf, so a new pattern of modes doesn't compile
-        anew (FR-022). On one model, one condition or a (K, d) batch with new
-        values, bounds and patterns of modes compiles nothing either, while a
-        new K compiles anew. Inside a caller's ``jax.jit`` the condition
-        compiles with the caller's function (FR-012, stated in full in
+        anew. On one model, one condition or a (K, d) batch with new values,
+        bounds and patterns of modes compiles nothing either, while a new K
+        compiles anew. Inside a caller's ``jax.jit`` the condition compiles
+        with the caller's function (stated in full in
         ``metalog_jax.copula.fit``).
 
         Args:
@@ -2511,10 +2506,10 @@ class MetalogCopula:
             error.throw()
         return scenario
 
-    # Saving and loading (contracts/json-format.md)
+    # Saving and loading
 
     def dumps(self) -> str:
-        """Serialize the model to the JSON of contracts/json-format.md.
+        """Serialize the model to JSON.
 
         The file holds the format name and version, the family and estimator by
         integer value, the variable IDs, each marginal as ``{"type": class
@@ -2557,16 +2552,14 @@ class MetalogCopula:
 
         Call it on ``MetalogCopula``: it reads the saved ``family`` and returns
         that family's model. Called on a family's class, it also checks that the
-        file holds that family. Loading follows contracts/json-format.md
-        § Loading rules, in this order:
+        file holds that family. Loading checks, in this order:
 
         1. The top-level keys must be exactly those ``dumps`` writes, the
            format ``"metalog_jax.copula"``, and the version 1 to 1.
         2. The family and estimator must be enum values, and the estimator the
            family's.
         3. The variable IDs are checked by ``_validate_stream_ids``, which
-           ``fit_copula`` calls, so a bad ID gives the fit's ``ValueError``
-           (FR-018, FR-026).
+           ``fit_copula`` calls, so a bad ID gives the fit's ``ValueError``.
         4. Each marginal is rebuilt by ``Metalog.loads`` or ``SPTMetalog.loads``,
            as its type tag says, and re-certified by its ``assert_fitted``, as
            ``fit_copula`` certifies a supplied marginal.
@@ -2574,9 +2567,9 @@ class MetalogCopula:
            (its row stream ID, if it has one, through ``_validate_stream_ids``).
 
         "Identical" outputs after a reload means bit-for-bit, on the same
-        backend, platform and library versions (FR-007). A file loaded by a
-        later release, whose tuning constants may differ, gives outputs within
-        the documented tolerances instead (FR-028).
+        backend, platform and library versions. A file loaded by a later
+        release, whose tuning constants may differ, gives outputs within the
+        documented tolerances instead.
 
         Args:
             json_string: The JSON that ``dumps`` wrote.
@@ -2681,21 +2674,20 @@ class ConditionalMetalogCopula:
 
     Built by ``MetalogCopula.condition``, never directly. Each variable is
     ``FREE``, ``EQUAL`` to ``lower[j]``, or in the ``INTERVAL`` (``lower[j]``,
-    ``upper[j]``], with infinite ends allowed (data-model.md §
-    ConditionalMetalogCopula). The scenario is a pytree: ``parent`` is an
-    ordinary pytree node, and ``modes``, ``lower`` and ``upper`` are leaves, so
-    the scenario is a ``jax.jit`` argument, and a new pattern of modes doesn't
-    compile anew (FR-022). Nor do new values or bounds: the evaluators and
-    ``rvs`` of a new scenario compile nothing, while a new shape of the
-    points, a new ``size`` or a new type of ``prng_params`` may (FR-012,
-    stated in full in ``metalog_jax.copula.fit``). A batch of K conditions
-    has a leading K axis on every leaf, the parent's included, and is used
-    through ``jax.vmap``; so is the scenario of a batched model of B fits,
-    with a leading B axis. Each family's subclass adds its cached leaves,
-    computed by ``condition``.
+    ``upper[j]``], with infinite ends allowed. The scenario is a pytree:
+    ``parent`` is an ordinary pytree node, and ``modes``, ``lower`` and
+    ``upper`` are leaves, so the scenario is a ``jax.jit`` argument, and a new
+    pattern of modes doesn't compile anew. Nor do new values or bounds: the
+    evaluators and ``rvs`` of a new scenario compile nothing, while a new shape
+    of the points, a new ``size`` or a new type of ``prng_params`` may (stated
+    in full in ``metalog_jax.copula.fit``). A batch of K conditions has a
+    leading K axis on every leaf, the parent's included, and is used through
+    ``jax.vmap``; so is the scenario of a batched model of B fits, with a
+    leading B axis. Each family's subclass adds its cached leaves, computed by
+    ``condition``.
 
-    The evaluators live here, on the logit scale (research.md R20), and run
-    through the model's query tiles (FR-015). A family supplies four kernels:
+    The evaluators live here, on the logit scale, and run through the model's
+    query tiles. A family supplies four kernels:
 
     - ``_conditional_logpdf_logits``: a (T, d) tile of logits to the (T,)
       conditional copula log density of the non-``EQUAL`` variables;
@@ -2712,10 +2704,9 @@ class ConditionalMetalogCopula:
     and clamps each logit as ``_conditional_clamp`` says.
 
     ``rvs`` uses the model's streams, with jax.random or HDR parameters: each
-    non-``EQUAL`` variable draws the stream of its ID, and no sample depends
-    on an ``EQUAL`` variable's stream or ID. Only the uniform streams are
-    guaranteed under a reordering of the variables, not the samples
-    (research.md R14).
+    non-``EQUAL`` variable draws the stream of its ID, and no sample depends on
+    an ``EQUAL`` variable's stream or ID. Only the uniform streams are
+    guaranteed under a reordering of the variables, not the samples.
 
     Attributes:
         parent: The conditioned model, of the family's ``MetalogCopula``
@@ -2782,11 +2773,11 @@ class ConditionalMetalogCopula:
         tile of ``_Blocks.QUERY`` points at a time, with finite logits only:
         the ``EQUAL`` columns, and any infinite or NaN logit, arrive as 0, and
         such points are masked afterwards, as are the points outside an
-        ``INTERVAL``. The kernel returns the log density, given the
-        conditions, of the non-``EQUAL`` variables' uniforms: 0 when every
-        variable is ``EQUAL``, and the model's copula log density when every
-        one is ``FREE``. The marginal log densities are added by the caller. It
-        must work point by point (research.md R22).
+        ``INTERVAL``. The kernel returns the log density, given the conditions,
+        of the non-``EQUAL`` variables' uniforms: 0 when every variable is
+        ``EQUAL``, and the model's copula log density when every one is
+        ``FREE``. The marginal log densities are added by the caller. It must
+        work point by point.
 
         Args:
             t: The (T, d) finite logits of the uniforms.
@@ -2805,12 +2796,11 @@ class ConditionalMetalogCopula:
         Every family overrides this kernel. ``cdf`` calls it on one query tile
         of ``_Blocks.CDF_QUERY`` points at a time, with logits in
         [-_LogitScale.BOUND, _LogitScale.BOUND], and the ``EQUAL`` columns and
-        NaN logits at 0.
-        Its results are clipped to [0, 1] afterwards; a coordinate below its
-        support, or at or below its interval, is set to 0, and one above its
-        support, or at or above its interval's upper end, to 1, and the
-        ``EQUAL`` columns are replaced, so the kernel needn't handle any of
-        these. It must work point by point (research.md R22).
+        NaN logits at 0. Its results are clipped to [0, 1] afterwards; a
+        coordinate below its support, or at or below its interval, is set to 0,
+        and one above its support, or at or above its interval's upper end, to
+        1, and the ``EQUAL`` columns are replaced, so the kernel needn't handle
+        any of these. It must work point by point.
 
         Args:
             t: The (T, d) logits of the uniforms.
@@ -2830,8 +2820,8 @@ class ConditionalMetalogCopula:
         of ``_Blocks.CDF_QUERY`` points at a time, then clamps each column as
         ``_conditional_clamp`` says, maps it through the marginal's
         ``_ppf_logit``, and replaces the ``EQUAL`` columns by their values, so
-        the kernel's ``EQUAL`` columns are ignored. It must work point by point
-        (research.md R22).
+        the kernel's ``EQUAL`` columns are ignored. It must work point by
+        point.
 
         Args:
             p: The (T, d) probabilities.
@@ -2851,10 +2841,10 @@ class ConditionalMetalogCopula:
 
         Every family overrides this kernel. Each non-``EQUAL`` variable draws
         from its ID's stream through ``_stream_uniforms``, the kernel's only
-        source of randomness, with jax.random or HDR parameters. The modes
-        are traced, so the kernel computes every variable's stream; it must
-        let an ``EQUAL`` variable's uniforms reach no other column, which is
-        how that variable draws nothing (FR-021). ``rvs`` clamps each column as
+        source of randomness, with jax.random or HDR parameters. The modes are
+        traced, so the kernel computes every variable's stream; it must let an
+        ``EQUAL`` variable's uniforms reach no other column, which is how that
+        variable draws nothing. ``rvs`` clamps each column as
         ``_conditional_clamp`` says, maps it through the marginal's
         ``_ppf_logit``, and replaces the ``EQUAL`` columns by their values, so
         the kernel's ``EQUAL`` columns are ignored.
@@ -2875,9 +2865,9 @@ class ConditionalMetalogCopula:
 
         Each end goes through its marginal's CDF logit, so it is -inf at or
         below the support and +inf at or above it: a partly overlapping
-        interval gets the logits of its clipped version (research.md R7). Only
-        the ``INTERVAL`` entries are read. A family that caches these logits
-        overrides this method to return its leaves.
+        interval gets the logits of its clipped version. Only the ``INTERVAL``
+        entries are read. A family that caches these logits overrides this
+        method to return its leaves.
 
         Returns:
             tuple[jax.Array, jax.Array]: The (d,) lower and upper logits.
@@ -2983,14 +2973,13 @@ class ConditionalMetalogCopula:
     def logpdf(self, x: ArrayLike) -> jax.Array:
         """Return the conditional log density of the non-``EQUAL`` variables.
 
-        The ``EQUAL`` columns of x are ignored. The result is finite inside
-        the conditioned support (each non-``EQUAL`` variable inside its
-        marginal's support, and inside its interval when it has one, the
-        upper end included) and -inf outside it, without raising; NaN where a
-        used value is NaN. It is 0 when every variable is ``EQUAL``, and the
-        model's ``logpdf`` when every one is ``FREE``. Runs through query tiles
-        of ``_Blocks.QUERY`` points (FR-015). A new shape of x compiles anew
-        (FR-012).
+        The ``EQUAL`` columns of x are ignored. The result is finite inside the
+        conditioned support (each non-``EQUAL`` variable inside its marginal's
+        support, and inside its interval when it has one, the upper end
+        included) and -inf outside it, without raising; NaN where a used value
+        is NaN. It is 0 when every variable is ``EQUAL``, and the model's
+        ``logpdf`` when every one is ``FREE``. Runs through query tiles of
+        ``_Blocks.QUERY`` points. A new shape of x compiles anew.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
@@ -3035,8 +3024,7 @@ class ConditionalMetalogCopula:
         Column j is variable j's CDF given the conditions: 0 at or below its
         interval or support, 1 at or above it, and a step at the value for an
         ``EQUAL`` variable (1 from the value up). Runs through query tiles of
-        ``_Blocks.CDF_QUERY`` points (FR-015). A new shape of x compiles anew
-        (FR-012).
+        ``_Blocks.CDF_QUERY`` points. A new shape of x compiles anew.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
@@ -3062,8 +3050,7 @@ class ConditionalMetalogCopula:
         conditions; an ``EQUAL`` variable returns its value. The copula-scale
         logit is clamped as ``_conditional_clamp`` says before the marginal's
         quantile, so the result is finite. Runs through query tiles of
-        ``_Blocks.CDF_QUERY`` points (FR-015). A new shape of p compiles anew
-        (FR-012).
+        ``_Blocks.CDF_QUERY`` points. A new shape of p compiles anew.
 
         Args:
             p: The (..., d) probabilities, in (0, 1).
@@ -3085,22 +3072,21 @@ class ConditionalMetalogCopula:
     def rvs(self, rv_params: MetalogRandomVariableParameters) -> jax.Array:
         """Draw samples given the conditions.
 
-        Each non-``EQUAL`` variable draws from its ID's stream, as the
-        model's ``rvs`` does: the HDR ``variable`` coordinate equal to the ID
-        with draw i at trial ``trial + i``, or the jax.random key folded with
-        the ID. An ``EQUAL`` variable repeats its value and draws nothing, in
-        this sense: the modes are traced, so its stream is computed with the
-        others, but no sample depends on it or on its ID (FR-021). The
-        copula-scale logits are clamped as ``_conditional_clamp`` says before
-        each marginal's quantile, so no sample is infinite.
+        Each non-``EQUAL`` variable draws from its ID's stream, as the model's
+        ``rvs`` does: the HDR ``variable`` coordinate equal to the ID with draw
+        i at trial ``trial + i``, or the jax.random key folded with the ID. An
+        ``EQUAL`` variable repeats its value and draws nothing, in this sense:
+        the modes are traced, so its stream is computed with the others, but no
+        sample depends on it or on its ID. The copula-scale logits are clamped
+        as ``_conditional_clamp`` says before each marginal's quantile, so no
+        sample is infinite.
 
         Adding or reordering variables changes no stream. Only the uniform
-        streams, not the samples, are guaranteed under a reordering
-        (research.md R14). Under ``jax.vmap`` over the seed or the HDR
-        coordinates, each slice is the sample of its own parameters alone,
-        bit for bit on one backend (FR-016). A new ``size`` or a new type of
-        ``prng_params`` compiles anew; a new seed or HDR coordinate doesn't
-        (FR-012).
+        streams, not the samples, are guaranteed under a reordering. Under
+        ``jax.vmap`` over the seed or the HDR coordinates, each slice is the
+        sample of its own parameters alone, bit for bit on one backend. A new
+        ``size`` or a new type of ``prng_params`` compiles anew; a new seed or
+        HDR coordinate doesn't.
 
         Args:
             rv_params: The sampling parameters, jax.random or HDR; ``size`` is
@@ -3116,10 +3102,10 @@ class ConditionalMetalogCopula:
         self.parent._assert_marginals_fitted()
         return _conditional_sample_values(self, rv_params)
 
-    # Saving and loading (contracts/json-format.md § Conditioned scenario)
+    # Saving and loading
 
     def dumps(self) -> str:
-        """Serialize the scenario to the JSON of contracts/json-format.md.
+        """Serialize the scenario to JSON.
 
         The file holds the format name ``"metalog_jax.copula.conditional"``
         and its version, the parent as the object its own ``dumps`` writes,
@@ -3170,9 +3156,8 @@ class ConditionalMetalogCopula:
 
         Call it on ``ConditionalMetalogCopula``: it reads the parent's
         ``family`` and returns that family's scenario. Called on a family's
-        scenario class, it also checks that the file holds that family.
-        Loading follows contracts/json-format.md § Loading rules, in this
-        order:
+        scenario class, it also checks that the file holds that family. Loading
+        checks, in this order:
 
         1. The top-level keys must be exactly those ``dumps`` writes, the
            format ``"metalog_jax.copula.conditional"``, and the version 1
@@ -3184,12 +3169,12 @@ class ConditionalMetalogCopula:
         4. The conditions go through the checks ``condition`` runs, in its
            order and with its messages: their shapes, the rules every family
            shares, then the family's own rules in its ``_condition_single``,
-           which computes every cached leaf again (FR-026).
+           which computes every cached leaf again.
 
         "Identical" outputs after a reload means bit-for-bit, on the same
-        backend, platform and library versions (FR-007). A file loaded by a
-        later release, whose tuning constants may differ, gives outputs within
-        the documented tolerances instead (FR-028).
+        backend, platform and library versions. A file loaded by a later
+        release, whose tuning constants may differ, gives outputs within the
+        documented tolerances instead.
 
         Args:
             json_string: The JSON that ``dumps`` wrote.

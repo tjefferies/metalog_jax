@@ -230,10 +230,11 @@ class _RankLattice(Enum):
 class _InverseBeta(Enum):
     """Iteration counts and switch-over points of the inverse incomplete beta.
 
-    Sized on the reference laptop against ``scipy.special.betaincinv``, and
-    against 40-digit mpmath where scipy was in doubt, over a and b in [0.25, 1e5] and over a up to 5e5 with b
-    up to 50, for tail probabilities from 1e-300 to 0.45 on both sides. Members
-    need distinct values, so no two may be equal.
+    Sized on an Apple M3 laptop (8 cores, 8 GB) against
+    ``scipy.special.betaincinv``, and against 40-digit mpmath where scipy was
+    in doubt, over a and b in [0.25, 1e5] and over a up to 5e5 with b up to 50,
+    for tail probabilities from 1e-300 to 0.45 on both sides. Members need
+    distinct values, so no two may be equal.
 
     Attributes:
         HALLEY_STEPS: Bracketed Halley steps (in log x) from the starting point.
@@ -275,13 +276,12 @@ class _InverseT(Enum):
     """Settings of the Student-t quantile's solve from Hill's starting point.
 
     Hill's (1970) approximation starts close enough to the root that fewer
-    bracketed Halley steps than ``_InverseBeta.HALLEY_STEPS`` reach it
-    (research.md R9). Sized on the reference laptop over the profile
-    likelihood's grid and rank lattice at n = 100,000: the first step was at
-    most 6e-5 in log x and the second at most 2e-14, below
-    ``_InverseBeta.CONVERGED_STEP``. A point the steps leave unconverged
-    still gets ``_InverseBeta.BISECTION_FALLBACK`` bisection steps, so the
-    accuracy doesn't depend on the start.
+    bracketed Halley steps than ``_InverseBeta.HALLEY_STEPS`` reach it. Sized
+    on the same laptop over the profile likelihood's grid and rank lattice at
+    n = 100,000: the first step was at most 6e-5 in log x and the second at
+    most 2e-14, below ``_InverseBeta.CONVERGED_STEP``. A point the steps leave
+    unconverged still gets ``_InverseBeta.BISECTION_FALLBACK`` bisection steps,
+    so the accuracy doesn't depend on the start.
 
     Attributes:
         HALLEY_STEPS: Bracketed Halley steps from Hill's starting point.
@@ -297,9 +297,9 @@ class _InverseT(Enum):
 class _InverseGamma(Enum):
     """Iteration counts of the inverse regularized lower incomplete gamma function.
 
-    Sized on the reference laptop against ``scipy.special.gammaincinv``, over a
-    in [0.25, 1e5] and p from 1e-300 to 1 - 1e-16. Members need distinct
-    values, so no two may be equal.
+    Sized on an Apple M3 laptop (8 cores, 8 GB) against
+    ``scipy.special.gammaincinv``, over a in [0.25, 1e5] and p from 1e-300 to
+    1 - 1e-16. Members need distinct values, so no two may be equal.
 
     Attributes:
         HALLEY_STEPS: Bracketed Halley steps (in log x) from the starting point.
@@ -449,18 +449,17 @@ class _MvtCdf(Enum):
     the shifts, has been at most ERROR_TARGET at CONFIRMING_STAGES + 1 stages
     in a row, or at MAX_POINTS points.
 
-    Chosen on the reference laptop (research.md R12) on two measures. One is
-    the test grid: 52 cases of three queries each at d from 2 to 20,
-    correlations of 0.5 and 0.95 in size and 2 to 50 degrees of freedom,
-    where a case passes when its error estimates and its errors against
-    scipy are all at most 1e-4. The other is the time of 1,000 queries drawn
-    from a multivariate t distribution at d = 20 with correlations of 0.5
-    and 4 degrees of freedom. No single lattice size does both: of the sizes
-    tried with 10 shifts, 35 cases miss at 2,048 points, 11 at 8,192, 5 at
-    32,768 and none at 65,536, where the 1,000 queries take about 420 s.
-    With stages, as set here, all 52 cases pass, with a largest error
-    estimate of 9.3e-5 and a largest error against scipy of 6.9e-5, and the
-    1,000 queries take 8.1 s.
+    Chosen on an Apple M3 laptop (8 cores, 8 GB) on two measures. One is the
+    test grid: 52 cases of three queries each at d from 2 to 20, correlations
+    of 0.5 and 0.95 in size and 2 to 50 degrees of freedom, where a case passes
+    when its error estimates and its errors against scipy are all at most 1e-4.
+    The other is the time of 1,000 queries drawn from a multivariate t
+    distribution at d = 20 with correlations of 0.5 and 4 degrees of freedom.
+    No single lattice size does both: of the sizes tried with 10 shifts, 35
+    cases miss at 2,048 points, 11 at 8,192, 5 at 32,768 and none at 65,536,
+    where the 1,000 queries take about 420 s. With stages, as set here, all 52
+    cases pass, with a largest error estimate of 9.3e-5 and a largest error
+    against scipy of 6.9e-5, and the 1,000 queries take 8.1 s.
 
     Members need distinct values, and an Enum treats 3 and 3.0 as one value:
     ERROR_MULTIPLIER stays a float, and no integer member may be 3. No other

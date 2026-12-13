@@ -3,23 +3,22 @@
 
 ``fit_copula`` fits one metalog marginal per column of an (n, d) sample and the
 copula from the sample's ranks (Sklar 1959). Each column's marginal comes from
-its entry (data-model.md § Marginal entry): settings to fit it from that column
-alone, or an already-fitted metalog used unchanged (research.md R13). The
-empirical beta copula (Segers, Sibuya & Tsukahara 2017) is fitted from the
-columns' average ranks, and the Student-t copula (Demarta & McNeil 2005) from
-the pairwise Kendall tau-b (Knight 1966), with its degrees of freedom given or
-chosen by profile likelihood.
+its entry: settings to fit it from that column alone, or an already-fitted
+metalog used unchanged. The empirical beta copula (Segers, Sibuya & Tsukahara
+2017) is fitted from the columns' average ranks, and the Student-t copula
+(Demarta & McNeil 2005) from the pairwise Kendall tau-b (Knight 1966), with its
+degrees of freedom given or chosen by profile likelihood.
 
 A (B, n, d) batch of samples is fitted in one call and gives a batched model.
 On a direct call the batch is ``jax.vmap`` of the fit of one dataset; inside a
 transform it is ``lax.map`` of that fit, one dataset after another. Either way
-the batch is all or nothing (FR-011).
+the batch is all or nothing.
 
 Every value check goes through ``assert_condition``, so a bad call raises an
 ordinary exception, and under ``jax.jit`` (inside ``checkify.checkify``) or
-``jax.vmap`` the same checks surface as checkify errors (research.md R16).
+``jax.vmap`` the same checks surface as checkify errors.
 
-Compilation (FR-012). This is the one full statement of what compiles anew in
+Compilation. This is the one full statement of what compiles anew in
 ``metalog_jax.copula``; each method's docstring names the arguments that apply
 to it and points here. The data never extend the shapes of the copula's
 kernels: the rows are padded to a power-of-two band (``_RankPadding``), and the
@@ -190,15 +189,14 @@ def fit_copula(
 ) -> EmpiricalBetaMetalogCopula | StudentTMetalogCopula:
     """Fit metalog marginals and a copula to an (n, d) sample, or a batch of them.
 
-    Each column's marginal follows its entry (data-model.md § Marginal entry).
-    A ``MetalogParameters`` is fitted with ``fit`` from
-    ``MetalogInputData.from_values(column, DEFAULT_Y, False)``, an
-    ``SPTMetalogParameters`` with ``fit_spt_metalog`` on the column, and a
-    fitted ``Metalog`` or ``SPTMetalog`` is used unchanged once the column lies
-    inside its support and it passes its feasibility certificate. A single
-    entry broadcasts to every column. Each column is fitted by its own call on
-    its own n values, never stacked with other columns, so a marginal doesn't
-    depend on its column's position (research.md R13, R14).
+    Each column's marginal follows its entry. A ``MetalogParameters`` is fitted
+    with ``fit`` from ``MetalogInputData.from_values(column, DEFAULT_Y,
+    False)``, an ``SPTMetalogParameters`` with ``fit_spt_metalog`` on the
+    column, and a fitted ``Metalog`` or ``SPTMetalog`` is used unchanged once
+    the column lies inside its support and it passes its feasibility
+    certificate. A single entry broadcasts to every column. Each column is
+    fitted by its own call on its own n values, never stacked with other
+    columns, so a marginal doesn't depend on its column's position.
 
     The empirical beta copula is fitted from each column's average ranks, as
     ``scipy.stats.rankdata(method="average")`` gives them, so tied data fit
@@ -207,15 +205,15 @@ def fit_copula(
     The Student-t copula's correlation matrix comes from the exact Kendall
     tau-b of every pair of columns (Knight 1966) as rho = sin(pi tau_b / 2),
     repaired by Higham's projection when it isn't positive definite, which the
-    model records in ``projected`` (research.md R8). A given ``df`` is stored as
-    it is (``DegreesOfFreedomMethod.FIXED``); with ``df=None`` nu is the value
-    on ``_DfGrid.VALUES`` of largest profile likelihood with the correlation
-    held fixed (``PROFILE_LIKELIHOOD``, research.md R9). The model stores
+    model records in ``projected``. A given ``df`` is stored as it is
+    (``DegreesOfFreedomMethod.FIXED``); with ``df=None`` nu is the value on
+    ``_DfGrid.VALUES`` of largest profile likelihood with the correlation held
+    fixed (``PROFILE_LIKELIHOOD``). The model stores
     ``DependenceEstimator.KENDALL_TAU_B``.
 
     Before anything is fitted the data must be finite, and before a column's
     marginal is fitted or certified the column must not be constant (every row
-    equal), for a fitted or a supplied marginal (FR-010).
+    equal), for a fitted or a supplied marginal.
 
     A (B, n, d) array is a batch of B datasets that share n and d, and gives
     a batched model: the model of one dataset with a leading B axis on every
@@ -224,11 +222,11 @@ def fit_copula(
     alone: its copula parameters (the ranks, or the correlation and nu) are
     identical, bit for bit on one backend, platform and set of library
     versions, and its marginal coefficients are within 1e-7 of the largest
-    coefficient, the Feasible solver's tolerance across batch sizes (FR-011,
-    research.md R22). Call a batched model's methods through ``jax.vmap`` over
-    the model, except ``condition``, which takes the batched model directly
-    and returns a scenario of every fit, itself used through ``jax.vmap``. A
-    batched model can't be serialized.
+    coefficient, the Feasible solver's tolerance across batch sizes. Call a
+    batched model's methods through ``jax.vmap`` over the model, except
+    ``condition``, which takes the batched model directly and returns a
+    scenario of every fit, itself used through ``jax.vmap``. A batched model
+    can't be serialized.
 
     A batched fit is all or nothing. If any dataset fails a check or gives a
     marginal that fails its certificate, the call raises the error that
@@ -238,32 +236,31 @@ def fit_copula(
     fitted one at a time until the first failing one raises.
 
     The function works under ``checkify.checkify(jax.jit(fit_copula,
-    static_argnames=("family",)))`` and under ``jax.vmap`` over ``data``.
-    Shape checks raise ``ValueError``, and ``marginals`` or an entry of no
-    accepted kind ``TypeError``, when the call is traced, and value checks
-    surface as checkify errors (research.md R16). Under ``jax.jit`` a failed
-    feasibility certificate reports the library's own message, without the
-    column, for a fitted column and for a supplied marginal passed in as an
-    argument. A supplied marginal the jitted function closes over is
-    certified when the call is traced, and fails with a direct call's error,
-    naming the column. A batch inside a transform is fitted one dataset after
-    another (``lax.map``), because ``checkify`` can't functionalize a vmapped
-    Feasible or Lasso fit; its one error says that some dataset failed, with
-    that dataset's message.
+    static_argnames=("family",)))`` and under ``jax.vmap`` over ``data``. Shape
+    checks raise ``ValueError``, and ``marginals`` or an entry of no accepted
+    kind ``TypeError``, when the call is traced, and value checks surface as
+    checkify errors. Under ``jax.jit`` a failed feasibility certificate reports
+    the library's own message, without the column, for a fitted column and for
+    a supplied marginal passed in as an argument. A supplied marginal the
+    jitted function closes over is certified when the call is traced, and fails
+    with a direct call's error, naming the column. A batch inside a transform
+    is fitted one dataset after another (``lax.map``), because ``checkify``
+    can't functionalize a vmapped Feasible or Lasso fit; its one error says
+    that some dataset failed, with that dataset's message.
 
-    Compilation (FR-012; the module docstring has the whole statement): the
-    copula's kernels compile once per power-of-two band of n, and new data
-    values, variable IDs and values of ``row_stream_id`` or ``df`` compile
-    nothing. A new n in a band compiles each fitted column's marginal quantile
-    step, as the existing single-variable fit does, and the short steps that
-    read the data before they are padded (the finite and constant-column
-    checks, the column slices, a supplied marginal's support check, the
-    padding), and nothing in the copula's own kernels. These choices may
-    compile anew: the band of n, d, the batch size B, the family, each
-    column's entry kind (``MetalogParameters``, ``SPTMetalogParameters`` or a
-    fitted metalog), each marginal's bounds type, number of terms, fit method
-    and term order, the data's dtype (or weak type), and whether ``df`` or
-    ``row_stream_id`` is given.
+    Compilation (the module docstring has the whole statement): the copula's
+    kernels compile once per power-of-two band of n, and new data values,
+    variable IDs and values of ``row_stream_id`` or ``df`` compile nothing. A
+    new n in a band compiles each fitted column's marginal quantile step, as
+    the existing single-variable fit does, and the short steps that read the
+    data before they are padded (the finite and constant-column checks, the
+    column slices, a supplied marginal's support check, the padding), and
+    nothing in the copula's own kernels. These choices may compile anew: the
+    band of n, d, the batch size B, the family, each column's entry kind
+    (``MetalogParameters``, ``SPTMetalogParameters`` or a fitted metalog), each
+    marginal's bounds type, number of terms, fit method and term order, the
+    data's dtype (or weak type), and whether ``df`` or ``row_stream_id`` is
+    given.
 
     Args:
         data: The (n, d) finite sample, d >= 2, or a (B, n, d) batch of B such
@@ -468,8 +465,8 @@ def _batch_marginals(
     and certificates at once, and raises one checkify error if any of them
     fails in any dataset. The datasets are then checked and fitted alone, in
     order, so the first one that fails raises the error it gives alone, of the
-    same type and with the same message (FR-011). Only a failed batch pays for
-    that second pass.
+    same type and with the same message. Only a failed batch pays for that
+    second pass.
 
     Args:
         data: The (B, n, d) data, concrete.
@@ -504,9 +501,9 @@ def _fit_batch_in_turn(
     ``checkify`` can't functionalize a ``jax.vmap`` of a ``lax.while_loop``,
     and the Feasible and Lasso marginal fits are such loops, so a traced batch
     isn't vmapped: ``lax.map`` runs the 2-D fit on each dataset in turn. Each
-    fit's checks are functionalized where they run, and one check after the
-    map fails if any dataset's did, so the caller's ``checkify.checkify`` gets
-    one error for the batch and no model is used without it (FR-011).
+    fit's checks are functionalized where they run, and one check after the map
+    fails if any dataset's did, so the caller's ``checkify.checkify`` gets one
+    error for the batch and no model is used without it.
 
     Args:
         data: The (B, n, d) data.
@@ -559,9 +556,9 @@ def _copula_model(
 ) -> EmpiricalBetaMetalogCopula | StudentTMetalogCopula:
     """Fit the copula of one checked dataset and join it to its marginals.
 
-    The data are padded to one shape per power-of-two band of n, and every
-    step after the padding reads that shape with n as a value, so the copula's
-    own code compiles once per band (research.md R5).
+    The data are padded to one shape per power-of-two band of n, and every step
+    after the padding reads that shape with n as a value, so the copula's own
+    code compiles once per band.
 
     Args:
         data: The (n, d) finite data, no column constant.
@@ -694,7 +691,7 @@ def _check_row_counts(num_rows: int, entries: Sequence[MarginalEntry]) -> None:
     """Check there are enough rows for the ranks and for each column's fit.
 
     n is static, so this runs when the call is traced. ``jnp.quantile`` would
-    accept fewer rows than terms and silently interpolate (research.md R13).
+    accept fewer rows than terms and silently interpolate.
 
     Args:
         num_rows: The number of rows n.
@@ -826,10 +823,9 @@ def _student_t_model(
 ) -> StudentTMetalogCopula:
     """Fit the Student-t copula to padded data and join it to the marginals.
 
-    The correlation comes from the tau-b matrix (research.md R8). A constant
-    column would make it NaN, so the caller rejects constant columns first.
-    With ``options.df`` None, nu is the profile-likelihood choice (research.md
-    R9).
+    The correlation comes from the tau-b matrix. A constant column would make
+    it NaN, so the caller rejects constant columns first. With ``options.df``
+    None, nu is the profile-likelihood choice.
 
     Args:
         padded: The (n_pad, d) padded data, real rows first.

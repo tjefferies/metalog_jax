@@ -10,28 +10,28 @@ to be positive definite.
 
 Every model is built through ``StudentTMetalogCopula.from_correlation``, which
 computes the Cholesky factor and checks the stream IDs and nu, so a fit and a
-loaded file go through the same checks (FR-026).
+loaded file go through the same checks.
 
-Conditioning on ``EQUAL`` values gives a multivariate t again (Kotz &
-Nadarajah 2004, section 1.11), cached by ``StudentTConditionalMetalogCopula``
-as masked leaves of fixed shape (research.md R11). The family has no
-``INTERVAL`` mode: it is rejected, pointing to the empirical beta family.
+Conditioning on ``EQUAL`` values gives a multivariate t again (Kotz & Nadarajah
+2004, section 1.11), cached by ``StudentTConditionalMetalogCopula`` as masked
+leaves of fixed shape. The family has no ``INTERVAL`` mode: it is rejected,
+pointing to the empirical beta family.
 
 The joint CDF has no closed form. It is the multivariate t CDF at the t
 quantiles of the uniforms, integrated numerically by ``mvt_cdf`` (Genz & Bretz
 2009) to an absolute 1e-4 for 2 <= d <= 20, with an error estimate that
-``cdf_with_error`` and ``copula_cdf_with_error`` return (research.md R12).
+``cdf_with_error`` and ``copula_cdf_with_error`` return.
 
-Compilation (FR-012, stated in full in ``metalog_jax.copula.fit``). The fit's
-kernels (tau-b, the correlation and its repair, the profile likelihood) and
-the conditioning are compiled once for each set of the caller's choices and
-kept, so new data, a new value of nu and new conditions compile nothing. The
-four CDF methods are one compiled program, ``_cdf_with_error``, whose
-integration runs in tiles of ``_Blocks.LATTICE_QUERIES`` points: a new shape of
-the points compiles that program anew, tiles and lattice included, whatever the
-number of tiles, and new point values, correlations or values of nu compile
-nothing. ``df_method`` is static, so a model fitted with ``df`` and one fitted
-with ``df=None`` compile their methods apart.
+Compilation (stated in full in ``metalog_jax.copula.fit``). The fit's kernels
+(tau-b, the correlation and its repair, the profile likelihood) and the
+conditioning are compiled once for each set of the caller's choices and kept,
+so new data, a new value of nu and new conditions compile nothing. The four CDF
+methods are one compiled program, ``_cdf_with_error``, whose integration runs
+in tiles of ``_Blocks.LATTICE_QUERIES`` points: a new shape of the points
+compiles that program anew, tiles and lattice included, whatever the number of
+tiles, and new point values, correlations or values of nu compile nothing.
+``df_method`` is static, so a model fitted with ``df`` and one fitted with
+``df=None`` compile their methods apart.
 
 Classes:
     StudentTMetalogCopula: Metalog marginals joined by the Student-t copula.
@@ -141,7 +141,7 @@ _FIRST_LATTICE_INDEX: Final = _LATTICE_STEPS_PER_RANK
 # t quantile is exactly 0 at every df
 _MEDIAN: Final = 0.5
 
-# The keys of the saved parameters block (contracts/json-format.md)
+# The keys of the saved parameters block
 _PARAMETER_KEYS = ("correlation", "df", "df_method", "projected")
 
 _INVALID_CORRELATION = (
@@ -218,13 +218,13 @@ def _correlation_from_tau(tau: ArrayLike) -> jax.Array:
 def _is_valid_correlation(correlation: ArrayLike) -> jax.Array:
     """Return whether a matrix is a correlation matrix the model may store.
 
-    The one check both fitting and loading run (research.md R8): the matrix is
-    exactly symmetric with an exactly unit diagonal, its smallest ``eigh``
-    eigenvalue is at least ``_Floors.EIGENVALUE`` less the rounding slack, and
-    its Cholesky factor is finite. The slack is d * eps * |lambda|_max, the
-    order of the backward error of a symmetric eigensolver (Golub & Van Loan
-    2013, section 8.1), so a matrix ``_floor_eigenvalues`` repaired, whose
-    smallest eigenvalue is the floor up to rounding, always passes. NaN fails.
+    The one check both fitting and loading run: the matrix is exactly symmetric
+    with an exactly unit diagonal, its smallest ``eigh`` eigenvalue is at least
+    ``_Floors.EIGENVALUE`` less the rounding slack, and its Cholesky factor is
+    finite. The slack is d * eps * |lambda|_max, the order of the backward
+    error of a symmetric eigensolver (Golub & Van Loan 2013, section 8.1), so a
+    matrix ``_floor_eigenvalues`` repaired, whose smallest eigenvalue is the
+    floor up to rounding, always passes. NaN fails.
 
     Args:
         correlation: The (d, d) matrix.
@@ -329,11 +329,11 @@ def _higham_projection(correlation: jax.Array) -> jax.Array:
 def _floor_eigenvalues(matrix: jax.Array) -> jax.Array:
     """Raise eigenvalues to ``_Floors.EIGENVALUE`` and restore a unit diagonal.
 
-    The repair after the Higham projection (research.md R8): eigenvalues below
-    the floor are raised to it, and D M D, with D = diag(M)^(-1/2), has a unit
-    diagonal again. Raising eigenvalues raises the diagonal by at most the
-    projection's remaining negative eigenvalue, so the rescaling lowers the
-    smallest eigenvalue below the floor only by that relative amount, which
+    The repair after the Higham projection: eigenvalues below the floor are
+    raised to it, and D M D, with D = diag(M)^(-1/2), has a unit diagonal
+    again. Raising eigenvalues raises the diagonal by at most the projection's
+    remaining negative eigenvalue, so the rescaling lowers the smallest
+    eigenvalue below the floor only by that relative amount, which
     ``_is_valid_correlation``'s slack covers.
 
     Args:
@@ -371,7 +371,7 @@ def _kept_correlation(matrix: jax.Array) -> jax.Array:
 def _repaired_correlation(matrix: jax.Array) -> jax.Array:
     """Return the repair of a matrix that isn't a valid correlation matrix.
 
-    ``_higham_projection``, then ``_floor_eigenvalues`` (research.md R8).
+    ``_higham_projection``, then ``_floor_eigenvalues``.
 
     Args:
         matrix: The (d, d) symmetric matrix with a unit diagonal.
@@ -514,7 +514,7 @@ def _half_lattice_quantiles(
 
     The pseudo-observations are u = h / (2 (n + 1)) with h from 2 to 2n. The
     lattice is symmetric about 1/2 and t_nu^-1(1 - u) = -t_nu^-1(u), so only
-    h = 2, ..., n + 1 (u <= 1/2) is solved for (research.md R9). The shape is
+    h = 2, ..., n + 1 (u <= 1/2) is solved for. The shape is
     static: n_pad points, where those past n + 1 repeat u = 1/2.
 
     Args:
@@ -578,11 +578,11 @@ def _df_profile(
 
     For each grid nu, l(nu) = sum_i [log t_(nu,P)(q_i) - sum_j log t_nu(q_ij)]
     with q = t_nu^-1(u) at the pseudo-observations u = R / (n + 1) and P held
-    at the correlation estimate (research.md R9). The t quantiles are solved
-    once per lattice point, on half the lattice, and gathered to the n x d
-    cells; ``lax.map`` runs the grid's densities one nu at a time, so their
-    working memory is O(n_pad d), not O(G n_pad d) for G grid values. Padded
-    rows contribute nothing.
+    at the correlation estimate. The t quantiles are solved once per lattice
+    point, on half the lattice, and gathered to the n x d cells; ``lax.map``
+    runs the grid's densities one nu at a time, so their working memory is
+    O(n_pad d), not O(G n_pad d) for G grid values. Padded rows contribute
+    nothing.
 
     Args:
         ranks: The (n_pad, d) average ranks, as ``_ranks.average_ranks``
@@ -630,7 +630,7 @@ def _profile_df(
     """Return nu-hat, the grid nu of largest profile likelihood, and the profile.
 
     ``_df_profile`` evaluates the grid and nu-hat is its argmax; a tie goes to
-    the smaller nu (research.md R9).
+    the smaller nu.
 
     Args:
         ranks: The (n_pad, d) average ranks, real rows first, padded rows 0.
@@ -666,20 +666,19 @@ def _sequential_t_variates(
 
     Variable k (0-based) takes w_k = t_(nu+k)^-1(u_k) and is scaled by
     sqrt((nu + S_(k-1)) / (nu + k)), with S_(k-1) the sum of z_i^2 over the
-    variables before it (research.md R10). Then z is a standard d-variate t
-    with nu degrees of freedom: z_k given z_1, ..., z_(k-1) is a t with nu + k
-    degrees of freedom scaled by sqrt((nu + S_(k-1)) / (nu + k)) (Kotz &
-    Nadarajah 2004, section 1.11). The quantiles don't depend on the earlier
-    variables, so all d are solved in one call. The scales follow from
-    nu + S_k = (nu + S_(k-1)) (1 + w_k^2 / (nu + k)), summed as logs with
-    log1p of the square computed as a logaddexp, so no square overflows.
+    variables before it. Then z is a standard d-variate t with nu degrees of
+    freedom: z_k given z_1, ..., z_(k-1) is a t with nu + k degrees of freedom
+    scaled by sqrt((nu + S_(k-1)) / (nu + k)) (Kotz & Nadarajah 2004, section
+    1.11). The quantiles don't depend on the earlier variables, so all d are
+    solved in one call. The scales follow from nu + S_k = (nu + S_(k-1))
+    (1 + w_k^2 / (nu + k)), summed as logs with log1p of the square computed as
+    a logaddexp, so no square overflows.
 
     With ``active``, only the active variables take part, in column order: an
     inactive variable's uniform is replaced by 1/2, so its w is exactly 0, it
     adds nothing to S, and it doesn't count in the next variable's degrees of
     freedom. Its z is 0. A conditional scenario passes its free variables, so
-    one traced mask serves every pattern of ``EQUAL`` variables (research.md
-    R11).
+    one traced mask serves every pattern of ``EQUAL`` variables.
 
     Args:
         uniforms: The (size, d) uniforms, column k variable k's, in (0, 1).
@@ -720,7 +719,7 @@ def _sequential_t_variates(
 
 
 class _ConditionalT(NamedTuple):
-    """The cached leaves of a Student-t scenario (research.md R11).
+    """The cached leaves of a Student-t scenario.
 
     Attributes:
         location: The (d,) conditional location, 0 on the ``EQUAL`` entries.
@@ -741,11 +740,12 @@ def _conditional_t(
 
     If q ~ t_nu(0, P) and the k variables S take the values q_S, the free
     variables F follow t_(nu+k)(P_FS P_SS^-1 q_S, (nu + q_S^T P_SS^-1 q_S) /
-    (nu + k) (P_FF - P_FS P_SS^-1 P_SF)) (Kotz & Nadarajah 2004, section
-    1.11). Masks keep every shape (d,) or (d, d) whatever S is (research.md
-    R11): with m the ``EQUAL`` mask, P_SS' = (m m^T) * P + diag(1 - m),
-    P_SF' = (m (1 - m)^T) * P and P_FF' = ((1 - m)(1 - m)^T) * P. P_SS' is
-    P_SS with the identity on F, so its Cholesky factor L_S gives every
+    (nu + k) (P_FF - P_FS P_SS^-1 P_SF)) (Kotz & Nadarajah 2004, section 1.11).
+    Masks keep every shape (d,) or (d, d) whatever S is, so one compiled
+    program serves every pattern: with m the ``EQUAL`` mask, P_SS' = (m
+    m^T) * P + diag(1 - m), P_SF' = (m (1 - m)^T) * P and
+    P_FF' = ((1 - m)(1 - m)^T) * P. P_SS' is P_SS with the identity on F, so
+    its Cholesky factor L_S gives every
     solve: a = L_S^-1 q and B = L_S^-1 P_SF', location B^T a, Mahalanobis
     term a^T a, Schur complement P_FF' - B^T B. No matrix is inverted. The
     scale is the Schur complement times (nu + a^T a) / (nu + k), plus
@@ -801,14 +801,14 @@ def _conditional_t(
 
 
 def _reject_intervals(modes: jax.Array) -> None:
-    """Reject every ``INTERVAL`` mode: the Student-t family has none (FR-023).
+    """Reject every ``INTERVAL`` mode: the Student-t family has none.
 
     The family conditions on ``EQUAL`` and ``FREE`` modes only, so an
     ``INTERVAL`` fails whatever its bounds, the whole line included, with a
     message that points to the empirical beta family. ``condition`` and
     ``loads`` both reach it through ``_condition_single``, so a call and a
-    saved file fail alike (FR-026). The check goes through
-    ``assert_condition`` and names the first ``INTERVAL`` variable.
+    saved file fail alike. The check goes through ``assert_condition`` and
+    names the first ``INTERVAL`` variable.
 
     Args:
         modes: The (d,) integer ``ConditionMode`` values.
@@ -950,11 +950,10 @@ def _cdf_with_error(
     All four CDF methods run through here, compiled. The points go to
     ``mvt_cdf_mapped`` in one call, which runs them in tiles of
     ``_Blocks.LATTICE_QUERIES``: inside a tile each point goes to its logits
-    (``to_logits``), then to its t quantiles, and the tile is integrated. So
-    no temporary grows with the number of points (FR-015), the chi quantiles
-    of the lattice are shared by every point of the call, and a point goes
-    through the same compiled steps, on a tile of the same shape, alone as
-    in a batch (research.md R22).
+    (``to_logits``), then to its t quantiles, and the tile is integrated. So no
+    temporary grows with the number of points, the chi quantiles of the lattice
+    are shared by every point of the call, and a point goes through the same
+    compiled steps, on a tile of the same shape, alone as in a batch.
 
     Args:
         model: The Student-t model.
@@ -989,30 +988,29 @@ class StudentTMetalogCopula(MetalogCopula):
     (``PROFILE_LIKELIHOOD``). Build a model with ``fit_copula`` or ``loads``,
     which both call ``from_correlation``.
 
-    ``rvs`` and ``copula_rvs`` draw by the sequential exact construction
-    (research.md R10), one uniform per variable from its ID's stream and no
-    other randomness. They take either PRNG. With ``HDRPRNGParameters``
-    variable j draws the HDR stream whose ``variable`` coordinate is
-    ``variable_ids[j]``: draw i uses trial ``trial + i``, the entity, time
-    and agent are as given, and the ``variable`` given in the parameters is
-    ignored. With ``JaxUniformDistributionParameters`` variable j draws from
-    the key ``fold_in(PRNGKey(seed), variable_ids[j])``. Identical uniforms
-    give identical samples with either (FR-017), and under ``jax.vmap`` over
-    the seed or the HDR coordinates each slice is the sample of its own
-    parameters alone, bit for bit on one backend (research.md R22).
+    ``rvs`` and ``copula_rvs`` draw by the sequential exact construction, one
+    uniform per variable from its ID's stream and no other randomness. They
+    take either PRNG. With ``HDRPRNGParameters`` variable j draws the HDR
+    stream whose ``variable`` coordinate is ``variable_ids[j]``: draw i uses
+    trial ``trial + i``, the entity, time and agent are as given, and the
+    ``variable`` given in the parameters is ignored. With
+    ``JaxUniformDistributionParameters`` variable j draws from the key
+    ``fold_in(PRNGKey(seed), variable_ids[j])``. Identical uniforms give
+    identical samples with either, and under ``jax.vmap`` over the seed or the
+    HDR coordinates each slice is the sample of its own parameters alone, bit
+    for bit on one backend.
 
     Adding a variable changes no other variable's uniform stream, and neither
     does reordering the variables (same data and IDs). The samples may change
-    all the same, because the construction depends on variable order
-    (FR-018).
+    all the same, because the construction depends on variable order.
 
     Bit equality across sample sizes isn't promised. A draw's uniforms don't
     depend on ``size`` (with the HDR generator, draw i is at trial
     ``trial + i`` whatever the size), but the product X = L z compiles to a
     different kernel for each ``size``, so one draw taken in samples of two
-    sizes can differ in its last bits (measured: up to about 200 ulps). What
-    is bit for bit is the same call repeated or reloaded, and each slice
-    under ``jax.vmap`` against its call alone (research.md R22).
+    sizes can differ in its last bits (measured: up to about 200 ulps). What is
+    bit for bit is the same call repeated or reloaded, and each slice under
+    ``jax.vmap`` against its call alone.
 
     ``condition`` takes ``EQUAL`` and ``FREE`` modes and returns a
     ``StudentTConditionalMetalogCopula``; any ``INTERVAL`` mode is rejected.
@@ -1021,7 +1019,7 @@ class StudentTMetalogCopula(MetalogCopula):
     quantiles of the uniforms, integrated by ``mvt_cdf`` (Genz & Bretz 2009).
     They are within an absolute 1e-4 for 2 <= d <= 20 and best-effort above
     d = 20; ``cdf_with_error`` and ``copula_cdf_with_error`` return each
-    probability with its integration error estimate (research.md R12).
+    probability with its integration error estimate.
 
     Attributes:
         correlation: The (d, d) float64 correlation matrix P: symmetric, unit
@@ -1215,11 +1213,10 @@ class StudentTMetalogCopula(MetalogCopula):
         """Return the ``STUDENT_T`` parameters block, as JSON-ready values.
 
         The block holds the correlation matrix P, nu, how nu was chosen (by its
-        integer value) and whether P was projected (contracts/json-format.md).
-        The Cholesky factor follows from P, so it's recomputed at load rather
-        than saved. No tuning constant is saved: nu and P are the fit's
-        results, so a later change to the df grid or the Higham iterations
-        never breaks a file (FR-028).
+        integer value) and whether P was projected. The Cholesky factor follows
+        from P, so it's recomputed at load rather than saved. No tuning
+        constant is saved: nu and P are the fit's results, so a later change to
+        the df grid or the Higham iterations never breaks a file.
 
         Returns:
             dict: ``correlation`` as d lists of d floats, ``df`` as a float,
@@ -1247,14 +1244,14 @@ class StudentTMetalogCopula(MetalogCopula):
         correlation must then pass ``_is_valid_correlation``, the check the fit
         runs on its estimate: exactly symmetric, a unit diagonal, and its
         smallest eigenvalue at least ``_Floors.EIGENVALUE`` (1e-10), less the
-        rounding slack. nu must be finite and positive, its domain
-        (data-model.md), and ``df_method`` a ``DegreesOfFreedomMethod`` value.
-        The model is built through ``from_correlation``, as a fit is, which
-        recomputes the Cholesky factor (FR-026).
+        rounding slack. nu must be finite and positive, its domain, and
+        ``df_method`` a ``DegreesOfFreedomMethod`` value. The model is built
+        through ``from_correlation``, as a fit is, which recomputes the
+        Cholesky factor.
 
         The eigenvalue floor is documented behavior that can only go down: a
         matrix that passed when it was saved passes in every later release, so
-        a saved model always loads (FR-028).
+        a saved model always loads.
 
         Args:
             parameters: The file's ``parameters`` object, a dict whose keys are
@@ -1334,11 +1331,10 @@ class StudentTMetalogCopula(MetalogCopula):
         neither tail rounds to 1. The log density is then
         ``_copula_log_density``: log t_(nu,P)(q) - sum_j log t_nu(q_j), with
         the quadratic form from a triangular solve with the cached Cholesky
-        factor and log|P| from its diagonal, so P is never inverted
-        (Demarta & McNeil 2005). ``MetalogCopula`` runs this on one
-        ``_Blocks.QUERY`` tile at a time, so working memory is O(T d + d^2),
-        whatever the number of points (FR-015). Each point's result depends
-        only on its own logits.
+        factor and log|P| from its diagonal, so P is never inverted (Demarta &
+        McNeil 2005). ``MetalogCopula`` runs this on one ``_Blocks.QUERY`` tile
+        at a time, so working memory is O(T d + d^2), whatever the number of
+        points. Each point's result depends only on its own logits.
 
         Args:
             t: The (T, d) finite logits of the uniforms.
@@ -1358,12 +1354,12 @@ class StudentTMetalogCopula(MetalogCopula):
         """Return the Student-t copula CDF at sigmoid(t), one tile.
 
         C(u) is the multivariate t CDF with correlation P and nu degrees of
-        freedom at the upper limits b_j = t_nu^-1(u_j) (Demarta & McNeil
-        2005), integrated by ``mvt_cdf`` (Genz & Bretz 2009, research.md
-        R12). This is the family's kernel for the base class's evaluators.
-        The model's own ``cdf`` and ``copula_cdf`` don't run it: they return
-        the probabilities of ``cdf_with_error`` and
-        ``copula_cdf_with_error``, so the two can't differ.
+        freedom at the upper limits b_j = t_nu^-1(u_j) (Demarta & McNeil 2005),
+        integrated by ``mvt_cdf`` (Genz & Bretz 2009). This is the family's
+        kernel for the base class's evaluators. The model's own ``cdf`` and
+        ``copula_cdf`` don't run it: they return the probabilities of
+        ``cdf_with_error`` and ``copula_cdf_with_error``, so the two can't
+        differ.
 
         Args:
             t: The (T, d) logits of the uniforms, in
@@ -1385,27 +1381,27 @@ class StudentTMetalogCopula(MetalogCopula):
     ) -> jax.Array:
         """Return the logits of ``rv_params.size`` Student-t copula samples.
 
-        The sequential exact construction (research.md R10): with u_k from
-        the stream of ``variable_ids[k]``, exactly d uniforms per draw and no
-        mixing variable, ``_sequential_t_variates`` gives a standard d-variate
-        t vector z, X = L z with the cached Cholesky factor L of P, and
-        sample j's copula uniform is t_nu(X_j), returned as its logit from
-        ``t_cdf_logit`` so the upper tail doesn't round (research.md R20);
-        ``rvs`` and ``copula_rvs`` clamp it (FR-019) and ``rvs`` passes it to
-        the marginal's quantile at the logit.
+        The sequential exact construction: with u_k from the stream of
+        ``variable_ids[k]``, exactly d uniforms per draw and no mixing
+        variable, ``_sequential_t_variates`` gives a standard d-variate t
+        vector z, X = L z with the cached Cholesky factor L of P, and sample
+        j's copula uniform is t_nu(X_j), returned as its logit from
+        ``t_cdf_logit`` so the upper tail doesn't round; ``rvs`` and
+        ``copula_rvs`` clamp it and ``rvs`` passes it to the marginal's
+        quantile at the logit.
 
         The d streams come from one call of ``_stream_uniforms`` with the IDs
         ``variable_ids``, the kernel's only source of randomness. With
         ``HDRPRNGParameters`` a stream is the HDR generator's at the
-        ``variable`` coordinate equal to the ID, draw i at trial
-        ``trial + i``; with ``JaxUniformDistributionParameters`` it is
-        jax.random's from the key ``fold_in(PRNGKey(seed), ID)``. Identical
-        uniforms give identical logits with either (FR-017).
+        ``variable`` coordinate equal to the ID, draw i at trial ``trial + i``;
+        with ``JaxUniformDistributionParameters`` it is jax.random's from the
+        key ``fold_in(PRNGKey(seed), ID)``. Identical uniforms give identical
+        logits with either.
 
         Adding a variable, or reordering the variables (same data and IDs),
         keeps every other variable's uniform stream, but may change the
-        samples: z_k depends on the variables before it and, through its
-        nu + k degrees of freedom, on its position (FR-018).
+        samples: z_k depends on the variables before it and, through its nu + k
+        degrees of freedom, on its position.
 
         The matrix product L z compiles to a kernel that depends on
         ``size``, so a draw's last bits can too; the class docstring says
@@ -1449,10 +1445,10 @@ class StudentTMetalogCopula(MetalogCopula):
         q = t_nu^-1(F(x)), through its marginal's CDF logit, capped at
         +-``_LogitScale.BOUND``, and ``t_ppf_logit``, so neither tail rounds;
         the cached leaves follow from the masked Schur complements of
-        ``_conditional_t`` (research.md R11). The modes enter only as masks,
-        so the hook runs under ``jax.jit``, ``jax.vmap`` and
-        ``jax.eval_shape`` with the modes traced, and one compiled function
-        serves every pattern of ``EQUAL`` and ``FREE`` (FR-022).
+        ``_conditional_t``. The modes enter only as masks, so the hook runs
+        under ``jax.jit``, ``jax.vmap`` and ``jax.eval_shape`` with the modes
+        traced, and one compiled function serves every pattern of ``EQUAL`` and
+        ``FREE``.
 
         Args:
             modes: The (d,) integer ``ConditionMode`` values.
@@ -1486,14 +1482,14 @@ class StudentTMetalogCopula(MetalogCopula):
     def cdf(self, x: ArrayLike) -> jax.Array:
         """Return the joint CDF at values x, ``C(F_1(x_1), ..., F_d(x_d))``.
 
-        The CDF has no closed form: it is integrated numerically (Genz &
-        Bretz 2009), as ``cdf_with_error`` describes. For 2 <= d <= 20 the
-        result is within an absolute 1e-4 of the true value. Above d = 20 the
-        accuracy is best-effort: use ``cdf_with_error``, which returns each
-        probability's error estimate. The result is deterministic at every d,
-        and a point gives the same bits alone as in a batch (research.md
-        R22). This is the probability ``cdf_with_error`` returns, bit for
-        bit. A new shape of x compiles anew (FR-012).
+        The CDF has no closed form: it is integrated numerically (Genz & Bretz
+        2009), as ``cdf_with_error`` describes. For 2 <= d <= 20 the result is
+        within an absolute 1e-4 of the true value. Above d = 20 the accuracy is
+        best-effort: use ``cdf_with_error``, which returns each probability's
+        error estimate. The result is deterministic at every d, and a point
+        gives the same bits alone as in a batch. This is the probability
+        ``cdf_with_error`` returns, bit for bit. A new shape of x compiles
+        anew.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
@@ -1542,13 +1538,12 @@ class StudentTMetalogCopula(MetalogCopula):
         A coordinate at 1 (or above) drops out, and a coordinate at 0 (or
         below) gives 0, as the CDF's definition says. The CDF is integrated
         numerically (Genz & Bretz 2009), as ``copula_cdf_with_error``
-        describes: within an absolute 1e-4 of the true value for
-        2 <= d <= 20, and best-effort above d = 20, where
-        ``copula_cdf_with_error`` returns each probability's error estimate.
-        The result is deterministic at every d, and a point gives the same
-        bits alone as in a batch (research.md R22). This is the probability
-        ``copula_cdf_with_error`` returns, bit for bit. A new shape of u
-        compiles anew (FR-012).
+        describes: within an absolute 1e-4 of the true value for 2 <= d <= 20,
+        and best-effort above d = 20, where ``copula_cdf_with_error`` returns
+        each probability's error estimate. The result is deterministic at every
+        d, and a point gives the same bits alone as in a batch. This is the
+        probability ``copula_cdf_with_error`` returns, bit for bit. A new shape
+        of u compiles anew.
 
         Args:
             u: The (..., d) uniforms, in [0, 1].
@@ -1572,11 +1567,11 @@ class StudentTMetalogCopula(MetalogCopula):
 
         Each value goes to the copula as its marginal's CDF logit, and each
         logit to its t quantile b_j = t_nu^-1(u_j). The CDF is then the
-        multivariate t CDF with correlation P and nu degrees of freedom at
-        b, integrated by ``mvt_cdf`` over a randomly shifted lattice with
-        fixed shifts (Genz & Bretz 2009, research.md R12). Each point's
-        lattice grows until its error estimate has stayed at or below 1e-4,
-        up to a largest lattice, so the run time depends on the points.
+        multivariate t CDF with correlation P and nu degrees of freedom at b,
+        integrated by ``mvt_cdf`` over a randomly shifted lattice with fixed
+        shifts (Genz & Bretz 2009). Each point's lattice grows until its error
+        estimate has stayed at or below 1e-4, up to a largest lattice, so the
+        run time depends on the points.
 
         ``err`` is three times the standard error across the lattice's
         shifts: a statistical bound on the integration error, not a
@@ -1584,17 +1579,16 @@ class StudentTMetalogCopula(MetalogCopula):
         that reached the largest lattice. Above d = 20 the accuracy is
         best-effort and ``err`` says what was reached.
 
-        Below a marginal's support u is 0, so ``p`` and ``err`` are exactly
-        0; above it u is 1 and the variable drops out. The points run in
-        tiles of ``_Blocks.LATTICE_QUERIES``, the integration's own: each
-        tile's conversions and its integration happen together, so working
-        memory doesn't grow with the number of points (FR-015), and a point
-        gives the same bits of ``p`` and ``err`` alone as in a batch
-        (research.md R22). The lattice's chi quantiles are shared by all the
-        points of a call, so one call with every point is faster than a call
-        per point. A new shape of x compiles the whole tiled integration
-        anew, once per shape, whatever the number of tiles; new values, a new
-        correlation or a new nu compile nothing (FR-012). Reverse-mode
+        Below a marginal's support u is 0, so ``p`` and ``err`` are exactly 0;
+        above it u is 1 and the variable drops out. The points run in tiles of
+        ``_Blocks.LATTICE_QUERIES``, the integration's own: each tile's
+        conversions and its integration happen together, so working memory
+        doesn't grow with the number of points, and a point gives the same bits
+        of ``p`` and ``err`` alone as in a batch. The lattice's chi quantiles
+        are shared by all the points of a call, so one call with every point is
+        faster than a call per point. A new shape of x compiles the whole tiled
+        integration anew, once per shape, whatever the number of tiles; new
+        values, a new correlation or a new nu compile nothing. Reverse-mode
         gradients aren't supported.
 
         Args:
@@ -1647,12 +1641,11 @@ class StudentTMetalogCopula(MetalogCopula):
 
         ``C(u) = t_{nu,P}(t_nu^-1(u_1), ..., t_nu^-1(u_d))``, integrated as
         ``cdf_with_error`` describes (Genz & Bretz 2009). u is converted to
-        logits at the edge, so its tail precision is that of the u given
-        (research.md R20). A coordinate at 1 (or above) drops out, and a
-        coordinate at 0 (or below) gives ``p`` and ``err`` of exactly 0. Runs
-        in tiles of ``_Blocks.LATTICE_QUERIES`` points (FR-015), and a point
-        gives the same bits of ``p`` and ``err`` alone as in a batch
-        (research.md R22). A new shape of u compiles anew (FR-012).
+        logits at the edge, so its tail precision is that of the u given. A
+        coordinate at 1 (or above) drops out, and a coordinate at 0 (or below)
+        gives ``p`` and ``err`` of exactly 0. Runs in tiles of
+        ``_Blocks.LATTICE_QUERIES`` points, and a point gives the same bits of
+        ``p`` and ``err`` alone as in a batch. A new shape of u compiles anew.
 
         Args:
             u: The (..., d) uniforms, in [0, 1].
@@ -1681,37 +1674,36 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
 
     Built by ``StudentTMetalogCopula.condition``, never directly. On the t
     scale q = t_nu^-1(F(x)) the model is a standard multivariate t with
-    correlation P and nu degrees of freedom, so given the ``EQUAL``
-    variables' values the free variables follow a multivariate t again, with
-    nu + k degrees of freedom for k ``EQUAL`` variables (Kotz & Nadarajah
-    2004, section 1.11). Its location and scale are cached as masked (d,) and
-    (d, d) leaves (research.md R11), so every pattern of modes has the same
-    shapes, and a batch of conditions vmaps. Every result is that closed
-    form: ``EQUAL`` conditioning is exact (FR-023).
+    correlation P and nu degrees of freedom, so given the ``EQUAL`` variables'
+    values the free variables follow a multivariate t again, with nu + k
+    degrees of freedom for k ``EQUAL`` variables (Kotz & Nadarajah 2004,
+    section 1.11). Its location and scale are cached as masked (d,) and (d, d)
+    leaves, so every pattern of modes has the same shapes, and a batch of
+    conditions vmaps. Every result is that closed
+    form: ``EQUAL`` conditioning is exact.
 
     Only ``EQUAL`` and ``FREE`` modes are supported. Any ``INTERVAL`` mode is
     rejected, whatever its bounds, at ``condition`` and at load, with a
     message that points to the empirical beta family, which conditions on
     intervals.
 
-    The per-variable ``cdf`` and ``ppf`` are the univariate t laws of the
-    free variables, ``logpdf`` the multivariate t density of the free
-    variables over their t_nu marginal densities, plus the metalog log
-    densities, and ``rvs`` the sequential construction of research.md R10 on
-    the conditional law, with each free variable's uniform from its ID's
+    The per-variable ``cdf`` and ``ppf`` are the univariate t laws of the free
+    variables, ``logpdf`` the multivariate t density of the free variables over
+    their t_nu marginal densities, plus the metalog log densities, and ``rvs``
+    the sequential construction of ``_sequential_t_variates`` on the
+    conditional law, with each free variable's uniform from its ID's
     stream: the HDR ``variable`` coordinate equal to the ID, draw i at trial
-    ``trial + i``, or the jax.random key folded with the ID, as for the
-    model. No sample depends on an ``EQUAL`` variable's stream or ID: its
-    stream is computed, because the modes are traced, and then not used.
-    Adding or reordering variables changes no stream; only the streams, not
-    the samples, are guaranteed under a reordering (FR-018). Nor is bit
-    equality across sample sizes promised, as for the model: the uniforms
-    don't depend on ``size``, but the product with ``scale_cholesky``
-    compiles to a different kernel for each ``size``, so one draw taken in
-    samples of two sizes can differ in its last bits. The same call
-    repeated, and each slice under ``jax.vmap`` against its call alone, are
-    bit for bit (research.md R22). The cached leaves are never saved:
-    loading a scenario computes them again.
+    ``trial + i``, or the jax.random key folded with the ID, as for the model.
+    No sample depends on an ``EQUAL`` variable's stream or ID: its stream is
+    computed, because the modes are traced, and then not used. Adding or
+    reordering variables changes no stream; only the streams, not the samples,
+    are guaranteed under a reordering. Nor is bit equality across sample sizes
+    promised, as for the model: the uniforms don't depend on ``size``, but the
+    product with ``scale_cholesky`` compiles to a different kernel for each
+    ``size``, so one draw taken in samples of two sizes can differ in its last
+    bits. The same call repeated, and each slice under ``jax.vmap`` against its
+    call alone, are bit for bit. The cached leaves are never saved: loading a
+    scenario computes them again.
 
     Attributes:
         location: The (d,) conditional location on the t scale; the free
@@ -1811,14 +1803,14 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
         Each logit goes to its t quantile q = t_nu^-1(sigmoid(t)) through
         ``t_ppf_logit``. The free variables' q follow the conditional
         multivariate t, so the log density is that law's at q_F, through the
-        cached Cholesky factor (``_multivariate_t_log_density``, with the
-        free count as its dimension), minus each free variable's t_nu log
-        density, the Jacobian of q = t_nu^-1(u). The ``EQUAL`` entries are
-        centered to 0 and drop out, so every pattern of modes runs the same
-        code; with every mode ``EQUAL`` the result is exactly 0, and with
-        every mode ``FREE`` it is the model's copula log density. The base
-        class runs it on one ``_Blocks.QUERY`` tile at a time, so working
-        memory is O(T d + d^2), whatever the number of points (FR-015).
+        cached Cholesky factor (``_multivariate_t_log_density``, with the free
+        count as its dimension), minus each free variable's t_nu log density,
+        the Jacobian of q = t_nu^-1(u). The ``EQUAL`` entries are centered to 0
+        and drop out, so every pattern of modes runs the same code; with every
+        mode ``EQUAL`` the result is exactly 0, and with every mode ``FREE`` it
+        is the model's copula log density. The base class runs it on one
+        ``_Blocks.QUERY`` tile at a time, so working memory is O(T d + d^2),
+        whatever the number of points.
 
         Args:
             t: The (T, d) finite logits; the ``EQUAL`` columns are ignored.
@@ -1877,29 +1869,29 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
     ) -> jax.Array:
         """Return the copula-scale logits of ``rv_params.size`` samples.
 
-        The sequential exact construction of research.md R10 on the
-        conditional law: ``_sequential_t_variates`` over the free variables
-        only, in column order, with nu + k degrees of freedom, gives a
-        standard multivariate t vector z with 0 on the ``EQUAL`` entries;
-        X = location + L z with the cached ``scale_cholesky`` L, and the
-        copula-scale logit is logit t_nu(X), from ``t_cdf_logit``. ``rvs``
-        clamps the logits and sets the ``EQUAL`` columns.
+        The sequential exact construction on the conditional law:
+        ``_sequential_t_variates`` over the free variables only, in column
+        order, with nu + k degrees of freedom, gives a standard multivariate t
+        vector z with 0 on the ``EQUAL`` entries; X = location + L z with the
+        cached ``scale_cholesky`` L, and the copula-scale logit is logit
+        t_nu(X), from ``t_cdf_logit``. ``rvs`` clamps the logits and sets the
+        ``EQUAL`` columns.
 
-        The streams are the model's sampler's: one call of
-        ``_stream_uniforms`` with the IDs ``variable_ids``, HDR or jax.random
-        by the type of ``rv_params.prng_params``, and nothing else is random.
-        The modes are traced, so that call computes every variable's stream,
-        an ``EQUAL`` variable's included. ``_sequential_t_variates`` then
-        replaces an ``EQUAL`` variable's uniforms by 1/2, so they reach no
-        variate, and ``rvs`` replaces its column here by the value. So no
-        sample depends on an ``EQUAL`` variable's stream or ID, which is the
-        sense in which it draws nothing (FR-021).
+        The streams are the model's sampler's: one call of ``_stream_uniforms``
+        with the IDs ``variable_ids``, HDR or jax.random by the type of
+        ``rv_params.prng_params``, and nothing else is random. The modes are
+        traced, so that call computes every variable's stream, an ``EQUAL``
+        variable's included. ``_sequential_t_variates`` then replaces an
+        ``EQUAL`` variable's uniforms by 1/2, so they reach no variate, and
+        ``rvs`` replaces its column here by the value. So no sample depends on
+        an ``EQUAL`` variable's stream or ID, which is the sense in which it
+        draws nothing.
 
         Only the uniform streams, not the samples, are guaranteed under a
-        reordering of the variables: the construction depends on the order
-        of the free variables (FR-018). The matrix product L z compiles to a
-        kernel that depends on ``size``, so a draw's last bits can too; the
-        class docstring says what is bit for bit.
+        reordering of the variables: the construction depends on the order of
+        the free variables. The matrix product L z compiles to a kernel that
+        depends on ``size``, so a draw's last bits can too; the class docstring
+        says what is bit for bit.
 
         Args:
             rv_params: The sampling parameters; ``size`` is static.

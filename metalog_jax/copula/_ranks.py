@@ -60,9 +60,6 @@ def padded_row_count(num_rows: int) -> int:
         >>> from metalog_jax.copula._ranks import padded_row_count
         >>> padded_row_count(10), padded_row_count(100), padded_row_count(128)
         (64, 128, 128)
-
-    References:
-        research.md R5: ranks, padding and a traced row count.
     """
     rows = max(num_rows, _RankPadding.MIN_ROWS.value)
     return 1 << (rows - 1).bit_length()
@@ -86,9 +83,6 @@ def pad_rows(data: ArrayLike, num_padded_rows: int) -> tuple[jax.Array, jax.Arra
         >>> padded, mask = pad_rows(jnp.array([[1.0], [2.0]]), 4)
         >>> padded.ravel().tolist(), mask.tolist()
         ([1.0, 2.0, 0.0, 0.0], [True, True, False, False])
-
-    References:
-        research.md R5: ranks, padding and a traced row count.
     """
     data = jnp.asarray(data, dtype=jnp.float64)
     num_rows = data.shape[0]

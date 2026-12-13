@@ -1,16 +1,16 @@
 # Copyright: Travis Jefferies 2026
 """Beta CDFs at every point of the rank lattice, by a windowed recurrence.
 
-The empirical beta CDF kernels need I_u(R, n + 1 - R), the CDF of
-Beta(R, n + 1 - R) at u, for every average rank R of a column. Average ranks
-are multiples of 1/2, so they lie on the lattice a = 1 + j/2, j = 0, ...,
-2n - 2: integer ranks at even j, and the half-integer ranks that ties give at
-odd j. Points two apart are linked by I_u(a, b) = I_u(a + 1, b - 1) + T_a(u),
-with T_a(u) = u^a (1 - u)^(b - 1) / (a B(a, b)) (DLMF section 8.17(iv)), so
-I_u at a lattice point is the sum of the terms above it on its chain plus the
-chain's top end, and 1 - I_u is the sum of the terms below it plus the chain's
-bottom end. Both are sums of positive numbers, so each keeps its relative
-accuracy however small it is (research.md R21).
+The empirical beta CDF kernels need I_u(R, n + 1 - R), the CDF of Beta(R,
+n + 1 - R) at u, for every average rank R of a column. Average ranks are
+multiples of 1/2, so they lie on the lattice a = 1 + j/2, j = 0, ..., 2n - 2:
+integer ranks at even j, and the half-integer ranks that ties give at odd j.
+Points two apart are linked by I_u(a, b) = I_u(a + 1, b - 1) + T_a(u), with
+T_a(u) = u^a (1 - u)^(b - 1) / (a B(a, b)) (DLMF section 8.17(iv)), so I_u at a
+lattice point is the sum of the terms above it on its chain plus the chain's
+top end, and 1 - I_u is the sum of the terms below it plus the chain's bottom
+end. Both are sums of positive numbers, so each keeps its relative accuracy
+however small it is.
 
 A Beta(a, n + 1 - a) is sub-Gaussian with variance proxy 1/(4(n + 2)) (Marchal
 & Arbel 2017), so lattice points far from a = u(n + 1) have I_u within 1e-30
@@ -101,9 +101,6 @@ def window_size(num_padded_rows: int) -> int:
         >>> from metalog_jax.copula._lattice import window_size
         >>> window_size(64), window_size(4096)
         (128, 1536)
-
-    References:
-        research.md R21: the rank-lattice window.
     """
     points = math.ceil(_RankLattice.WINDOW.value * math.sqrt(num_padded_rows))
     return min(2 * num_padded_rows, points)
@@ -147,7 +144,7 @@ def lattice_log_norm(num_rows: ArrayLike, num_padded_rows: int) -> jax.Array:
     Entry j is the constant at a = 1 + j/2, for j up to 2n - 2; the entries
     after that are padding, set to 0, that no rank reads. A chain term is
     T_a(u) = exp(a log u + (n - a) log(1 - u) - entry j). The constants are
-    computed once at fit and rebuilt at load (research.md R21).
+    computed once at fit and rebuilt at load.
 
     Args:
         num_rows: The true row count n, possibly traced.
@@ -163,7 +160,6 @@ def lattice_log_norm(num_rows: ArrayLike, num_padded_rows: int) -> jax.Array:
         -2.302585092994 0.0
 
     References:
-        research.md R21: the per-model constants.
         DiDonato, A. R., & Morris, A. H. (1992). Algorithm 708: Significant
         digit computation of the incomplete beta function ratios. ACM
         Transactions on Mathematical Software, 18(3), 360-373.
@@ -222,13 +218,13 @@ def _half_integer_ends_of_batch(
 ) -> tuple[chex.Array, chex.Array]:
     """Returns the half-integer chain's top and bottom ends for a batch of queries.
 
-    The top end is I_u(n + 1/2, 1/2), the point just past the chain's last
-    rank n - 1/2, and the bottom end is 1 - I_u(3/2, n - 1/2), what the chain
-    below its first rank adds to the complement. Each comes from this
-    package's forward incomplete beta with u and 1 - u computed from the
-    logit, so each is accurate on its small side, where it matters. The 2B
-    evaluations run in fixed tiles (research.md R22), so a query's ends are
-    bit-for-bit the same alone as in a batch.
+    The top end is I_u(n + 1/2, 1/2), the point just past the chain's last rank
+    n - 1/2, and the bottom end is 1 - I_u(3/2, n - 1/2), what the chain below
+    its first rank adds to the complement. Each comes from this package's
+    forward incomplete beta with u and 1 - u computed from the logit, so each
+    is accurate on its small side, where it matters. The 2B evaluations run in
+    fixed tiles, so a query's ends are bit-for-bit the same alone as in a
+    batch.
 
     Args:
         n: The (B,) true row counts, float64.
@@ -343,12 +339,11 @@ def beta_window_chain(
 ) -> LatticeChain:
     """Return one query's chain terms and chain ends, before they are summed.
 
-    The window is ``beta_cdf_window``'s. On each chain, I_u at a point is
-    its own term, the terms above it and the chain's top end, and 1 - I_u is
-    the terms below it and the chain's bottom end (research.md R21), so a
-    caller that needs only weighted sums of I_u over the window can sum by
-    parts, with no sum per point. A term times a / u is the density of
-    Beta(a, n + 1 - a) at u.
+    The window is ``beta_cdf_window``'s. On each chain, I_u at a point is its
+    own term, the terms above it and the chain's top end, and 1 - I_u is the
+    terms below it and the chain's bottom end, so a caller that needs only
+    weighted sums of I_u over the window can sum by parts, with no sum per
+    point. A term times a / u is the density of Beta(a, n + 1 - a) at u.
 
     Args:
         logit: The query's logit, a float64 scalar.
@@ -397,13 +392,13 @@ def beta_cdf_window(
 
     The query is u = sigmoid(logit). The window holds ``window_size(n_pad)``
     lattice points a = 1 + j/2 around a = u (n + 1); the lattice points it
-    leaves out have I_u within 1e-30 of 1 below it and of 0 above it
-    (research.md R21). Each chain term is exp(a log u + (n - a) log(1 - u) -
-    ``log_norm[j]``). The integer chain ends exactly: its top term is u^n and
-    its bottom end is (1 - u)^n. The half-integer chain's ends are
-    I_u(n + 1/2, 1/2) and 1 - I_u(3/2, n - 1/2). Against
-    ``scipy.special.betainc`` and ``betaincc`` the values agree to a relative
-    1e-10, plus an absolute 1e-30 for what the window drops.
+    leaves out have I_u within 1e-30 of 1 below it and of 0 above it. Each
+    chain term is exp(a log u + (n - a) log(1 - u) - ``log_norm[j]``). The
+    integer chain ends exactly: its top term is u^n and its bottom end is
+    (1 - u)^n. The half-integer chain's ends are I_u(n + 1/2, 1/2) and
+    1 - I_u(3/2, n - 1/2). Against ``scipy.special.betainc`` and ``betaincc``
+    the values agree to a relative 1e-10, plus an absolute 1e-30 for what the
+    window drops.
 
     The function is pure and works under ``jax.vmap`` over the logit; a query
     gives bit-for-bit the same window alone as in a batch, on one backend.
@@ -467,9 +462,6 @@ def gather_ranks(
         >>> cdf, _ = gather_ranks(window, jnp.array([1.0, 10.0]))
         >>> print([round(float(value), 12) for value in cdf])  # 1 - 2^-10, 2^-10
         [0.9990234375, 0.0009765625]
-
-    References:
-        research.md R21: gathering a column's ranks from the window.
     """
     ranks = jnp.asarray(ranks, dtype=jnp.float64)
     size = window.cdf.shape[-1]

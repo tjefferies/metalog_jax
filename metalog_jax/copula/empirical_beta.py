@@ -7,24 +7,23 @@ variables, of Beta(R_ij, n + 1 - R_ij) distributions, where R_ij is the row's
 rank in column j. The model keeps the data's average ranks, padded to a
 power-of-two row count so every n in one band shares a compiled shape, and two
 per-model constants that the kernels read: each row's sum of log beta functions
-and the rank lattice's constants (research.md R6, R21).
+and the rank lattice's constants.
 
 Every model is built through one constructor: ``loads`` calls
 ``EmpiricalBetaMetalogCopula.from_ranks`` with unpadded ranks, which pads them
 for ``_from_padded_ranks``, and ``fit_copula`` hands that one its padded ranks.
-So the ranks of a fit and of a hand-edited file go through the same checks
-(FR-026).
+So the ranks of a fit and of a hand-edited file go through the same checks.
 
 ``EmpiricalBetaMetalogCopula.condition`` gives an
 ``EmpiricalBetaConditionalMetalogCopula``: the same mixture over the rows, with
 row weights given the conditions, cached with each variable's cumulative
-weights along its rank lattice (research.md R7, R21).
+weights along its rank lattice.
 
 Sampling picks a row with the uniform stream of ``row_stream_id``, then takes
 variable j's beta quantile of that row at a uniform from the stream of
 ``variable_ids[j]``. The streams are jax.random's or the HDR generator's, by
 the type of ``rv_params.prng_params``, and every one of them comes from
-``_stream_uniforms`` (research.md R14).
+``_stream_uniforms``.
 
 Classes:
     EmpiricalBetaMetalogCopula: Metalog marginals joined by the empirical beta copula.
@@ -131,12 +130,13 @@ from metalog_jax.utils import assert_condition
 # The number of dimensions of the (n, d) ranks matrix
 _RANKS_NDIM = 2
 
-# The keys of the saved parameters block (contracts/json-format.md)
+# The keys of the saved parameters block
 _PARAMETER_KEYS = ("num_rows", "ranks", "row_stream_id")
 
 # An interval mass is a difference of lower tails while the upper end's lower
 # tail is at most this, and of upper tails while the lower end's upper tail is
-# (research.md R7): a tail no larger than 1/2 is the small side.
+# at most this: a tail no larger than 1/2 is the small side, where a difference
+# keeps its relative accuracy.
 _SMALL_SIDE: Final = 0.5
 
 _IMPROBABLE_INTERVALS = (
@@ -241,7 +241,7 @@ def _log_beta_norm(
 
     The log beta functions come from the Stirling-corrected ``_log_beta``, never
     from a difference of ``lgamma`` values, so they keep their accuracy at ranks
-    near 1e5 (research.md R21).
+    near 1e5.
 
     Args:
         ranks: The (n_pad, d) padded ranks.
@@ -289,16 +289,15 @@ def _fold_row_tiles(
 
     A tile holds min(``_Blocks.ROW``, n_pad) rows, read from ``_Blocks.ROW`` when
     the call is traced. A ``lax.fori_loop`` slices tile k out of the model's
-    arrays in place, so no temporary grows with n_pad (FR-015). Real rows come
-    first, so the loop runs only the ceil(n / tile) tiles that hold one; its
-    trip count is traced, so the loop is never unrolled, and its working memory
-    is the same at every n_pad of at least one tile. When the tile size doesn't
-    divide n_pad, the last tile ends at the last row, overlapping the one
-    before, and its rows that the earlier tile covered are marked dead, so each
-    real row is live in exactly one tile. The tiles run in a fixed order, so
-    the fold's rounding doesn't depend on the batch. The traced trip count
-    makes the fold a ``lax.while_loop``, which reverse-mode differentiation
-    doesn't support.
+    arrays in place, so no temporary grows with n_pad. Real rows come first, so
+    the loop runs only the ceil(n / tile) tiles that hold one; its trip count is
+    traced, so the loop is never unrolled, and its working memory is the same at
+    every n_pad of at least one tile. When the tile size doesn't divide n_pad,
+    the last tile ends at the last row, overlapping the one before, and its rows
+    that the earlier tile covered are marked dead, so each real row is live in
+    exactly one tile. The tiles run in a fixed order, so the fold's rounding
+    doesn't depend on the batch. The traced trip count makes the fold a
+    ``lax.while_loop``, which reverse-mode differentiation doesn't support.
 
     Args:
         model: The empirical beta model.
@@ -428,14 +427,14 @@ def _truncated_beta_quantile_logits(
     """Return one variable's truncated beta quantiles at u, as logits.
 
     Row i's Beta(a, b), a = R_i and b = n + 1 - R_i, truncated to (lower,
-    upper] has the quantile I^-1(I_lo + u (I_hi - I_lo)) (research.md R7).
-    The target p = I_lo + u m and its complement q = S_hi + (1 - u) m, with
-    the mass m = I_hi - I_lo and S = 1 - I, are each a sum of positive terms,
-    formed in log space from the whole-lattice tails (``_column_log_tails``)
-    and the small-side mass (``_log_mass_from_tails``), so whichever is
-    smaller keeps its relative accuracy deep in either tail, and the
-    two-sided ``betaincinv`` solves on that side. From -inf to +inf the mass
-    is 1 and p is u: a ``FREE`` variable takes the same path.
+    upper] has the quantile I^-1(I_lo + u (I_hi - I_lo)). The target
+    p = I_lo + u m and its complement q = S_hi + (1 - u) m, with the mass
+    m = I_hi - I_lo and S = 1 - I, are each a sum of positive terms, formed in
+    log space from the whole-lattice tails (``_column_log_tails``) and the
+    small-side mass (``_log_mass_from_tails``), so whichever is smaller keeps
+    its relative accuracy deep in either tail, and the two-sided ``betaincinv``
+    solves on that side. From -inf to +inf the mass is 1 and p is u: a ``FREE``
+    variable takes the same path.
 
     Args:
         model: The empirical beta model.
@@ -511,13 +510,13 @@ def _equal_log_weights(
 ) -> jax.Array:
     """Return each row's log weight given the ``EQUAL`` conditions alone.
 
-    Row i's weight is 1/n times its beta densities at the ``EQUAL`` values:
-    the density kernel's row score s_i (research.md R6) restricted to the
-    ``EQUAL`` columns, (R_ij - 1) log u_j + (n - R_ij) log(1 - u_j) -
-    betaln(R_ij, n + 1 - R_ij), with log u_j and log(1 - u_j) exact from the
-    logit. The logits are capped at +-``_LogitScale.BOUND``, where an
-    ``EQUAL`` value inside the support already lies (research.md R7), so every
-    real row's weight is finite, however far in a tail the value is.
+    Row i's weight is 1/n times its beta densities at the ``EQUAL`` values: the
+    density kernel's row score s_i restricted to the ``EQUAL`` columns,
+    (R_ij - 1) log u_j + (n - R_ij) log(1 - u_j) - betaln(R_ij, n + 1 - R_ij),
+    with log u_j and log(1 - u_j) exact from the logit. The logits are capped
+    at +-``_LogitScale.BOUND``, where an ``EQUAL`` value inside the support
+    already lies, so every real row's weight is finite, however far in a tail
+    the value is.
 
     Args:
         model: The empirical beta model.
@@ -573,15 +572,14 @@ def _log_lattice_tails(
 ) -> tuple[jax.Array, jax.Array]:
     """Return log I_u and log(1 - I_u) at every point of the rank lattice.
 
-    The chain of ``beta_cdf_window`` (research.md R21) summed in log space
-    over the whole lattice rather than a window: on each of the two chains,
-    log I_u at a point is the log of its own term, the terms above it and the
-    chain's top end, and log(1 - I_u) the log of the terms strictly below it
-    and the chain's bottom end. No term is dropped and nothing is subtracted,
-    so each tail keeps its relative accuracy however small it is, even at
-    ranks a window would read as exactly 0 or 1. The terms cost a few
-    nanoseconds each, so the whole lattice costs about as much as one
-    incomplete beta per row.
+    The chain of ``beta_cdf_window`` summed in log space over the whole lattice
+    rather than a window: on each of the two chains, log I_u at a point is the
+    log of its own term, the terms above it and the chain's top end, and
+    log(1 - I_u) the log of the terms strictly below it and the chain's bottom
+    end. No term is dropped and nothing is subtracted, so each tail keeps its
+    relative accuracy however small it is, even at ranks a window would read as
+    exactly 0 or 1. The terms cost a few nanoseconds each, so the whole lattice
+    costs about as much as one incomplete beta per row.
 
     Args:
         t: The query's logit, finite.
@@ -777,10 +775,10 @@ def _log_mass_from_tails(
     """Return a beta distribution's log mass on (lower, upper], on the small side.
 
     The mass is the difference of the two lower tails while the upper end's
-    lower tail is at most 1/2, the difference of the two upper tails while
-    the lower end's upper tail is, and otherwise 1 minus both small tails
-    (research.md R7). The differences are taken in log space, so a small
-    mass in either tail keeps its relative accuracy.
+    lower tail is at most 1/2, the difference of the two upper tails while the
+    lower end's upper tail is, and otherwise 1 minus both small tails. The
+    differences are taken in log space, so a small mass in either tail keeps
+    its relative accuracy.
 
     Args:
         lower_end: The log lower and log upper tails at the lower end.
@@ -821,13 +819,12 @@ def _log_interval_masses(
 
     The mass of Beta(R_ij, n + 1 - R_ij) on (sigmoid(lower), sigmoid(upper)]
     comes from one rank-lattice chain per bound (``_log_beta_tails``), on the
-    side that keeps precision (research.md R7): the difference of the two
-    lower tails while the upper end's lower tail is at most 1/2, the
-    difference of the two upper tails while the lower end's upper tail is,
-    and otherwise 1 minus both small tails. The differences are taken in log
-    space, so a mass of 1e-12 in either tail keeps its relative accuracy, and
-    so does every row's mass, however small. An interval from -inf to +inf
-    has mass 1 in every row.
+    side that keeps precision: the difference of the two lower tails while the
+    upper end's lower tail is at most 1/2, the difference of the two upper
+    tails while the lower end's upper tail is, and otherwise 1 minus both small
+    tails. The differences are taken in log space, so a mass of 1e-12 in either
+    tail keeps its relative accuracy, and so does every row's mass, however
+    small. An interval from -inf to +inf has mass 1 in every row.
 
     Args:
         model: The empirical beta model.
@@ -881,9 +878,9 @@ def _log_weights_without_own_mass(
     """Return each row's log weight without each variable's own interval mass.
 
     Entry (i, k) is the ``EQUAL`` weight of row i plus the log masses of the
-    ``INTERVAL`` variables other than k (research.md R7). A row with no mass
-    in some other variable's interval stays at -inf; the -inf masses are
-    counted, not subtracted, so no -inf - (-inf) makes a NaN.
+    ``INTERVAL`` variables other than k. A row with no mass in some other
+    variable's interval stays at -inf; the -inf masses are counted, not
+    subtracted, so no -inf - (-inf) makes a NaN.
 
     Args:
         log_equal_weights: The (n_pad,) ``EQUAL`` log weights.
@@ -914,8 +911,7 @@ def _cumulative_lattice_weights(
     lattice index 2 (R_ik - 1) of its rank, and the weights are summed along
     the lattice. Entry (k, j) is the total weight of the rows whose lattice
     index in column k is below j, so entry (k, 0) is 0, entry (k, 2 n_pad) is
-    the column's total, and the weight at index j is entry j + 1 minus entry
-    j (research.md R21).
+    the column's total, and the weight at index j is entry j + 1 minus entry j.
 
     Args:
         model: The empirical beta model.
@@ -979,7 +975,7 @@ def _condition_leaves(
     lower_logit: jax.Array,
     upper_logit: jax.Array,
 ) -> _ConditionLeaves:
-    """Compute an empirical beta scenario's cached leaves (research.md R7, R21).
+    """Compute an empirical beta scenario's cached leaves.
 
     Row i's log weight is log(1/n), plus its beta log densities at the
     ``EQUAL`` values, plus its log masses on the ``INTERVAL`` intervals. log P
@@ -1022,8 +1018,8 @@ def _condition_leaves(
 class _LatticeSums(NamedTuple):
     """Weighted sums over one variable's rank lattice at one logit t.
 
-    With W_j the scenario's conditional weight at lattice point j (research.md
-    R21) and u = sigmoid(t), the sums are over every lattice point.
+    With W_j the scenario's conditional weight at lattice point j and
+    u = sigmoid(t), the sums are over every lattice point.
 
     Attributes:
         below: sum_j W_j I_u(a_j, n + 1 - a_j), the weight below u.
@@ -1082,12 +1078,11 @@ def _window_weights(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Return one variable's weights on a window and below and above it.
 
-    The window's per-point weights are the differences of the stored
-    cumulative weights over it, and the weights below and above it come
-    from the same cumulative weights (research.md R21). Past the last real
-    lattice point 2n - 2 there is no weight, but the stored total can differ
-    from the entry there by a rounding, so a window that reaches that point
-    has exactly 0 above it.
+    The window's per-point weights are the differences of the stored cumulative
+    weights over it, and the weights below and above it come from the same
+    cumulative weights. Past the last real lattice point 2n - 2 there is no
+    weight, but the stored total can differ from the entry there by a rounding,
+    so a window that reaches that point has exactly 0 above it.
 
     Args:
         scenario: The empirical beta scenario.
@@ -1112,9 +1107,9 @@ def _weighted_window(
 ) -> _WeightedWindow:
     """Return the rank-lattice window at t with one variable's weights on it.
 
-    The window's per-point weights are the differences of the stored
-    cumulative weights over it, and the weights below and above it come
-    from the same cumulative weights (research.md R21).
+    The window's per-point weights are the differences of the stored cumulative
+    weights over it, and the weights below and above it come from the same
+    cumulative weights.
 
     Args:
         scenario: The empirical beta scenario.
@@ -1138,17 +1133,17 @@ def _lattice_sums(
     """Return one variable's weighted lattice sums at one logit.
 
     One rank-lattice window at t costs one chain (``beta_window_chain``),
-    whatever n is (research.md R21). The sums are taken by parts: on each
-    chain I_u at a point is the terms at and above it plus the top end, so
-    sum_j W_j I_u(a_j) = sum_j T_j C_j + top sum_j W_j, with C_j the chain's
-    weight at and below j, and likewise sum_j W_j (1 - I_u(a_j)) = sum_j T_j
-    D_j + bottom sum_j W_j, with D_j the chain's weight strictly above j.
-    C and D are partial sums of positive weights, one pass each, and no
-    per-point CDF is formed. Below the window I_u is 1 and above it 0, so
-    the weights there are added to the first sum and the second. A chain
-    term times a / u is the beta density, so the slope is sum_j W_j T_j a_j
-    (1 - u), with du/dt = u (1 - u), and since dT_a/dt = T_a (a - n u), the
-    curvature is sum_j W_j T_j a_j (1 - u) (a_j - (n + 1) u).
+    whatever n is. The sums are taken by parts: on each chain I_u at a point is
+    the terms at and above it plus the top end, so sum_j W_j I_u(a_j) = sum_j
+    T_j C_j + top sum_j W_j, with C_j the chain's weight at and below j, and
+    likewise sum_j W_j (1 - I_u(a_j)) = sum_j T_j D_j + bottom sum_j W_j, with
+    D_j the chain's weight strictly above j. C and D are partial sums of
+    positive weights, one pass each, and no per-point CDF is formed. Below the
+    window I_u is 1 and above it 0, so the weights there are added to the first
+    sum and the second. A chain term times a / u is the beta density, so the
+    slope is sum_j W_j T_j a_j (1 - u), with du/dt = u (1 - u), and since
+    dT_a/dt = T_a (a - n u), the curvature is sum_j W_j T_j a_j (1 - u)
+    (a_j - (n + 1) u).
 
     Args:
         scenario: The empirical beta scenario.
@@ -1252,11 +1247,11 @@ def _uniform_tails(ends: tuple[_EndWindow, _EndWindow], t: jax.Array) -> _Lattic
     """Return the CDF pair of the uniform law on the interval, at logits t.
 
     The fallback of ``_conditional_tails`` where every row's mass on the
-    interval underflows in the window's arithmetic, below about 1e-308 of
-    its weight: far past FR-023's 1e-12, where results need only be valid.
-    The masses are formed in log space on their small sides
-    (``_log_mass_from_tails``), so the result is in [0, 1], non-decreasing in
-    t, 0 at the lower end and 1 at the upper end.
+    interval underflows in the window's arithmetic, below about 1e-308 of its
+    weight: far past the 1e-12 interval probability down to which the accuracy
+    is promised, so results need only be valid. The masses are formed in log
+    space on their small sides (``_log_mass_from_tails``), so the result is in
+    [0, 1], non-decreasing in t, 0 at the lower end and 1 at the upper end.
 
     Args:
         ends: The interval's lower and upper ends.
@@ -1296,17 +1291,17 @@ def _conditional_tails(
 ) -> _LatticeSums:
     """Return G_k, 1 - G_k and their derivatives from the lattice sums.
 
-    With A and B the weight below and above a logit, the mass of (lower, t]
-    is A(t) - A(lower) = B(lower) - B(t), and that of (t, upper] is
-    A(upper) - A(t) = B(t) - B(upper) (research.md R7). Each difference is
-    taken from the side whose end term is smaller, so the cancellation is
-    at most a rounding of the smaller end's weight: for an upper-tail
-    interval the weight below its end can be 1/P times the interval's, and
-    there the upper sums are used. The two masses are then divided by their
-    sum, so G_k and 1 - G_k add to 1, G_k is exactly 0 at the lower end and
-    1 - G_k exactly 0 at the upper end. Where that sum is 0, every row's mass
-    on the interval having underflowed, the uniform law on the interval
-    stands in (``_uniform_tails``), so results stay valid (FR-023).
+    With A and B the weight below and above a logit, the mass of (lower, t] is
+    A(t) - A(lower) = B(lower) - B(t), and that of (t, upper] is
+    A(upper) - A(t) = B(t) - B(upper). Each difference is taken from the side
+    whose end term is smaller, so the cancellation is at most a rounding of the
+    smaller end's weight: for an upper-tail interval the weight below its end
+    can be 1/P times the interval's, and there the upper sums are used. The two
+    masses are then divided by their sum, so G_k and 1 - G_k add to 1, G_k is
+    exactly 0 at the lower end and 1 - G_k exactly 0 at the upper end. Where
+    that sum is 0, every row's mass on the interval having underflowed, the
+    uniform law on the interval stands in (``_uniform_tails``), so results stay
+    valid.
 
     Args:
         ends: The interval's lower and upper ends.
@@ -1427,11 +1422,11 @@ def _component_quantile_logits(
 ) -> jax.Array:
     """Return one lattice point's truncated beta quantiles, as logits.
 
-    The point a = 1 + j/2 holds Beta(a, n + 1 - a), truncated to the
-    interval; its quantile at ``place`` is I^-1(I_lo + place m) with m the
-    interval's mass, from the ends' windows, and the complement formed as
+    The point a = 1 + j/2 holds Beta(a, n + 1 - a), truncated to the interval;
+    its quantile at ``place`` is I^-1(I_lo + place m) with m the interval's
+    mass, from the ends' windows, and the complement formed as
     1 - I_hi + (1 - place) m, so whichever is smaller is a sum of positive
-    terms (research.md R7).
+    terms.
 
     Args:
         scenario: The empirical beta scenario.
@@ -1662,18 +1657,17 @@ def _newton_quantile_logits(
 ) -> jax.Array:
     """Return the bracketed Newton solve of G_k(t) = p on the logit scale.
 
-    Each step evaluates G_k and its first two derivatives once and narrows
-    the bracket on the sign of the small-side residual
-    (``_quantile_steps``). It then takes the first of these that lands
-    inside the bracket: Halley's step on the log scale, Newton's with the
-    curvature correction the same chain gives (research.md R7, its first
-    mitigation); Newton's step on G_k itself; the false-position point of
-    the bracket's ends, with the Illinois rule (``_narrow``); and the
-    bisection step. A conditional law with gaps between its rows' betas has
-    flat stretches where Newton's step lands far off, and there the false
-    position recovers in a step where bisection would take several. There
-    are ``_ConditionalPpf.NEWTON_STEPS`` steps, the same for every point, so
-    a point's result doesn't depend on the others in its tile.
+    Each step evaluates G_k and its first two derivatives once and narrows the
+    bracket on the sign of the small-side residual (``_quantile_steps``). It
+    then takes the first of these that lands inside the bracket: Halley's step
+    on the log scale, Newton's with the curvature correction the same chain
+    gives; Newton's step on G_k itself; the false-position point of the
+    bracket's ends, with the Illinois rule (``_narrow``); and the bisection
+    step. A conditional law with gaps between its rows' betas has flat
+    stretches where Newton's step lands far off, and there the false position
+    recovers in a step where bisection would take several. There are
+    ``_ConditionalPpf.NEWTON_STEPS`` steps, the same for every point, so a
+    point's result doesn't depend on the others in its tile.
 
     Args:
         tails: Maps (T,) logits to G_k, 1 - G_k and G_k's derivatives.
@@ -1725,25 +1719,22 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
     is the row's average rank in column j (Segers, Sibuya & Tsukahara 2017).
     Build a model with ``fit_copula`` or ``loads``, which both go through
     ``_from_padded_ranks``, ``loads`` by way of ``from_ranks``; the constructor
-    checks the padded ranks and builds the mask and the per-model constants
-    (FR-026).
+    checks the padded ranks and builds the mask and the per-model constants.
 
     With tied data the ranks are averages and can be halves, and the model is
     the average-rank empirical beta copula. Its density still integrates to 1
     and its CDF is still a valid CDF, but its margins are close to uniform, not
-    exactly uniform. Exact uniform margins hold only for data without ties
-    (research.md R6).
+    exactly uniform. Exact uniform margins hold only for data without ties.
 
     The padded row count is static, so a new n in the same power-of-two band
     doesn't compile anew; the true row count is a traced leaf. A model fitted
-    at that n is evaluated, sampled and conditioned by the kernels compiled
-    for the band, and neither new ranks nor a new ``row_stream_id`` compile
-    anything (FR-012, stated in full in ``metalog_jax.copula.fit``). Real
-    rows come first and padded rows last, so a sampled row index below n is a
-    real row.
+    at that n is evaluated, sampled and conditioned by the kernels compiled for
+    the band, and neither new ranks nor a new ``row_stream_id`` compile
+    anything (stated in full in ``metalog_jax.copula.fit``). Real rows come
+    first and padded rows last, so a sampled row index below n is a real row.
 
-    ``rvs`` and ``copula_rvs`` take either PRNG, and key every stream by an
-    ID, never by a column position (FR-018):
+    ``rvs`` and ``copula_rvs`` take either PRNG, and key every stream by an ID,
+    never by a column position:
 
     - ``HDRPRNGParameters``: variable j draws the HDR stream whose
       ``variable`` coordinate is ``variable_ids[j]``, and the row choice the
@@ -1755,15 +1746,14 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
 
     Draw i's row is min(floor(u_row n), n - 1), and its value of variable j is
     the Beta(R_ij, n + 1 - R_ij) quantile at u_j. Identical uniforms give
-    identical samples with either PRNG (FR-017). Reordering the variables
-    (same data, IDs and row stream ID) changes no stream and gives the same
-    samples with the columns reordered. Adding a variable changes no other
-    variable's stream; the samples can still change, because the default
-    ``row_stream_id`` moves when the new ID is the largest, and it is
-    ``row_stream_id`` given at the fit that keeps the row choices. Under
-    ``jax.vmap`` over the seed or the HDR coordinates each slice is the sample
-    of its own parameters alone. "Identical" and "the same" are bit for bit,
-    on one backend (research.md R22).
+    identical samples with either PRNG. Reordering the variables (same data,
+    IDs and row stream ID) changes no stream and gives the same samples with
+    the columns reordered. Adding a variable changes no other variable's
+    stream; the samples can still change, because the default ``row_stream_id``
+    moves when the new ID is the largest, and it is ``row_stream_id`` given at
+    the fit that keeps the row choices. Under ``jax.vmap`` over the seed or the
+    HDR coordinates each slice is the sample of its own parameters alone.
+    "Identical" and "the same" are bit for bit, on one backend.
 
     ``condition`` returns an ``EmpiricalBetaConditionalMetalogCopula``, whose
     docstring warns that conditions in the data's tails rest on few rows.
@@ -1778,8 +1768,8 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
             n + 1 - R_ij), which the density kernel subtracts; padded rows are 0.
         lattice_log_norm: The (2 n_pad,) float64 constants log a +
             betaln(a, n + 1 - a) at the lattice points a = 1 + j/2, for the CDF
-            and sampling chains (research.md R21); entries past a = n are 0.
-            Rebuilt at load, never saved.
+            and sampling chains; entries past a = n are 0. Rebuilt at load,
+            never saved.
         row_stream_id: The int64 stream ID of the sampling row choice,
             non-negative and equal to no variable ID.
 
@@ -1979,12 +1969,11 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         """Return the ``EMPIRICAL_BETA`` parameters block, as JSON-ready values.
 
         The block holds the true row count, the n unpadded rows of ranks in the
-        data's row order, and the row stream ID (contracts/json-format.md).
-        Ranks don't reveal the data's values, so no data value is saved. The
-        padded row count, the mask, ``log_beta_norm`` and ``lattice_log_norm``
-        all follow from the ranks and the current row padding, so they're
-        rebuilt at load rather than saved, and a later change to the padding
-        never breaks a file (FR-028).
+        data's row order, and the row stream ID. Ranks don't reveal the data's
+        values, so no data value is saved. The padded row count, the mask,
+        ``log_beta_norm`` and ``lattice_log_norm`` all follow from the ranks
+        and the current row padding, so they're rebuilt at load rather than
+        saved, and a later change to the padding never breaks a file.
 
         Returns:
             dict: ``num_rows`` and ``row_stream_id`` as ints, and ``ranks`` as
@@ -2011,7 +2000,7 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         ``row_stream_id``, and ``ranks`` must be ``num_rows`` rows of d
         numbers. The model is then built through ``from_ranks``, as a fit is,
         which checks the ranks' values and the row stream ID again and rebuilds
-        the padding, the mask and the per-model constants (FR-026, FR-028).
+        the padding, the mask and the per-model constants.
 
         Args:
             parameters: The file's ``parameters`` object, a dict whose keys are
@@ -2046,10 +2035,10 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         where L = log_sigmoid(t) and L' = log_sigmoid(-t) are log u and
         log(1 - u), exact in both tails, and c_i is ``log_beta_norm``. The
         copula log density is the logsumexp over rows of s_i - log n, with
-        padded rows at -inf (Segers, Sibuya & Tsukahara 2017, eq. 2.4;
-        research.md R6). The rows run through ``_fold_row_tiles`` with an
-        online logsumexp, so working memory is O(T x ``_Blocks.ROW``), whatever
-        n_pad. Each point's result depends only on its own logits.
+        padded rows at -inf (Segers, Sibuya & Tsukahara 2017, eq. 2.4). The
+        rows run through ``_fold_row_tiles`` with an online logsumexp, so
+        working memory is O(T x ``_Blocks.ROW``), whatever n_pad. Each point's
+        result depends only on its own logits.
 
         Args:
             t: The (T, d) finite logits of the uniforms.
@@ -2083,17 +2072,16 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
 
         The copula CDF is the mean over rows of the product, over the d
         variables, of I_u(R_ij, n + 1 - R_ij), the CDF of Beta(R_ij,
-        n + 1 - R_ij) at u_j (Segers, Sibuya & Tsukahara 2017, eq. 2.2;
-        research.md R6). Each query point and variable gets one rank-lattice
-        window, ``beta_cdf_window``, so the tile holds T x d windows of
-        WINDOW x sqrt(n_pad) points (research.md R21). The rows then run
-        through ``_fold_row_tiles``: each row gathers its d factors from the
-        windows by rank, multiplies them and adds the product, if the row is
-        live, to a running sum, which is divided by n at the end. The factors
-        are I_u itself, a sum of positive chain terms, so each keeps its
-        relative accuracy. Working memory is O(T x d x (``_Blocks.ROW`` +
-        WINDOW x sqrt(n_pad))), whatever the number of query points. Each
-        point's result depends only on its own logits.
+        n + 1 - R_ij) at u_j (Segers, Sibuya & Tsukahara 2017, eq. 2.2). Each
+        query point and variable gets one rank-lattice window,
+        ``beta_cdf_window``, so the tile holds T x d windows of WINDOW x
+        sqrt(n_pad) points. The rows then run through ``_fold_row_tiles``: each
+        row gathers its d factors from the windows by rank, multiplies them and
+        adds the product, if the row is live, to a running sum, which is
+        divided by n at the end. The factors are I_u itself, a sum of positive
+        chain terms, so each keeps its relative accuracy. Working memory is O(T
+        x d x (``_Blocks.ROW`` + WINDOW x sqrt(n_pad))), whatever the number of
+        query points. Each point's result depends only on its own logits.
 
         Args:
             t: The (T, d) logits of the uniforms, capped to
@@ -2139,9 +2127,9 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         real one. Variable j's value is then the Beta(R_ij, n + 1 - R_ij)
         quantile at u_j, from variable j's own stream, which samples the
         mixture of Segers, Sibuya & Tsukahara (2017), eq. (2.3), by inverse
-        transform (research.md R6, R14). The quantile comes from the two-sided
-        ``betaincinv`` as the pair (x, 1 - x), and the logit is
-        log(x) - log(1 - x); ``rvs`` and ``copula_rvs`` clamp it (FR-019).
+        transform. The quantile comes from the two-sided ``betaincinv`` as the
+        pair (x, 1 - x), and the logit is log(x) - log(1 - x); ``rvs`` and
+        ``copula_rvs`` clamp it.
 
         All d + 1 streams come from one call of ``_stream_uniforms`` with the
         IDs ``variable_ids`` and ``row_stream_id``, which is the kernel's only
@@ -2149,20 +2137,19 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         generator's at the ``variable`` coordinate equal to the ID, draw i at
         trial ``trial + i``; with ``JaxUniformDistributionParameters`` it is
         jax.random's from the key ``fold_in(PRNGKey(seed), ID)``. Identical
-        uniforms give identical logits with either (FR-017).
+        uniforms give identical logits with either.
 
         Variable j's sample depends only on the row choice, its own rank, its
         own uniform and, in ``rvs``, its own marginal: nothing sums over the
         variables. The columns go through ``lax.map`` one at a time, so each
-        column's arithmetic runs in the same compiled kernel on the same
-        shapes whatever d is and wherever the column sits. So, for one seed
-        and one backend, reordering the variables (same data, IDs and row
-        stream ID) permutes the samples' columns bit for bit, and adding a
-        variable with ``row_stream_id`` given leaves the other columns bit for
-        bit the same (FR-018). Adding a variable without it can move the
-        default row stream ID, and so every row choice. The guarantee covers
-        the joint model's sampling, not a conditioned scenario's, whose row
-        weights are summed in column order.
+        column's arithmetic runs in the same compiled kernel on the same shapes
+        whatever d is and wherever the column sits. So, for one seed and one
+        backend, reordering the variables (same data, IDs and row stream ID)
+        permutes the samples' columns bit for bit, and adding a variable with
+        ``row_stream_id`` given leaves the other columns bit for bit the same.
+        Adding a variable without it can move the default row stream ID, and so
+        every row choice. The guarantee covers the joint model's sampling, not
+        a conditioned scenario's, whose row weights are summed in column order.
 
         Args:
             rv_params: The sampling parameters; ``size`` is static.
@@ -2203,11 +2190,11 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         clipped version, and the cached leaves follow from them
         (``_condition_leaves``). If any mode is ``INTERVAL``, the probability
         of all the intervals together, given the ``EQUAL`` conditions, must be
-        at least 1e-300 (``_Floors.LOG_INTERVAL_PROBABILITY``, FR-025); a
-        condition with ``EQUAL`` and ``FREE`` modes alone is never rejected
-        here, however far in a tail its values are. The modes enter only as
-        masks, so the hook runs under ``jax.jit``, ``jax.vmap`` and
-        ``jax.eval_shape`` with the modes traced.
+        at least 1e-300 (``_Floors.LOG_INTERVAL_PROBABILITY``); a condition
+        with ``EQUAL`` and ``FREE`` modes alone is never rejected here, however
+        far in a tail its values are. The modes enter only as masks, so the
+        hook runs under ``jax.jit``, ``jax.vmap`` and ``jax.eval_shape`` with
+        the modes traced.
 
         Args:
             modes: The (d,) integer ``ConditionMode`` values.
@@ -2256,21 +2243,20 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
     new row weights: row i's weight is 1/n times its beta densities at the
     ``EQUAL`` values times its beta masses on the ``INTERVAL`` intervals, and
     each non-``EQUAL`` variable keeps row i's Beta(R_ij, n + 1 - R_ij),
-    truncated to its interval if it has one (research.md R7). Every result is
-    a closed form over these weights, with no sampling or approximation error
-    beyond floating point and a solver's stated residual (FR-023).
+    truncated to its interval if it has one. Every result is a closed form over
+    these weights, with no sampling or approximation error beyond floating
+    point and a solver's stated residual.
 
     The cached leaves are computed once, by ``condition``, and never saved;
-    loading a saved scenario computes them again. The interval masses come
-    from rank-lattice chains on the small side of each bound, given as logits
-    (research.md R20, R21), so they keep their relative accuracy deep in
-    either tail.
+    loading a saved scenario computes them again. The interval masses come from
+    rank-lattice chains on the small side of each bound, given as logits, so
+    they keep their relative accuracy deep in either tail.
 
-    Accuracy (FR-023): while the probability of the ``INTERVAL`` conditions,
-    given the ``EQUAL`` ones, is at least 1e-12, conditional quantiles at p
-    from 0.001 to 0.999 are within a relative 1e-8, and conditional CDFs
-    within 1e-10. Outside that range of p a quantile is still finite, inside
-    its interval and non-decreasing in p, kept inside the safe range of FR-019
+    Accuracy: while the probability of the ``INTERVAL`` conditions, given the
+    ``EQUAL`` ones, is at least 1e-12, conditional quantiles at p from 0.001 to
+    0.999 are within a relative 1e-8, and conditional CDFs within 1e-10.
+    Outside that range of p a quantile is still finite, inside its interval and
+    non-decreasing in p, kept inside the safe range that keeps samples finite
     (widened to take in its interval), with best-effort accuracy. Below 1e-12,
     down to the 1e-300 limit, results stay valid (samples inside their
     intervals, finite densities, CDFs in [0, 1] and non-decreasing) and
@@ -2298,7 +2284,7 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
     traced, and then not used. Adding or reordering variables changes no
     stream. The samples themselves aren't promised under a reordering: the row
     weights are summed over the variables in column order, so a rounding
-    difference can move a row choice (FR-018).
+    difference can move a row choice.
 
     Attributes:
         log_weights: The (n_pad,) log row weights given every condition:
@@ -2319,9 +2305,9 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
             exp(``log_weights`` - log Z) without k's own interval mass, at
             lattice index 2 (R_ik - 1); entry (k, j) sums the weights of the
             rows below index j, so entry (k, 0) is 0. The weights times the
-            rows' masses on k's interval sum to 1 for an ``INTERVAL``
-            variable, and the weights themselves sum to 1 otherwise. About
-            42 MB at n_pad = 131,072 and d = 20 (research.md R21).
+            rows' masses on k's interval sum to 1 for an ``INTERVAL`` variable,
+            and the weights themselves sum to 1 otherwise. About 42 MB at
+            n_pad = 131,072 and d = 20.
 
     Example:
         >>> import jax.numpy as jnp
@@ -2395,22 +2381,22 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
     def _conditional_logpdf_logits(self, t: jax.Array) -> jax.Array:
         """Return the conditional copula log density of one tile of logits.
 
-        The density of the non-``EQUAL`` uniforms given the conditions is
-        sum_i w_i^EQ prod_(non-EQUAL j) f_ij(u_j) / Z (research.md R7), with
-        w_i^EQ row i's weight given the ``EQUAL`` values, f_ij the density
-        of Beta(R_ij, n + 1 - R_ij), and Z = exp(``log_normalizer``). The
-        numerator is the model's copula density with the ``EQUAL`` columns
-        set to their values' logits, capped to +-``_LogitScale.BOUND`` as
-        the weights' are, so it runs through the model's own kernel: the
-        query tile of ``_Blocks.QUERY`` points against row tiles of
-        ``_Blocks.ROW`` rows with an online logsumexp, whose working memory
-        grows with neither the query count nor n (FR-015). Every pattern of
-        modes runs the same code: with every mode ``FREE``, Z is 1 and the
-        result is the model's copula log density; with every mode ``EQUAL``,
-        the numerator is Z, and the density of no variables is exactly 1, so
-        the mask of non-``EQUAL`` variables, empty there, sets the result to
-        exactly 0 rather than log Z - log Z's rounding. The base class masks
-        the points outside the intervals and supports.
+        The density of the non-``EQUAL`` uniforms given the conditions is sum_i
+        w_i^EQ prod_(non-EQUAL j) f_ij(u_j) / Z, with w_i^EQ row i's weight
+        given the ``EQUAL`` values, f_ij the density of Beta(R_ij,
+        n + 1 - R_ij), and Z = exp(``log_normalizer``). The numerator is the
+        model's copula density with the ``EQUAL`` columns set to their values'
+        logits, capped to +-``_LogitScale.BOUND`` as the weights' are, so it
+        runs through the model's own kernel: the query tile of
+        ``_Blocks.QUERY`` points against row tiles of ``_Blocks.ROW`` rows with
+        an online logsumexp, whose working memory grows with neither the query
+        count nor n. Every pattern of modes runs the same code: with every mode
+        ``FREE``, Z is 1 and the result is the model's copula log density; with
+        every mode ``EQUAL``, the numerator is Z, and the density of no
+        variables is exactly 1, so the mask of non-``EQUAL`` variables, empty
+        there, sets the result to exactly 0 rather than log Z - log Z's
+        rounding. The base class masks the points outside the intervals and
+        supports.
 
         Args:
             t: The (T, d) finite logits; the ``EQUAL`` columns are ignored.
@@ -2431,19 +2417,19 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         Variable k's CDF is G_k(u) = sum_i w_ik mass_i(lower_k, u], with w_ik
         row i's weight without k's own interval mass and the masses those of
         Beta(R_ik, n + 1 - R_ik); a variable that isn't ``INTERVAL`` has the
-        whole line for its interval (research.md R7). Rows with equal ranks
-        share a lattice point, so each sum runs over k's rank lattice: the
-        stored cumulative weight below one window, plus the window's chain
-        dotted with the window's weights (research.md R21). The interval's
-        ends cost one window each per variable, and each query one window per
-        variable. The masses below and above u come from whichever end keeps
-        the cancellation smallest (``_conditional_tails``), and the result is
-        G_k where it is at most 1/2 and 1 minus the mass above u otherwise.
+        whole line for its interval. Rows with equal ranks share a lattice
+        point, so each sum runs over k's rank lattice: the stored cumulative
+        weight below one window, plus the window's chain dotted with the
+        window's weights. The interval's ends cost one window each per
+        variable, and each query one window per variable. The masses below and
+        above u come from whichever end keeps the cancellation smallest
+        (``_conditional_tails``), and the result is G_k where it is at most 1/2
+        and 1 minus the mass above u otherwise.
 
         The variables go through ``lax.map`` one at a time, so the tile holds
-        ``_Blocks.CDF_QUERY`` windows, whatever d is (FR-015). Every pattern
-        of modes runs the same code. The base class sets the ``EQUAL``
-        columns and the points outside each interval or support.
+        ``_Blocks.CDF_QUERY`` windows, whatever d is. Every pattern of modes
+        runs the same code. The base class sets the ``EQUAL`` columns and the
+        points outside each interval or support.
 
         Args:
             t: The (T, d) logits, capped to +-``_LogitScale.BOUND``; the
@@ -2465,22 +2451,21 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
 
         Variable k's quantile solves G_k(t) = p on the logit scale by a
         bracketed Newton solve of ``_ConditionalPpf.NEWTON_STEPS`` steps, each
-        one evaluation of ``_conditional_cdf_logits``'s sums; the derivative
-        is the mixture's density, which the same chain gives (research.md
-        R7). The bracket is k's interval inside its clamp
-        (``_conditional_clamp``), so a solution past the clamp ends on it, as
-        the base class would clamp it. The start bisects the lattice for the
-        component whose cumulative share of the conditional mass reaches p,
-        then takes that component's truncated beta quantile
-        (``_quantile_start_logits``). Each step takes the first of a Halley
-        or Newton step, Illinois false position and bisection that lands
+        one evaluation of ``_conditional_cdf_logits``'s sums; the derivative is
+        the mixture's density, which the same chain gives. The bracket is k's
+        interval inside its clamp (``_conditional_clamp``), so a solution past
+        the clamp ends on it, as the base class would clamp it. The start
+        bisects the lattice for the component whose cumulative share of the
+        conditional mass reaches p, then takes that component's truncated beta
+        quantile (``_quantile_start_logits``). Each step takes the first of a
+        Halley or Newton step, Illinois false position and bisection that lands
         inside the bracket (``_newton_quantile_logits``).
 
-        Accuracy (FR-023): while the probability of the ``INTERVAL``
-        conditions given the ``EQUAL`` ones is at least 1e-12, the quantile
-        is within a relative 1e-8 for p from 0.001 to 0.999. Outside that
-        range of p the result stays valid, finite, inside its interval and
-        non-decreasing in p, and its accuracy is best-effort.
+        Accuracy: while the probability of the ``INTERVAL`` conditions given
+        the ``EQUAL`` ones is at least 1e-12, the quantile is within a relative
+        1e-8 for p from 0.001 to 0.999. Outside that range of p the result
+        stays valid, finite, inside its interval and non-decreasing in p, and
+        its accuracy is best-effort.
 
         The variables go through ``lax.map`` one at a time, as in the CDF.
         The base class maps the logits through each marginal's
@@ -2515,31 +2500,29 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         """Return the copula-scale logits of ``rv_params.size`` samples.
 
         Each sample picks the first row whose cumulative normalized weight
-        exceeds u_row, the row stream's uniform, capped at n - 1: a
-        categorical draw over the rows given the conditions. Each
-        non-``EQUAL`` variable k then takes its chosen row's beta quantile at
-        u_k, the uniform of its own ID's stream: truncated to its interval
-        for ``INTERVAL`` (``_truncated_beta_quantile_logits``), and plain for
-        ``FREE``, whose interval is the whole line (research.md R7, R14). The
-        columns go through ``lax.map`` one at a time, as the model's sampler
-        does. ``rvs`` clamps each column as ``_conditional_clamp`` says.
+        exceeds u_row, the row stream's uniform, capped at n - 1: a categorical
+        draw over the rows given the conditions. Each non-``EQUAL`` variable k
+        then takes its chosen row's beta quantile at u_k, the uniform of its
+        own ID's stream: truncated to its interval for ``INTERVAL``
+        (``_truncated_beta_quantile_logits``), and plain for ``FREE``, whose
+        interval is the whole line. The columns go through ``lax.map`` one at a
+        time, as the model's sampler does. ``rvs`` clamps each column as
+        ``_conditional_clamp`` says.
 
-        The streams are the model's sampler's: one call of
-        ``_stream_uniforms`` with the IDs ``variable_ids`` and
-        ``row_stream_id``, HDR or jax.random by the type of
-        ``rv_params.prng_params``, and nothing else is random. The modes are
-        traced, so that call computes every variable's stream, an ``EQUAL``
-        variable's included. An ``EQUAL`` variable's uniforms are then used
-        for nothing that is kept: its column here is its chosen row's plain
-        beta quantile at them, which reaches no other column, and ``rvs``
-        replaces that column by the value. So no sample depends on an
-        ``EQUAL`` variable's stream or ID, which is the sense in which it
-        draws nothing (FR-021).
+        The streams are the model's sampler's: one call of ``_stream_uniforms``
+        with the IDs ``variable_ids`` and ``row_stream_id``, HDR or jax.random
+        by the type of ``rv_params.prng_params``, and nothing else is random.
+        The modes are traced, so that call computes every variable's stream, an
+        ``EQUAL`` variable's included. An ``EQUAL`` variable's uniforms are
+        then used for nothing that is kept: its column here is its chosen row's
+        plain beta quantile at them, which reaches no other column, and ``rvs``
+        replaces that column by the value. So no sample depends on an ``EQUAL``
+        variable's stream or ID, which is the sense in which it draws nothing.
 
         Only the uniform streams, not the samples, are guaranteed under a
-        reordering of the variables (research.md R14): the row weights sum
-        terms over the variables in column order, so a reordering can move a
-        weight by a rounding error, and with it, rarely, a row choice.
+        reordering of the variables: the row weights sum terms over the
+        variables in column order, so a reordering can move a weight by a
+        rounding error, and with it, rarely, a row choice.
 
         Args:
             rv_params: The sampling parameters; ``size`` is static.
