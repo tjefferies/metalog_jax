@@ -1,6 +1,6 @@
 # Contract: `metalog_jax.copula` Python API
 
-Everything here is exported through `metalog_jax.copula.__all__` (populated in the last PR). The package root never imports the subpackage. Array arguments accept Python lists and tuples, NumPy arrays and JAX arrays. Every numerical method works under `jax.jit` and `jax.vmap`. Value checks raise through `assert_condition`: a `checkify` error under transforms, and an ordinary exception on a direct call. A rejected call never returns a result.
+Everything here is exported through `metalog_jax.copula.__all__` (populated in the last PR), except the `MarginalEntry` type alias (see Fitting). The package root never imports the subpackage. Array arguments accept Python lists and tuples, NumPy arrays and JAX arrays. Every numerical method works under `jax.jit` and `jax.vmap`. Value checks raise through `assert_condition`: a `checkify` error under transforms, and an ordinary exception on a direct call. A rejected call never returns a result.
 
 **"Identical"** in this contract means bit-for-bit equal on the same backend (CPU or GPU), platform and library versions. Across backends or versions, results agree within the documented tolerances (research.md R22).
 
@@ -18,7 +18,7 @@ fit_copula(
 ) -> EmpiricalBetaMetalogCopula | StudentTMetalogCopula
 ```
 
-- `MarginalEntry = MetalogParameters | SPTMetalogParameters | MetalogBase`. See [data-model.md](../data-model.md#marginal-entry-input-only).
+- `MarginalEntry = MetalogParameters | SPTMetalogParameters | MetalogBase`: a type alias that documents the accepted input. It can be imported from `metalog_jax.copula.fit`, but it isn't exported from `metalog_jax.copula` (it isn't in `__all__`). See [data-model.md](../data-model.md#marginal-entry-input-only).
 - **Batched input:** a (B, n, d) input returns a batched model whose leaves have a leading B axis. Pre-fitted marginals broadcast across B. A batched fit is all or nothing: if any dataset fails a check in the Raises table, the call raises the error that dataset gives alone, and no partly valid batch is returned. On a direct call the batch is `jax.vmap` of the 2-D marginal step and then of the copula step; when the batch fails, the datasets are checked and fitted alone, in order, and the first that fails raises its own error. Inside a transform the datasets are fitted one after another (`lax.map` of the checkified 2-D fit), and the caller's `checkify.checkify` gets one error for the batch. Each column's marginal is fitted by the same single-variable fit as in a 2-D fit, not through `fit_grid` (research.md R16).
 - **Estimator:** set by the family (`EMPIRICAL_RANKS` or `KENDALL_TAU_B`), and stored on the model.
 - **Determinism:** identical inputs give identical models, and no key is needed.
