@@ -532,6 +532,28 @@ class BetaincinvTest(parameterized.TestCase):
         for alone_side, mixed_side in zip(alone, beside_bgrat, strict=True):
             np.testing.assert_array_equal(alone_side, mixed_side[:1])
 
+    def test_converged_point_is_identical_beside_a_point_that_never_converges(self):
+        """A point keeps its converged bits while its tile takes every Halley step.
+
+        A point stops at its first converged Halley step, and the tile stops
+        when all of its points have. The first point converges within two
+        steps; the second, a = 0.3, b = 760 and p = 1e-294, has a quantile
+        below the smallest normal float64, so it never converges and its tile
+        runs every Halley step and the bisection.
+        """
+        alone = betaincinv(
+            np.array([20.0]), np.array([30.0]), np.array([0.3]), np.array([0.7])
+        )
+        beside_unconverged = betaincinv(
+            np.array([20.0, 0.3]),
+            np.array([30.0, 760.0]),
+            np.array([0.3, 1e-294]),
+            np.array([0.7, 1.0]),
+        )
+
+        for alone_side, mixed_side in zip(alone, beside_unconverged, strict=True):
+            np.testing.assert_array_equal(alone_side, mixed_side[:1])
+
 
 class GammaincinvTest(parameterized.TestCase):
     """Tests the inverse regularized lower incomplete gamma function."""

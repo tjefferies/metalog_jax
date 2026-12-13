@@ -237,17 +237,21 @@ class _InverseBeta(Enum):
     distinct values, so no two may be equal.
 
     Attributes:
-        HALLEY_STEPS: Bracketed Halley steps (in log x) from the starting point.
+        HALLEY_STEPS: The most bracketed Halley steps (in log x) from the
+            starting point. A point stops at its first step of at most
+            CONVERGED_STEP, and the loop ends once every point of a tile has.
             Every resolvable point converged within 5; 8 leaves a margin.
         BISECTION_FALLBACK: Bisection steps on the bracket Halley's method
             left, for any point it leaves unconverged. On the log scale, 64
             halve a bracket as wide as [1e-308, 1/2] below float64 spacing.
         CONVERGED_STEP: A last Halley step in log x at most this size counts
             as converged; a point with a larger one gets the bisection steps.
-        CONTINUED_FRACTION_TERMS: Terms of the continued fraction of the
-            forward function I_x(a, b). It converges most slowly near the mean
-            with both shape parameters large: at a = b = 1e5, 150 terms leave
-            a relative error near 1e-11 and 250 reach rounding.
+        CONTINUED_FRACTION_TERMS: The most terms of the continued fraction
+            of the forward function I_x(a, b); a point stops once its terms
+            settle, and a tile once all of its points have. It converges most
+            slowly near the mean with both shape parameters large: at
+            a = b = 1e5, 150 terms leave a relative error near 1e-11 and 250
+            reach rounding.
         ASYMPTOTIC_MIN_LARGE_SHAPE: The forward function uses DiDonato &
             Morris's (1992) BGRAT expansion, not the continued fraction, where
             x >= 1/2, one shape parameter is at least this and the other at
@@ -259,6 +263,19 @@ class _InverseBeta(Enum):
         ASYMPTOTIC_GAMMA_TERMS: Terms of the series or continued fraction of
             the incomplete gamma function inside BGRAT, whose shape parameter
             is at most ASYMPTOTIC_MAX_SMALL_SHAPE; 40 already reach rounding.
+        NORMAL_START_MIN_SHAPE: Where both shape parameters are at least this
+            and the normal deviate of the tail probability is at most
+            NORMAL_START_MAX_DEVIATE, the solve always starts from the normal
+            approximation of Cran, Martin & Thomas (1977). Over a and b in
+            [10, 1e5] within 6 deviates it lay within 5% of the root, where
+            the power-law start, which the starting point's closer-miss test
+            often kept there, was off by a factor of e to e^2.5. At shapes
+            between 1 and 3 the normal start can be off by a factor of 3 even
+            within 3 deviates.
+        NORMAL_START_MAX_DEVIATE: The largest normal deviate, in absolute
+            value, the normal start is always used for. Beyond 6 it drifts,
+            up to a factor of e^14 at 9 to 40 deviates and shapes of 10 to 30,
+            and the closer-miss test picks the start.
     """
 
     HALLEY_STEPS = 8
@@ -269,6 +286,8 @@ class _InverseBeta(Enum):
     ASYMPTOTIC_MAX_SMALL_SHAPE = 1.0
     ASYMPTOTIC_TERMS = 30
     ASYMPTOTIC_GAMMA_TERMS = 80
+    NORMAL_START_MIN_SHAPE = 10.0
+    NORMAL_START_MAX_DEVIATE = 6.0
 
 
 @unique

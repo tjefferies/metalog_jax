@@ -2,11 +2,11 @@
 """Special functions the copulas need that JAX doesn't provide.
 
 JAX has the regularized incomplete beta and gamma functions but not their
-inverses. This module adds both inverses, each a fixed number of bracketed
-Halley steps from a closed-form starting point, so they run under ``jax.jit``
-and ``jax.vmap``. Within one call a point's result doesn't depend on the other
-points or on its place among them; under a caller's ``jax.vmap`` its last
-bits can differ (each function's docstring, research.md R22).
+inverses. This module adds both inverses, each at most a fixed number of
+bracketed Halley steps from a closed-form starting point, so they run under
+``jax.jit`` and ``jax.vmap``. Within one call a point's result doesn't depend
+on the other points or on its place among them; under a caller's ``jax.vmap``
+its last bits can differ (each function's docstring, research.md R22).
 
 The forward functions the solvers refine on are this module's own, not
 ``jax.scipy.special.betainc`` and ``gammainc``: those take the log of their
@@ -160,7 +160,7 @@ class _Steps(NamedTuple):
     """Iteration counts and the convergence test of a bracketed solve.
 
     Attributes:
-        halley: Bracketed Halley steps.
+        halley: The most bracketed Halley steps; a point stops once converged.
         bisection: Bisection steps for points Halley's method leaves unconverged.
         converged_step: The size of a last Halley step in log z that counts
             as converged.
@@ -283,41 +283,50 @@ def _lentz_update(
     return c, d, _settled(c * d)
 
 
-def _beta_continued_fraction(a: chex.Array, b: chex.Array, x: chex.Array) -> chex.Array:
+def _beta_continued_fraction(
+    a: chex.Array, b: chex.Array, x: chex.Array, active: chex.Array
+) -> chex.Array:
     """Evaluates the continued fraction of I_x(a, b) (DLMF section 8.17(v)).
 
     I_x(a, b) = x^a (1 - x)^b / (a B(a, b)) times this value. It converges
-    quickly for x < (a + 1) / (a + b + 2); the number of terms is
-    ``_InverseBeta.CONTINUED_FRACTION_TERMS``.
+    quickly for x < (a + 1) / (a + b + 2). A point stops taking terms at the
+    first step whose two factors are both within one ulp of 1 (``_settled``),
+    and the loop ends when every point of the tile has stopped, or after
+    ``_InverseBeta.CONTINUED_FRACTION_TERMS`` steps. A point's value depends
+    only on its own terms, so it is the same alone as in a batch, and a tile
+    whose points converge quickly doesn't pay for the slowest point anywhere
+    else.
 
     Args:
         a: First shape parameter.
         b: Second shape parameter.
         x: Points below (a + 1) / (a + b + 2).
+        active: Which points to evaluate; the others return 1 at once.
 
     Returns:
         The continued fraction, elementwise.
     """
 
-    def body(index, state):
-        c, d, value = state
+    def keep_going(state):
+        index, _, _, _, running = state
+        return (index < _InverseBeta.CONTINUED_FRACTION_TERMS.value) & jnp.any(running)
+
+    def body(state):
+        index, c, d, value, running = state
         m = index + 1.0
         two_m = 2.0 * m
         even = m * (b - m) * x / ((a + two_m - 1.0) * (a + two_m))
-        c, d, factor = _lentz_update(even, c, d)
-        value = value * factor
+        c, d, even_factor = _lentz_update(even, c, d)
         odd = -(a + m) * (a + b + m) * x / ((a + two_m) * (a + two_m + 1.0))
-        c, d, factor = _lentz_update(odd, c, d)
-        return c, d, value * factor
+        c, d, odd_factor = _lentz_update(odd, c, d)
+        value = jnp.where(running, value * even_factor * odd_factor, value)
+        settled = (even_factor == 1.0) & (odd_factor == 1.0)
+        return index + 1, c, d, value, running & ~settled
 
     first = 1.0 - (a + b) * x / (a + 1.0)
     d = 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
-    _, _, value = lax.fori_loop(
-        0,
-        _InverseBeta.CONTINUED_FRACTION_TERMS.value,
-        body,
-        (jnp.ones_like(x), d, d),
-    )
+    start = (jnp.zeros((), dtype=jnp.int32), jnp.ones_like(x), d, d, active)
+    _, _, _, value, _ = lax.while_loop(keep_going, body, start)
     return value
 
 
@@ -585,7 +594,13 @@ def _bgrat(
 
 
 def _beta_tail(
-    a: chex.Array, b: chex.Array, x: chex.Array, y: chex.Array, log_unit: chex.Array
+    a: chex.Array,
+    b: chex.Array,
+    x: chex.Array,
+    y: chex.Array,
+    log_unit: chex.Array,
+    *,
+    coefficients: Sequence[chex.Numeric] | None = None,
 ) -> chex.Array:
     """Returns I_x(a, b) for x below (a + 1) / (a + b + 2), in a given unit.
 
@@ -596,10 +611,14 @@ def _beta_tail(
     is used instead. (BGRAT is an expansion in powers of log x, so it is kept
     away from small x.)
 
-    BGRAT runs only in a tile with a point that needs it, which spares about
-    two fifths of the cost where no point does: an empirical beta sample's
-    shapes R and n + 1 - R need it only at the lattice's ends, R = 1 or n.
-    A point's result is the same either way (``test_special``).
+    Each point stops taking continued-fraction terms once they settle, and
+    BGRAT's points take none (``_beta_continued_fraction``): at an empirical
+    beta sample's shapes with n = 5,000, a point at its root settles within
+    50 to 90 terms of ``_InverseBeta.CONTINUED_FRACTION_TERMS``. BGRAT runs
+    only in a tile with a point that needs it, which spares about two fifths
+    of the cost where no point does: an empirical beta sample's shapes R and
+    n + 1 - R need it only at the lattice's ends, R = 1 or n. A point's
+    result is the same either way (``test_special``).
 
     Args:
         a: First shape parameter.
@@ -607,6 +626,8 @@ def _beta_tail(
         x: Points below (a + 1) / (a + b + 2).
         y: 1 - x.
         log_unit: The log of the unit the result is divided by.
+        coefficients: BGRAT's p_n, when b is fixed and they were computed
+            once; by default they are computed from b.
 
     Returns:
         I_x(a, b) over the unit, elementwise.
@@ -617,59 +638,14 @@ def _beta_tail(
         & (x >= y)
     )
     prefactor = jnp.exp(_log_beta_prefactor(a, b, x, y) - log_unit)
-    continued = prefactor * _beta_continued_fraction(a, b, x) / a
+    fraction = _beta_continued_fraction(a, b, x, ~use_asymptotic)
+    continued = prefactor * fraction / a
     asymptotic = lax.cond(
         jnp.any(use_asymptotic),
-        lambda: _bgrat(a, b, x, y, log_unit),
+        lambda: _bgrat(a, b, x, y, log_unit, coefficients=coefficients),
         lambda: jnp.zeros_like(x),
     )
     return jnp.where(use_asymptotic, asymptotic, continued)
-
-
-def _settling_continued_fraction(
-    a: chex.Array, b: chex.Array, x: chex.Array, active: chex.Array
-) -> chex.Array:
-    """Evaluates ``_beta_continued_fraction``, stopping each point once it settles.
-
-    The terms are those of ``_beta_continued_fraction``. A point stops taking
-    them at the first step whose two factors are both within one ulp of 1
-    (``_settled``), and the loop ends when every point of the tile has
-    stopped, or after ``_InverseBeta.CONTINUED_FRACTION_TERMS`` steps. A
-    point's value depends only on its own terms, so it is the same alone as
-    in a batch (research.md R22), and a tile whose points converge quickly
-    doesn't pay for the slowest point anywhere else.
-
-    Args:
-        a: First shape parameter.
-        b: Second shape parameter.
-        x: Points below (a + 1) / (a + b + 2).
-        active: Which points to evaluate; the others return 1 at once.
-
-    Returns:
-        The continued fraction, elementwise.
-    """
-
-    def keep_going(state):
-        index, _, _, _, running = state
-        return (index < _InverseBeta.CONTINUED_FRACTION_TERMS.value) & jnp.any(running)
-
-    def body(state):
-        index, c, d, value, running = state
-        m = index + 1.0
-        two_m = 2.0 * m
-        even = m * (b - m) * x / ((a + two_m - 1.0) * (a + two_m))
-        c, d, even_factor = _lentz_update(even, c, d)
-        odd = -(a + m) * (a + b + m) * x / ((a + two_m) * (a + two_m + 1.0))
-        c, d, odd_factor = _lentz_update(odd, c, d)
-        value = jnp.where(running, value * even_factor * odd_factor, value)
-        settled = (even_factor == 1.0) & (odd_factor == 1.0)
-        return index + 1, c, d, value, running & ~settled
-
-    first = 1.0 - (a + b) * x / (a + 1.0)
-    d = 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
-    start = (jnp.zeros((), dtype=jnp.int32), jnp.ones_like(x), d, d, active)
-    _, _, _, value, _ = lax.while_loop(keep_going, body, start)
-    return value
 
 
 # BGRAT's coefficients at the Student-t's b = 1/2, computed once
@@ -679,19 +655,12 @@ _HALF_BGRAT_COEFFICIENTS: Final = tuple(_bgrat_coefficients(0.5))
 def _t_beta_tail(
     a: chex.Array, b: chex.Array, x: chex.Array, y: chex.Array, log_unit: chex.Array
 ) -> chex.Array:
-    """Returns I_x(a, b) for the Student-t's shapes, without the general path's cost.
+    """Returns I_x(a, b) for the Student-t's shapes, with BGRAT's p_n precomputed.
 
     The Student-t CDF needs I_x(df / 2, 1/2) and its mirror I_y(1/2, df / 2)
-    only (research.md R9). The method is ``_beta_tail``'s: the continued
-    fraction, or BGRAT where a is at least
-    ``_InverseBeta.ASYMPTOTIC_MIN_LARGE_SHAPE``, b at most
-    ``_InverseBeta.ASYMPTOTIC_MAX_SMALL_SHAPE`` and x at least 1/2, so b is
-    1/2 there. Two things make it cheaper: each point stops taking
-    continued-fraction terms once they settle
-    (``_settling_continued_fraction``), and BGRAT's points take none; and
-    BGRAT uses the coefficients of b = 1/2, computed once. As in
-    ``_beta_tail``, BGRAT runs only in a tile that has a point needing it.
-    Each point's result is its own, as in a batch.
+    only. It is ``_beta_tail``, with BGRAT's coefficients at b = 1/2
+    computed once rather than on every call: BGRAT is used only where b is at
+    most ``_InverseBeta.ASYMPTOTIC_MAX_SMALL_SHAPE``, so b is 1/2 there.
 
     Args:
         a: First shape parameter: df / 2, or 1/2 on the mirrored side.
@@ -703,20 +672,7 @@ def _t_beta_tail(
     Returns:
         I_x(a, b) over the unit, elementwise.
     """
-    use_asymptotic = (
-        (a >= _InverseBeta.ASYMPTOTIC_MIN_LARGE_SHAPE.value)
-        & (b <= _InverseBeta.ASYMPTOTIC_MAX_SMALL_SHAPE.value)
-        & (x >= y)
-    )
-    prefactor = jnp.exp(_log_beta_prefactor(a, b, x, y) - log_unit)
-    fraction = _settling_continued_fraction(a, b, x, ~use_asymptotic)
-    continued = prefactor * fraction / a
-    asymptotic = lax.cond(
-        jnp.any(use_asymptotic),
-        lambda: _bgrat(a, b, x, y, log_unit, coefficients=_HALF_BGRAT_COEFFICIENTS),
-        lambda: jnp.zeros_like(x),
-    )
-    return jnp.where(use_asymptotic, asymptotic, continued)
+    return _beta_tail(a, b, x, y, log_unit, coefficients=_HALF_BGRAT_COEFFICIENTS)
 
 
 def _betainc_pair(
@@ -871,11 +827,15 @@ def _solve(
 ) -> chex.Array:
     """Finds the root of an increasing residual in (0, upper].
 
-    ``steps.halley`` bracketed Halley steps run on every point. Where the last
-    step in log z is still larger than ``steps.converged_step``, bisection
-    takes over for ``steps.bisection`` steps on the bracket Halley's method
-    left. That loop runs only when some point needs it, and changes no other
-    point, so a point's result does not depend on the batch it is in.
+    Up to ``steps.halley`` bracketed Halley steps run on each point. A point
+    whose step in log z is at most ``steps.converged_step`` keeps that step's
+    iterate from then on: its next step would only move its last bits, and
+    the loop ends once every point of the tile has converged. Where the last
+    step is still larger after ``steps.halley`` steps, bisection takes over
+    for ``steps.bisection`` steps on the bracket Halley's method left. That
+    loop runs only when some point needs it, and changes no other point. A
+    point's iterates depend only on its own, so its result does not depend on
+    the batch it is in.
 
     Args:
         residual: The residual function; increasing in z.
@@ -886,15 +846,28 @@ def _solve(
     Returns:
         The roots, elementwise.
     """
+
+    def keep_going(carry):
+        index, _, running = carry
+        return (index < steps.halley) & jnp.any(running)
+
+    def body(carry):
+        index, state, running = carry
+        stepped = _halley_step(residual, state)
+        state = jax.tree.map(
+            lambda new, old: jnp.where(running, new, old), stepped, state
+        )
+        converged = jnp.abs(stepped.step) <= steps.converged_step
+        return index + 1, state, running & ~converged
+
     state = _Bracket(
         start,
         jnp.full_like(start, _TINY),
         jnp.full_like(start, upper),
         jnp.full_like(start, jnp.inf),
     )
-    state = lax.fori_loop(
-        0, steps.halley, lambda _, s: _halley_step(residual, s), state
-    )
+    running = jnp.ones_like(start, dtype=bool)
+    _, state, _ = lax.while_loop(keep_going, body, (0, state, running))
     active = ~(jnp.abs(state.step) <= steps.converged_step)
     return lax.cond(
         jnp.any(active),
@@ -1119,6 +1092,15 @@ def _beta_start(side: _BetaSide) -> chex.Array:
     z^alpha (1 - z)^beta / (alpha B(alpha, beta)) against r or its mirror
     against s, comes closer to the exact probability is kept.
 
+    At large shapes away from the tails that test misjudges: the leading
+    term is a poor guide there, and it often keeps the power-law start, a
+    factor of e or more from the root, where the normal one is within a few
+    percent. So where both shapes are at least
+    ``_InverseBeta.NORMAL_START_MIN_SHAPE`` and the normal deviate is at most
+    ``_InverseBeta.NORMAL_START_MAX_DEVIATE``, the normal start is always
+    used, and the Halley steps converge sooner: most of an empirical beta
+    sample's points lie there.
+
     Each miss's two terms pass through ``lax.optimization_barrier`` before
     they're subtracted. Without it XLA fuses the whole start into one kernel,
     and on arm64 LLVM splits its 4-wide float64 loop body into two NEON
@@ -1146,7 +1128,11 @@ def _beta_start(side: _BetaSide) -> chex.Array:
 
     normal, normal_miss = miss(_beta_normal_start(side, logs.deviate))
     power, power_miss = miss(_beta_power_start(side, logs))
-    return jnp.where(normal_miss <= power_miss, normal, power)
+    central = (
+        jnp.minimum(side.alpha, side.beta) >= _InverseBeta.NORMAL_START_MIN_SHAPE.value
+    ) & (jnp.abs(logs.deviate) <= _InverseBeta.NORMAL_START_MAX_DEVIATE.value)
+    closer = jnp.where(normal_miss <= power_miss, normal, power)
+    return jnp.where(central, normal, closer)
 
 
 @jax.jit
@@ -1160,18 +1146,20 @@ def betaincinv(
     with whichever is smaller exact; the other may be 1 minus it, rounded. The
     solver works on z = min(x, 1 - x): it compares p with I_1/2(a, b) to pick
     the side, starts from AS 109 (Majumder & Bhattacharjee 1973; Cran, Martin
-    & Thomas 1977), and takes ``_InverseBeta.HALLEY_STEPS`` bracketed Halley
-    steps on the exact one of p and q, with ``_InverseBeta.BISECTION_FALLBACK``
-    bisection steps for any point those leave unconverged. The forward
-    function is this module's own: a continued fraction, or BGRAT (DiDonato &
-    Morris 1992) where one shape parameter is large and the other small, with
-    a prefactor that keeps its precision at large shape parameters. The
+    & Thomas 1977), and takes up to ``_InverseBeta.HALLEY_STEPS`` bracketed
+    Halley steps on the exact one of p and q, each point stopping once its
+    step has converged, with ``_InverseBeta.BISECTION_FALLBACK`` bisection
+    steps for any point those leave unconverged. The forward function is
+    this module's own: a continued fraction, or BGRAT (DiDonato & Morris 1992)
+    where one shape parameter is large and the other small, with a prefactor
+    that keeps its precision at large shape parameters. The
     accuracy target, about 1e-12 relative against ``scipy.special.betaincinv``,
     holds for a and b in [0.25, 1e5], and for one of them up to 5e5 where the
     other is at most 50 (research.md R1).
 
-    Every step is elementwise with fixed iteration counts, so the function
-    works under ``jax.jit`` and ``jax.vmap``. The points run in tiles of
+    Every step is elementwise with bounded iteration counts, and a point
+    stops iterating on its own values only, so the function works under
+    ``jax.jit`` and ``jax.vmap``. The points run in tiles of
     ``_Blocks.SPECIAL_FUNCTION``, so within one call a point's result doesn't
     depend on the other points' values, nor on its place in the tile (see
     ``_beta_start``): on the reference laptop's CPU, 4,096 points of general
@@ -1298,7 +1286,7 @@ def gammaincinv(a: chex.Array, p: chex.Array) -> chex.Array:
 
     Returns the x with P(a, x) = p (research.md R3). The solver starts from the
     larger of the Wilson-Hilferty approximation and a tail approximation
-    (DiDonato & Morris 1986), and takes ``_InverseGamma.HALLEY_STEPS``
+    (DiDonato & Morris 1986), and takes up to ``_InverseGamma.HALLEY_STEPS``
     bracketed Halley steps, with ``_InverseGamma.BISECTION_FALLBACK``
     bisection steps for any point those leave unconverged. Where p > 1/2 the
     residual is taken against 1 - p, which is exact there, and the upper
@@ -1308,10 +1296,11 @@ def gammaincinv(a: chex.Array, p: chex.Array) -> chex.Array:
     sized for a up to 1e5, where the accuracy target, about 1e-12 relative
     against ``scipy.special.gammaincinv``, holds.
 
-    The solver's steps are elementwise with fixed counts. The forward
-    function's series and continued fraction stop once every point of a tile
-    has settled, each point at its own last term, so a point costs the terms
-    it needs and not ``_InverseGamma.FORWARD_TERMS``. The function works under
+    The solver's steps are elementwise with bounded counts, each point
+    stopping once its step has converged. The forward function's series and
+    continued fraction stop once every point of a tile has settled, each
+    point at its own last term, so a point costs the terms it needs and not
+    ``_InverseGamma.FORWARD_TERMS``. The function works under
     ``jax.jit`` and ``jax.vmap``. Within one call a point's result doesn't
     depend on the other points: on the reference laptop's CPU, 4,096 points
     gave the same bits shifted by one to five places in their tiles, and 512
@@ -1509,7 +1498,7 @@ def _t_inverse_beta(
     """Returns (x, 1 - x) with I_x(df / 2, 1/2) = two_tail, from Hill's start.
 
     ``_betaincinv_tile``'s solve, on the side ``_beta_side`` picks, started from
-    Hill's t^2 / df mapped to x = 1 / (1 + t^2 / df) and run for
+    Hill's t^2 / df mapped to x = 1 / (1 + t^2 / df) and run for up to
     ``_InverseT.HALLEY_STEPS`` steps (research.md R9). At or below
     ``_InverseT.MIN_HILL_DF`` the start is AS 109's.
 
