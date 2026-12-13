@@ -51,9 +51,10 @@ with each column mapped onto the support of its own boundedness type, so shapes
 column's fit method is drawn from ``strategies.FIT_METHODS``; an OLS or Lasso fit
 that isn't certified feasible is replaced by Feasible, as ``fit_certified`` does
 for single metalogs. Every fit, draw and evaluation within an example is reused.
-The batch-of-conditions property is the exception: its datasets have one column
-of each boundedness type, fitted by Feasible, so it compiles once per family and
-term order.
+Only the properties whose checks depend on each column's support draw those
+settings: the KS tests of joint samples and the supports of conditional samples.
+The rest fit one fixed mix, a column of each boundedness type fitted by Feasible
+at one row count, so they compile once per family and term order.
 
 A failure shrinks to a minimal counterexample; pin it with ``@example`` and, if it's
 a real bug, add a regression test in tests/unit/copula or tests/integration.
@@ -175,31 +176,40 @@ _ESTIMATOR_ATOL = 1e-12
 _RECOVERED_TAU_ATOL = 0.055
 _RECOVERED_LOG_DF_ATOL = np.log(2.5)
 
-# JAX keeps every compiled function for the life of the process, and nearly
-# every example compiles new ones: a model's methods compile once per mix of its
-# marginals' static fields (boundedness, fit method, term order), up to
-# (4 * 3)**d * 2 mixes. Measured on the empirical beta properties, that grew the
-# process by about 40 MB an example, past 4 GB over the file. Clearing the
-# caches after every example holds the Sklar properties near 700 MB but runs
-# them 2.5 times as slowly, since the shared functions recompile each time;
-# clearing every 5 examples let the batched-conditions property pass 3 GB.
-# Every 2 examples kept the whole file under 2.5 GB.
+# JAX keeps every compiled function for the life of the process. A model's
+# methods compile once per mix of its marginals' static fields (boundedness, fit
+# method, term order), up to (4 * 3)**d * 2 mixes, so a property that draws each
+# column's settings compiles new functions nearly every example. Measured when
+# every property drew them, that grew the process by about 40 MB an example,
+# past 4 GB over the file. Clearing the caches after every example held it near
+# 700 MB but ran 2.5 times as slowly, since the shared functions recompile each
+# time; every 2 examples kept the whole file under 2.5 GB. Only the classes whose
+# properties draw the settings clear them.
 _EXAMPLES_PER_CACHE_CLEAR = 2
 _EXAMPLES_RUN = itertools.count(1)
 
 # The number K of conditions in a batch; one size bounds compilation
 _NUM_CONDITIONS = 3
 
-# The batch property's datasets: one column of each boundedness type, each fitted
-# by Feasible, at one row count. Whether a batch matches its conditions one at a
-# time doesn't depend on the marginals' static fields, but each new mix of them
-# compiled every batched and single-condition function anew: with drawn mixes
-# the ci profile took about 350 s. Fixed, the functions compile once per family
-# and term order and the property keeps its caches, which took about 80 s; it
-# still draws the data, dependence, IDs, term order, family and conditions.
-_BATCH_BOUNDEDNESS = strategies.BOUNDEDNESS
-_BATCH_METHODS = (MetalogFitMethod.Feasible,) * len(_BATCH_BOUNDEDNESS)
-_BATCH_NUM_ROWS = min(strategies.COPULA_SAMPLE_SIZES)
+# The fixed marginal mix: one column of each boundedness type, each fitted by
+# Feasible, at one row count. A property whose check doesn't depend on the
+# marginals' static fields still compiled every function anew for each new mix
+# of them: with drawn mixes the batch-of-conditions property took about 350 s
+# under the ci profile. On the fixed mix the functions compile once per family
+# and term order and the properties keep their caches: that one took about 80 s.
+# They still draw the data, dependence, IDs, term order and family.
+_FIXED_BOUNDEDNESS = strategies.BOUNDEDNESS
+_FIXED_METHODS = (MetalogFitMethod.Feasible,) * len(_FIXED_BOUNDEDNESS)
+_FIXED_NUM_ROWS = min(strategies.COPULA_SAMPLE_SIZES)
+_FIXED_MIX_DATASETS = strategies.copula_datasets(
+    num_rows=_FIXED_NUM_ROWS, boundedness=_FIXED_BOUNDEDNESS
+)
+# The batch-of-conditions property's names for the fixed mix. Hypothesis seeds a
+# derandomized test method from its source, decorators included, so renaming
+# them there would change that property's examples.
+_BATCH_BOUNDEDNESS = _FIXED_BOUNDEDNESS
+_BATCH_METHODS = _FIXED_METHODS
+_BATCH_NUM_ROWS = _FIXED_NUM_ROWS
 
 # Stream comparisons are bit for bit, and a moved stream moves every draw, so a
 # few draws show it. One fixed size, so the samplers compile once per (n_pad, d).
@@ -671,26 +681,86 @@ class _BoundedCompileCacheTestCase(parameterized.TestCase):
             jax.clear_caches()
 
 
-class SklarInvariantsTest(_BoundedCompileCacheTestCase):
-    """Sklar's invariants of each copula family (Principle VI)."""
+class SklarInvariantsTest(parameterized.TestCase):
+    """Sklar's invariants that hold whatever the marginals (Principle VI).
+
+    The copula sees the data only through their ranks, so these fit the fixed
+    marginal mix (_FIXED_BOUNDEDNESS) and keep JAX's caches.
+    """
 
     @FEW
-    @given(
-        dataset=strategies.copula_datasets(),
-        methods=_METHODS,
-        family=strategies.copula_families(),
-    )
-    def test_copula_samples_have_uniform_margins(self, dataset, methods, family):
+    @given(dataset=_FIXED_MIX_DATASETS, family=strategies.copula_families())
+    def test_copula_samples_have_uniform_margins(self, dataset, family):
         """Each copula_rvs column passes a KS test against U(0, 1) on tie-free data."""
         # copula_datasets() rejects ties, so each column's ranks are 1..n and every
         # empirical beta margin is exactly uniform (SC-003, R6); a Student-t
         # copula's margins are uniform by construction (R10)
-        model = _fit_dataset(dataset, methods, family)
+        model = _fit_dataset(dataset, _FIXED_METHODS, family)
         samples = np.asarray(model.copula_rvs(_rv_params(_SAMPLE_SEED)))
         self.assertEqual(samples.shape, (_NUM_DRAWS, len(dataset.boundedness)))
         for j, column in enumerate(samples.T):
             pvalue = stats.kstest(column, "uniform").pvalue
             self.assertGreater(pvalue, _KS_ALPHA, msg=f"column {j}")
+
+    @FEW
+    @given(dataset=_FIXED_MIX_DATASETS, family=strategies.copula_families())
+    def test_copula_is_invariant_under_increasing_transforms(self, dataset, family):
+        """Increasing maps of the columns give identical parameters and copula_cdf.
+
+        The empirical beta copula keeps the data's ranks; the Student-t copula's
+        correlation comes from Kendall's tau-b and its degrees of freedom from
+        the pseudo-observations R / (n + 1), both functions of the ranks alone.
+        The Student-t copula_cdf is a fixed-seed lattice integration of those
+        parameters at each point (R12): deterministic, so identical parameters
+        give identical bits, whatever its integration error is.
+        """
+        model = _fit_dataset(dataset, _FIXED_METHODS, family)
+        uniforms = jnp.asarray(_interior_uniforms(len(dataset.boundedness)))
+        expected_cdf = np.asarray(model.copula_cdf(uniforms))
+        # The transformed data can leave the columns' supports, so its marginal is
+        # one pre-fitted unbounded metalog for every column; the copula depends on
+        # the ranks alone, so a different marginal mustn't change it either
+        marginal = _real_line_marginal()
+        for name, transform in _INCREASING_TRANSFORMS.items():
+            moved = transform(dataset.data)
+            # Rounding could merge two values a strictly increasing map keeps apart
+            assume(np.all(np.isfinite(moved)) and strategies.is_tie_free(moved))
+            transformed = _fit(moved, dataset, marginal, family)
+            _assert_same_dependence(transformed, model, err_msg=name)
+            transformed_cdf = np.asarray(transformed.copula_cdf(uniforms))
+            np.testing.assert_array_equal(transformed_cdf, expected_cdf, err_msg=name)
+
+    @FEW
+    @given(dataset=_FIXED_MIX_DATASETS, family=strategies.copula_families())
+    def test_refitting_own_samples_recovers_kendall_tau(self, dataset, family):
+        """A refit on n of the model's samples keeps its pairwise Kendall's tau.
+
+        A Student-t refit's population tau, (2 / pi) arcsin rho, is the tau-b of
+        the rows it saw (R8), unless Higham's projection moved rho, so it's held
+        to the same sampling error.
+        """
+        model = _fit_dataset(dataset, _FIXED_METHODS, family)
+        draws = np.asarray(model.rvs(_rv_params(_SAMPLE_SEED)))
+        num_rows = dataset.data.shape[0]
+        # n rows keep the refit in the model's padding band, so nothing compiles anew
+        refit_data = draws[:num_rows]
+        entries = _certified_entries(refit_data, dataset, _FIXED_METHODS)
+        refit = _fit(refit_data, dataset, entries, family)
+        refit_draws = np.asarray(refit.copula_rvs(_rv_params(_REFIT_SAMPLE_SEED)))
+        np.testing.assert_allclose(
+            _kendall_taus(refit_draws),
+            _kendall_taus(draws),
+            rtol=0,
+            atol=_tau_tolerance(num_rows),
+        )
+
+
+class MarginalLawsTest(_BoundedCompileCacheTestCase):
+    """Samples follow each drawn mix of marginals and their supports (SC-004).
+
+    Their checks depend on each column's boundedness, so these draw every
+    column's settings and clear JAX's caches every few examples.
+    """
 
     @FEW
     @given(
@@ -710,122 +780,6 @@ class SklarInvariantsTest(_BoundedCompileCacheTestCase):
                 column, lambda x, m=marginal: np.asarray(m.cdf(jnp.asarray(x)))
             ).pvalue
             self.assertGreater(pvalue, _KS_ALPHA, msg=f"column {j}")
-
-    @FEW
-    @given(
-        dataset=strategies.copula_datasets(),
-        methods=_METHODS,
-        family=strategies.copula_families(),
-    )
-    def test_copula_is_invariant_under_increasing_transforms(
-        self, dataset, methods, family
-    ):
-        """Increasing maps of the columns give identical parameters and copula_cdf.
-
-        The empirical beta copula keeps the data's ranks; the Student-t copula's
-        correlation comes from Kendall's tau-b and its degrees of freedom from
-        the pseudo-observations R / (n + 1), both functions of the ranks alone.
-        The Student-t copula_cdf is a fixed-seed lattice integration of those
-        parameters at each point (R12): deterministic, so identical parameters
-        give identical bits, whatever its integration error is.
-        """
-        model = _fit_dataset(dataset, methods, family)
-        uniforms = jnp.asarray(_interior_uniforms(len(dataset.boundedness)))
-        expected_cdf = np.asarray(model.copula_cdf(uniforms))
-        # The transformed data can leave the drawn supports, so its marginal is
-        # one pre-fitted unbounded metalog for every column; the copula depends on
-        # the ranks alone, so a different marginal mustn't change it either
-        marginal = _real_line_marginal()
-        for name, transform in _INCREASING_TRANSFORMS.items():
-            moved = transform(dataset.data)
-            # Rounding could merge two values a strictly increasing map keeps apart
-            assume(np.all(np.isfinite(moved)) and strategies.is_tie_free(moved))
-            transformed = _fit(moved, dataset, marginal, family)
-            _assert_same_dependence(transformed, model, err_msg=name)
-            transformed_cdf = np.asarray(transformed.copula_cdf(uniforms))
-            np.testing.assert_array_equal(transformed_cdf, expected_cdf, err_msg=name)
-
-    @FEW
-    @given(
-        dataset=strategies.copula_datasets(),
-        methods=_METHODS,
-        family=strategies.copula_families(),
-    )
-    def test_refitting_own_samples_recovers_kendall_tau(self, dataset, methods, family):
-        """A refit on n of the model's samples keeps its pairwise Kendall's tau.
-
-        A Student-t refit's population tau, (2 / pi) arcsin rho, is the tau-b of
-        the rows it saw (R8), unless Higham's projection moved rho, so it's held
-        to the same sampling error.
-        """
-        model = _fit_dataset(dataset, methods, family)
-        draws = np.asarray(model.rvs(_rv_params(_SAMPLE_SEED)))
-        num_rows = dataset.data.shape[0]
-        # n rows keep the refit in the model's padding band, so nothing compiles anew
-        refit_data = draws[:num_rows]
-        entries = _certified_entries(refit_data, dataset, methods)
-        refit = _fit(refit_data, dataset, entries, family)
-        refit_draws = np.asarray(refit.copula_rvs(_rv_params(_REFIT_SAMPLE_SEED)))
-        np.testing.assert_allclose(
-            _kendall_taus(refit_draws),
-            _kendall_taus(draws),
-            rtol=0,
-            atol=_tau_tolerance(num_rows),
-        )
-
-
-class PaddingInvariantsTest(_BoundedCompileCacheTestCase):
-    """Outputs don't depend on how far the ranks are padded (R22)."""
-
-    @FEW
-    @given(
-        dataset=strategies.copula_datasets(),
-        methods=_METHODS,
-        family=strategies.copula_families(),
-    )
-    def test_padded_outputs_match_unpadded_ones(self, dataset, methods, family):
-        """A larger n_pad gives the same parameters and matching copula_cdf and logpdf.
-
-        The Student-t fit ranks over padded rows too, with the padding mask
-        excluding them from its pseudo-observations (R9). Its tau-b comes from
-        sorts and integer counts and its nu from an argmax, so its parameters
-        are held identical, as the ranks are.
-        """
-        entries = _certified_entries(dataset.data, dataset, methods)
-        model = _fit(dataset.data, dataset, entries, family)
-        uniforms = _interior_uniforms(len(dataset.boundedness))
-        points = jnp.asarray(_to_variable_scale(model, uniforms))
-        uniforms = jnp.asarray(uniforms)
-        expected_cdf = np.asarray(model.copula_cdf(uniforms))
-        expected_logpdf = np.asarray(model.logpdf(points))
-        # n_pad is the next power of two at or above max(n, MIN_ROWS), fixed at fit
-        # time as a static field, so raising MIN_ROWS pads the same ranks further
-        with mock.patch.object(_RankPadding.MIN_ROWS, "_value_", _LARGER_MIN_ROWS):
-            padded = _fit(dataset.data, dataset, entries, family)
-            padded_cdf = np.asarray(padded.copula_cdf(uniforms))
-            padded_logpdf = np.asarray(padded.logpdf(points))
-        if family == CopulaFamily.EMPIRICAL_BETA:
-            # Only the empirical beta model keeps its padded ranks
-            self.assertEqual(padded.num_padded_rows, _LARGER_MIN_ROWS)
-            self.assertLess(model.num_padded_rows, padded.num_padded_rows)
-            self.assertEqual(int(padded.num_rows), int(model.num_rows))
-        _assert_same_dependence(padded, model, err_msg="padded")
-        if family == CopulaFamily.STUDENT_T:
-            # The Student-t model keeps no padded ranks: its copula_cdf is a
-            # fixed-seed lattice integration of the identical correlation and
-            # nu at the same points, in tiles of one fixed size (R12, R22), so
-            # padding can't reach it. Its 1e-4 integration error is against the
-            # true value, and is the same error on both sides.
-            np.testing.assert_array_equal(padded_cdf, expected_cdf)
-        else:
-            np.testing.assert_allclose(padded_cdf, expected_cdf, rtol=0, atol=_CDF_ATOL)
-        np.testing.assert_allclose(
-            padded_logpdf, expected_logpdf, rtol=0, atol=_LOGPDF_ATOL
-        )
-
-
-class ConditionalInvariantsTest(_BoundedCompileCacheTestCase):
-    """Conditioned scenarios keep their conditions and reduce correctly (US3)."""
 
     @FEW
     @given(
@@ -862,16 +816,65 @@ class ConditionalInvariantsTest(_BoundedCompileCacheTestCase):
                 self.assertTrue(np.all(column > lower[j]), msg=message)
                 self.assertTrue(np.all(column <= upper[j]), msg=message)
 
+
+class PaddingInvariantsTest(parameterized.TestCase):
+    """Outputs don't depend on how far the ranks are padded (R22)."""
+
+    @FEW
+    @given(dataset=_FIXED_MIX_DATASETS, family=strategies.copula_families())
+    def test_padded_outputs_match_unpadded_ones(self, dataset, family):
+        """A larger n_pad gives the same parameters and matching copula_cdf and logpdf.
+
+        The Student-t fit ranks over padded rows too, with the padding mask
+        excluding them from its pseudo-observations (R9). Its tau-b comes from
+        sorts and integer counts and its nu from an argmax, so its parameters
+        are held identical, as the ranks are.
+        """
+        entries = _certified_entries(dataset.data, dataset, _FIXED_METHODS)
+        model = _fit(dataset.data, dataset, entries, family)
+        uniforms = _interior_uniforms(len(dataset.boundedness))
+        points = jnp.asarray(_to_variable_scale(model, uniforms))
+        uniforms = jnp.asarray(uniforms)
+        expected_cdf = np.asarray(model.copula_cdf(uniforms))
+        expected_logpdf = np.asarray(model.logpdf(points))
+        # n_pad is the next power of two at or above max(n, MIN_ROWS), fixed at fit
+        # time as a static field, so raising MIN_ROWS pads the same ranks further
+        with mock.patch.object(_RankPadding.MIN_ROWS, "_value_", _LARGER_MIN_ROWS):
+            padded = _fit(dataset.data, dataset, entries, family)
+            padded_cdf = np.asarray(padded.copula_cdf(uniforms))
+            padded_logpdf = np.asarray(padded.logpdf(points))
+        if family == CopulaFamily.EMPIRICAL_BETA:
+            # Only the empirical beta model keeps its padded ranks
+            self.assertEqual(padded.num_padded_rows, _LARGER_MIN_ROWS)
+            self.assertLess(model.num_padded_rows, padded.num_padded_rows)
+            self.assertEqual(int(padded.num_rows), int(model.num_rows))
+        _assert_same_dependence(padded, model, err_msg="padded")
+        if family == CopulaFamily.STUDENT_T:
+            # The Student-t model keeps no padded ranks: its copula_cdf is a
+            # fixed-seed lattice integration of the identical correlation and
+            # nu at the same points, in tiles of one fixed size (R12, R22), so
+            # padding can't reach it. Its 1e-4 integration error is against the
+            # true value, and is the same error on both sides.
+            np.testing.assert_array_equal(padded_cdf, expected_cdf)
+        else:
+            np.testing.assert_allclose(padded_cdf, expected_cdf, rtol=0, atol=_CDF_ATOL)
+        np.testing.assert_allclose(
+            padded_logpdf, expected_logpdf, rtol=0, atol=_LOGPDF_ATOL
+        )
+
+
+class ConditionalInvariantsTest(parameterized.TestCase):
+    """Conditioned scenarios reduce to the model and to single conditions (US3).
+
+    Neither check depends on the marginals' static fields, so these fit the
+    fixed marginal mix (_FIXED_BOUNDEDNESS) and keep JAX's caches.
+    """
+
     @FEW
     @given(
-        dataset=strategies.copula_datasets(),
-        methods=_METHODS,
-        family=strategies.copula_families(),
-        data=st.data(),
+        dataset=_FIXED_MIX_DATASETS, family=strategies.copula_families(), data=st.data()
     )
-    def test_unconstrained_scenario_matches_the_model(
-        self, dataset, methods, family, data
-    ):
+    def test_unconstrained_scenario_matches_the_model(self, dataset, family, data):
         """Every mode FREE or a whole-line INTERVAL gives the model's outputs.
 
         What's compared follows what FR-021 and the contract promise: "equals the
@@ -885,7 +888,7 @@ class ConditionalInvariantsTest(_BoundedCompileCacheTestCase):
         model's own samples are. A Student-t variable is unconstrained only when
         FREE, because the family rejects whole-line intervals (FR-021).
         """
-        model = _fit_dataset(dataset, methods, family)
+        model = _fit_dataset(dataset, _FIXED_METHODS, family)
         dim = len(dataset.boundedness)
         unconstrained_modes = data.draw(
             st.lists(
@@ -926,14 +929,6 @@ class ConditionalInvariantsTest(_BoundedCompileCacheTestCase):
                 column, lambda x, m=marginal: np.asarray(m.cdf(jnp.asarray(x)))
             ).pvalue
             self.assertGreater(pvalue, _KS_ALPHA, msg=f"column {j}")
-
-
-class BatchedConditionsTest(parameterized.TestCase):
-    """A batch of conditions matches its conditions one at a time (US3, FR-022).
-
-    Its marginals' static fields are fixed (_BATCH_BOUNDEDNESS), so it compiles a
-    bounded set of functions and, unlike the other classes, keeps JAX's caches.
-    """
 
     @FEW
     @given(
@@ -1006,8 +1001,12 @@ class BatchedConditionsTest(parameterized.TestCase):
                 )
 
 
-class StreamInvariantsTest(_BoundedCompileCacheTestCase):
-    """A variable's HDR stream depends on its ID alone (US5, FR-016 to FR-018)."""
+class StreamInvariantsTest(parameterized.TestCase):
+    """A variable's HDR stream depends on its ID alone (US5, FR-016 to FR-018).
+
+    A stream never sees the marginals, so these fit the fixed marginal mix
+    (_FIXED_BOUNDEDNESS) and keep JAX's caches.
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -1017,14 +1016,13 @@ class StreamInvariantsTest(_BoundedCompileCacheTestCase):
 
     @FEW
     @given(
-        dataset=strategies.copula_datasets(dim=max(strategies.COPULA_DIMS)),
-        methods=_METHODS,
+        dataset=_FIXED_MIX_DATASETS,
         family=strategies.copula_families(),
         coordinates=_HDR_COORDINATES,
         data=st.data(),
     )
     def test_adding_a_variable_leaves_the_other_streams_unchanged(
-        self, dataset, methods, family, coordinates, data
+        self, dataset, family, coordinates, data
     ):
         """The other IDs draw the same HDR streams with a variable added (FR-017).
 
@@ -1045,7 +1043,7 @@ class StreamInvariantsTest(_BoundedCompileCacheTestCase):
             row_stream_id = data.draw(
                 st.sampled_from(sorted(unused)), label="row stream ID"
             )
-        entries = _certified_entries(dataset.data, dataset, methods)
+        entries = _certified_entries(dataset.data, dataset, _FIXED_METHODS)
         before = _fit_columns(dataset, entries, others, family, row_stream_id)
         after = _fit_columns(dataset, entries, range(dim), family, row_stream_id)
         rv_params = _hdr_rv_params(coordinates)
@@ -1067,14 +1065,13 @@ class StreamInvariantsTest(_BoundedCompileCacheTestCase):
 
     @FEW
     @given(
-        dataset=strategies.copula_datasets(),
-        methods=_METHODS,
+        dataset=_FIXED_MIX_DATASETS,
         family=strategies.copula_families(),
         coordinates=_HDR_COORDINATES,
         data=st.data(),
     )
     def test_reordering_the_variables_keeps_streams_and_permutes_samples(
-        self, dataset, methods, family, coordinates, data
+        self, dataset, family, coordinates, data
     ):
         """Same data, IDs and row stream ID, columns reordered (FR-018).
 
@@ -1085,7 +1082,7 @@ class StreamInvariantsTest(_BoundedCompileCacheTestCase):
         """
         dim = len(dataset.boundedness)
         permutation = data.draw(st.permutations(range(dim)), label="permutation")
-        entries = _certified_entries(dataset.data, dataset, methods)
+        entries = _certified_entries(dataset.data, dataset, _FIXED_METHODS)
         model = _fit_columns(dataset, entries, range(dim), family)
         reordered = _fit_columns(dataset, entries, permutation, family)
         rv_params = _hdr_rv_params(coordinates)
