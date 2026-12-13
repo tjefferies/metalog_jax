@@ -11,6 +11,7 @@
 #     - a chunked run
 #     - term counts
 #     - sampling
+#     - the copula: each family's fit, sampling, density, CDF and conditioning
 #   This is how the README's M3 numbers are measured, and the CPU line in the
 #   comparison charts.
 #
@@ -25,6 +26,7 @@
 #     - single batches of 5 to 20,000 datasets
 #     - term counts at 5,000 datasets
 #     - sampling up to 10^8 points
+#     - copula operations at 1,000 to 100,000 rows and 2 to 20 variables
 #   It also has no correctness phase, since that compares a GPU with the CPU.
 #   Don't run the GPU plan here: its batches reach millions of datasets, which need
 #   tens of gigabytes. Close other programs, and keep a laptop on power, so that

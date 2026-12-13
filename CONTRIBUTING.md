@@ -6,7 +6,7 @@ Thanks for helping improve metalog-jax. This guide covers how to report problems
 
 - Open pull requests against **`development`**. Only `development` can merge into `main`, and every merge into `main` publishes a release to PyPI.
 - Keep each pull request to one logical change. Put refactors in their own pull request.
-- Run `make quality-gate` before asking for review. Pull requests with failing CI are not reviewed.
+- Run `make quality-gate` before asking for review, and `make ci` before calling a change done. Pull requests with failing CI are not reviewed.
 - A bug fix includes a test that fails without the fix.
 - Fill in the pull request template, including the AI assistance section.
 
@@ -50,7 +50,7 @@ git clone https://github.com/<your-username>/metalog_jax.git
 cd metalog_jax
 git checkout development
 make install        # uv sync --locked --all-groups
-make test-quick     # about 3 minutes on a laptop CPU
+make test-quick     # whole suite without coverage, on 2 worker processes (TEST_WORKERS)
 ```
 
 `make help` lists every target. `make install` installs the package in editable mode along with these dependency groups from `pyproject.toml`:
@@ -74,6 +74,7 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
 ```
 
 - **Branch from `development`.** Name branches by intent, for example `feature/<topic>`, `fix/issue-<number>-<topic>`, `docs/<topic>` or `deps/<topic>`.
+- **Track the branch of the same name.** Every local branch tracks `origin/<same name>`, never `origin/development`, so a push or an editor's sync never lands on `development`. Set it on the first push with `git push -u origin <branch>`.
 - **Keep your branch current** with `development` before asking for review.
 - **What GitHub enforces:**
   - `development`, the default branch, can't be force-pushed or deleted, and changes reach it through pull requests.
@@ -130,10 +131,22 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
 - **Public API:** export new public names through the subpackage `__init__.py` and its `__all__`. A new module needs an `automodule` entry in `docs/source/api/modules.rst`.
 - **Correctness:** check new numerical results against an independent reference: the papers above and the reference implementation credited in `NOTICE`, a closed form, or scipy.
 
+### Copula numerics
+
+`metalog_jax.copula` follows every convention above and adds these. The design behind them is in `specs/001-metalog-copula/plan.md` and `research.md`.
+
+- **Scale:** values stay float64. Uniforms are clamped to [EPS, 1 − EPS] by `_UniformClamp.EPS` before any quantile transform, and copula-scale logits to ±logit(EPS). Joint densities are computed in log space, and correlation matrices are factorized with Cholesky, never inverted.
+- **Padded ranks:** the row count is the one size that comes from the data, so `fit_copula` pads the data, with a row mask, to the next power of two at or above max(n, `_RankPadding.MIN_ROWS`) (`padded_row_count`) before ranking it, and the empirical beta copula keeps its ranks at that size. The padded count is static and the true count n is a traced leaf, so a new n inside the same power-of-two band doesn't compile the copula's kernels again (each fitted marginal's quantile step does, the one exception the plan records). Tile, block and iteration sizes are members of the `@unique` Enums in `metalog_jax/copula/enums.py`, such as `_Blocks`. Docstrings say which caller-chosen arguments (query count, sample size, batch size, dimension) compile anew.
+- **Kernels compiled once:** `lax.map`, `lax.cond` and `lax.scan` compile the function they are given each time it is a new function object, and a lambda or nested function written in an eager caller is a new one on every call. Pass them module-level functions, or build the closure inside a module-level `jax.jit` kernel (as `_block_taus` and `_evaluate` do), so a call with new values compiles nothing.
+- **Checks under transforms:** value checks go through `assert_condition`. To check a batch, put `checkify.checkify` inside `jax.vmap` (`jax.vmap(checkify.checkify(f))`, as `_condition_fits` does), so each item's checks are functionalized where they run. `checkify` can't functionalize a `jax.vmap` of a `lax.while_loop`, such as the Feasible and Lasso marginal fits or the Student-t quantile, so inside a transform those batches run one item at a time under `lax.map`, followed by a single `checkify.check_error`.
+- **Bit equality or a tolerance:** some results are promised bit for bit on one backend, platform and set of library versions: repeated fits, a save and reload, a batched fit's copula parameters against single fits, a point alone against the same point in a batch, and sampling batched over seeds. A reduction those promises cover runs through a fixed-size `_Blocks` tile, so its rounding doesn't depend on the batch; test it with `numpy.testing.assert_array_equal`. Everything else, such as a batched fit's marginal coefficients or padded against unpadded evaluation, is held to a tolerance explained in a comment. `research.md` (R22) lists which is which.
+- **Random streams:** each variable's stream is keyed by its variable ID (`jax.random.fold_in` with the ID, or the HDR coordinates), never by its position, so adding or reordering other variables leaves its draws unchanged.
+- **Reference implementation:** `tests/unit/copula/reference.py` holds test-only NumPy and scipy references written from the papers' formulas: the empirical beta copula and its conditionals, Higham's nearest correlation matrix, the Dunnett–Sobel bivariate t CDF and the Student-t conditionals. Compare new copula results against it, scipy or a closed form. Nothing in `metalog_jax/` may import it.
+
 ### Tests
 
 - **Layout:**
-  - `tests/unit/` mirrors the package, with `base/` and `regression/` subdirectories.
+  - `tests/unit/` mirrors the package, with `base/`, `regression/` and `copula/` subdirectories. `tests/unit/copula/` mirrors `metalog_jax/copula/`, and its `reference.py` holds the copula's test-only references (see [Copula numerics](#copula-numerics)).
   - `tests/integration/` covers end-to-end fitting, grid search and Kolmogorov-Smirnov goodness of fit.
   - `tests/feasibility/` covers `metalog_jax.feasibility`.
   - `tests/property/` holds the property-based tests: invariants that every feasible metalog satisfies, checked with Hypothesis.
@@ -142,6 +155,7 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
 - **Docstrings:** keep them to one concise line.
 - **Issue references:** leave issue numbers out of code, docstrings, comments and documentation, and describe the behavior instead. Link issues from the pull request.
 - **Coverage of cases:** test all four boundedness types and every fit method the change affects. Explain any tolerance in a comment.
+- **Copula cases:** a copula change also tests each supported family, both term orders, dimension 2 and at least one dimension above 2, and independence, strong positive dependence and negative dependence wherever the family admits it.
 - **Bug fixes:** add a test that fails on `development` and passes with the fix.
 
 ```bash
@@ -187,7 +201,7 @@ Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` 
 ### Documentation
 
 - **API reference:** generated from docstrings by Sphinx autodoc (Google style through napoleon).
-- **User guide:** `docs/source/getting-started.rst` plus three notebooks (`basic_usage`, `fitting_grids`, `feasible_fits`).
+- **User guide:** `docs/source/getting-started.rst` plus one notebook per topic in `docs/source/`: `basic_usage`, `fitting_grids`, `feasible_fits` and `copulas`.
 - **Notebooks are stored with their outputs.** The docs build doesn't execute them (`nbsphinx_execute = "never"`), so if your change alters behavior or results, re-run the affected notebook and commit its outputs:
 
   ```bash
@@ -199,7 +213,7 @@ Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` 
 
   Re-running `basic_usage` also rewrites `docs/source/basic_usage_{pdf,cdf,sf}.png`. Commit those images as well.
 
-  `make notebooks` checks that all three still run, using a scratch copy and a throwaway kernel, so nothing in `docs/source` or your Jupyter setup changes. CI runs the same check.
+  `make notebooks` checks that every notebook in `docs/source/` still runs, using a scratch copy and a throwaway kernel, so nothing in `docs/source` or your Jupyter setup changes. CI runs the same check.
 
 - **Examples:** `examples/` holds marimo apps that mirror the notebooks. Keep them in sync, and run them with `uv run marimo run examples/basic_usage.py`, or `marimo edit` to change one.
 - **Building the docs:** `make docs` builds them from scratch and fails on any Sphinx warning, as CI does (pandoc required). `make docs-live` rebuilds on save.
@@ -235,6 +249,7 @@ The benchmark is a time-boxed plan of batch fits and sampling, each measurement 
 
 - Write an imperative subject line that makes sense on its own, then explain the why in the body.
 - Use the `deps:` and `ci:` prefixes for dependency and workflow changes, matching Dependabot.
+- Commits carry the author's message only, with no AI co-author trailers such as `Co-Authored-By:`. Disclose AI use in the pull request instead.
 - Link issues from the pull request description (`Fixes #123`), so they close on merge.
 
 ## Pull requests
@@ -260,7 +275,7 @@ The benchmark is a time-boxed plan of batch fits and sampling, each measurement 
    | `doctest` | every docstring example runs |
    | `lowest-deps` | full suite on Python 3.11 with the lowest allowed dependency versions |
    | `docs` | Sphinx build with warnings as errors |
-   | `notebooks` | the three docs notebooks execute |
+   | `notebooks` | every notebook in `docs/source/` executes |
    | `license-check` | runtime dependency licenses |
    | `semgrep`, `bandit` | security scans |
    | `sbom` | grype scan of the environment; fails on critical vulnerabilities |
@@ -273,6 +288,12 @@ The benchmark is a time-boxed plan of batch fits and sampling, each measurement 
 ## AI-assisted contributions
 
 AI tools are welcome. Say which ones you used and for what in the pull request. You're responsible for the result: you must be able to explain every line of the diff, and you must have checked the numerical results yourself.
+
+These rules hold for people and coding agents alike:
+
+- **Go-ahead first.** A coding agent pushes, opens a pull request or creates a paid cloud resource (a GPU pod, for example) only after the maintainer explicitly says so.
+- **Done means `make ci` passes.** A change isn't reported done until `make ci` passes on it.
+- **Spec Kit tasks.** When working from a Spec Kit `tasks.md`, check each task off as soon as it's done, before starting the next.
 
 ## Releases (maintainers)
 

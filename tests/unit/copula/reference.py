@@ -320,7 +320,8 @@ def _log_interval_mass(
     upper_tail_at_upper = _log_upper_tail(a, b, upper)
     below = _log_diff_exp(lower_tail_at_upper, lower_tail_at_lower)
     above = _log_diff_exp(upper_tail_at_lower, upper_tail_at_upper)
-    with np.errstate(divide="ignore"):
+    # Tail intervals give log1p(x < -1) = nan here; np.where then takes another side
+    with np.errstate(divide="ignore", invalid="ignore"):
         middle = np.log1p(-(np.exp(lower_tail_at_lower) + np.exp(upper_tail_at_upper)))
     return np.where(
         lower_tail_at_upper <= _LOG_HALF,
