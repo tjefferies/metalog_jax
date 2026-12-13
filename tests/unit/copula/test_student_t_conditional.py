@@ -25,8 +25,10 @@ and every mode ``EQUAL`` (FR-021), rejected conditions (FR-023, FR-025), (K, d)
 batches against the conditions one at a time (FR-022), a batched model of B
 fits conditioned on (d,) arrays, shared by every fit, and on (B, d) arrays, one
 per fit (FR-011, FR-022), one compiled function for every mask (FR-022), and
-working memory (FR-015). The last class checks the batched model's errors, its
-checkified jax.jit route and its compilations (FR-011, FR-012, FR-025).
+working memory (FR-015). The last two classes check the batched model's
+errors, its checkified jax.jit route and its compilations (FR-011, FR-012,
+FR-025), and a (K, d) batch under a checkified jax.jit and with one bad row
+(FR-022, FR-025).
 
 "Identical" means bit-for-bit, asserted with ``numpy.testing.assert_array_equal``
 (research.md R22); "matches" means within a contracts § Tolerances tolerance.
@@ -1654,6 +1656,82 @@ class BatchedModelChecksTest(parameterized.TestCase):
             self.model.condition(*rolled)
             self.model.condition(*rolled_row)
         self.assertEqual(compiled, [])
+
+
+# Row 1 of the (K, d) batch with an INTERVAL on its column 0, which is
+# lower-bounded at 0: inside the support, so only the family rejects it.
+_BAD_ROW = 1
+
+
+def _batch_with_one_interval():
+    """The batch's (K, d) conditions with an INTERVAL in row 1, column 0.
+
+    Returns:
+        tuple[jax.Array, jax.Array, jax.Array]: The (K, d) modes, lower and
+        upper.
+    """
+    model, _, _ = _batch_case()
+    modes, lower, upper = _batch_arrays(model, _BATCH_CONDITIONS)
+    modes[_BAD_ROW, 0] = _INTERVAL
+    lower[_BAD_ROW, 0], upper[_BAD_ROW, 0] = _BAD_INTERVAL
+    return tuple(jnp.asarray(array) for array in (modes, lower, upper))
+
+
+class BatchChecksTest(absltest.TestCase):
+    """A (K, d) batch of conditions under a checkified jax.jit, and a bad row.
+
+    Under checkify(jax.jit(...)) the conditions are taken one after another,
+    since checkify can't take a jax.vmap of the t quantile's while-loop, and
+    give the direct call's scenario (FR-022). One bad row fails the batch with
+    the message that row gives alone, directly or as the batch's checkify
+    error, and returns no scenario (FR-025).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the d = 4 model, its direct (K, d) scenario and the jitted call."""
+        super().setUpClass()
+        cls.model, cls.batched, _ = _batch_case()
+        cls.checked = staticmethod(checkify.checkify(jax.jit(_condition_call)))
+
+    def _alone_message(self, modes, lower, upper):
+        """The message of the bad row conditioned alone.
+
+        Args:
+            modes: The (K, d) modes.
+            lower: The (K, d) lower bounds.
+            upper: The (K, d) upper bounds.
+
+        Returns:
+            str: The ValueError's message.
+        """
+        with self.assertRaisesRegex(ValueError, _EMPIRICAL_BETA_MESSAGE) as alone:
+            self.model.condition(modes[_BAD_ROW], lower[_BAD_ROW], upper[_BAD_ROW])
+        return str(alone.exception)
+
+    def test_checkified_jit_matches_the_direct_call(self):
+        """Under checkify(jax.jit(...)) the scenario is the direct call's."""
+        arrays = (self.batched.modes, self.batched.lower, self.batched.upper)
+        error, scenario = self.checked(self.model, *arrays)
+        self.assertIsNone(error.get())
+        for leaf, expected in zip(
+            jax.tree.leaves(scenario), jax.tree.leaves(self.batched), strict=True
+        ):
+            np.testing.assert_allclose(leaf, expected, rtol=_IN_TURN_RTOL, atol=0)
+
+    def test_checkified_jit_reports_one_interval_with_its_message(self):
+        """Under checkify(jax.jit(...)) one INTERVAL row is the batch's error."""
+        arrays = _batch_with_one_interval()
+        error, _ = self.checked(self.model, *arrays)
+        self.assertIsNotNone(error.get())
+        self.assertIn(self._alone_message(*arrays), error.get())
+
+    def test_direct_call_raises_the_message_of_the_row_alone(self):
+        """A direct call on the batch raises ValueError with the row's message."""
+        arrays = _batch_with_one_interval()
+        with self.assertRaises(ValueError) as in_batch:
+            self.model.condition(*arrays)
+        self.assertIn(self._alone_message(*arrays), str(in_batch.exception))
 
 
 if __name__ == "__main__":

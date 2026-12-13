@@ -42,7 +42,10 @@ checks the conditions as ``condition`` does, and calls the family's
 shapes and the rules every family shares in ``_validate_condition``, which
 loading a saved scenario calls too, then calls the family's hook
 ``_condition_single`` on one (d,) condition, or through ``jax.vmap`` on a
-(K, d) batch. On a batched model of B fits it conditions each fit on its row
+(K, d) batch on a direct call. Inside a transform a (K, d) batch goes through
+``_condition_fits_in_turn``, the model repeated K times by ``_repeat_model``,
+since ``checkify`` can't take a ``jax.vmap`` of the Student-t quantile's
+while-loop. On a batched model of B fits it conditions each fit on its row
 of (B, d) arrays, or on one shared (d,) condition: side by side through the
 jitted ``_condition_fits`` on a direct call, and one fit after another through
 ``_condition_fits_in_turn`` inside a transform, all or nothing either way.
@@ -82,6 +85,7 @@ Functions:
     _condition_row: _condition_one on one fit's packed arguments, for lax.map (private).
     _condition_fits_in_turn: Condition each fit of a traced batched model in turn (private).
     _condition_each_fit_alone: Condition each fit alone, for its own error (private).
+    _repeat_model: One model repeated as a batch of identical fits (private).
     _is_traced: Whether any leaf of the arguments is a JAX tracer (private).
     _conditional_clamp: A scenario's per-variable logit clamp (private).
     _conditional_sample_values: A scenario's clamped samples (private).
@@ -1116,10 +1120,12 @@ def _condition_fits_in_turn(
 
     ``checkify`` can't functionalize a ``jax.vmap`` of a ``lax.while_loop``,
     and the Student-t quantile is such a loop, so a traced batch isn't
-    vmapped: ``lax.map`` conditions one fit after another. Each fit's checks
-    are functionalized where they run, and one check after the map fails if
-    any fit's did, so the caller's ``checkify.checkify`` gets one error for
-    the batch and no scenario is used without it (FR-011, FR-025).
+    vmapped: ``lax.map`` conditions one fit after another. A traced (K, d)
+    batch of conditions on one model comes here too, the model repeated K
+    times by ``_repeat_model``. Each fit's checks are functionalized where
+    they run, and one check after the map fails if any fit's did, so the
+    caller's ``checkify.checkify`` gets one error for the batch and no
+    scenario is used without it (FR-011, FR-025).
 
     Args:
         model: The batched model, every leaf with a leading B axis.
@@ -1164,6 +1170,26 @@ def _condition_each_fit_alone(
     for b in range(modes.shape[0]):
         fit = jax.tree.map(operator.itemgetter(b), model)
         fit.condition(modes[b], lower[b], upper[b])
+
+
+def _repeat_model(model: "MetalogCopula", count: int) -> "MetalogCopula":
+    """Return one model repeated as a batch of ``count`` identical fits.
+
+    A traced (K, d) batch of conditions on one model goes through
+    ``_condition_fits_in_turn`` with the model repeated K times, so the
+    scenario's every leaf, the parent's included, carries the K axis, as the
+    direct call's ``jax.vmap`` gives it.
+
+    Args:
+        model: One model, every leaf unbatched.
+        count: The batch size.
+
+    Returns:
+        MetalogCopula: The model, every leaf with a leading axis of ``count``.
+    """
+    return jax.tree.map(
+        lambda leaf: jnp.broadcast_to(leaf, (count, *jnp.shape(leaf))), model
+    )
 
 
 def _is_traced(*trees: object) -> bool:
@@ -1780,8 +1806,10 @@ class MetalogCopula:
         through ``assert_condition`` with ``ValueError``, and returns its
         ``ConditionalMetalogCopula`` subclass with ``parent=self`` and the three
         arrays as given. It must be traceable: ``condition`` runs it under
-        ``jax.vmap`` for a batch, and on each fit of a batched model under
-        ``jax.jit`` of ``jax.vmap``, or ``lax.map``, of ``checkify.checkify``;
+        ``jax.vmap`` for a batch on a direct call, under ``lax.map`` of
+        ``checkify.checkify`` for a batch inside a transform, and on each fit
+        of a batched model under ``jax.jit`` of ``jax.vmap``, or ``lax.map``,
+        of ``checkify.checkify``;
         callers run it under ``jax.jit`` and ``jax.eval_shape``, with ``modes``
         a traced leaf.
 
@@ -2223,7 +2251,10 @@ class MetalogCopula:
         returns no scenario. That path is compiled once per B, d, family and
         dtype; new values, bounds and patterns of modes don't compile anew
         (FR-012). Under ``checkify.checkify(jax.jit(...))`` a failed fit comes
-        back as one checkify error for the batch.
+        back as one checkify error for the batch. A (K, d) batch of conditions
+        inside a transform is conditioned one condition after another, as a
+        batched model's fits are, and a failed condition is likewise one
+        checkify error for the batch, with that condition's message.
 
         ``modes`` is a traced leaf, so a new pattern of modes doesn't compile
         anew (FR-022).
@@ -2263,6 +2294,9 @@ class MetalogCopula:
         if batch_shape:
             return self._condition_batch(modes, lower, upper)
         modes, lower, upper = _condition_arrays(self.dim, modes, lower, upper)
+        if modes.ndim > 1 and _is_traced(self, modes, lower, upper):
+            repeated = _repeat_model(self, modes.shape[0])
+            return _condition_fits_in_turn(repeated, modes, lower, upper)
         self._assert_marginals_fitted()
         _validate_condition(self.marginals, modes, lower, upper)
         if modes.ndim == 1:

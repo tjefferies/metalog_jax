@@ -28,7 +28,8 @@ intervals (FR-023). The batch classes last check (K, d) conditions against
 the K conditions one at a time, and (d,) and (B, d) conditions on a batched
 model of B fits against each fit conditioned alone (FR-022, FR-011), then the
 batched model's errors, shapes, checkified jax.jit route and compilations
-(FR-011, FR-012, FR-025).
+(FR-011, FR-012, FR-025), and a (K, d) batch under a checkified jax.jit and
+with one bad row (FR-022, FR-025).
 
 Row weights are compared after normalization, log_weights - log_normalizer:
 the reference's raw weights include log(1/n), and the scenario's needn't.
@@ -2843,6 +2844,85 @@ class BatchedModelChecksTest(parameterized.TestCase):
             self.model.condition(*rolled)
             self.model.condition(*rolled_row)
         self.assertEqual(compiled, [])
+
+
+# Row 1 of the (K, d) batch with column 0, lower-bounded at 0, EQUAL to a
+# value below 0: a check every family shares rejects it.
+_BAD_BATCH_ROW = 1
+_BELOW_THE_LOWER_BOUND = -1.0
+
+
+def _batch_with_one_bad_row():
+    """The tie-free batch's (K, d) conditions, row 1 EQUAL below a bound.
+
+    Returns:
+        tuple[jax.Array, jax.Array, jax.Array]: The (K, d) modes, lower and
+        upper.
+    """
+    model, _, _ = _batch_case(False)
+    modes, lower, upper = _batch_arrays(model, _BATCH_CONDITIONS)
+    modes[_BAD_BATCH_ROW, 0] = _EQUAL
+    lower[_BAD_BATCH_ROW, 0] = _BELOW_THE_LOWER_BOUND
+    return tuple(jnp.asarray(array) for array in (modes, lower, upper))
+
+
+class BatchChecksTest(parameterized.TestCase):
+    """A (K, d) batch of conditions under a checkified jax.jit, and a bad row.
+
+    Under checkify(jax.jit(...)) the conditions are taken one after another,
+    as a batched model's fits are, and give the direct call's scenario
+    (FR-022). One bad row fails the batch with the message that row gives
+    alone, directly or as the batch's checkify error, and returns no scenario
+    (FR-025).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Builds the checkified, jitted condition()."""
+        super().setUpClass()
+        cls.checked = staticmethod(checkify.checkify(jax.jit(_condition_call)))
+
+    def _alone_message(self, model, modes, lower, upper):
+        """The message of the bad row conditioned alone.
+
+        Args:
+            model: The model.
+            modes: The (K, d) modes.
+            lower: The (K, d) lower bounds.
+            upper: The (K, d) upper bounds.
+
+        Returns:
+            str: The ValueError's message.
+        """
+        row = _BAD_BATCH_ROW
+        with self.assertRaisesRegex(ValueError, "must lie above") as alone:
+            model.condition(modes[row], lower[row], upper[row])
+        return str(alone.exception)
+
+    @parameterized.named_parameters(*_BATCH_TIES)
+    def test_checkified_jit_matches_the_direct_call(self, ties):
+        """Under checkify(jax.jit(...)) the scenario is the direct call's."""
+        model, batched, _ = _batch_case(ties)
+        arrays = (batched.modes, batched.lower, batched.upper)
+        error, scenario = self.checked(model, *arrays)
+        self.assertIsNone(error.get())
+        _assert_trees_close(scenario, batched, _IN_TURN_RTOL)
+
+    def test_checkified_jit_reports_one_bad_row_with_its_message(self):
+        """Under checkify(jax.jit(...)) one bad row is the batch's error."""
+        model, _, _ = _batch_case(False)
+        arrays = _batch_with_one_bad_row()
+        error, _ = self.checked(model, *arrays)
+        self.assertIsNotNone(error.get())
+        self.assertIn(self._alone_message(model, *arrays), error.get())
+
+    def test_direct_call_raises_the_message_of_the_row_alone(self):
+        """A direct call on the batch raises ValueError with the row's message."""
+        model, _, _ = _batch_case(False)
+        arrays = _batch_with_one_bad_row()
+        with self.assertRaises(ValueError) as in_batch:
+            model.condition(*arrays)
+        self.assertEqual(str(in_batch.exception), self._alone_message(model, *arrays))
 
 
 if __name__ == "__main__":
