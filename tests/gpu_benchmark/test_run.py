@@ -378,6 +378,7 @@ class CopulaPhaseTest(absltest.TestCase):
                 "condition",
                 "conditional_rvs",
                 "conditional_ppf",
+                "fit_batched",
             ],
         )
         self.assertEqual(
@@ -390,10 +391,13 @@ class CopulaPhaseTest(absltest.TestCase):
                 "condition",
                 "conditional_rvs",
                 "conditional_ppf",
+                "fit_batched",
             ],
         )
         for shares in gpu["operations"].values():
             self.assertAlmostEqual(sum(shares.values()), 1.0)
+        # One batched fit per family, reported with no limit (spec.md SC-011)
+        self.assertEqual(gpu["batch_sizes"], {"fit_batched": 8})
         self.assertEqual(
             gpu["points"],
             {
@@ -414,7 +418,7 @@ class CopulaPhaseTest(absltest.TestCase):
         handler.assert_called_once_with(runner.plan["phases"][0])
 
     def test_each_operation_grows_by_rows_then_variables(self):
-        """Every line runs once, with its points, for one dataset (B = 1)."""
+        """Every line runs once, with its points and its batch size."""
         runner = self.runner()
         specs = []
 
@@ -438,9 +442,8 @@ class CopulaPhaseTest(absltest.TestCase):
             [(s["method"], s["operation"], s["N"], s["D"]) for s in specs], expected
         )
         for spec in specs:
-            self.assertEqual(
-                (spec["phase"], spec["kind"], spec["B"]), ("copula", "copula", 1)
-            )
+            self.assertEqual((spec["phase"], spec["kind"]), ("copula", "copula"))
+            self.assertEqual(spec["B"], phase["batch_sizes"].get(spec["operation"], 1))
             self.assertEqual(spec["K"], phase["num_terms"])
             self.assertEqual(spec.get("points"), phase["points"].get(spec["operation"]))
 
@@ -467,6 +470,7 @@ class CopulaPhaseTest(absltest.TestCase):
             "methods": {"empirical_beta": 1.0},
             "operations": {"empirical_beta": {"fit": 1.0}},
             "points": {},
+            "batch_sizes": {},
             "rows": [1000, 100000],
             "dims": [2, 5],
             "num_terms": 5,
@@ -490,6 +494,27 @@ class CopulaPhaseTest(absltest.TestCase):
         spec |= {"operation": "cdf", "N": 1000, "D": 2, "K": 5, "B": 1}
         record = runner.measure(spec, time.time())
         self.assertEqual(record, {**spec, "status": "skipped", "reason": "time budget"})
+
+    def test_the_batched_fit_carries_its_batch_size(self):
+        """The fit_batched line's specs, and its skipped records, name B."""
+        runner = self.runner(seconds=0)
+        phase = {
+            "name": "copula",
+            "methods": {"student_t": 1.0},
+            "operations": {"student_t": {"fit_batched": 1.0}},
+            "points": {},
+            "batch_sizes": {"fit_batched": 8},
+            "rows": [1000],
+            "dims": [2],
+            "num_terms": 5,
+            "correlation": 0.5,
+        }
+        runner.run_copula(phase)
+        (record,) = runner.records
+        self.assertEqual(
+            (record["operation"], record["B"], record["status"]),
+            ("fit_batched", 8, "skipped"),
+        )
 
     def test_describe_a_copula_line(self):
         """The progress line names the operation and the variables."""
@@ -538,6 +563,40 @@ class CopulaMeasurementTest(parameterized.TestCase):
         self.assertEqual(record["repetitions"], 2)
         self.assertGreater(record["steady_s"], 0)
         self.assertGreater(record["first_s"], 0)
+
+    @parameterized.named_parameters(
+        ("empirical_beta", "empirical_beta"), ("student_t", "student_t")
+    )
+    def test_the_batched_fit_is_timed(self, method):
+        """The fit_batched line fits B datasets in one call, and its record names B."""
+        plan = {**PLAN, "repetitions": 1, "repetition_budget_s": 30}
+        spec = {"phase": "copula", "kind": "copula", "method": method}
+        spec |= {"operation": "fit_batched", "N": 200, "D": 2, "K": 5, "B": 3}
+        spec |= {"correlation": 0.5}
+        record = measure.MEASUREMENTS["copula"](spec, plan, measure.CompileClock())
+        self.assertEqual(
+            (record["mode"], record["operation"], record["method"]),
+            ("fit_batched", "fit_batched", method),
+        )
+        self.assertEqual(
+            (record["N"], record["D"], record["K"], record["B"]), (200, 2, 5, 3)
+        )
+        self.assertIsNone(record["points"])
+        self.assertGreater(record["steady_s"], 0)
+
+    def test_a_batch_draws_each_dataset_from_its_own_stream(self):
+        """Dataset b of a batch is stream 2 + b, apart from the fit and query streams."""
+        spec = {"N": 50, "D": 3, "B": 3, "correlation": 0.5}
+        batch = np.asarray(measure.copula_data(spec, PLAN))
+        self.assertEqual(batch.shape, (3, 50, 3))
+        for b in range(3):
+            np.testing.assert_array_equal(
+                batch[b], np.asarray(correlated(PLAN["seed"], 2 + b, 50, 3, 0.5))
+            )
+        np.testing.assert_array_equal(
+            measure.copula_data({**spec, "B": 1}, PLAN),
+            correlated(PLAN["seed"], 0, 50, 3, 0.5),
+        )
 
     def test_the_student_t_cdf_confirms_its_error_estimates(self):
         """The record holds the largest estimate of cdf_with_error at the same points."""

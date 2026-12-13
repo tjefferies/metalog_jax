@@ -62,22 +62,24 @@
       "methods": {"empirical_beta": 0.5, "student_t": 0.5},
       "operations": {
         "empirical_beta": {
-          "fit": 0.4,
+          "fit": 0.3,
           "rvs": 0.1,
           "logpdf": 0.1,
           "cdf": 0.1,
           "condition": 0.05,
-          "conditional_rvs": 0.1,
-          "conditional_ppf": 0.15
+          "conditional_rvs": 0.08,
+          "conditional_ppf": 0.12,
+          "fit_batched": 0.15
         },
         "student_t": {
-          "fit": 0.3,
-          "rvs": 0.08,
-          "logpdf": 0.08,
-          "cdf": 0.3,
-          "condition": 0.08,
-          "conditional_rvs": 0.08,
-          "conditional_ppf": 0.08
+          "fit": 0.25,
+          "rvs": 0.07,
+          "logpdf": 0.07,
+          "cdf": 0.25,
+          "condition": 0.07,
+          "conditional_rvs": 0.07,
+          "conditional_ppf": 0.07,
+          "fit_batched": 0.15
         }
       },
       "points": {
@@ -87,6 +89,7 @@
         "conditional_rvs": 10000,
         "conditional_ppf": 1000
       },
+      "batch_sizes": {"fit_batched": 8},
       "rows": [1000, 10000, 100000],
       "dims": [2, 5, 20],
       "num_terms": 5,

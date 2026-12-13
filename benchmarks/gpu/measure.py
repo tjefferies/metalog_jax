@@ -49,6 +49,9 @@ _UNIFORM_MARGIN = 1e-12
 # The copula phase's streams of benchmarks.gpu.data.correlated: the data a model is
 # fitted to, and the points it's evaluated at
 _FIT_STREAM, _QUERY_STREAM = 0, 1
+# A batch's dataset b is drawn from stream _BATCH_STREAM + b, so each dataset of a
+# batch has its own stream, apart from the two above
+_BATCH_STREAM = 2
 # The conditional lines' scenario: variable 0 EQUAL at this quantile of its marginal,
 # variable 1 in the INTERVAL above this one, and the rest FREE (research.md R18)
 _EQUAL_PROBABILITY, _INTERVAL_PROBABILITY = 0.5, 0.9
@@ -538,20 +541,55 @@ _COPULA_CALLS = {
 _COPULA_CONFIRMATIONS = {"cdf": _confirm_cdf}
 
 
+def _jitted_fit(data: jax.Array, marginal, variable_ids, family: CopulaFamily):
+    """The fit line's call: ``fit_copula`` jitted inside checkify, compiled once."""
+    jitted = jax.jit(checkify.checkify(fit_copula), static_argnames=("family",))
+
+    def fit_once():
+        err, model = jitted(data, marginal, variable_ids, family=family)
+        err.throw()
+        return jax.block_until_ready(model)
+
+    return fit_once
+
+
+def _direct_fit(data: jax.Array, marginal, variable_ids, family: CopulaFamily):
+    """The fit_batched line's call: ``fit_copula`` on the (B, n, d) batch, directly.
+
+    A direct call fits the batch as one ``jax.vmap`` of the fit of one dataset, the
+    path a batched fit is built for, and its repeated calls compile nothing. Under a
+    caller's ``jax.jit`` a batch is fitted one dataset after another (``lax.map``),
+    so timing it jitted, as the fit line is timed, would time B of the fit line's
+    fits in turn.
+    """
+
+    def fit_once():
+        model = fit_copula(data, marginal, variable_ids, family=family)
+        return jax.block_until_ready(model)
+
+    return fit_once
+
+
+# How each fit line calls fit_copula on the line's data
+_COPULA_FITS = {"fit": _jitted_fit, "fit_batched": _direct_fit}
+
+
 def _copula_operation(spec: dict, plan: dict, data: jax.Array, variable_ids):
     """The call a copula line times, and the seconds spent preparing it.
 
     The fit line times ``fit_copula`` jitted inside checkify, so that it compiles once.
-    The other lines fit the model eagerly first, untimed. The ``condition`` line times
-    ``condition`` jitted inside checkify, as the fit line times the fit. The other
-    lines time a public method as a user calls it: the model's, or for the conditional
-    lines the scenario's, which is conditioned eagerly while preparing. A line with a
-    confirmation in ``_COPULA_CONFIRMATIONS`` also gets a call to run after the timing.
+    The fit_batched line times ``fit_copula`` called directly on a (B, n, d) batch,
+    as ``_direct_fit`` says why. The other lines fit the model eagerly first, untimed.
+    The ``condition`` line times ``condition`` jitted inside checkify, as the fit line
+    times the fit. The other lines time a public method as a user calls it: the
+    model's, or for the conditional lines the scenario's, which is conditioned eagerly
+    while preparing. A line with a confirmation in ``_COPULA_CONFIRMATIONS`` also gets
+    a call to run after the timing.
 
     Args:
         spec: The measurement.
         plan: The plan.
-        data: The (n, d) sample.
+        data: The (n, d) sample, or for the fit_batched line the (B, n, d) batch.
         variable_ids: The d variable IDs.
 
     Returns:
@@ -562,15 +600,9 @@ def _copula_operation(spec: dict, plan: dict, data: jax.Array, variable_ids):
     """
     family = CopulaFamily[spec["method"].upper()]
     marginal = _copula_marginal(spec["K"])
-    if spec["operation"] == "fit":
-        jitted = jax.jit(checkify.checkify(fit_copula), static_argnames=("family",))
-
-        def fit_once():
-            err, model = jitted(data, marginal, variable_ids, family=family)
-            err.throw()
-            return jax.block_until_ready(model)
-
-        return fit_once, dict, 0.0
+    fit_call = _COPULA_FITS.get(spec["operation"])
+    if fit_call:
+        return fit_call(data, marginal, variable_ids, family), dict, 0.0
     began = time.perf_counter()
     model = fit_copula(data, marginal, variable_ids, family=family)
     call, prepared = _COPULA_CALLS[spec["operation"]](model, spec, plan)
@@ -583,22 +615,45 @@ def _copula_operation(spec: dict, plan: dict, data: jax.Array, variable_ids):
     return lambda: jax.block_until_ready(call()), confirm, prepare_s
 
 
+def copula_data(spec: dict, plan: dict) -> jax.Array:
+    """The sample a copula line fits: one dataset, or a batch of ``spec["B"]``.
+
+    Args:
+        spec: The measurement: its rows ``N``, variables ``D``, batch size ``B``
+            and ``correlation``.
+        plan: The plan, for its seed.
+
+    Returns:
+        jax.Array: For B = 1, the (n, d) sample of the fit stream; otherwise a
+        (B, n, d) batch whose dataset b is the sample of stream ``_BATCH_STREAM``
+        + b.
+    """
+    n, d, batch = spec["N"], spec["D"], spec["B"]
+    if batch == 1:
+        return correlated(plan["seed"], _FIT_STREAM, n, d, spec["correlation"])
+    streams = range(_BATCH_STREAM, _BATCH_STREAM + batch)
+    return jnp.stack(
+        [correlated(plan["seed"], s, n, d, spec["correlation"]) for s in streams]
+    )
+
+
 def measure_copula(spec: dict, plan: dict, clock: CompileClock) -> dict:
-    """Time one copula operation on one (n, d) dataset (B = 1).
+    """Time one copula operation on one (n, d) dataset, or a batch of B of them.
 
     The operations: ``fit``, ``rvs`` of ``points`` draws, ``logpdf`` at ``points``
     values, ``cdf`` at ``points`` values, ``condition`` on the scenario of
-    ``copula_condition`` for the model's family, and that scenario's ``conditional_rvs`` of ``points`` draws
-    and ``conditional_ppf`` on a (``points``, d) array of probabilities. The values
-    are a second sample from the data's distribution, so they lie inside every
-    marginal's support. The Student-t ``cdf`` line's record also holds the fields of
+    ``copula_condition`` for the model's family, and that scenario's
+    ``conditional_rvs`` of ``points`` draws and ``conditional_ppf`` on a (``points``,
+    d) array of probabilities, each on one dataset (B = 1); and ``fit_batched``, one
+    call that fits a batch of B datasets, reported with no limit. The values are a
+    second sample from the data's distribution, so they lie inside every marginal's
+    support. The Student-t ``cdf`` line's record also holds the fields of
     ``cdf_error_summary`` and ``confirm_s``, from one ``cdf_with_error`` call at the
     same values after the timing.
     """
     n, d = spec["N"], spec["D"]
     began = time.perf_counter()
-    data = correlated(plan["seed"], _FIT_STREAM, n, d, spec["correlation"])
-    jax.block_until_ready(data)
+    data = jax.block_until_ready(copula_data(spec, plan))
     generate_s = time.perf_counter() - began
     run, confirm, prepare_s = _copula_operation(spec, plan, data, jnp.arange(d))
     _, timing = timed(run, plan["repetitions"], plan["repetition_budget_s"], clock)
@@ -610,7 +665,7 @@ def measure_copula(spec: dict, plan: dict, clock: CompileClock) -> dict:
         "N": n,
         "D": d,
         "K": spec["K"],
-        "B": 1,
+        "B": spec["B"],
         "points": points,
         **timing,
         "generate_s": generate_s,

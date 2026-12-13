@@ -380,10 +380,11 @@ class Runner:
                     break
 
     def run_copula(self, phase: dict) -> None:
-        """Time each family's operations on one dataset, at growing rows and variables.
+        """Time each family's operations at growing rows and variables.
 
         Each family gets its share of the phase, and each of the family's operations
-        its share of the family's.
+        its share of the family's. An operation in the phase's ``batch_sizes`` works
+        on a batch of that many datasets; every other one on one dataset (B = 1).
         """
         for family, family_end in self._deadlines(phase["methods"], self.until(phase)):
             operations = phase["operations"][family]
@@ -400,9 +401,10 @@ class Runner:
         with the rest, when its predicted wall time doesn't fit before ``until``.
         """
         last = None
+        batch = phase["batch_sizes"].get(operation, 1)
         for n, d in itertools.product(phase["rows"], phase["dims"]):
             spec = {"phase": phase["name"], "kind": "copula", "method": family}
-            spec |= {"operation": operation, "N": n, "D": d, "B": 1}
+            spec |= {"operation": operation, "N": n, "D": d, "B": batch}
             spec |= {"K": phase["num_terms"], "correlation": phase["correlation"]}
             if operation in phase["points"]:
                 spec["points"] = phase["points"][operation]
