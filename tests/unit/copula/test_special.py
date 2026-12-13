@@ -231,6 +231,18 @@ _GAMMA_WIDE_MIN_QUANTILE = 1e-290
 # Every this-many-th point of the wide grid is solved alone.
 _GAMMA_WIDE_ALONE_STRIDE = 7
 
+# The beta position check: random general shapes, log-uniform over R1's range,
+# at probabilities away from both ends, solved in one call and again with
+# every argument rolled by a few places. A roll by a multiple of four never
+# moved a point even when rolls of one to three did, so those three are the
+# ones checked. The first _BETA_ALONE_POINTS are also solved one at a time.
+_BETA_POSITION_POINTS = 4096
+_BETA_POSITION_SEED = 29
+_BETA_POSITION_SHAPES = (0.25, 1e5)
+_BETA_POSITION_PROBABILITIES = (1e-6, 1.0 - 1e-6)
+_BETA_POSITION_ROLLS = (1, 2, 3)
+_BETA_ALONE_POINTS = 512
+
 # The gamma round trip runs only where p <= 0.9. Above that the quantile's
 # sensitivity to p, p / (x * pdf(x)), grows without bound (about 4e8 at
 # p = 1 - 1e-10 with a = 1), so rounding p to float64 alone moves x by more
@@ -297,6 +309,21 @@ def _all_beta_arguments():
         for c in _BETA_UPPER_CASES
     ]
     return tuple(np.concatenate(column) for column in zip(*batches, strict=True))
+
+
+def _beta_position_arguments():
+    """Builds the beta position check's random general-shape points.
+
+    Returns:
+        The arrays (a, b, p, q), each of ``_BETA_POSITION_POINTS`` points:
+        a and b log-uniform over ``_BETA_POSITION_SHAPES``, p uniform over
+        ``_BETA_POSITION_PROBABILITIES`` and q = 1 - p.
+    """
+    rng = np.random.default_rng(_BETA_POSITION_SEED)
+    log_low, log_high = np.log(_BETA_POSITION_SHAPES)
+    a, b = np.exp(rng.uniform(log_low, log_high, (2, _BETA_POSITION_POINTS)))
+    p = rng.uniform(*_BETA_POSITION_PROBABILITIES, _BETA_POSITION_POINTS)
+    return a, b, p, 1.0 - p
 
 
 def _all_gamma_arguments():
@@ -445,6 +472,45 @@ class BetaincinvTest(parameterized.TestCase):
                 x, one_minus_x = betaincinv(*(arg[index] for arg in arguments))
                 np.testing.assert_array_equal(x, batched_x[index])
                 np.testing.assert_array_equal(one_minus_x, batched_one_minus_x[index])
+
+    @parameterized.parameters(*_BETA_POSITION_ROLLS)
+    def test_point_is_identical_wherever_it_sits_in_its_tile(self, places):
+        """Rolling every argument rolls the pair, bit for bit.
+
+        A roll by one to three places moves each point to another lane of
+        the 4-wide loop bodies XLA builds for a tile.
+
+        Args:
+            places: How far the arguments are rolled.
+        """
+        arguments = _beta_position_arguments()
+
+        unrolled = betaincinv(*arguments)
+        rolled = betaincinv(*(np.roll(argument, places) for argument in arguments))
+
+        for unrolled_side, rolled_side in zip(unrolled, rolled, strict=True):
+            np.testing.assert_array_equal(rolled_side, np.roll(unrolled_side, places))
+
+    def test_general_shape_point_alone_is_identical_to_its_entry_in_a_batch(self):
+        """A general-shape point solved alone is bit-for-bit its batch entry.
+
+        Alone, a point is first in its tile; in the batch it can sit in any
+        lane of a 4-wide loop body.
+        """
+        arguments = _beta_position_arguments()
+        batched = betaincinv(*arguments)
+
+        alone = [
+            betaincinv(*(argument[index] for argument in arguments))
+            for index in range(_BETA_ALONE_POINTS)
+        ]
+
+        for alone_side, batched_side in zip(
+            zip(*alone, strict=True), batched, strict=True
+        ):
+            np.testing.assert_array_equal(
+                np.stack(alone_side), batched_side[:_BETA_ALONE_POINTS]
+            )
 
     def test_point_is_identical_whether_or_not_its_tile_needs_bgrat(self):
         """A point gives the same bits in a tile that runs BGRAT and one that doesn't.

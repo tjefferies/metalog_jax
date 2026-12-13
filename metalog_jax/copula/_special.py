@@ -5,9 +5,8 @@ JAX has the regularized incomplete beta and gamma functions but not their
 inverses. This module adds both inverses, each a fixed number of bracketed
 Halley steps from a closed-form starting point, so they run under ``jax.jit``
 and ``jax.vmap``. Within one call a point's result doesn't depend on the other
-points' values, though the inverse beta's last bits can depend on the point's
-place in its tile; under a caller's ``jax.vmap`` either can differ in the last
-bits (each function's docstring, research.md R22).
+points or on its place among them; under a caller's ``jax.vmap`` its last
+bits can differ (each function's docstring, research.md R22).
 
 The forward functions the solvers refine on are this module's own, not
 ``jax.scipy.special.betainc`` and ``gammainc``: those take the log of their
@@ -916,8 +915,9 @@ def _map_tiles(
     ``_Blocks.SPECIAL_FUNCTION`` points, and ``lax.map`` runs the function on
     one tile at a time. Every point, alone or in a batch, then goes through the
     same compiled kernel with the same shape, so its result doesn't depend on
-    the other points' values. Its last bits can still depend on its place in
-    the tile, and on a caller's ``jax.vmap`` (see ``betaincinv``).
+    the other points' values. The function must also give each lane of the
+    tile the same arithmetic (see ``_beta_start``). Its last bits can still
+    depend on a caller's ``jax.vmap`` (see ``betaincinv``).
 
     Args:
         function: An elementwise function of the arguments that returns a
@@ -1119,6 +1119,13 @@ def _beta_start(side: _BetaSide) -> chex.Array:
     z^alpha (1 - z)^beta / (alpha B(alpha, beta)) against r or its mirror
     against s, comes closer to the exact probability is kept.
 
+    Each miss's two terms pass through ``lax.optimization_barrier`` before
+    they're subtracted. Without it XLA fuses the whole start into one kernel,
+    and on arm64 LLVM splits its 4-wide float64 loop body into two NEON
+    halves and contracts a multiply and the subtraction into one FMA in one
+    half only, so a point's start, and its last bits after the Halley steps,
+    would depend on its place in the tile (research.md R22).
+
     Args:
         side: The side to solve on.
 
@@ -1134,7 +1141,8 @@ def _beta_start(side: _BetaSide) -> chex.Array:
     def miss(log_z):
         z = jnp.clip(jnp.exp(log_z), _TINY, 0.5)
         lead = _log_beta_prefactor(side.alpha, side.beta, z, 1.0 - z)
-        return z, jnp.abs(lead - target)
+        lead, kept_target = lax.optimization_barrier((lead, target))
+        return z, jnp.abs(lead - kept_target)
 
     normal, normal_miss = miss(_beta_normal_start(side, logs.deviate))
     power, power_miss = miss(_beta_power_start(side, logs))
@@ -1165,14 +1173,12 @@ def betaincinv(
     Every step is elementwise with fixed iteration counts, so the function
     works under ``jax.jit`` and ``jax.vmap``. The points run in tiles of
     ``_Blocks.SPECIAL_FUNCTION``, so within one call a point's result doesn't
-    depend on the other points' values. Its last bits can depend on its place
-    in the tile: on the reference laptop's CPU, shifting 4,096 points by one
-    to three places moved under 1 in 100 of them by up to 12 ulps, and
-    shifting them by a multiple of four moved none. So a point alone, first
-    in its tile, can differ in the last bits from the same point among others.
-    Under a caller's ``jax.vmap`` a tile becomes a (B, ``SPECIAL_FUNCTION``)
-    block, which XLA compiles differently: at B = 4, about 1 point in 200
-    moved, by up to 6 ulps, from its row computed alone. The copula's
+    depend on the other points' values, nor on its place in the tile (see
+    ``_beta_start``): on the reference laptop's CPU, 4,096 points of general
+    shape gave the same bits shifted by one to three places, and 512 of them
+    the same bits alone. Under a caller's ``jax.vmap`` a tile becomes a (B,
+    ``SPECIAL_FUNCTION``) block, which XLA compiles differently, so its last
+    bits aren't promised to match its row computed alone. The copula's
     samplers keep bit equality under ``jax.vmap`` by sampling each member
     alone (``_each_member_alone``, research.md R22). Quantiles below the
     smallest normal float64 are not resolved.
