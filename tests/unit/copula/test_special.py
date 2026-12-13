@@ -1,55 +1,54 @@
 # Copyright: Travis Jefferies 2026
 """Tests for the private special functions in metalog_jax.copula._special.
 
-The inverse regularized incomplete beta function ``betaincinv`` (research.md
-R1) and the inverse regularized lower incomplete gamma function
-``gammaincinv`` (research.md R3) are checked against ``scipy.special``, through
-round trips with scipy's forward functions ``betainc`` and ``gammainc``, and for
-identical results eagerly, under ``jax.jit`` and under ``jax.vmap``.
+The inverse regularized incomplete beta function ``betaincinv`` and the inverse
+regularized lower incomplete gamma function ``gammaincinv`` are checked against
+``scipy.special``, through round trips with scipy's forward functions
+``betainc`` and ``gammainc``, and for identical results eagerly, under
+``jax.jit`` and under ``jax.vmap``.
 
-``betaincinv(a, b, p, q)`` is the two-sided form of R1: it takes a probability
-p and its complement q = 1 - p as two arguments, and returns the pair
-(x, 1 - x), each to full relative precision. Each beta case gives the smaller
-of p and q exactly, as the tail probability, and that is the side the solver
-reads: a lower-tail case has p at most I_1/2(a, b), so x is at most 1/2, and an
-upper-tail case has q at most I_1/2(b, a), so 1 - x is at most 1/2. The other
-argument is 1 minus the tail probability, rounded to float64, as a caller
-would pass it. The grids are fixed, not random: every reference value was
-checked to be finite and to round-trip through ``scipy.special.betainc`` or
-``scipy.special.gammainc``. Tail probabilities whose quantile underflows
-float64 (x below about 1e-300, for example p = 1e-300 with a = 0.5, where x is
-about p squared) are left out, because no float64 result can match them. So are
-tail probabilities where scipy itself fails: ``scipy.special.betaincinv(2.5, 7,
-p)`` returns NaN for p at or below 1e-200, so that case stops at 1e-100.
+``betaincinv(a, b, p, q)`` is the two-sided form: it takes a probability p and
+its complement q = 1 - p as two arguments, and returns the pair (x, 1 - x), each
+to full relative precision. Each beta case gives the smaller of p and q exactly,
+as the tail probability, and that is the side the solver reads: a lower-tail
+case has p at most I_1/2(a, b), so x is at most 1/2, and an upper-tail case has
+q at most I_1/2(b, a), so 1 - x is at most 1/2. The other argument is 1 minus
+the tail probability, rounded to float64, as a caller would pass it. The grids
+are fixed, not random: every reference value was checked to be finite and to
+round-trip through ``scipy.special.betainc`` or ``scipy.special.gammainc``. Tail
+probabilities whose quantile underflows float64 (x below about 1e-300, for
+example p = 1e-300 with a = 0.5, where x is about p squared) are left out,
+because no float64 result can match them. So are tail probabilities where scipy
+itself fails: ``scipy.special.betaincinv(2.5, 7, p)`` returns NaN for p at or
+below 1e-200, so that case stops at 1e-100.
 
-The Student-t CDF and quantile (research.md R2) are checked against
-``scipy.stats.t`` for degrees of freedom from 0.5 to 1e6 in both tails, with
-their logit-scale forms, through round trips, and for identical results
-eagerly, under ``jax.jit`` and under ``jax.vmap``. Each takes the degrees of
-freedom first, as ``scipy.special.stdtr`` does: ``t_cdf(df, x)`` returns F(x),
-``t_ppf(df, p)`` returns the quantile at p, ``t_cdf_logit(df, x)`` returns
-logit F(x), and ``t_ppf_logit(df, logit)`` returns the quantile at
-sigmoid(logit). The references are read on the small side, F(-|x|) and
-sigmoid(-|logit|), where scipy keeps full relative precision; every one was
-checked against 60-digit mpmath to within 2e-13. Points where scipy itself
-fails are left out: ``scipy.stats.t.ppf`` caps its result near 4.7e153 at
-df = 0.5, so that case stops at a logit of 100, and returns infinity at
-df = 2.5 for a probability of sigmoid(-600), so that case stops at 300.
+The Student-t CDF and quantile are checked against ``scipy.stats.t`` for degrees
+of freedom from 0.5 to 1e6 in both tails, with their logit-scale forms, through
+round trips, and for identical results eagerly, under ``jax.jit`` and under
+``jax.vmap``. Each takes the degrees of freedom first, as
+``scipy.special.stdtr`` does: ``t_cdf(df, x)`` returns F(x), ``t_ppf(df, p)``
+returns the quantile at p, ``t_cdf_logit(df, x)`` returns logit F(x), and
+``t_ppf_logit(df, logit)`` returns the quantile at sigmoid(logit). The
+references are read on the small side, F(-|x|) and sigmoid(-|logit|), where
+scipy keeps full relative precision; every one was checked against 60-digit
+mpmath to within 2e-13. Points where scipy itself fails are left out:
+``scipy.stats.t.ppf`` caps its result near 4.7e153 at df = 0.5, so that case
+stops at a logit of 100, and returns infinity at df = 2.5 for a probability of
+sigmoid(-600), so that case stops at 300.
 
-The multivariate t CDF (research.md R12) is ``mvt_cdf(df, correlation,
-upper)``: the degrees of freedom first, as the t functions take them, then the
-(d, d) correlation matrix and the (m, d) upper limits on the t scale. It
-returns the pair (p, error), each of shape (m,): the probability that every
-variable is at most its limit, and an error estimate, ``_MvtCdf.ERROR_MULTIPLIER``
-standard errors across the lattice's shifts. Each query's lattice grows in
-stages until its error estimate has stayed within the target, up to
-``_MvtCdf.MAX_POINTS`` points. It is checked against Dunnett & Sobel's (1954)
-closed form at two dimensions, against ``scipy.stats.multivariate_t.cdf`` at 2
-to 20 dimensions, in the comonotone limit, for identical results on repeated
-calls and alone against inside a batch, for what a query returns when it
-stops early, late or at the largest lattice, and for working memory that
-doesn't grow with the queries. The normal CDF of its integrand,
-``_normal_cdf``, is checked against ``scipy.special.ndtr``.
+The multivariate t CDF is ``mvt_cdf(df, correlation, upper)``: the degrees of
+freedom first, as the t functions take them, then the (d, d) correlation matrix
+and the (m, d) upper limits on the t scale. It returns the pair (p, error), each
+of shape (m,): the probability that every variable is at most its limit, and an
+error estimate, ``_MvtCdf.ERROR_MULTIPLIER`` standard errors across the
+lattice's shifts. Each query's lattice grows in stages until its error estimate
+has stayed within the target, up to ``_MvtCdf.MAX_POINTS`` points. It is checked
+against Dunnett & Sobel's (1954) closed form at two dimensions, against
+``scipy.stats.multivariate_t.cdf`` at 2 to 20 dimensions, in the comonotone
+limit, for identical results on repeated calls and alone against inside a batch,
+for what a query returns when it stops early, late or at the largest lattice,
+and for working memory that doesn't grow with the queries. The normal CDF of its
+integrand, ``_normal_cdf``, is checked against ``scipy.special.ndtr``.
 """
 
 import contextlib
@@ -74,19 +73,18 @@ from metalog_jax.copula._special import (
 from metalog_jax.copula.enums import _Blocks, _MvtCdf
 from tests.unit.copula import reference
 
-# research.md R1 sets the solver's target at a relative error of about 1e-12
-# over a, b in [0.5, 1e5] and p from 1e-300 to 1 - 1e-16. R3 names the same
-# scipy reference for gammaincinv without a number of its own, so it takes R1's.
-# It leaves about three digits for scipy's own error and float64 rounding:
-# scipy's round trip p -> x -> p stays within 4e-13 relative on these grids,
-# the worst in the deep tails at a = 1e5, where x moves p the most.
+# betaincinv and gammaincinv share an accuracy target: a relative error of about
+# 1e-12 against scipy, for shape parameters up to 1e5 and p from 1e-300 to
+# 1 - 1e-16. It leaves about three digits for scipy's own error and float64
+# rounding: scipy's round trip p -> x -> p stays within 4e-13 relative on these
+# grids, the worst in the deep tails at a = 1e5, where x moves p the most.
 _SCIPY_RTOL = 1e-12
 
 # A round trip x -> p -> x through scipy's betainc or gammainc. The quantile's
 # sensitivity to p, p / (x * pdf(x)), is about 1 / a in a lower tail and at most
 # about 5.3 on these grids (at a = 0.5, b = 1e5), so scipy's forward error of a
-# few ulps moves x by well under 1e-13; 1e-12 is the R1 target, the same as the
-# scipy comparison.
+# few ulps moves x by well under 1e-13; 1e-12 is the solvers' target, the same
+# as the scipy comparison.
 _ROUND_TRIP_RTOL = 1e-12
 
 # Lower-tail cases: p is the exact tail probability, and x <= 1/2.
@@ -136,8 +134,9 @@ _BETA_LOWER_CASES = (
 )
 
 # Upper-tail cases: q = 1 - p is the exact tail probability, and 1 - x <= 1/2.
-# A tail probability of 1e-16 makes p = 1 - 1e-16, the top of the R1 range,
-# and 1e-300 makes p round to 1.0, which only the two-sided form can solve.
+# A tail probability of 1e-16 makes p = 1 - 1e-16, the top of the target's
+# range, and 1e-300 makes p round to 1.0, which only the two-sided form can
+# solve.
 _BETA_UPPER_CASES = (
     {
         "testcase_name": "small_a_small_b",
@@ -210,7 +209,7 @@ _GAMMA_CASES = (
     },
 )
 
-# A wide grid for gammaincinv: shape parameters across the R3 range, and
+# A wide grid for gammaincinv: shape parameters across its target's range, and
 # probabilities from the deep lower tail to the top of the range. Its points
 # need very different numbers of forward-function terms (a few at small a,
 # thousands near the median at a = 1e5), and the grid fills several
@@ -231,11 +230,11 @@ _GAMMA_WIDE_MIN_QUANTILE = 1e-290
 # Every this-many-th point of the wide grid is solved alone.
 _GAMMA_WIDE_ALONE_STRIDE = 7
 
-# The beta position check: random general shapes, log-uniform over R1's range,
-# at probabilities away from both ends, solved in one call and again with
+# The beta position check: random general shapes, log-uniform over the target's
+# range, at probabilities away from both ends, solved in one call and again with
 # every argument rolled by a few places. A roll by a multiple of four never
-# moved a point even when rolls of one to three did, so those three are the
-# ones checked. The first _BETA_ALONE_POINTS are also solved one at a time.
+# moved a point even when rolls of one to three did, so those three are the ones
+# checked. The first _BETA_ALONE_POINTS are also solved one at a time.
 _BETA_POSITION_POINTS = 4096
 _BETA_POSITION_SEED = 29
 _BETA_POSITION_SHAPES = (0.25, 1e5)
@@ -373,7 +372,7 @@ class BetaincinvTest(parameterized.TestCase):
             *_beta_arguments(a, b, tail_probability, upper=False)
         )
 
-        # R1 target relative error; see _SCIPY_RTOL.
+        # The solver's target relative error; see _SCIPY_RTOL.
         np.testing.assert_allclose(x, expected_x, rtol=_SCIPY_RTOL, atol=0)
         np.testing.assert_allclose(
             one_minus_x, expected_one_minus_x, rtol=_SCIPY_RTOL, atol=0
@@ -397,7 +396,7 @@ class BetaincinvTest(parameterized.TestCase):
             *_beta_arguments(a, b, tail_probability, upper=True)
         )
 
-        # R1 target relative error; see _SCIPY_RTOL.
+        # The solver's target relative error; see _SCIPY_RTOL.
         np.testing.assert_allclose(
             one_minus_x, expected_one_minus_x, rtol=_SCIPY_RTOL, atol=0
         )
@@ -575,7 +574,7 @@ class GammaincinvTest(parameterized.TestCase):
 
         x = gammaincinv(np.full_like(p, a), p)
 
-        # R1 and R3 target relative error; see _SCIPY_RTOL.
+        # The solver's target relative error; see _SCIPY_RTOL.
         np.testing.assert_allclose(x, expected, rtol=_SCIPY_RTOL, atol=0)
 
     @parameterized.named_parameters(*_GAMMA_CASES)
@@ -633,7 +632,7 @@ class GammaincinvTest(parameterized.TestCase):
 
         x = gammaincinv(a, p)
 
-        # R1 and R3 target relative error; see _SCIPY_RTOL.
+        # The solver's target relative error; see _SCIPY_RTOL.
         np.testing.assert_allclose(x, expected, rtol=_SCIPY_RTOL, atol=0)
 
     def test_single_point_is_identical_to_its_entry_in_a_mixed_batch(self):
@@ -654,24 +653,24 @@ class GammaincinvTest(parameterized.TestCase):
                 )
 
 
-# R2 names scipy.stats.t as the reference without a number of its own, and the
-# t functions are built on R1's betaincinv and the beta relation, so they take
-# R1's target. scipy's own relative error on these grids is at most 8e-14 (its
-# CDF at df = 1e6 in the deep tail, against mpmath), and its quantiles at most
-# 1e-15, which leaves more than an order of magnitude for the implementation.
+# The t functions are built on betaincinv and the beta relation, so against
+# scipy.stats.t they take betaincinv's target. scipy's own relative error on
+# these grids is at most 8e-14 (its CDF at df = 1e6 in the deep tail, against
+# mpmath), and its quantiles at most 1e-15, which leaves more than an order of
+# magnitude for the implementation.
 _T_SCIPY_RTOL = 1e-12
 
 # The logit is log(1 - p) - log(p) for the small-side probability p <= 1/2, so a
 # relative error e in p moves it by e / (1 - p) <= 2e in absolute terms, however
-# large it is. 2e-12 is R1's relative 1e-12 carried through that. scipy's
-# logcdf - logsf is within 1.3e-13 of mpmath on these grids.
+# large it is. 2e-12 is betaincinv's relative 1e-12 carried through that.
+# scipy's logcdf - logsf is within 1.3e-13 of mpmath on these grids.
 _T_LOGIT_ATOL = 2e-12
 
 # A round trip x -> F(x) -> x goes through both of the implementation's
 # functions. The quantile's sensitivity to p, p / (|x| * pdf(x)) for the
 # small-side p, is at most 3.8 on the points with |x| >= 0.5 (at df = 0.5,
 # x = -0.5), so a forward error of 2e-12 (the logit tolerance, as a relative
-# error in p) moves x by under 7.6e-12, and the inverse adds R1's 1e-12.
+# error in p) moves x by under 7.6e-12, and the inverse adds betaincinv's 1e-12.
 _T_ROUND_TRIP_RTOL = 1e-11
 
 # Round trips run only where |x| >= 0.5. Nearer 0 the sensitivity
@@ -901,7 +900,7 @@ class StudentTTest(parameterized.TestCase):
 
         probability = t_cdf(np.full_like(points, df), points)
 
-        # R1 target relative error; see _T_SCIPY_RTOL.
+        # betaincinv's target relative error; see _T_SCIPY_RTOL.
         np.testing.assert_allclose(probability, expected, rtol=_T_SCIPY_RTOL, atol=0)
 
     @parameterized.named_parameters(*_T_POINT_CASES)
@@ -917,7 +916,8 @@ class StudentTTest(parameterized.TestCase):
 
         logit = t_cdf_logit(np.full_like(points, df), points)
 
-        # R1's relative error in the small-side probability; see _T_LOGIT_ATOL.
+        # betaincinv's relative error in the small-side probability; see
+        # _T_LOGIT_ATOL.
         np.testing.assert_allclose(logit, expected, rtol=0, atol=_T_LOGIT_ATOL)
 
     @parameterized.named_parameters(*_T_TAIL_CASES)
@@ -933,7 +933,7 @@ class StudentTTest(parameterized.TestCase):
 
         x = t_ppf(np.full_like(p, df), p)
 
-        # R1 target relative error; see _T_SCIPY_RTOL.
+        # betaincinv's target relative error; see _T_SCIPY_RTOL.
         np.testing.assert_allclose(x, expected, rtol=_T_SCIPY_RTOL, atol=0)
 
     @parameterized.named_parameters(*_T_TAIL_CASES)
@@ -953,7 +953,7 @@ class StudentTTest(parameterized.TestCase):
 
         x = t_ppf(np.full_like(p, df), p)
 
-        # R1 target relative error; see _T_SCIPY_RTOL.
+        # betaincinv's target relative error; see _T_SCIPY_RTOL.
         np.testing.assert_allclose(x, expected, rtol=_T_SCIPY_RTOL, atol=0)
 
     @parameterized.named_parameters(*_T_LOGIT_CASES)
@@ -969,7 +969,7 @@ class StudentTTest(parameterized.TestCase):
 
         x = t_ppf_logit(np.full_like(logits, df), logits)
 
-        # R1 target relative error; see _T_SCIPY_RTOL.
+        # betaincinv's target relative error; see _T_SCIPY_RTOL.
         np.testing.assert_allclose(x, expected, rtol=_T_SCIPY_RTOL, atol=0)
 
     @parameterized.named_parameters(*_T_POINT_CASES)
@@ -1090,17 +1090,17 @@ class StudentTTest(parameterized.TestCase):
                 )
 
 
-# research.md R12 sets the multivariate t CDF's target: an absolute error of at
-# most 1e-4 for 2 to 20 dimensions, correlations up to 0.95 in size and 2 to 50
-# degrees of freedom. The same number bounds the error estimate the function
-# returns. Against Dunnett & Sobel's closed form the whole tolerance belongs to
-# the function. Against scipy it also covers the reference's own error: scipy
-# integrates with a randomized lattice too. At the sizes of
-# _MVT_REFERENCE_MAXPTS its own error estimate (three standard errors) is at
-# most about 4e-5 over the cases below, the worst where every limit is at its 0.9
-# quantile and the variables alternate in sign, and the values used here are
-# within 1.1e-5 of a lattice 16 times larger for every case with correlations
-# of 0.95 and df of 2 or 4. That leaves the function about 9e-5.
+# The multivariate t CDF's target is an absolute error of at most 1e-4 for 2 to
+# 20 dimensions, correlations up to 0.95 in size and 2 to 50 degrees of freedom.
+# The same number bounds the error estimate the function returns. Against
+# Dunnett & Sobel's closed form the whole tolerance belongs to the function.
+# Against scipy it also covers the reference's own error: scipy integrates with
+# a randomized lattice too. At the sizes of _MVT_REFERENCE_MAXPTS its own error
+# estimate (three standard errors) is at most about 4e-5 over the cases below,
+# the worst where every limit is at its 0.9 quantile and the variables alternate
+# in sign, and the values used here are within 1.1e-5 of a lattice 16 times
+# larger for every case with correlations of 0.95 and df of 2 or 4. That leaves
+# the function about 9e-5.
 _MVT_ATOL = 1e-4
 
 _MVT_DF = (2, 4, 10, 50)
@@ -1453,7 +1453,7 @@ class MvtCdfTest(parameterized.TestCase):
 
         p, _ = _mvt_cdf(df, correlation, upper)
 
-        # R12 target absolute error against an exact reference; see _MVT_ATOL.
+        # The target absolute error against an exact reference; see _MVT_ATOL.
         np.testing.assert_allclose(
             p, reference.dunnett_sobel_cdf(upper, rho, df), rtol=0, atol=_MVT_ATOL
         )
@@ -1472,13 +1472,13 @@ class MvtCdfTest(parameterized.TestCase):
 
         p, _ = _mvt_grid_result(dim, df, rho, alternating)
 
-        # R12 target absolute error, which here includes scipy's own
+        # The target absolute error, which here includes scipy's own
         # integration error; see _MVT_ATOL.
         np.testing.assert_allclose(p, expected, rtol=0, atol=_MVT_ATOL)
 
     @parameterized.named_parameters(*_MVT_GRID_CASES)
     def test_error_estimate_is_within_the_target(self, dim, df, rho, alternating):
-        """Each point's error estimate is a number from 0 to the R12 target.
+        """Each point's error estimate is a number from 0 to the target.
 
         Args:
             dim: The number of variables d.
@@ -1490,8 +1490,8 @@ class MvtCdfTest(parameterized.TestCase):
 
         self.assertEqual(error.shape, p.shape)
         self.assertGreaterEqual(error.min(), 0.0)
-        # R12 grows each query's lattice until the estimate is within the
-        # target; see _MVT_ATOL.
+        # Each query's lattice grows until its estimate is within the target;
+        # see _MVT_ATOL.
         self.assertLessEqual(error.max(), _MVT_ATOL)
 
     @parameterized.named_parameters(*_COMONOTONE_CASES)
@@ -1509,7 +1509,7 @@ class MvtCdfTest(parameterized.TestCase):
 
         p, _ = _mvt_cdf(df, correlation, upper)
 
-        # R12 target absolute error; the distance from the limit is far
+        # The target absolute error; the distance from the limit is far
         # smaller, see _COMONOTONE_GAP.
         np.testing.assert_allclose(
             p, stats.t.cdf(upper.min(axis=-1), df), rtol=0, atol=_MVT_ATOL
@@ -1531,7 +1531,7 @@ class MvtCdfTest(parameterized.TestCase):
         """A second call returns bit-for-bit the same CDF and error estimate.
 
         The lattice's shifts come from a fixed key, so nothing varies between
-        calls (research.md R12, R22).
+        calls.
         """
         dim, df = _REPEATED_CASE["dim"], _REPEATED_CASE["df"]
         correlation = _one_size_correlation(
@@ -1550,7 +1550,7 @@ class MvtCdfTest(parameterized.TestCase):
 
         The batch spans tiles, the last overlapping the one before, and holds
         a query that stops at the first stage it may next to one that runs on
-        for many. A lone query is padded to a tile (research.md R12, R22).
+        for many. A lone query is padded to a tile.
         """
         df, correlation, _ = _stopping_case()
         upper = _batch_upper()
@@ -1575,7 +1575,7 @@ class MvtCdfTest(parameterized.TestCase):
         """
         (_, error), (_, small_error) = _stopping_results()
 
-        # R12 target for the error estimate; see _MVT_ATOL.
+        # The target for the error estimate; see _MVT_ATOL.
         self.assertLessEqual(error.max(), _MVT_ATOL)
         self.assertLessEqual(small_error[0], _MVT_ATOL)
         self.assertGreater(small_error[1], _MVT_ATOL)

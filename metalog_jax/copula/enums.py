@@ -321,7 +321,9 @@ class _InverseGamma(Enum):
     1 - 1e-16. Members need distinct values, so no two may be equal.
 
     Attributes:
-        HALLEY_STEPS: Bracketed Halley steps (in log x) from the starting point.
+        HALLEY_STEPS: The most bracketed Halley steps (in log x) from the
+            starting point. A point stops at its first step of at most
+            CONVERGED_STEP, and the loop ends once every point of a tile has.
             Every point converged within 4; 8 leaves a margin.
         BISECTION_FALLBACK: Bisection steps on the bracket Halley's method
             left, for any point it leaves unconverged.

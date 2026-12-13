@@ -6,7 +6,7 @@ inverses. This module adds both inverses, each at most a fixed number of
 bracketed Halley steps from a closed-form starting point, so they run under
 ``jax.jit`` and ``jax.vmap``. Within one call a point's result doesn't depend
 on the other points or on its place among them; under a caller's ``jax.vmap``
-its last bits can differ (each function's docstring, research.md R22).
+its last bits can differ (see each function's docstring).
 
 The forward functions the solvers refine on are this module's own, not
 ``jax.scipy.special.betainc`` and ``gammainc``: those take the log of their
@@ -20,7 +20,7 @@ The Student-t CDF and quantile function are built on the beta relation, each
 evaluated on its small side and each with a logit-scale form, so neither tail
 rounds a probability near 1. They use a form of the incomplete beta function
 specialized to the t's second shape parameter 1/2 (``_t_beta_tail``), and the
-quantile starts from Hill's (1970) approximation (research.md R9).
+quantile starts from Hill's (1970) approximation.
 
 The multivariate Student-t CDF (``mvt_cdf``) is a randomized lattice rule
 (Genz & Bretz 2002): a chi variate from ``gammaincinv`` scales the limits of a
@@ -28,7 +28,7 @@ multivariate normal probability, which Genz's (1992) separation of variables
 integrates over a Richtmyer (1951) lattice. Each query's lattice grows in
 stages until its error estimate has stayed within the target. The shifts come
 from a fixed key, so it is deterministic, and it returns an error estimate
-with the CDF (research.md R12).
+with the CDF.
 
 Functions:
     betaincinv: Two-sided inverse of the regularized incomplete beta function.
@@ -369,7 +369,7 @@ def _gamma_series(
     ``terms`` terms. Below x = a + 1 the terms decrease, so every later term
     would leave the sum unchanged too: the result is bit-for-bit the sum of
     all ``terms`` terms. A point's sum depends only on its own terms, so it is
-    the same alone as in a batch (research.md R22).
+    the same alone as in a batch.
 
     Args:
         a: Shape parameters.
@@ -410,8 +410,7 @@ def _gamma_continued_fraction(
     A point stops taking partial fractions at the first step whose factor is
     within one ulp of 1 (``_settled``), and the loop ends when every point of
     the tile has stopped, or after ``terms`` steps. A point's value depends
-    only on its own steps, so it is the same alone as in a batch (research.md
-    R22).
+    only on its own steps, so it is the same alone as in a batch.
 
     Args:
         a: Shape parameters.
@@ -882,7 +881,7 @@ def _map_tiles(
     arguments: tuple[chex.Array, ...],
     padding: tuple[float, ...],
 ) -> tuple[chex.Array, ...]:
-    """Applies an elementwise function tile by tile (research.md R22).
+    """Applies an elementwise function tile by tile.
 
     The arguments are broadcast, flattened and padded to whole tiles of
     ``_Blocks.SPECIAL_FUNCTION`` points, and ``lax.map`` runs the function on
@@ -947,7 +946,7 @@ def _beta_side(
     *,
     tail: _Tail = _beta_tail,
 ) -> _BetaSide:
-    """Chooses the side of the beta quantile to solve on (research.md R1).
+    """Chooses the side of the beta quantile to solve on.
 
     x is at most 1/2 exactly when p <= I_1/2(a, b). That comparison is made on
     the exact one of p and q: p against I_1/2(a, b), or q against
@@ -1106,7 +1105,7 @@ def _beta_start(side: _BetaSide) -> chex.Array:
     and on arm64 LLVM splits its 4-wide float64 loop body into two NEON
     halves and contracts a multiply and the subtraction into one FMA in one
     half only, so a point's start, and its last bits after the Halley steps,
-    would depend on its place in the tile (research.md R22).
+    would depend on its place in the tile.
 
     Args:
         side: The side to solve on.
@@ -1142,20 +1141,19 @@ def betaincinv(
     """Inverts the regularized incomplete beta function, from both sides.
 
     Returns the x with I_x(a, b) = p, as the pair (x, 1 - x), each to full
-    relative precision (research.md R1). The caller passes p and q = 1 - p,
-    with whichever is smaller exact; the other may be 1 minus it, rounded. The
-    solver works on z = min(x, 1 - x): it compares p with I_1/2(a, b) to pick
-    the side, starts from AS 109 (Majumder & Bhattacharjee 1973; Cran, Martin
-    & Thomas 1977), and takes up to ``_InverseBeta.HALLEY_STEPS`` bracketed
-    Halley steps on the exact one of p and q, each point stopping once its
-    step has converged, with ``_InverseBeta.BISECTION_FALLBACK`` bisection
-    steps for any point those leave unconverged. The forward function is
-    this module's own: a continued fraction, or BGRAT (DiDonato & Morris 1992)
-    where one shape parameter is large and the other small, with a prefactor
-    that keeps its precision at large shape parameters. The
-    accuracy target, about 1e-12 relative against ``scipy.special.betaincinv``,
-    holds for a and b in [0.25, 1e5], and for one of them up to 5e5 where the
-    other is at most 50 (research.md R1).
+    relative precision. The caller passes p and q = 1 - p, with whichever is
+    smaller exact; the other may be 1 minus it, rounded. The solver works on
+    z = min(x, 1 - x): it compares p with I_1/2(a, b) to pick the side, starts
+    from AS 109 (Majumder & Bhattacharjee 1973; Cran, Martin & Thomas 1977),
+    and takes up to ``_InverseBeta.HALLEY_STEPS`` bracketed Halley steps on the
+    exact one of p and q, each point stopping once its step has converged, with
+    ``_InverseBeta.BISECTION_FALLBACK`` bisection steps for any point those
+    leave unconverged. The forward function is this module's own: a continued
+    fraction, or BGRAT (DiDonato & Morris 1992) where one shape parameter is
+    large and the other small, with a prefactor that keeps its precision at
+    large shape parameters. The accuracy target, about 1e-12 relative against
+    ``scipy.special.betaincinv``, holds for a and b in [0.25, 1e5], and for one
+    of them up to 5e5 where the other is at most 50.
 
     Every step is elementwise with bounded iteration counts, and a point
     stops iterating on its own values only, so the function works under
@@ -1167,9 +1165,9 @@ def betaincinv(
     the same bits alone. Under a caller's ``jax.vmap`` a tile becomes a (B,
     ``SPECIAL_FUNCTION``) block, which XLA compiles differently, so its last
     bits aren't promised to match its row computed alone. The copula's
-    samplers keep bit equality under ``jax.vmap`` by sampling each member
-    alone (``_each_member_alone``, research.md R22). Quantiles below the
-    smallest normal float64 are not resolved.
+    samplers keep bit equality under ``jax.vmap`` by sampling each member alone
+    (``_each_member_alone``). Quantiles below the smallest normal float64 are
+    not resolved.
 
     Args:
         a: First shape parameters, positive, float64.
@@ -1284,17 +1282,17 @@ def _gamma_start(a: chex.Array, p: chex.Array) -> chex.Array:
 def gammaincinv(a: chex.Array, p: chex.Array) -> chex.Array:
     """Inverts the regularized lower incomplete gamma function.
 
-    Returns the x with P(a, x) = p (research.md R3). The solver starts from the
-    larger of the Wilson-Hilferty approximation and a tail approximation
-    (DiDonato & Morris 1986), and takes up to ``_InverseGamma.HALLEY_STEPS``
-    bracketed Halley steps, with ``_InverseGamma.BISECTION_FALLBACK``
-    bisection steps for any point those leave unconverged. Where p > 1/2 the
-    residual is taken against 1 - p, which is exact there, and the upper
-    function Q(a, x), so p up to the largest float64 below 1 is resolved. The
-    forward function is this module's own, with a prefactor that keeps its
-    precision at large shape parameters. ``_InverseGamma.FORWARD_TERMS`` is
-    sized for a up to 1e5, where the accuracy target, about 1e-12 relative
-    against ``scipy.special.gammaincinv``, holds.
+    Returns the x with P(a, x) = p. The solver starts from the larger of the
+    Wilson-Hilferty approximation and a tail approximation (DiDonato & Morris
+    1986), and takes up to ``_InverseGamma.HALLEY_STEPS`` bracketed Halley
+    steps, with ``_InverseGamma.BISECTION_FALLBACK`` bisection steps for any
+    point those leave unconverged. Where p > 1/2 the residual is taken against
+    1 - p, which is exact there, and the upper function Q(a, x), so p up to the
+    largest float64 below 1 is resolved. The forward function is this module's
+    own, with a prefactor that keeps its precision at large shape parameters.
+    ``_InverseGamma.FORWARD_TERMS`` is sized for a up to 1e5, where the
+    accuracy target, about 1e-12 relative against
+    ``scipy.special.gammaincinv``, holds.
 
     The solver's steps are elementwise with bounded counts, each point
     stopping once its step has converged. The forward function's series and
@@ -1307,7 +1305,7 @@ def gammaincinv(a: chex.Array, p: chex.Array) -> chex.Array:
     of them the same bits alone. Under a caller's ``jax.vmap`` it can differ
     in the last bits, because XLA compiles the batched shapes differently:
     batched over p with a unbatched, about 1 point in 5 moved, by up to 25
-    ulps, from its row computed without ``jax.vmap`` (research.md R22).
+    ulps, from its row computed without ``jax.vmap``.
     Forward-mode derivatives work; reverse-mode ones don't, because the
     forward function's loops are ``lax.while_loop``. Quantiles below the
     smallest normal float64 are not resolved.
@@ -1372,7 +1370,7 @@ def _t_beta_pair(df: chex.Array, t: chex.Array) -> tuple[chex.Array, chex.Array]
     near = magnitude * magnitude <= df
     # s is formed with 1 / df, not by dividing by df: under vmap with df
     # unbatched XLA can rewrite that division into this product, so writing it
-    # so keeps a point's result the same in a batch (research.md R22).
+    # so keeps a point's result the same in a batch.
     s = jnp.where(near, magnitude * magnitude * (1.0 / df), 1.0)
     r = jnp.where(near, 1.0, df / magnitude / magnitude)
     x = jnp.where(near, 1.0 / (1.0 + s), r / (1.0 + r))
@@ -1383,8 +1381,8 @@ def _t_beta_pair(df: chex.Array, t: chex.Array) -> tuple[chex.Array, chex.Array]
 def _t_small_side(df: chex.Array, t: chex.Array) -> chex.Array:
     """Returns the small-side probability F(-|t|) = I_x(df / 2, 1/2) / 2.
 
-    The incomplete beta function is the Student-t's own, ``_t_beta_tail``
-    (research.md R9).
+    The incomplete beta function is the Student-t's own, ``_t_beta_tail``,
+    which costs less than the general one and is as accurate.
 
     Args:
         df: Degrees of freedom.
@@ -1499,8 +1497,8 @@ def _t_inverse_beta(
 
     ``_betaincinv_tile``'s solve, on the side ``_beta_side`` picks, started from
     Hill's t^2 / df mapped to x = 1 / (1 + t^2 / df) and run for up to
-    ``_InverseT.HALLEY_STEPS`` steps (research.md R9). At or below
-    ``_InverseT.MIN_HILL_DF`` the start is AS 109's.
+    ``_InverseT.HALLEY_STEPS`` steps. At or below ``_InverseT.MIN_HILL_DF`` the
+    start is AS 109's.
 
     Args:
         df: Degrees of freedom.
@@ -1616,13 +1614,14 @@ def t_cdf(df: chex.Array, x: chex.Array) -> chex.Array:
     For x <= 0, F(x) = I_(df / (df + x^2))(df / 2, 1/2) / 2 (Abramowitz &
     Stegun 26.7.1), and F(x) = 1 - F(-x) for x > 0. The small side ``F(-|x|)`` is
     always the one evaluated, with this module's own incomplete beta function
-    in the form specialized to b = 1/2 (``_t_beta_tail``), so the lower tail keeps full relative precision down to the smallest
-    normal float64, at df up to 1e6 (research.md R2). In the upper tail F(x)
-    rounds toward 1; ``t_cdf_logit`` keeps that tail's precision.
+    in the form specialized to b = 1/2 (``_t_beta_tail``), so the lower tail
+    keeps full relative precision down to the smallest normal float64, at df up
+    to 1e6. In the upper tail F(x) rounds toward 1; ``t_cdf_logit`` keeps that
+    tail's precision.
 
     Every step is elementwise, and a point stops its continued fraction by its
     own terms alone, so a point gives bit-for-bit the same result alone as in a
-    batch, under ``jax.jit`` and ``jax.vmap`` alike (research.md R22).
+    batch, under ``jax.jit`` and ``jax.vmap`` alike.
 
     Args:
         df: Degrees of freedom, positive, float64.
@@ -1648,9 +1647,9 @@ def t_cdf(df: chex.Array, x: chex.Array) -> chex.Array:
 def t_cdf_logit(df: chex.Array, x: chex.Array) -> chex.Array:
     """Evaluates the logit of the Student-t CDF.
 
-    From the small-side probability p_s = ``F(-|x|)``, evaluated as in ``t_cdf``,
-    logit F(x) = sign(x) (log(1 - p_s) - log p_s) (research.md R2). No
-    probability near 1 is formed, so both tails keep full precision.
+    From the small-side probability p_s = ``F(-|x|)``, evaluated as in
+    ``t_cdf``, logit F(x) = sign(x) (log(1 - p_s) - log p_s). No probability
+    near 1 is formed, so both tails keep full precision.
 
     Args:
         df: Degrees of freedom, positive, float64.
@@ -1677,11 +1676,12 @@ def t_ppf(df: chex.Array, p: chex.Array) -> chex.Array:
     """Evaluates the Student-t quantile function.
 
     For p <= 1/2, x = I^-1(2p; df / 2, 1/2) through ``betaincinv``'s solve,
-    started from Hill's (1970) approximation, and t = -sqrt(df (1 - x) / x), formed so that it can't overflow; for p > 1/2
-    the result is mirrored, with 1 - p, which is exact there, as the tail
-    (research.md R2). The accuracy target of ``betaincinv`` carries over, for
-    df from 0.5 to 1e6. A tail probability below about 1e-16 can't be passed
-    as p near 1; ``t_ppf_logit`` takes it as a logit.
+    started from Hill's (1970) approximation, and t = -sqrt(df (1 - x) / x),
+    formed so that it can't overflow; for p > 1/2 the result is mirrored, with
+    1 - p, which is exact there, as the tail. The accuracy target of
+    ``betaincinv`` carries over, for df from 0.5 to 1e6. A tail probability
+    below about 1e-16 can't be passed as p near 1; ``t_ppf_logit`` takes it as
+    a logit.
 
     Args:
         df: Degrees of freedom, positive, float64.
@@ -1710,7 +1710,7 @@ def t_ppf_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
     Returns the quantile at p = sigmoid(logit). The smaller of p and 1 - p,
     ``exp(-|logit|) / (1 + exp(-|logit|))``, is read from the logit with full
     relative precision and solved for as in ``t_ppf``, so neither tail
-    rounds a probability near 1 (research.md R2).
+    rounds a probability near 1.
 
     Args:
         df: Degrees of freedom, positive, float64.
@@ -1955,9 +1955,9 @@ def _stage_radial(df: chex.Array, lattice: _Lattice, indices: chex.Array) -> che
     """Evaluates s / sqrt(df) at one stage's lattice points, for s chi with df.
 
     A multivariate t variate is a normal one over s / sqrt(df). The chi
-    quantile at the lattice's first coordinate w is sqrt(2 P^-1(df / 2, w))
-    (research.md R3). It depends on the lattice and df only, not on the
-    query, so the queries of one call share it.
+    quantile at the lattice's first coordinate w is sqrt(2 P^-1(df / 2, w)). It
+    depends on the lattice and df only, not on the query, so the queries of one
+    call share it.
 
     Args:
         df: The degrees of freedom, a scalar.
@@ -2366,11 +2366,10 @@ def _map_lattice_queries(
 
     Tiles hold ``_Blocks.LATTICE_QUERIES`` queries. When that doesn't divide
     the queries, the last tile ends at the last query, overlapping the one
-    before, and fewer queries than one tile are padded to one by repeating
-    the last (research.md R22). Each tile's points become its upper limits
-    inside the tile, and its results are written into the results in place,
-    so no working memory grows with the number of queries, whatever the
-    points' scale.
+    before, and fewer queries than one tile are padded to one by repeating the
+    last. Each tile's points become its upper limits inside the tile, and its
+    results are written into the results in place, so no working memory grows
+    with the number of queries, whatever the points' scale.
 
     Args:
         stages: The call's stages.
@@ -2460,12 +2459,12 @@ def mvt_cdf(
     """Evaluates the multivariate Student-t CDF with an error estimate.
 
     Returns P(X_1 <= b_1, ..., X_d <= b_d) for X multivariate t with ``df``
-    degrees of freedom and the given correlation matrix (research.md R12).
-    X is a normal vector over s / sqrt(df) with s chi distributed, so the CDF
-    is the mean over s of a multivariate normal probability (Genz & Bretz
-    2002). That probability is integrated by Genz's (1992) separation of
-    variables, after each query's variables are reordered so the ones least
-    likely to be under their limits come first.
+    degrees of freedom and the given correlation matrix. X is a normal vector
+    over s / sqrt(df) with s chi distributed, so the CDF is the mean over s of
+    a multivariate normal probability (Genz & Bretz 2002). That probability is
+    integrated by Genz's (1992) separation of variables, after each query's
+    variables are reordered so the ones least likely to be under their limits
+    come first.
 
     The integral runs over a rank-1 Richtmyer (1951) lattice, each point with
     its antithetic partner, under ``_MvtCdf.SHIFTS`` random shifts drawn from
@@ -2493,15 +2492,15 @@ def mvt_cdf(
     Nothing is random between calls, and each query's stages, estimates and
     stopping decision are computed by the same compiled code whatever else is
     in the call, so a query gives bit-for-bit the same CDF and error estimate
-    alone as in a batch, on one backend (research.md R22). Queries run in
-    tiles of ``_Blocks.LATTICE_QUERIES``, each written into the results in
-    place, and each stage in blocks of at most ``_Blocks.LATTICE_POINTS``
-    lattice points, so working memory doesn't grow with the number of
-    queries. The chi quantiles, one per lattice point, are shared by the
-    queries of a call: those of a later stage are computed the first time a
-    query reaches it, and take up to 16 x ``_MvtCdf.SHIFTS`` x
-    ``_MvtCdf.MAX_POINTS`` bytes. The settings are read when a shape is
-    first compiled. Reverse-mode gradients aren't supported.
+    alone as in a batch, on one backend. Queries run in tiles of
+    ``_Blocks.LATTICE_QUERIES``, each written into the results in place, and
+    each stage in blocks of at most ``_Blocks.LATTICE_POINTS`` lattice points,
+    so working memory doesn't grow with the number of queries. The chi
+    quantiles, one per lattice point, are shared by the queries of a call:
+    those of a later stage are computed the first time a query reaches it, and
+    take up to 16 x ``_MvtCdf.SHIFTS`` x ``_MvtCdf.MAX_POINTS`` bytes. The
+    settings are read when a shape is first compiled. Reverse-mode gradients
+    aren't supported.
 
     Args:
         df: The degrees of freedom, a positive float64 scalar.
