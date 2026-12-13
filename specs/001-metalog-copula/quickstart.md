@@ -12,7 +12,7 @@ A run guide that proves the feature works end to end. The API is in [contracts/p
 | Command | Expected |
 |---|---|
 | `uv run pytest tests/unit/copula -q` | All pass |
-| `uv run pytest tests/integration/test_copula.py tests/property/test_copula_properties.py -q` | All pass (Hypothesis `ci` profile, derandomized) |
+| `uv run pytest tests/integration/test_copula.py tests/property/test_copula_*_properties.py -q` | All pass (Hypothesis `ci` profile, derandomized) |
 | `make quality-gate` | Passes. `metalog_jax/copula` has ≥ 95% branch coverage and ≥ 95% docstring coverage on its own. |
 | `make ci` | Passes: install, quality gate, build, docs, notebooks, lowest-deps |
 | `benchmarks/cpu/run.sh` on `development` and on the branch, same machine | No existing measurement (the same phase, method and sizes) more than 5% slower. A measurement over 5% is run again, and counts only if it's over twice (SC-008). The copula phase meets SC-011 (below). |

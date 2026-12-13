@@ -161,8 +161,11 @@ tests/
 ├── integration/test_copula.py    # end-to-end; all boundedness types, fit methods, term orders
 └── property/
     ├── strategies.py             # + copula strategies (fixed shapes and static fields)
-    └── test_copula_properties.py # Sklar invariants, padding exactness, condition satisfaction,
-                                  #   reordering, batch equality
+    ├── copula_helpers.py         # shared fits, scenarios and checks for the copula properties
+    ├── test_copula_sklar_properties.py       # Sklar invariants, padding exactness
+    ├── test_copula_marginal_properties.py    # samples follow their marginals, conditions hold
+    ├── test_copula_conditional_properties.py # free scenarios, batch of conditions
+    └── test_copula_stream_properties.py      # streams under added or reordered variables
 
 benchmarks/cpu/plan.json          # + a copula phase: the seven SC-011 operations, both families
 benchmarks/gpu/plan.json          # + the same phase (every CPU phase must be a GPU phase)
