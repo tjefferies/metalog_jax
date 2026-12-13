@@ -214,6 +214,8 @@ class Runner:
         spec = {"plan": str(self.config.plan), **spec}
         base = {key: spec.get(key) for key in _RECORD_KEYS}
         base |= {key: spec[key] for key in _OPTIONAL_RECORD_KEYS if key in spec}
+        if "sampling" in spec:  # as benchmarks.gpu.measure names a sampling record
+            base["mode"] = spec["sampling"]
         timeout = until - time.time()
         if timeout < MIN_MEASUREMENT_S:
             return self.record({**base, "status": "skipped", "reason": "time budget"})

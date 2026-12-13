@@ -7,6 +7,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 
 import jax.numpy as jnp
@@ -768,6 +769,47 @@ class ProgressTest(absltest.TestCase):
         """A record without a method or wall time still reads."""
         record = {"kind": "sampling", "mode": "cdf", "N": 10**7, "status": "skipped"}
         self.assertEqual(run.describe(record), "sampling cdf N=10000000: skipped")
+
+
+class SamplingRecordTest(absltest.TestCase):
+    """A sampling record names its kind as its mode, whether or not it ran."""
+
+    SPEC: ClassVar[dict] = {
+        "phase": "sampling",
+        "kind": "sampling",
+        "sampling": "rvs_hdr",
+        "N": 10**6,
+    }
+
+    def runner(self, seconds):
+        """A runner with ``seconds`` until its deadline."""
+        directory = Path(self.enter_context(tempfile.TemporaryDirectory()))
+        config = run.Config.from_environment(
+            {
+                "BENCH_LOCAL": "1",
+                "BENCH_RESULTS": str(directory),
+                "BENCH_TIME_BUDGET_S": str(seconds),
+            }
+        )
+        return run.Runner(config, PLAN)
+
+    def test_a_skipped_sampling_keeps_its_kind(self):
+        """Out of time, the record's mode is the kind, as a measured record's is."""
+        record = self.runner(seconds=0).measure(self.SPEC, time.time())
+        self.assertEqual(
+            (record["mode"], record["N"], record["status"]),
+            ("rvs_hdr", 10**6, "skipped"),
+        )
+
+    def test_a_timed_out_sampling_keeps_its_kind(self):
+        """A measurement that runs out its time still names the kind it measured."""
+        runner = self.runner(seconds=1000)
+        timeout = run.subprocess.TimeoutExpired(cmd="measure", timeout=1)
+        self.enter_context(
+            mock.patch.object(run.subprocess, "run", side_effect=timeout)
+        )
+        record = runner.measure(self.SPEC, time.time() + 1000)
+        self.assertEqual((record["mode"], record["status"]), ("rvs_hdr", "timeout"))
 
 
 if __name__ == "__main__":

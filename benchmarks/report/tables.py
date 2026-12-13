@@ -5,7 +5,8 @@ Usage: uv run python benchmarks/report/tables.py RESULTS_DIR [RESULTS_DIR ...]
 Each RESULTS_DIR is a pod's (or a local run's) directory from benchmarks/gpu/run.py,
 such as ``benchmarks/gpu/results/<run id>/h100-sxm``. A ``launcher.json`` beside it
 gives the pod's billed hourly price. Prints, per device, the tables the README has
-for the M3 (by batch size and by term count), then one table across devices.
+for the M3 (by batch size and by term count), and for a run with the copula phase, a
+table of each copula operation's time; then the tables across devices.
 """
 
 import json
@@ -14,6 +15,18 @@ from pathlib import Path
 
 GIB = 2**30
 MISSING = "\N{EN DASH}"  # a table cell without a result
+# The copula phase's families and operations, as the copula table lists them
+COPULA_FAMILIES = {"empirical_beta": "Empirical beta", "student_t": "Student-t"}
+COPULA_OPERATIONS = (
+    "fit",
+    "fit_batched",
+    "rvs",
+    "logpdf",
+    "cdf",
+    "condition",
+    "conditional_rvs",
+    "conditional_ppf",
+)
 
 
 def load(directory: Path) -> dict:
@@ -42,6 +55,20 @@ def seconds(s: float) -> str:
 def per_dataset(ms: float) -> str:
     """A time per dataset in ms or µs."""
     return f"{ms:.2f} ms" if ms >= 0.1 else f"{1e3 * ms:.1f} µs"
+
+
+def short(s: float) -> str:
+    """A duration of any length: under a second, in ms or µs as seconds() rounds."""
+    if s >= 1:
+        return seconds(s)
+    v, unit = (1e3 * s, "ms") if s >= 1e-3 else (1e6 * s, "µs")
+    return (
+        f"{v:.2f} {unit}"
+        if v < 10
+        else f"{v:.1f} {unit}"
+        if v < 100
+        else f"{v:.0f} {unit}"
+    )
 
 
 def memory(record: dict, on_gpu: bool) -> str:
@@ -111,6 +138,76 @@ def terms_table(run: dict) -> str:
     return "\n".join(lines)
 
 
+def copula_cell(record: dict | None) -> str:
+    """A measurement's steady time, its status if it didn't succeed, or MISSING."""
+    if record is None:
+        return MISSING
+    return short(record["steady_s"]) if record["status"] == "ok" else record["status"]
+
+
+def copula_row(line: list[dict], rows: list[int], d: int, on_gpu: bool) -> str:
+    """One family's operation: its steady time at each rows count, at d variables.
+
+    MISSING marks a size the line stopped before. The first run and the peak memory
+    are the most rows'.
+    """
+    at_d = {r["N"]: r for r in line if r["D"] == d}
+    largest = at_d.get(rows[-1])
+    done = largest if largest and largest["status"] == "ok" else None
+    first = line[0]
+    cells = [
+        COPULA_FAMILIES[first["method"]],
+        f"`{first['operation']}`",
+        str(first["B"]),
+        f"{first['points']:,}" if first.get("points") else MISSING,
+    ]
+    cells += [copula_cell(at_d.get(n)) for n in rows]
+    cells.append(short(done["first_s"]) if done else MISSING)
+    cells.append(memory(done, on_gpu) if done else MISSING)
+    return "| " + " | ".join(cells) + " |"
+
+
+def copula_table(run: dict) -> str:
+    """Each copula operation's steady time by rows, at the most variables measured.
+
+    The last rows column at the most variables is the design scale the copula's time
+    limits are for: an operation whose cell there has no time wasn't measured at it.
+    Below the table, each measurement that didn't succeed. Empty without a copula
+    phase.
+    """
+    records = [r for r in run["records"] if r.get("phase") == "copula"]
+    if not records:
+        return ""
+    rows = sorted({r["N"] for r in records})
+    d = max(r["D"] for r in records)
+    header = ["Family", "Operation", "B", "Points"]
+    header += [f"{n:,} rows" for n in rows] + ["First run", "Peak memory"]
+    lines = [
+        f"Copula, at {d} variables. Steady time (the fastest timed run after the "
+        f"first, which compiles); first run and peak memory at {rows[-1]:,} rows. "
+        "B is the datasets in one fit.",
+        "",
+        "| " + " | ".join(header) + " |",
+        "|---|" + "---|" * (len(header) - 1),
+    ]
+    for method in COPULA_FAMILIES:
+        for operation in COPULA_OPERATIONS:
+            line = [
+                r
+                for r in records
+                if r["method"] == method and r["operation"] == operation
+            ]
+            if line:
+                lines.append(copula_row(line, rows, d, run["on_gpu"]))
+    note = "".join(
+        f"\n\n{COPULA_FAMILIES[r['method']]} `{r['operation']}` at {r['N']:,} rows "
+        f"and {r['D']} variables: {r['status']}"
+        for r in records
+        if r["status"] != "ok"
+    )
+    return "\n".join(lines) + note
+
+
 def throughput(records: list[dict], method: str) -> dict | None:
     """The best sustained record of a method: the chunked run, else the best batch."""
     chunked = ok(records, mode=f"{method}_chunked")
@@ -155,7 +252,7 @@ def sampling_table(runs: list[dict]) -> str:
     for run in runs:
         cells = [run["name"]]
         for kind in kinds:
-            done = ok(run["records"], mode=kind)
+            done = ok(run["records"], kind="sampling", mode=kind)
             best = max(done, key=lambda r: r["N"]) if done else None
             cells.append(
                 f"{best['points_per_s'] / 1e6:,.1f}M/s at {best['N']:.0e}"
@@ -171,6 +268,9 @@ def main(argv: list[str]) -> int:
     runs = [load(Path(a)) for a in argv[1:]]
     for run in runs:
         print(f"## {run['name']}\n\n{batch_table(run)}\n\n{terms_table(run)}\n")
+        copula = copula_table(run)
+        if copula:
+            print(f"{copula}\n")
     print(f"## Across devices\n\n{summary_table(runs)}\n\n{sampling_table(runs)}")
     return 0
 

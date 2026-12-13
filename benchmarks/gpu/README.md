@@ -206,6 +206,7 @@ By hand:
 uv run --with matplotlib python benchmarks/report/charts.py \
     benchmarks/gpu/results/<run id>/*/ docs/source/_static
 
-# The README's tables, in Markdown
+# The README's tables, in Markdown, and for a run with the copula phase, each copula
+# operation's steady time by rows at the most variables
 uv run python benchmarks/report/tables.py benchmarks/gpu/results/<run id>/*/
 ```
