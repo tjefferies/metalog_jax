@@ -22,8 +22,10 @@ the masked matrices' ``EQUAL`` entries are the implementation's own.
 The classes check the cached leaves and the per-dimension ``cdf`` and ``ppf``,
 ``logpdf`` and ``pdf`` against the reference, the samples, every mode ``FREE``
 and every mode ``EQUAL`` (FR-021), rejected conditions (FR-023, FR-025), (K, d)
-batches against the conditions one at a time (FR-022), one compiled function
-for every mask (FR-022), and working memory (FR-015).
+batches against the conditions one at a time (FR-022), a batched model of B
+fits conditioned on (d,) arrays, shared by every fit, and on (B, d) arrays, one
+per fit (FR-011, FR-022), one compiled function for every mask (FR-022), and
+working memory (FR-015).
 
 "Identical" means bit-for-bit, asserted with ``numpy.testing.assert_array_equal``
 (research.md R22); "matches" means within a contracts § Tolerances tolerance.
@@ -209,6 +211,32 @@ _BATCH_CONDITIONS = (
 _BATCH_SIZE = len(_BATCH_CONDITIONS)
 _CACHED_FIELDS = ("location", "scale_cholesky", "df")
 
+# A batched model: B = 3 datasets of 300 rows and d = 3, fitted in one call
+# with nu chosen by profile likelihood. The datasets' own nu are far apart, so
+# each fit chooses its own nu, and a slice conditioned with another fit's nu
+# would fail.
+_FIT_SEED = 20261214
+_FIT_ROWS = 300
+_FIT_DIM = 3
+_FIT_DATA_DFS = (2.5, 8.0, 50.0)
+_NUM_FITS = len(_FIT_DATA_DFS)
+# One condition shared by every fit, and one per fit, each with its own mask.
+# The EQUAL values are quantiles of the marginals that made the data, whose
+# bounds every fit's marginals share.
+_SHARED_CONDITION = ((_EQUAL, 0.3), (_FREE,), (_EQUAL, 0.85))
+_PER_FIT_CONDITIONS = (
+    ((_EQUAL, 0.4), (_FREE,), (_FREE,)),
+    ((_FREE,), (_EQUAL, 0.05), (_EQUAL, 0.9)),
+    ((_FREE,), (_FREE,), (_EQUAL, 0.6)),
+)
+_FIT_CONDITION_KINDS = (("shared", "shared"), ("per_fit", "per_fit"))
+# Against the same dataset fitted alone, the fitted marginals' coefficients
+# are only within 1e-7 of the largest coefficient (FR-011). The log density
+# keeps the contract's absolute 1e-8. A sample is its marginal's quantile
+# function, which is linear in the coefficients: within 1e-7 of the largest
+# sample in size, times 10 for the sum of the five basis terms.
+_SAMPLE_RELATIVE_TOLERANCE = 1e-6
+
 
 def _marginal_parameters(boundedness, upper_bound=0.0):
     """Five-term Feasible metalog parameters with bounds at 0 (and upper_bound).
@@ -264,6 +292,31 @@ def _marginals():
     )
 
 
+def _t_copula_data(rng, shape, df):
+    """Multivariate t data mapped through the marginals, (n, d).
+
+    Args:
+        rng: The NumPy generator.
+        shape: The data's shape, (n, d).
+        df: The t copula's degrees of freedom nu.
+
+    Returns:
+        np.ndarray: Values inside every marginal's support, with a t copula of
+        ``df`` and the leading d x d block of ``_CORRELATION``.
+    """
+    num_rows, dim = shape
+    cholesky = np.linalg.cholesky(_CORRELATION[:dim, :dim])
+    normal = rng.standard_normal((num_rows, dim)) @ cholesky.T
+    mixing = np.sqrt(rng.chisquare(df, (num_rows, 1)) / df)
+    u = np.clip(stats.t.cdf(normal / mixing, df), _DATA_CLAMP, 1.0 - _DATA_CLAMP)
+    return np.column_stack(
+        [
+            np.asarray(marginal.ppf(jnp.asarray(u[:, column])))
+            for column, marginal in enumerate(_marginals()[:dim])
+        ]
+    )
+
+
 def _data(dim):
     """Fixed multivariate t data mapped through the marginals, (n, d).
 
@@ -274,17 +327,7 @@ def _data(dim):
         np.ndarray: Values inside every marginal's support, with a t copula of
         nu = 5 and the leading d x d block of ``_CORRELATION``.
     """
-    rng = np.random.default_rng(_DATA_SEED)
-    cholesky = np.linalg.cholesky(_CORRELATION[:dim, :dim])
-    normal = rng.standard_normal((_NUM_ROWS, dim)) @ cholesky.T
-    mixing = np.sqrt(rng.chisquare(_DF, (_NUM_ROWS, 1)) / _DF)
-    u = np.clip(stats.t.cdf(normal / mixing, _DF), _DATA_CLAMP, 1.0 - _DATA_CLAMP)
-    return np.column_stack(
-        [
-            np.asarray(marginal.ppf(jnp.asarray(u[:, column])))
-            for column, marginal in enumerate(_marginals()[:dim])
-        ]
-    )
+    return _t_copula_data(np.random.default_rng(_DATA_SEED), (_NUM_ROWS, dim), _DF)
 
 
 @functools.cache
@@ -987,13 +1030,13 @@ def _batch_outputs(model):
     argument; the others share their queries across the batch.
 
     Args:
-        model: The model whose marginals map the CDF grid.
+        model: One model, whose marginals map the CDF grid.
 
     Returns:
         dict[str, Callable]: Each output as a function of (scenario, points).
     """
     x = jnp.asarray(_grid_values(model))
-    p = jnp.asarray(_probabilities(_PROBABILITIES, 4))
+    p = jnp.asarray(_probabilities(_PROBABILITIES, model.dim))
     rv_params = _jax_params(_STREAM_SIZE)
     return {
         "logpdf": lambda scenario, points: scenario.logpdf(points),
@@ -1086,6 +1129,276 @@ class BatchTest(absltest.TestCase):
                     _assert_quantiles_match(
                         batched[name][k], expected[name], err_msg=name
                     )
+
+
+def _fit_entries():
+    """The batched model's marginal entries, one of each kind that it mixes.
+
+    Returns:
+        tuple: Column 0 fitted lower-bounded at 0, column 1 the unbounded
+        marginal that made the data, broadcast to every fit unchanged, and
+        column 2 fitted bounded on [0, 1].
+    """
+    return (
+        _marginal_parameters(MetalogBoundedness.STRICTLY_LOWER_BOUND),
+        _marginals()[1],
+        _marginal_parameters(MetalogBoundedness.BOUNDED, upper_bound=1.0),
+    )
+
+
+@functools.cache
+def _fit_data():
+    """The (B, n, d) batch of datasets, each with its own nu.
+
+    Returns:
+        np.ndarray: The B datasets stacked.
+    """
+    rng = np.random.default_rng(_FIT_SEED)
+    return np.stack(
+        [_t_copula_data(rng, (_FIT_ROWS, _FIT_DIM), df) for df in _FIT_DATA_DFS]
+    )
+
+
+def _fit_student_t(data):
+    """Fit the Student-t model of the batch's entries, nu by profile likelihood.
+
+    Args:
+        data: One (n, d) dataset, or the (B, n, d) batch.
+
+    Returns:
+        StudentTMetalogCopula: The model, batched when the data are.
+    """
+    return fit_copula(
+        jnp.asarray(data, dtype=_FLOAT64),
+        _fit_entries(),
+        _IDS[:_FIT_DIM],
+        family=CopulaFamily.STUDENT_T,
+    )
+
+
+@functools.cache
+def _batched_model():
+    """The batch of datasets fitted in one call, once.
+
+    Returns:
+        StudentTMetalogCopula: The model of B fits, B first on every leaf.
+    """
+    return _fit_student_t(_fit_data())
+
+
+def _member(batched, index):
+    """One member of a batched pytree: every leaf at ``index`` of its batch axis.
+
+    Args:
+        batched: A batched model or scenario.
+        index: The member's index.
+
+    Returns:
+        The single model or scenario.
+    """
+    return jax.tree.map(lambda leaf: leaf[index], batched)
+
+
+def _fit_condition(kind):
+    """The condition arrays of a kind, as given and as each fit reads them.
+
+    Args:
+        kind: ``shared`` for (d,) arrays, or ``per_fit`` for (B, d) arrays.
+
+    Returns:
+        tuple: (given, rows). ``given`` holds the modes, lower and upper arrays
+        passed to ``condition``; ``rows`` holds the same three as (B, d)
+        arrays, row b being fit b's condition.
+    """
+    marginals = _marginals()[:_FIT_DIM]
+    if kind == "shared":
+        given = _condition(marginals, _SHARED_CONDITION)
+        rows = tuple(np.broadcast_to(a, (_NUM_FITS, _FIT_DIM)) for a in given)
+        return given, rows
+    parts = [_condition(marginals, spec) for spec in _PER_FIT_CONDITIONS]
+    rows = tuple(np.stack(field) for field in zip(*parts, strict=True))
+    return rows, rows
+
+
+def _condition_each(models, kind):
+    """Condition single models, model b on fit b's condition alone.
+
+    Args:
+        models: The B single models.
+        kind: ``shared`` or ``per_fit``.
+
+    Returns:
+        tuple[StudentTConditionalMetalogCopula, ...]: The B single scenarios.
+    """
+    _, rows = _fit_condition(kind)
+    return tuple(
+        model.condition(*(jnp.asarray(array[b]) for array in rows))
+        for b, model in enumerate(models)
+    )
+
+
+@functools.cache
+def _batched_model_case(kind):
+    """The batched scenario of a kind and its fits conditioned alone, built once.
+
+    Args:
+        kind: ``shared`` or ``per_fit``.
+
+    Returns:
+        tuple: (batched scenario, tuple of the B single scenarios). Scenario b
+        conditions member b of the batched model, so its parent's parameters
+        are the slice's own, bit for bit.
+    """
+    model = _batched_model()
+    given, _ = _fit_condition(kind)
+    batched = model.condition(*(jnp.asarray(array) for array in given))
+    members = [_member(model, b) for b in range(_NUM_FITS)]
+    return batched, _condition_each(members, kind)
+
+
+@functools.cache
+def _refitted_scenarios(kind):
+    """Each dataset fitted alone and conditioned on its condition, built once.
+
+    Args:
+        kind: ``shared`` or ``per_fit``.
+
+    Returns:
+        tuple[StudentTConditionalMetalogCopula, ...]: The B single scenarios.
+    """
+    return _condition_each([_fit_student_t(data) for data in _fit_data()], kind)
+
+
+class BatchedModelTest(parameterized.TestCase):
+    """A model of B fits conditioned at once, against each fit conditioned alone.
+
+    The model comes from ``fit_copula`` on (B, n, d) data. It takes (d,)
+    arrays, shared by every fit, or (B, d) arrays, one per fit; either way
+    every leaf of the scenario carries the leading B axis, and its methods are
+    called through ``jax.vmap`` (FR-011, FR-022).
+    """
+
+    @parameterized.named_parameters(*_FIT_CONDITION_KINDS)
+    def test_every_leaf_has_the_leading_batch_axis(self, kind):
+        """Each leaf is a single fit's scenario leaf with a leading B axis."""
+        batched, singles = _batched_model_case(kind)
+        self.assertIsInstance(batched, StudentTConditionalMetalogCopula)
+        batched_leaves, batched_tree = jax.tree.flatten(batched)
+        single_leaves, single_tree = jax.tree.flatten(singles[0])
+        self.assertEqual(batched_tree, single_tree)
+        for batched_leaf, single_leaf in zip(
+            batched_leaves, single_leaves, strict=True
+        ):
+            self.assertEqual(
+                np.shape(batched_leaf), (_NUM_FITS, *np.shape(single_leaf))
+            )
+
+    @parameterized.named_parameters(*_FIT_CONDITION_KINDS)
+    def test_slices_store_their_condition_and_their_fit(self, kind):
+        """Slice b stores fit b's condition as given, and fit b as its parent."""
+        batched, _ = _batched_model_case(kind)
+        _, (modes, lower, upper) = _fit_condition(kind)
+        np.testing.assert_array_equal(batched.modes, modes)
+        np.testing.assert_array_equal(batched.lower, lower)
+        np.testing.assert_array_equal(batched.upper, upper)
+        _assert_trees_identical(batched.parent, _batched_model())
+
+    def test_each_fit_has_its_own_df(self):
+        """Profile likelihood gives the fits different nu, so slices can't share one."""
+        fitted = np.asarray(_batched_model().df)
+        self.assertLen(set(fitted.tolist()), _NUM_FITS)
+
+    @parameterized.named_parameters(*_FIT_CONDITION_KINDS)
+    def test_cached_leaves_match(self, kind):
+        """Each slice's df is its fit's nu + k; location and scale match."""
+        batched, singles = _batched_model_case(kind)
+        fitted = np.asarray(_batched_model().df)
+        for b, single in enumerate(singles):
+            equal = np.asarray(single.modes) == _EQUAL
+            free = np.flatnonzero(~equal)
+            sliced = _member(batched, b)
+            with self.subTest(b=b):
+                self.assertEqual(float(sliced.df), fitted[b] + equal.sum())
+                np.testing.assert_allclose(
+                    np.asarray(sliced.location)[free],
+                    np.asarray(single.location)[free],
+                    rtol=0,
+                    atol=_PARAMETER_ATOL,
+                )
+                np.testing.assert_allclose(
+                    _free_scale(sliced, free),
+                    _free_scale(single, free),
+                    rtol=0,
+                    atol=_PARAMETER_ATOL,
+                )
+
+    @parameterized.named_parameters(*_FIT_CONDITION_KINDS)
+    def test_vmapped_outputs_match(self, kind):
+        """logpdf, cdf, ppf and rvs of each slice match its fit conditioned alone."""
+        batched, singles = _batched_model_case(kind)
+        p = jnp.asarray(_probabilities(_INTERIOR_PROBABILITIES, _FIT_DIM))
+        points = jnp.stack([single.ppf(p) for single in singles])
+        outputs = _batch_outputs(singles[0].parent)
+        mapped = {
+            name: np.asarray(jax.vmap(output)(batched, points))
+            for name, output in outputs.items()
+        }
+        for b, single in enumerate(singles):
+            expected = {
+                name: np.asarray(output(single, points[b]))
+                for name, output in outputs.items()
+            }
+            with self.subTest(b=b, output="logpdf"):
+                np.testing.assert_allclose(
+                    mapped["logpdf"][b],
+                    expected["logpdf"],
+                    rtol=0,
+                    atol=_LOG_DENSITY_ATOL,
+                )
+            with self.subTest(b=b, output="cdf"):
+                np.testing.assert_allclose(
+                    mapped["cdf"][b], expected["cdf"], rtol=0, atol=_CDF_ATOL
+                )
+            for name in ("ppf", "rvs"):
+                with self.subTest(b=b, output=name):
+                    _assert_quantiles_match(
+                        mapped[name][b], expected[name], err_msg=name
+                    )
+
+    @parameterized.named_parameters(*_FIT_CONDITION_KINDS)
+    def test_slices_match_each_dataset_fitted_alone(self, kind):
+        """Each slice has the df, log density and samples of its dataset's own fit."""
+        batched, _ = _batched_model_case(kind)
+        refitted = _refitted_scenarios(kind)
+        p = jnp.asarray(_probabilities(_INTERIOR_PROBABILITIES, _FIT_DIM))
+        points = jnp.stack([single.ppf(p) for single in refitted])
+        rv_params = _jax_params(_STREAM_SIZE)
+        log_density = jax.vmap(lambda scenario, x: scenario.logpdf(x))(batched, points)
+        samples = jax.vmap(lambda scenario: scenario.rvs(rv_params))(batched)
+        for b, single in enumerate(refitted):
+            expected = np.asarray(single.rvs(rv_params))
+            with self.subTest(b=b):
+                # nu comes from an argmax, so the conditional nu + k is exact
+                self.assertEqual(float(batched.df[b]), float(single.df))
+                np.testing.assert_allclose(
+                    log_density[b],
+                    single.logpdf(points[b]),
+                    rtol=0,
+                    atol=_LOG_DENSITY_ATOL,
+                )
+                np.testing.assert_allclose(
+                    samples[b],
+                    expected,
+                    rtol=0,
+                    atol=_SAMPLE_RELATIVE_TOLERANCE * np.max(np.abs(expected)),
+                )
+
+    @parameterized.named_parameters(*_FIT_CONDITION_KINDS)
+    def test_dumps_of_the_batched_scenario_raises_value_error(self, kind):
+        """A batched scenario can't be serialized."""
+        batched, _ = _batched_model_case(kind)
+        with self.assertRaises(ValueError):
+            batched.dumps()
 
 
 def _masks(dim):
