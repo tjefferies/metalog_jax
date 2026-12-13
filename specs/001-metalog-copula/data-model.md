@@ -52,7 +52,7 @@ Derived (not stored): `copula_logpdf`, `copula_cdf`, `copula_rvs` (u-space), and
 | `num_padded_rows` | static | `int` (a power of two, ≥ `_RankPadding.MIN_ROWS`) | Selects the compiled shape |
 | `ranks` | leaf | float64 `(n_pad, d)` | Average ranks in [1, n]. Padded rows are 0. |
 | `mask` | leaf | bool `(n_pad,)` | True for real rows |
-| `num_rows` | leaf | int64 scalar | The true n. Traced, so a new n inside the same power of two doesn't recompile. |
+| `num_rows` | leaf | int64 scalar | The true n. Traced, so a new n inside the same power of two doesn't recompile the copula's kernels. |
 | `log_beta_norm` | leaf | float64 `(n_pad,)` | c_i = Σ_j betaln(R_ij, n+1−R_ij), precomputed. Padded rows are 0. |
 | `lattice_log_norm` | leaf | float64 `(2·n_pad,)` | log a + betaln(a, n+1−a) at each point a = h/2 of the rank lattice, precomputed (research.md R21). Rebuilt at load, never serialized. |
 | `row_stream_id` | leaf | int64 scalar | Stream ID for the sampling row choice. It's non-negative and distinct from `variable_ids`, checked at fit and again at load with them, and defaults to max(ids) + 1. |

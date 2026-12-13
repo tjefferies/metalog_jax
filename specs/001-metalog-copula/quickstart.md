@@ -58,7 +58,7 @@ Each scenario names the spec stories it proves, the inputs and the expected outc
    - **Expect:** after the same reordering, a conditioned scenario's uniform streams are unchanged. Its samples aren't required to be identical.
 8. **Batching and compilation (US6).** `fit_copula` on (8, 1000, 3).
    - **Expect:** each batch slice has the same ranks, ρ and ν as an individual fit, and marginal coefficients within 1e-7 of the largest coefficient.
-   - **Expect:** fitting n = 1,010 after n = 1,000 triggers no new compilation of the copula kernels (`jax.log_compiles` shows none for them). Each column's marginal quantile step does compile for the new n, as the existing fit does.
+   - **Expect:** fitting n = 1,010 after n = 1,000 triggers no new compilation of the copula kernels (`jax.log_compiles` shows none for them). Each column's marginal quantile step does compile for the new n, as the existing fit does, and so do the short eager steps that read the unpadded data before it is padded.
    - **Expect:** the same batch with one NaN in one dataset fails with the error that dataset gives alone, and returns no model.
    - **Expect:** the same batch with one constant column in one dataset fails in the same way, for both families, with an error naming the column.
    - **Expect:** `condition` on the batched model accepts one (3,) condition for all 8 fits, and an (8, 3) array of one condition per fit.
