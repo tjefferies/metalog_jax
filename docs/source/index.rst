@@ -66,6 +66,7 @@ Contents
    basic_usage
    fitting_grids
    feasible_fits
+   copulas
 
 .. toctree::
    :maxdepth: 2
