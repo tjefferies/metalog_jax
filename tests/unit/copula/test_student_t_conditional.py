@@ -23,9 +23,13 @@ The classes check the cached leaves and the per-dimension ``cdf`` and ``ppf``,
 and every mode ``EQUAL``, rejected conditions, (K, d) batches against the
 conditions one at a time, a batched model of B fits conditioned on (d,) arrays,
 shared by every fit, and on (B, d) arrays, one per fit, one compiled function
-for every mask, and working memory. The last two classes check the batched
-model's errors, its checkified jax.jit route and its compilations, and a (K, d)
-batch under a checkified jax.jit and with one bad row.
+for every mask, and working memory. Two more classes check the batched model's
+errors, its checkified jax.jit route and its compilations, and a (K, d) batch
+under a checkified jax.jit and with one bad row. The last class checks each
+variable's conditional density from the private
+``_conditional_marginal_logpdf_logits``, on models of independence and of
+positive and negative correlation, against the reference conditional t and the
+central difference of the scenario's ``cdf``.
 
 "Identical" means bit-for-bit, asserted with
 ``numpy.testing.assert_array_equal``; "matches" means within the copula's
@@ -49,10 +53,18 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
+from metalog_jax.base.core import _LogitScale
 from metalog_jax.copula import base
-from metalog_jax.copula.enums import ConditionMode, CopulaFamily
+from metalog_jax.copula.enums import (
+    ConditionMode,
+    CopulaFamily,
+    DegreesOfFreedomMethod,
+)
 from metalog_jax.copula.fit import fit_copula
-from metalog_jax.copula.student_t import StudentTConditionalMetalogCopula
+from metalog_jax.copula.student_t import (
+    StudentTConditionalMetalogCopula,
+    StudentTMetalogCopula,
+)
 from metalog_jax.metalog import fit
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
 from tests.unit.copula import reference
@@ -1778,6 +1790,363 @@ class BatchChecksTest(parameterized.TestCase):
             self.model.condition(*arrays)
         self.assertIs(type(in_batch.exception), type(alone.exception))
         self.assertEqual(str(in_batch.exception), str(alone.exception))
+
+
+# Each variable's conditional density on the copula scale, from the private
+# ``_conditional_marginal_logpdf_logits``, on models built from a correlation
+# matrix rather than fitted, so each has exactly the dependence asked for, with
+# nu = 5 and the four marginals. The d = 2 models take each matrix's leading
+# 2 x 2 block: independence, a correlation of +0.8 and one of -0.6. No 4 x 4
+# correlation matrix has -0.6 in every entry (an equal correlation must be at
+# least -1/3), so the negative one pairs (0, 1) and (2, 3) at -0.6, with weaker
+# entries between the pairs.
+_CONDITIONAL_DENSITY_CORRELATIONS = {
+    "independent": np.eye(4),
+    "positive": np.full((4, 4), 0.8) + 0.2 * np.eye(4),
+    "negative": np.array(
+        [
+            [1.0, -0.6, 0.3, -0.2],
+            [-0.6, 1.0, -0.2, 0.3],
+            [0.3, -0.2, 1.0, -0.6],
+            [-0.2, 0.3, -0.6, 1.0],
+        ]
+    ),
+}
+# Conditions as in ``_CONDITIONS``, with EQUAL values off the median, so the
+# conditional location isn't 0. In d = 4 a free variable follows another free
+# one, so its scale is the norm of a Cholesky row of several entries, not the
+# row's diagonal entry. With every mode FREE each margin is uniform; with every
+# mode EQUAL there is no density at all.
+_CONDITIONAL_DENSITY_CONDITIONS = {
+    "d2_equal_free": ((_EQUAL, 0.7), (_FREE,)),
+    "d2_free_equal": ((_FREE,), (_EQUAL, 0.2)),
+    "d4_free_equal_free_free": ((_FREE,), (_EQUAL, 0.7), (_FREE,), (_FREE,)),
+    "d4_equal_free_equal_free": ((_EQUAL, 0.7), (_FREE,), (_EQUAL, 0.2), (_FREE,)),
+    "d4_every_free": _ALL_FREE,
+    "d4_every_equal": _ALL_EQUAL,
+}
+# Copula-scale logits of the query points, both tails included. Column j takes
+# them rotated by j places, so each row mixes them and a swap of columns shows.
+_CONDITIONAL_DENSITY_LOGITS = np.array(
+    [-20.0, -8.0, -3.0, -0.7, 0.0, 0.4, 2.5, 8.0, 20.0]
+)
+# Logits an EQUAL column may hold, infinite ones included: its log density is 0
+# whatever they are.
+_EQUAL_COLUMN_LOGITS = np.array([-np.inf, -700.0, -3.0, 0.0, 2.5, 700.0, np.inf])
+# Free columns at +-40, where sigmoid(t) rounds to 0 or 1 in float64, and at
+# +-_LogitScale.BOUND, the cap of the library's copula-scale logits.
+_EXTREME_LOGITS = np.array(
+    [-_LogitScale.BOUND.value, -40.0, 40.0, _LogitScale.BOUND.value]
+)
+# The density against the conditional t reference and against the central
+# difference of the scenario's cdf: a relative 1e-6, the tolerance the library's
+# densities are held to. Measured with a direct implementation: within 1.1e-14 of
+# the reference and 3.4e-8 of the central difference, whose step is 1e-5 in
+# probability (1e-5 over the marginal's density, in the variable's units),
+# leaving a truncation error of h^2 / 6 times the density's relative curvature.
+_CONDITIONAL_DENSITY_RTOL = 1e-6
+_CONDITIONAL_DENSITY_STEP = 1e-5
+# A jax.vmap compiles to a batched program whose last bits can differ from a
+# slice's own call: measured 4.4e-16 on log densities of order 10, so 1e-12
+# leaves a wide margin and is far inside the density's relative 1e-6.
+_VMAP_LOG_DENSITY_ATOL = 1e-12
+# The batch under jax.vmap: K = 3 conditions of the d = 4 positive model.
+_VMAP_DEPENDENCE = "positive"
+_VMAP_CONDITIONS = (
+    "d4_free_equal_free_free",
+    "d4_equal_free_equal_free",
+    "d4_every_free",
+)
+
+
+@functools.cache
+def _correlation_model(dependence, dim):
+    """The Student-t model of a test correlation, nu fixed at 5, built once.
+
+    Args:
+        dependence: A key of ``_CONDITIONAL_DENSITY_CORRELATIONS``.
+        dim: The number of variables d; the model takes the leading d x d block.
+
+    Returns:
+        StudentTMetalogCopula: The model.
+    """
+    correlation = _CONDITIONAL_DENSITY_CORRELATIONS[dependence][:dim, :dim]
+    return StudentTMetalogCopula.from_correlation(
+        correlation=jnp.asarray(correlation),
+        df=_DF,
+        df_method=DegreesOfFreedomMethod.FIXED,
+        projected=False,
+        marginals=_marginals()[:dim],
+        variable_ids=_IDS[:dim],
+    )
+
+
+@functools.cache
+def _density_scenario(dependence, name):
+    """A named condition of a test correlation's model, built once.
+
+    Args:
+        dependence: A key of ``_CONDITIONAL_DENSITY_CORRELATIONS``.
+        name: A key of ``_CONDITIONAL_DENSITY_CONDITIONS``.
+
+    Returns:
+        StudentTConditionalMetalogCopula: The scenario.
+    """
+    spec = _CONDITIONAL_DENSITY_CONDITIONS[name]
+    return _condition_model(_correlation_model(dependence, len(spec)), spec)
+
+
+def _density_batch(dependence, names):
+    """A (K, d) batch of named conditions of a test correlation's model.
+
+    Args:
+        dependence: A key of ``_CONDITIONAL_DENSITY_CORRELATIONS``.
+        names: Keys of ``_CONDITIONAL_DENSITY_CONDITIONS`` of one d, one per
+            batch row.
+
+    Returns:
+        StudentTConditionalMetalogCopula: The batched scenario, K first on
+        every leaf.
+    """
+    model = _correlation_model(
+        dependence, len(_CONDITIONAL_DENSITY_CONDITIONS[names[0]])
+    )
+    parts = [
+        _condition(model.marginals, _CONDITIONAL_DENSITY_CONDITIONS[name])
+        for name in names
+    ]
+    modes, lower, upper = (np.stack(field) for field in zip(*parts, strict=True))
+    return model.condition(jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper))
+
+
+def _density_cases(mode, *, present):
+    """Named (dependence, condition) cases, chosen by whether a mode is present.
+
+    Args:
+        mode: A ``ConditionMode`` value.
+        present: Keep the conditions with a variable of that mode, or without.
+
+    Returns:
+        tuple[tuple[str, str, str], ...]: One (name, dependence, condition)
+        entry per dependence and kept condition.
+    """
+    return tuple(
+        (f"{dependence}_{name}", dependence, name)
+        for dependence in _CONDITIONAL_DENSITY_CORRELATIONS
+        for name, spec in _CONDITIONAL_DENSITY_CONDITIONS.items()
+        if any(entry[0] == mode for entry in spec) == present
+    )
+
+
+_FREE_DENSITY_CASES = _density_cases(_FREE, present=True)
+_EQUAL_DENSITY_CASES = _density_cases(_EQUAL, present=True)
+_JIT_DENSITY_CASES = (
+    ("independent_d2", "independent", "d2_equal_free"),
+    ("positive_d4", "positive", "d4_free_equal_free_free"),
+    ("negative_d4", "negative", "d4_equal_free_equal_free"),
+)
+
+
+def _rotated_logits(dim):
+    """The query logits, column j rotated by j places.
+
+    Args:
+        dim: The number of columns d.
+
+    Returns:
+        np.ndarray: The (9, d) logits.
+    """
+    return np.column_stack(
+        [np.roll(_CONDITIONAL_DENSITY_LOGITS, column) for column in range(dim)]
+    )
+
+
+def _same_logits(logits, dim):
+    """The same logits in every column.
+
+    Args:
+        logits: The (m,) logits.
+        dim: The number of columns d.
+
+    Returns:
+        np.ndarray: The (m, d) logits.
+    """
+    return np.column_stack([logits] * dim)
+
+
+def _kernel(scenario, t):
+    """The scenario's conditional log densities of each variable, as NumPy.
+
+    Args:
+        scenario: A single (unbatched) scenario.
+        t: Copula-scale logits, (m, d).
+
+    Returns:
+        np.ndarray: The (m, d) log densities.
+    """
+    return np.asarray(scenario._conditional_marginal_logpdf_logits(jnp.asarray(t)))
+
+
+@jax.jit
+def _jitted_kernel(scenario, t):
+    """The kernel under jax.jit, compiled once per shape.
+
+    Args:
+        scenario: A scenario.
+        t: Copula-scale logits, (m, d).
+
+    Returns:
+        jax.Array: The (m, d) log densities.
+    """
+    return scenario._conditional_marginal_logpdf_logits(t)
+
+
+def _free_columns(scenario):
+    """The (d,) mask of the variables that aren't EQUAL.
+
+    Args:
+        scenario: A single (unbatched) scenario.
+
+    Returns:
+        np.ndarray: True where the mode isn't EQUAL.
+    """
+    return np.asarray(scenario.modes) != _EQUAL
+
+
+def _reference_density(scenario, t):
+    """The conditional t reference at the scenario's parent and condition.
+
+    Args:
+        scenario: A single (unbatched) scenario.
+        t: Copula-scale logits, (m, d).
+
+    Returns:
+        np.ndarray: The (m, d) densities with respect to u; nan in the EQUAL
+        columns.
+    """
+    parent = scenario.parent
+    lower = np.asarray(scenario.lower, dtype=np.float64)
+    return reference.student_t_conditional_marginal_pdf(
+        np.asarray(parent.correlation),
+        float(parent.df),
+        np.asarray(scenario.modes),
+        _logits(parent.marginals, lower[None, :])[0],
+        t,
+    )
+
+
+def _cdf_difference(scenario):
+    """Each variable's copula-scale density from the scenario's own cdf.
+
+    The central difference of ``scenario.cdf`` at each marginal's quantiles of
+    ``_INTERIOR_PROBABILITIES`` is the density on the variable's own scale,
+    c(F_j(x)) f_j(x); dividing by the marginal's density f_j(x) gives c.
+
+    Args:
+        scenario: A single (unbatched) scenario.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: The (4, d) logits of the query points
+        and the densities there with respect to u.
+    """
+    p = jnp.asarray(_INTERIOR_PROBABILITIES)
+    marginals = scenario.parent.marginals
+    x = np.column_stack([np.asarray(marginal.ppf(p)) for marginal in marginals])
+    density = np.column_stack([np.asarray(marginal.pdf(p)) for marginal in marginals])
+
+    def cdf(values):
+        return np.asarray(scenario.cdf(jnp.asarray(values)))
+
+    slopes = reference.central_difference(cdf, x, _CONDITIONAL_DENSITY_STEP / density)
+    return _logits(marginals, x), slopes / density
+
+
+class ConditionalMarginalDensityTest(parameterized.TestCase):
+    """Each variable's conditional density, from the private kernel.
+
+    ``_conditional_marginal_logpdf_logits`` maps (T, d) copula-scale logits to
+    the (T, d) log densities, with respect to u, of each variable given the
+    EQUAL ones: the univariate conditional t with the scenario's ``df``,
+    ``location`` and scale, over the t_nu density at the same point. An EQUAL
+    variable's column is exactly 0.
+    """
+
+    @parameterized.named_parameters(*_FREE_DENSITY_CASES)
+    def test_matches_the_conditional_t(self, dependence, name):
+        """The free columns' densities match the conditional t reference."""
+        scenario = _density_scenario(dependence, name)
+        t = _rotated_logits(len(scenario.modes))
+        log_density = _kernel(scenario, t)
+        self.assertEqual(log_density.shape, t.shape)
+        self.assertEqual(log_density.dtype, np.float64)
+        free = _free_columns(scenario)
+        np.testing.assert_allclose(
+            np.exp(log_density[:, free]),
+            _reference_density(scenario, t)[:, free],
+            rtol=_CONDITIONAL_DENSITY_RTOL,
+        )
+
+    @parameterized.named_parameters(*_FREE_DENSITY_CASES)
+    def test_is_the_derivative_of_the_scenario_cdf(self, dependence, name):
+        """The free columns' densities match the central difference of ``cdf``."""
+        scenario = _density_scenario(dependence, name)
+        t, expected = _cdf_difference(scenario)
+        free = _free_columns(scenario)
+        np.testing.assert_allclose(
+            np.exp(_kernel(scenario, t)[:, free]),
+            expected[:, free],
+            rtol=_CONDITIONAL_DENSITY_RTOL,
+        )
+
+    @parameterized.named_parameters(*_EQUAL_DENSITY_CASES)
+    def test_equal_columns_are_zero_whatever_the_logits(self, dependence, name):
+        """An EQUAL column is exactly 0, at finite and infinite logits alike."""
+        scenario = _density_scenario(dependence, name)
+        t = _same_logits(_EQUAL_COLUMN_LOGITS, len(scenario.modes))
+        equal = ~_free_columns(scenario)
+        np.testing.assert_array_equal(_kernel(scenario, t)[:, equal], 0.0)
+
+    @parameterized.named_parameters(*_FREE_DENSITY_CASES)
+    def test_is_finite_at_extreme_logits(self, dependence, name):
+        """Every column is finite at +-40 and at the logit cap."""
+        scenario = _density_scenario(dependence, name)
+        log_density = _kernel(
+            scenario, _same_logits(_EXTREME_LOGITS, len(scenario.modes))
+        )
+        self.assertTrue(np.all(np.isfinite(log_density)), log_density)
+
+    @parameterized.named_parameters(*_JIT_DENSITY_CASES)
+    def test_jit_is_identical_to_eager(self, dependence, name):
+        """Under jax.jit the log densities are the eager call's, bit for bit."""
+        scenario = _density_scenario(dependence, name)
+        t = _rotated_logits(len(scenario.modes))
+        np.testing.assert_array_equal(
+            _jitted_kernel(scenario, jnp.asarray(t)), _kernel(scenario, t)
+        )
+
+    def test_vmap_over_a_batch_matches_each_condition(self):
+        """Under jax.vmap each slice of a (K, d) batch is its condition's own call."""
+        batched = _density_batch(_VMAP_DEPENDENCE, _VMAP_CONDITIONS)
+        logits = np.stack(
+            [
+                np.roll(_rotated_logits(4), k, axis=0)
+                for k in range(len(_VMAP_CONDITIONS))
+            ]
+        )
+        log_density = np.asarray(
+            jax.vmap(
+                lambda scenario, t: scenario._conditional_marginal_logpdf_logits(t)
+            )(batched, jnp.asarray(logits))
+        )
+        self.assertEqual(log_density.shape, logits.shape)
+        for k, name in enumerate(_VMAP_CONDITIONS):
+            with self.subTest(condition=name):
+                np.testing.assert_allclose(
+                    log_density[k],
+                    _kernel(_density_scenario(_VMAP_DEPENDENCE, name), logits[k]),
+                    rtol=0,
+                    atol=_VMAP_LOG_DENSITY_ATOL,
+                )
 
 
 if __name__ == "__main__":
