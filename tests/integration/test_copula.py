@@ -142,10 +142,49 @@ families. They carry on the numbering:
     its samples gets the figure back. The test process has that renderer from
     the repository's conftest.py, which a child process doesn't inherit.
 
+Three more cover the density, cumulative, survival and dependence views of a
+joint model, each for both families:
+
+13. **The same call as a single metalog's.** A function that calls
+    ``plot(MetalogPlotOptions.CDF)`` on whatever it is given returns a Plotly
+    figure for a marginal and, unchanged, for the model: figures of one type,
+    the model's shown once and equal to the one ``CopulaPlotOptions.CDF``
+    gives. The same holds for ``PDF`` and ``SF``. On the variables' own
+    scales each diagonal panel holds the curve a single metalog's plot draws,
+    across the window: the marginal's own quantiles at 201 probabilities from
+    0.001 to 0.999, against its density, the probability, or one minus it,
+    bit for bit.
+14. **Exact views.** ``plot(PDF)``, ``plot(CDF)`` and ``plot(SF)`` on scenario
+    1's model, on both scales. Each pair panel holds one heat map (density)
+    or one contour trace (cumulative, survival) on the grid lines: the
+    probabilities 0.001 + g * 0.998 / 32, or each marginal's quantiles of
+    them. A density panel's cell values times the cells' areas sum to the
+    pair's probability of the window within 1e-6, and each is within 1e-8 of
+    the reference's cell. Cumulative and survival panels match an independent
+    reference within 1e-10 (empirical beta: ``scipy.special.betainc`` row by
+    row) or 1e-9 (Student-t: ``scipy.integrate.dblquad`` of the pair density,
+    and the Dunnett-Sobel closed form, which the fitted nu = 5 allows), and
+    cumulative panels match ``model.cdf`` with the third coordinate above its
+    support within 1e-10 or, for the Student-t family, the 1e-4 of that
+    function. Every plotted value is valid, nothing is drawn below 0 for the
+    variable bounded below by 0 or outside [0, 1] for the one bounded there,
+    ``resolution=64`` gives 64 cells along each axis and ``resolution=4``
+    fails with a ``ValueError``.
+15. **Dependence.** ``plot(DEPENDENCE)`` on the 12-variable model is one 12 by
+    12 symmetric matrix with a unit diagonal. Student-t cells are (2/pi)
+    arcsin of the stored correlation, and empirical beta cells are
+    ``scipy.stats.kendalltau`` on the data's columns, both within 1e-12; only
+    the empirical beta title says the values are the fitted data's rank
+    correlation. The title names no scale, and the copula scale gives a
+    figure with an equal ``to_dict()``.
+
 A panel is found in a figure by where its axes sit: the columns are the
 horizontal axes' domains from left to right and the rows the vertical axes'
 domains from top to bottom, so panel (r, c) is the one in row r and column c.
-A pair panel's points are its one ``Scatter`` or ``Scattergl`` trace.
+A pair panel's points are its one ``Scatter`` or ``Scattergl`` trace. In the
+exact views a pair panel's one trace has the column variable's grid lines as
+``x``, the row variable's as ``y``, and ``z[a][b]`` the value at ``y[a]`` and
+``x[b]``; a heat map's ``z`` holds one value per cell between the lines.
 """
 
 import collections
@@ -176,6 +215,7 @@ from metalog_jax.base import (
     MetalogFitMethod,
     MetalogInputData,
     MetalogParameters,
+    MetalogPlotOptions,
     MetalogRandomVariableParameters,
 )
 from metalog_jax.copula import base as copula_base
@@ -187,7 +227,9 @@ from metalog_jax.copula.enums import (
     CopulaPlotScale,
     DegreesOfFreedomMethod,
     _DfGrid,
+    _PlotCurve,
     _PlotPairGrid,
+    _PlotResolution,
     _PlotSampling,
 )
 from metalog_jax.copula.fit import fit_copula
@@ -2999,6 +3041,16 @@ _NO_RENDERER = ""
 
 
 @functools.cache
+def _wide_data():
+    """Draw the 12-variable model's data once.
+
+    Returns:
+        np.ndarray: The (500, 12) rows, on the real line.
+    """
+    return _multivariate_t_rows(_WIDE_DATA_SEED, _WIDE_NUM_ROWS, _WIDE_DIM)
+
+
+@functools.cache
 def _wide_model(family):
     """Fit the 12-variable model of one family once.
 
@@ -3008,7 +3060,7 @@ def _wide_model(family):
     Returns:
         MetalogCopula: A model of 12 unbounded variables with _WIDE_IDS.
     """
-    rows = _multivariate_t_rows(_WIDE_DATA_SEED, _WIDE_NUM_ROWS, _WIDE_DIM)
+    rows = _wide_data()
     entry = _support_params(
         MetalogBoundedness.UNBOUNDED, MetalogFitMethod.Feasible, TermOrder.METALOG_2
     )
@@ -3369,6 +3421,710 @@ class SamplesViewWithoutDisplayScenarioTest(parameterized.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout.splitlines()[-1])
         self.assertEqual(report, {"renderer": _NO_RENDERER, "returned_a_figure": True})
+
+
+# The density, cumulative and survival views of scenario 1's model. Each case is
+# a family, a scale and a view; the figure of a case is drawn once.
+_PDF = CopulaPlotOptions.PDF
+_CDF = CopulaPlotOptions.CDF
+_SF = CopulaPlotOptions.SF
+_EXACT_VIEWS = (("density", _PDF), ("cumulative", _CDF), ("survival", _SF))
+_EXACT_CASES = tuple(
+    (f"{family_name}_{scale_name}_{view_name}", family, scale, view)
+    for family_name, family in _FAMILIES
+    for scale_name, scale, _ in _PLOT_SCALES
+    for view_name, view in _EXACT_VIEWS
+)
+_DENSITY_CASES = tuple(case for case in _EXACT_CASES if case[3] == _PDF)
+_PROBABILITY_CASES = tuple(case for case in _EXACT_CASES if case[3] != _PDF)
+_CUMULATIVE_CASES = tuple(case for case in _EXACT_CASES if case[3] == _CDF)
+_OWN_SCALE_CASES = tuple(
+    case for case in _EXACT_CASES if case[2] == CopulaPlotScale.DATA
+)
+_STUDENT_T_PROBABILITY_CASES = tuple(
+    case for case in _PROBABILITY_CASES if case[1] == _STUDENT_T
+)
+
+# What a single metalog's plot takes: its three plot types, which the copula's
+# plot accepts as the views of the same names.
+_METALOG_OPTIONS = tuple(
+    (option.name.lower(), option)
+    for option in (
+        MetalogPlotOptions.PDF,
+        MetalogPlotOptions.CDF,
+        MetalogPlotOptions.SF,
+    )
+)
+_METALOG_CASES = tuple(
+    (f"{family_name}_{option_name}", family, option)
+    for family_name, family in _FAMILIES
+    for option_name, option in _METALOG_OPTIONS
+)
+
+# Every panel covers its variables from the 0.001 to the 0.999 quantile: the
+# window. A pair panel has `resolution` cells along each axis between grid
+# lines equally spaced in probability across the window.
+_WINDOW = (0.001, 0.999)
+_DEFAULT_RESOLUTION = _PlotResolution.RESOLUTION.value
+_FINE_RESOLUTION = 64
+_TOO_COARSE_RESOLUTION = 4
+
+# Each variable's support on its own scale, as _SCENARIO_ENTRIES sets it.
+_SCENARIO_SUPPORTS = ((0.0, np.inf), (0.0, 1.0), (-np.inf, np.inf))
+
+# A grid line read from a figure against the same probability, or against the
+# marginal's own quantile of it: relative and absolute 1e-12. Both are the same
+# float64 formula, which a different compiled program may round differently in
+# the last few bits (about 1e-16 relative), while a line placed at another
+# probability is off by 0.998 / 128 or more on the copula scale.
+_GRID_LINE_TOLERANCE = 1e-12
+
+# A pair panel's cumulative or survival value against an independent
+# reference: absolute 1e-10 for the empirical beta family, whose pair margin is
+# a mean of products of two beta CDFs, each good to a few rounding errors; and
+# absolute 1e-9 for the Student-t family, whose pair margin the library
+# integrates numerically. The same number is how far a cumulative value may
+# fall below its neighbour, or a survival value rise above it.
+_PAIR_ATOL = {CopulaFamily.EMPIRICAL_BETA: 1e-10, _STUDENT_T: 1e-9}
+
+# A cumulative pair panel against the model's own joint CDF with the third
+# coordinate above its support: absolute 1e-10 for the empirical beta family,
+# whose joint CDF is exact to rounding; absolute 1e-4 for the Student-t family,
+# the accuracy of its joint CDF's numerical integration over three variables,
+# which is the looser of the two sides compared.
+_MODEL_CDF_ATOL = {CopulaFamily.EMPIRICAL_BETA: 1e-10, _STUDENT_T: 1e-4}
+
+# A density cell's probability (its value times its area) against the
+# reference's cell: absolute 1e-8. A cell is a difference of four cumulative
+# values, each within the family's tolerance above, and a cell computed below 0
+# is drawn as 0.
+_CELL_ATOL = 1e-8
+
+# The cells of a density panel summed, against the pair's probability of the
+# window from the reference at the window's four corners: absolute 1e-6. The
+# sum of the 1,024 cells telescopes to those corners, so it carries the
+# corners' error and the cells floored at 0, not 1,024 cell errors.
+_WINDOW_ATOL = 1e-6
+
+# A dependence cell against its reference: absolute 1e-12. Both sides are one
+# closed-form expression of exact counts or of a stored correlation, so they
+# differ by a few rounding errors of numbers no larger than 1.
+_TAU_ATOL = 1e-12
+
+# The fixed phrases a dependence figure's title holds or leaves out.
+_RANK_CORRELATION_PHRASE = "tau-b of the fitted data's ranks"
+_SCALE_PHRASES = ("variables' own scales", "copula scale")
+
+# What a single metalog's plot draws against its quantiles at probabilities p.
+_CURVE_HEIGHTS = {
+    _PDF: lambda marginal, p: np.asarray(marginal.pdf(p)),
+    _CDF: lambda _, p: p,
+    _SF: lambda _, p: 1 - p,
+}
+
+
+class _PairReference(NamedTuple):
+    """Reference pair margins of scenario 1's model at the default grid lines.
+
+    Attributes:
+        cumulative: The (3, 3, 33, 33) cumulative probabilities: entry
+            [i, j, a, b] is the pair of variables i and j at variable i's grid
+            line a and variable j's grid line b.
+        survival: The probabilities that both variables exceed those lines,
+            in the same layout.
+        error: The reference's own estimate of its absolute error, in the same
+            layout; 0 for a closed form.
+    """
+
+    cumulative: np.ndarray
+    survival: np.ndarray
+    error: np.ndarray
+
+
+def _plot_as_a_single_metalog(subject, plot_option):
+    """Plot anything that plots as a single metalog does, with the same call.
+
+    Args:
+        subject: A fitted metalog, or a joint model.
+        plot_option: A ``MetalogPlotOptions`` member.
+
+    Returns:
+        The figure the subject's ``plot`` returned.
+    """
+    return subject.plot(plot_option)
+
+
+def _grid_probabilities(resolution):
+    """Return the grid lines of a resolution, as probabilities.
+
+    Args:
+        resolution: The number of cells G along each axis.
+
+    Returns:
+        np.ndarray: The G + 1 probabilities 0.001 + g * 0.998 / G.
+    """
+    low, high = _WINDOW
+    return low + np.arange(resolution + 1) * (high - low) / resolution
+
+
+def _grid_lines(model, scale, resolution):
+    """Return each variable's grid lines on the scale a figure is drawn on.
+
+    Args:
+        model: The fitted model.
+        scale: The scale of the figure.
+        resolution: The number of cells G along each axis.
+
+    Returns:
+        np.ndarray: The (d, G + 1) lines: the probabilities on the copula
+            scale, and each marginal's own quantiles of them otherwise.
+    """
+    probabilities = _grid_probabilities(resolution)
+    if scale == CopulaPlotScale.COPULA:
+        return np.tile(probabilities, (len(model.marginals), 1))
+    return np.stack(
+        [np.asarray(marginal.ppf(probabilities)) for marginal in model.marginals]
+    )
+
+
+@functools.cache
+def _exact_figure(family, scale, view):
+    """Plot one exact view of scenario 1's model once per case.
+
+    Args:
+        family: The copula family.
+        scale: The scale the view is drawn on.
+        view: The density, cumulative or survival plot type.
+
+    Returns:
+        go.Figure: The figure ``plot`` returned, at the default resolution.
+    """
+    return _scenario_model(family).plot(view, scale=scale)
+
+
+def _pair_traces(test_case, figure, size):
+    """Return the one trace of each pair panel of an exact view.
+
+    Args:
+        test_case: The running test case.
+        figure: A density, cumulative or survival figure.
+        size: The number of plotted variables.
+
+    Returns:
+        dict: The trace of each panel below the diagonal, by (row, column).
+    """
+    pair_panels = _pair_panels(figure)
+    test_case.assertCountEqual(pair_panels, _below_diagonal(size))
+    for place, traces in pair_panels.items():
+        test_case.assertLen(traces, 1, f"panel {place}")
+    return {place: traces[0] for place, traces in pair_panels.items()}
+
+
+def _values(trace):
+    """Return the numbers a pair panel's trace maps to color.
+
+    Args:
+        trace: A heat map or a contour trace.
+
+    Returns:
+        np.ndarray: Its ``z``: entry [a, b] belongs to ``y[a]`` and ``x[b]``.
+    """
+    return np.asarray(trace.z, dtype=np.float64)
+
+
+def _cell_probabilities(heat_map):
+    """Return each cell's probability from a density panel.
+
+    Args:
+        heat_map: A density panel's trace: average densities between its
+            cell edges ``x`` and ``y``.
+
+    Returns:
+        np.ndarray: Each cell's density times its area, in the layout of ``z``.
+    """
+    heights = np.diff(np.asarray(heat_map.y, dtype=np.float64))
+    widths = np.diff(np.asarray(heat_map.x, dtype=np.float64))
+    return _values(heat_map) * np.outer(heights, widths)
+
+
+def _closed_form(points, rho, df):
+    """Evaluate the bivariate t copula's CDF by the Dunnett-Sobel closed form.
+
+    Args:
+        points: The (m, 2) copula-scale points.
+        rho: The pair's correlation.
+        df: The degrees of freedom, a whole number.
+
+    Returns:
+        tuple: The (m,) CDF values, and zeros as their error estimate.
+    """
+    values = reference.bivariate_t_copula_cdf(points, rho, int(df))
+    return values, np.zeros_like(values)
+
+
+def _double_integral(points, rho, df):
+    """Evaluate the bivariate t copula's CDF by ``scipy.integrate.dblquad``.
+
+    Args:
+        points: The (m, 2) copula-scale points.
+        rho: The pair's correlation.
+        df: The degrees of freedom.
+
+    Returns:
+        tuple: The (m,) CDF values and the quadrature's error estimates.
+    """
+    return reference.bivariate_t_copula_cdf_quad(points, rho, df)
+
+
+@functools.cache
+def _student_t_pair_reference(evaluate):
+    """Evaluate the Student-t model's pair margins once per reference method.
+
+    A pair of a t copula's variables is the bivariate t copula of their stored
+    correlation and the model's degrees of freedom. That copula is unchanged
+    when both variables are reflected, so the probability that both exceed
+    (u, v) is its CDF at (1 - u, 1 - v).
+
+    Args:
+        evaluate: _closed_form or _double_integral.
+
+    Returns:
+        _PairReference: The values for each pair below the diagonal, row
+            variable first; the other entries are NaN.
+    """
+    model = _scenario_model(_STUDENT_T)
+    correlation = np.asarray(model.correlation)
+    lines = _grid_probabilities(_DEFAULT_RESOLUTION)
+    grid = (lines.size, lines.size)
+    points = np.stack(np.meshgrid(lines, lines, indexing="ij"), axis=-1).reshape(-1, 2)
+    result = _PairReference(
+        *(np.full((*correlation.shape, *grid), np.nan) for _ in _PairReference._fields)
+    )
+    for pair in _below_diagonal(len(_IDS)):
+        lower, lower_error = evaluate(points, correlation[pair], float(model.df))
+        upper, upper_error = evaluate(1.0 - points, correlation[pair], float(model.df))
+        result.cumulative[pair] = lower.reshape(grid)
+        result.survival[pair] = upper.reshape(grid)
+        result.error[pair] = np.maximum(lower_error, upper_error).reshape(grid)
+    return result
+
+
+@functools.cache
+def _pair_reference(family):
+    """Evaluate the pair margins of scenario 1's model of one family once.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        _PairReference: For the Student-t family, the double integral of each
+            pair's density. For the empirical beta family, the mean over the
+            data's rows of products of two beta CDFs, from the data's own
+            average ranks.
+    """
+    if family == _STUDENT_T:
+        return _student_t_pair_reference(_double_integral)
+    ranks = stats.rankdata(_scenario_data(), axis=0)
+    cumulative, survival = reference.empirical_beta_pair_grid(
+        ranks, _grid_probabilities(_DEFAULT_RESOLUTION)
+    )
+    return _PairReference(cumulative, survival, np.zeros_like(cumulative))
+
+
+def _reference_values(expected, view):
+    """Return a reference's values for the cumulative or the survival view.
+
+    Args:
+        expected: The reference pair margins.
+        view: The cumulative or the survival plot type.
+
+    Returns:
+        np.ndarray: The survival probabilities for the survival view and the
+            cumulative ones otherwise.
+    """
+    return expected.survival if view == _SF else expected.cumulative
+
+
+def _window_probability(cumulative):
+    """Return a pair's probability of the window from its cumulative values.
+
+    Args:
+        cumulative: The (G + 1, G + 1) cumulative probabilities at the grid
+            lines, whose first and last lines are the window's ends.
+
+    Returns:
+        float: The probability of the window, by inclusion-exclusion at its
+            four corners.
+    """
+    return cumulative[-1, -1] - cumulative[0, -1] - cumulative[-1, 0] + cumulative[0, 0]
+
+
+def _model_pair_cdf(model, scale, place, trace):
+    """Evaluate the model's joint CDF where a pair panel plots its values.
+
+    The panel's two variables take the panel's own coordinates, and every
+    other variable is above its support, so it's unrestricted: infinity on the
+    variables' own scales and 1 on the copula scale.
+
+    Args:
+        model: The fitted 3-variable model.
+        scale: The scale of the figure, which picks ``cdf`` or ``copula_cdf``.
+        place: The panel's (row, column).
+        trace: The panel's trace.
+
+    Returns:
+        np.ndarray: The joint CDF in the layout of the trace's ``z``.
+    """
+    row, column = place
+    on_copula_scale = scale == CopulaPlotScale.COPULA
+    horizontal, vertical = np.meshgrid(trace.x, trace.y)
+    points = np.full(
+        (*horizontal.shape, len(model.marginals)), 1.0 if on_copula_scale else np.inf
+    )
+    points[..., column] = horizontal
+    points[..., row] = vertical
+    evaluate = model.copula_cdf if on_copula_scale else model.cdf
+    return np.asarray(evaluate(points))
+
+
+class MetalogPlotParityScenarioTest(parameterized.TestCase):
+    """Scenario 13: code that plots a single metalog plots a joint model."""
+
+    @parameterized.named_parameters(*_METALOG_OPTIONS)
+    def test_marginal_gives_a_plotly_figure(self, option):
+        """The call under test is the one a single metalog already answers."""
+        marginal = _scenario_model(CopulaFamily.EMPIRICAL_BETA).marginals[0]
+
+        figure = _plot_as_a_single_metalog(marginal, option)
+
+        self.assertIs(type(figure), go.Figure)
+
+    @parameterized.named_parameters(*_METALOG_CASES)
+    def test_model_gives_a_figure_of_the_marginals_type_and_shows_it_once(
+        self, family, option
+    ):
+        """The same function, unchanged, returns the model's figure after showing it."""
+        model = _scenario_model(family)
+        from_marginal = _plot_as_a_single_metalog(model.marginals[0], option)
+
+        with mock.patch.object(go.Figure, "show", autospec=True) as show:
+            from_model = _plot_as_a_single_metalog(model, option)
+
+        self.assertIs(type(from_model), type(from_marginal))
+        show.assert_called_once_with(from_model)
+
+    @parameterized.named_parameters(*_METALOG_CASES)
+    def test_metalog_plot_type_gives_the_view_of_the_same_name(self, family, option):
+        """``MetalogPlotOptions.CDF`` draws what ``CopulaPlotOptions.CDF`` draws."""
+        view = CopulaPlotOptions[option.name]
+
+        figure = _plot_as_a_single_metalog(_scenario_model(family), option)
+
+        expected = _exact_figure(family, CopulaPlotScale.DATA, view)
+        np.testing.assert_equal(figure.to_dict(), expected.to_dict())
+
+    @parameterized.named_parameters(*_METALOG_CASES)
+    def test_diagonal_panel_is_the_marginals_curve_across_the_window(
+        self, family, option
+    ):
+        """Panel (i, i) is one line: marginal i's quantiles against its function."""
+        view = CopulaPlotOptions[option.name]
+        model = _scenario_model(family)
+
+        figure = _exact_figure(family, CopulaPlotScale.DATA, view)
+
+        probabilities = np.linspace(*_WINDOW, _PlotCurve.CURVE_POINTS.value)
+        diagonal_panels = _diagonal_panels(figure)
+        self.assertCountEqual(diagonal_panels, range(len(_IDS)))
+        for position, traces in diagonal_panels.items():
+            panel = f"diagonal panel {position}"
+            marginal = model.marginals[position]
+            self.assertLen(traces, 1, panel)
+            self.assertIsInstance(traces[0], _POINT_TRACES, panel)
+            self.assertEqual(traces[0].mode, "lines", panel)
+            np.testing.assert_array_equal(
+                traces[0].x, np.asarray(marginal.ppf(probabilities)), err_msg=panel
+            )
+            np.testing.assert_array_equal(
+                traces[0].y,
+                _CURVE_HEIGHTS[view](marginal, probabilities),
+                err_msg=panel,
+            )
+
+
+class ExactViewsScenarioTest(parameterized.TestCase):
+    """Scenario 14: the density, cumulative and survival views, both scales."""
+
+    @parameterized.named_parameters(*_EXACT_CASES)
+    def test_pair_panel_is_one_color_mapped_trace_on_the_grid_lines(
+        self, family, scale, view
+    ):
+        """A heat map of 32 by 32 cells, or contours at the 33 by 33 lines."""
+        figure = _exact_figure(family, scale, view)
+
+        lines = _grid_lines(_scenario_model(family), scale, _DEFAULT_RESOLUTION)
+        cells = _DEFAULT_RESOLUTION if view == _PDF else _DEFAULT_RESOLUTION + 1
+        for (row, column), trace in _pair_traces(self, figure, len(_IDS)).items():
+            panel = f"panel ({row}, {column})"
+            self.assertIs(
+                type(trace), go.Heatmap if view == _PDF else go.Contour, panel
+            )
+            self.assertEqual(_values(trace).shape, (cells, cells), panel)
+            for drawn, expected in ((trace.x, lines[column]), (trace.y, lines[row])):
+                np.testing.assert_allclose(
+                    drawn,
+                    expected,
+                    rtol=_GRID_LINE_TOLERANCE,
+                    atol=_GRID_LINE_TOLERANCE,
+                    err_msg=panel,
+                )
+
+    @parameterized.named_parameters(*_DENSITY_CASES)
+    def test_density_cells_sum_to_the_windows_probability(self, family, scale, view):
+        """Cell values times cell areas add up to the pair's share of the window."""
+        figure = _exact_figure(family, scale, view)
+
+        expected = _pair_reference(family).cumulative
+        for place, trace in _pair_traces(self, figure, len(_IDS)).items():
+            np.testing.assert_allclose(
+                _cell_probabilities(trace).sum(),
+                _window_probability(expected[place]),
+                rtol=0.0,
+                atol=_WINDOW_ATOL,
+                err_msg=f"panel {place}",
+            )
+
+    @parameterized.named_parameters(*_DENSITY_CASES)
+    def test_density_cells_hold_the_reference_cells_probabilities(
+        self, family, scale, view
+    ):
+        """A cell's value times its area is the reference's rise over the cell."""
+        figure = _exact_figure(family, scale, view)
+
+        expected = _pair_reference(family).cumulative
+        for place, trace in _pair_traces(self, figure, len(_IDS)).items():
+            np.testing.assert_allclose(
+                _cell_probabilities(trace),
+                np.diff(np.diff(expected[place], axis=0), axis=1),
+                rtol=0.0,
+                atol=_CELL_ATOL,
+                err_msg=f"panel {place}",
+            )
+
+    @parameterized.named_parameters(*_DENSITY_CASES)
+    def test_density_cells_are_finite_and_not_negative(self, family, scale, view):
+        """No density panel holds a negative, infinite or missing value."""
+        figure = _exact_figure(family, scale, view)
+
+        for place, trace in _pair_traces(self, figure, len(_IDS)).items():
+            density = _values(trace)
+            self.assertTrue(np.all(np.isfinite(density)), f"panel {place}")
+            self.assertTrue(np.all(density >= 0.0), f"panel {place}")
+
+    @parameterized.named_parameters(*_PROBABILITY_CASES)
+    def test_cumulative_and_survival_panels_match_the_reference(
+        self, family, scale, view
+    ):
+        """Beta CDFs row by row, or the double integral of the pair density."""
+        figure = _exact_figure(family, scale, view)
+
+        expected = _pair_reference(family)
+        self.assertLess(np.nanmax(expected.error), _PAIR_ATOL[family])
+        for place, trace in _pair_traces(self, figure, len(_IDS)).items():
+            np.testing.assert_allclose(
+                _values(trace),
+                _reference_values(expected, view)[place],
+                rtol=0.0,
+                atol=_PAIR_ATOL[family],
+                err_msg=f"panel {place}",
+            )
+
+    @parameterized.named_parameters(*_STUDENT_T_PROBABILITY_CASES)
+    def test_student_t_panels_match_the_closed_form(self, family, scale, view):
+        """The fitted degrees of freedom are whole, so the closed form applies."""
+        figure = _exact_figure(family, scale, view)
+
+        self.assertTrue(float(_scenario_model(family).df).is_integer())
+        expected = _reference_values(_student_t_pair_reference(_closed_form), view)
+        for place, trace in _pair_traces(self, figure, len(_IDS)).items():
+            np.testing.assert_allclose(
+                _values(trace),
+                expected[place],
+                rtol=0.0,
+                atol=_PAIR_ATOL[family],
+                err_msg=f"panel {place}",
+            )
+
+    @parameterized.named_parameters(*_CUMULATIVE_CASES)
+    def test_cumulative_panels_match_the_models_cdf(self, family, scale, view):
+        """A pair panel is the joint CDF with the third variable unrestricted."""
+        model = _scenario_model(family)
+
+        figure = _exact_figure(family, scale, view)
+
+        for place, trace in _pair_traces(self, figure, len(_IDS)).items():
+            np.testing.assert_allclose(
+                _values(trace),
+                _model_pair_cdf(model, scale, place, trace),
+                rtol=0.0,
+                atol=_MODEL_CDF_ATOL[family],
+                err_msg=f"panel {place}",
+            )
+
+    @parameterized.named_parameters(*_PROBABILITY_CASES)
+    def test_cumulative_values_rise_and_survival_values_fall_inside_0_to_1(
+        self, family, scale, view
+    ):
+        """Along both axes, up to the family's tolerance between neighbours."""
+        figure = _exact_figure(family, scale, view)
+
+        direction = -1.0 if view == _SF else 1.0
+        for place, trace in _pair_traces(self, figure, len(_IDS)).items():
+            panel = f"panel {place}"
+            probabilities = _values(trace)
+            self.assertTrue(
+                np.all((probabilities >= 0.0) & (probabilities <= 1.0)), panel
+            )
+            for axis in (0, 1):
+                steps = direction * np.diff(probabilities, axis=axis)
+                self.assertTrue(np.all(steps >= -_PAIR_ATOL[family]), panel)
+
+    @parameterized.named_parameters(*_OWN_SCALE_CASES)
+    def test_nothing_is_drawn_outside_a_variables_support(self, family, scale, view):
+        """Nothing below 0 for column 0, nor outside [0, 1] for column 1."""
+        figure = _exact_figure(family, scale, view)
+
+        panels = _panels(figure)
+        self.assertLen(panels, len(_below_diagonal(len(_IDS))) + len(_IDS))
+        for (row, column), traces in panels.items():
+            panel = f"panel ({row}, {column})"
+            for trace in traces:
+                low, high = _SCENARIO_SUPPORTS[column]
+                horizontal = np.asarray(trace.x, dtype=np.float64)
+                self.assertTrue(
+                    np.all((horizontal >= low) & (horizontal <= high)), panel
+                )
+                if row == column:
+                    continue
+                low, high = _SCENARIO_SUPPORTS[row]
+                vertical = np.asarray(trace.y, dtype=np.float64)
+                self.assertTrue(np.all((vertical >= low) & (vertical <= high)), panel)
+
+    @parameterized.named_parameters(*_OWN_SCALE_CASES)
+    def test_resolution_64_gives_64_cells_along_each_axis(self, family, scale, view):
+        """65 grid lines along each axis, with 64 cells between them."""
+        model = _scenario_model(family)
+
+        figure = model.plot(view, scale=scale, resolution=_FINE_RESOLUTION)
+
+        lines = _FINE_RESOLUTION + 1
+        cells = _FINE_RESOLUTION if view == _PDF else lines
+        for place, trace in _pair_traces(self, figure, len(_IDS)).items():
+            panel = f"panel {place}"
+            self.assertLen(trace.x, lines, panel)
+            self.assertLen(trace.y, lines, panel)
+            self.assertEqual(_values(trace).shape, (cells, cells), panel)
+
+    @parameterized.named_parameters(*_OWN_SCALE_CASES)
+    def test_resolution_4_fails_and_displays_nothing(self, family, scale, view):
+        """Four cells are fewer than a panel may have."""
+        model = _scenario_model(family)
+
+        with (
+            mock.patch.object(go.Figure, "show", autospec=True) as show,
+            self.assertRaises(ValueError) as caught,
+        ):
+            model.plot(view, scale=scale, resolution=_TOO_COARSE_RESOLUTION)
+
+        self.assertIn("resolution", str(caught.exception))
+        show.assert_not_called()
+
+
+class DependenceViewScenarioTest(parameterized.TestCase):
+    """Scenario 15: Kendall's tau for every pair of the 12-variable model."""
+
+    def _matrix(self, figure):
+        """Return the one heat map of a dependence figure, and its values.
+
+        Args:
+            figure: A dependence figure.
+
+        Returns:
+            tuple: The heat map and its (k, k) float64 values.
+        """
+        self.assertLen(figure.data, 1)
+        self.assertIs(type(figure.data[0]), go.Heatmap)
+        return figure.data[0], _values(figure.data[0])
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_figure_is_one_symmetric_matrix_with_a_unit_diagonal(self, family):
+        """12 rows and 12 columns, each named by its variable's default label."""
+        model = _wide_model(family)
+        labels = [_default_label(model, position) for position in range(_WIDE_DIM)]
+
+        figure = model.plot(CopulaPlotOptions.DEPENDENCE)
+
+        heat_map, tau = self._matrix(figure)
+        self.assertEqual(tau.shape, (_WIDE_DIM, _WIDE_DIM))
+        np.testing.assert_array_equal(tau, tau.T)
+        np.testing.assert_array_equal(np.diag(tau), np.ones(_WIDE_DIM))
+        self.assertSequenceEqual(list(heat_map.x), labels)
+        self.assertSequenceEqual(list(heat_map.y), labels)
+
+    def test_student_t_cells_are_the_stored_correlations_kendall_tau(self):
+        """Each cell is (2 / pi) arcsin of its pair's correlation."""
+        model = _wide_model(_STUDENT_T)
+
+        figure = model.plot(CopulaPlotOptions.DEPENDENCE)
+
+        _, tau = self._matrix(figure)
+        expected = 2.0 / np.pi * np.arcsin(np.asarray(model.correlation))
+        np.testing.assert_allclose(tau, expected, rtol=0.0, atol=_TAU_ATOL)
+
+    def test_empirical_beta_cells_are_the_datas_tau_b(self):
+        """Each cell is ``scipy.stats.kendalltau`` on its two columns of the data."""
+        model = _wide_model(CopulaFamily.EMPIRICAL_BETA)
+
+        figure = model.plot(CopulaPlotOptions.DEPENDENCE)
+
+        _, tau = self._matrix(figure)
+        data = _wide_data()
+        for row, column in _below_diagonal(_WIDE_DIM):
+            np.testing.assert_allclose(
+                tau[row, column],
+                reference.kendall_tau_b(data[:, row], data[:, column]),
+                rtol=0.0,
+                atol=_TAU_ATOL,
+                err_msg=f"columns {row} and {column}",
+            )
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_only_the_empirical_beta_title_names_the_datas_rank_correlation(
+        self, family
+    ):
+        """The Student-t cells are the model's own tau, so its title has no such phrase."""
+        model = _wide_model(family)
+
+        figure = model.plot(CopulaPlotOptions.DEPENDENCE)
+
+        self.assertEqual(
+            _RANK_CORRELATION_PHRASE in figure.layout.title.text,
+            family == CopulaFamily.EMPIRICAL_BETA,
+        )
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_title_names_no_scale_and_both_scales_give_equal_figures(self, family):
+        """Kendall's tau is the same on either scale, so the figure is too."""
+        model = _wide_model(family)
+
+        figure = model.plot(CopulaPlotOptions.DEPENDENCE)
+        on_copula_scale = model.plot(
+            CopulaPlotOptions.DEPENDENCE, scale=CopulaPlotScale.COPULA
+        )
+
+        for phrase in _SCALE_PHRASES:
+            self.assertNotIn(phrase, figure.layout.title.text)
+        np.testing.assert_equal(on_copula_scale.to_dict(), figure.to_dict())
 
 
 if __name__ == "__main__":
