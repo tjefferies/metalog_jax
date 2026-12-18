@@ -38,7 +38,7 @@ Don't report vulnerabilities in a public issue. Use **Report a vulnerability** o
 
 **Prerequisites:**
 
-- Python 3.11 or newer
+- Python 3.12 or newer
 - [uv](https://docs.astral.sh/uv/)
 - `make` and `git`
 - [pandoc](https://pandoc.org/installing.html), only for building the docs
@@ -87,7 +87,7 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
 ### Code style
 
 - **Formatting:** ruff (`make format`). CI runs `ruff format --check` on `metalog_jax/` and `tests/`.
-- **Linting:** ruff with pydocstyle (`D`, Google convention), isort (`I`, `metalog_jax` as first-party), pyflakes (`F`), bugbear (`B`), pyupgrade (`UP`, Python 3.11 idioms) and ruff's own rules (`RUF`). Lint covers `tests/` too, so test classes and methods need docstrings.
+- **Linting:** ruff with pydocstyle (`D`, Google convention), isort (`I`, `metalog_jax` as first-party), pyflakes (`F`), bugbear (`B`), pyupgrade (`UP`, Python 3.12 idioms) and ruff's own rules (`RUF`). Lint covers `tests/` too, so test classes and methods need docstrings.
 - **Module header:** every module in `metalog_jax/` and `tests/` has the line `# Copyright: Travis Jefferies 2026` and a module docstring. Package modules list their `Classes:` and `Functions:` and add a `See Also:` section.
 - **Docstrings:** [Google style](https://google.github.io/styleguide/pyguide.html#38-comments-and-docstrings) for every public module, class, method and function.
   - **Summary line:** one line of 80 characters or fewer, ending with a period. Functions use the imperative ("Return the …", "Fit a …").
@@ -164,12 +164,12 @@ uv run pytest tests/unit/test_base.py -k MetalogQuantileAliasTest  # one test cl
 make test                                                          # branch coverage, fails under 95%
 make test TEST_WORKERS=4                                           # more worker processes (default 2; 0 runs in one process)
 make doctest                                                       # docstring examples
-make lowest-deps                                                   # lowest allowed versions, Python 3.11
+make lowest-deps                                                   # lowest allowed versions, Python 3.12
 ```
 
 `make test`, `make test-quick` and `make lowest-deps` run the suite on `TEST_WORKERS` worker processes with [pytest-xdist](https://pytest-xdist.readthedocs.io/), keeping each file's tests on one worker (`--dist loadfile`). The default of 2 suits a laptop with 8 GB, because each worker holds its own JAX compilations; CI uses one worker per core.
 
-Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` and CI measure the same thing. CI runs the suite on every Python version the `pyproject.toml` classifiers list (3.11 to 3.14), and again with the lowest versions `pyproject.toml` allows for direct dependencies. To support a new Python version, add its classifier: the test matrix reads the list from there.
+Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` and CI measure the same thing. CI runs the suite on every Python version the `pyproject.toml` classifiers list (3.12 to 3.14), and again with the lowest versions `pyproject.toml` allows for direct dependencies. To support a new Python version, add its classifier: the test matrix reads the list from there.
 
 #### Property-based tests
 
@@ -271,9 +271,9 @@ The benchmark is a time-boxed plan of batch fits and sampling, each measurement 
    | `interrogate` | docstring coverage at or above the `pyproject.toml` threshold, and of `metalog_jax/copula` on its own at or above the Makefile's `COPULA_COVERAGE_MIN` |
    | `pydoclint` | Google-style docstring sections match signatures and bodies |
    | `ty` | type check |
-   | `pytest` | full suite on every Python version in the `pyproject.toml` classifiers (3.11 to 3.14); branch coverage of at least 95% is measured on 3.12, which uploads to Codecov, and `metalog_jax/copula` must reach the Makefile's `COPULA_COVERAGE_MIN` on its own |
+   | `pytest` | full suite on every Python version in the `pyproject.toml` classifiers (3.12 to 3.14); branch coverage of at least 95% is measured on 3.12, which uploads to Codecov, and `metalog_jax/copula` must reach the Makefile's `COPULA_COVERAGE_MIN` on its own |
    | `doctest` | every docstring example runs |
-   | `lowest-deps` | full suite on Python 3.11 with the lowest allowed dependency versions |
+   | `lowest-deps` | full suite on Python 3.12 with the lowest allowed dependency versions |
    | `docs` | Sphinx build with warnings as errors |
    | `notebooks` | every notebook in `docs/source/` executes |
    | `license-check` | runtime dependency licenses |

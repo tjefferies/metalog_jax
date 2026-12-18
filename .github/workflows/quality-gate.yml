@@ -203,8 +203,7 @@ jobs:
   pytest:
     # Equivalent to: stages/test.yml → pytest job
     # Every supported Python. Coverage is measured on one version, the one that
-    # uploads to Codecov (settings in [tool.coverage] in pyproject.toml); on 3.11
-    # it traces with sys.settrace, which made that job the slowest.
+    # uploads to Codecov (settings in [tool.coverage] in pyproject.toml).
     needs: python-versions
     runs-on: ubuntu-latest
     # A runner that runs out of memory stalls instead of failing; without a
@@ -312,7 +311,7 @@ jobs:
           version-file: uv.lock
 
       - name: Test with the lowest allowed dependency versions
-        run: uv run --isolated --resolution lowest-direct --python 3.11 --group test pytest tests/ --durations=30
+        run: uv run --isolated --resolution lowest-direct --python 3.12 --group test pytest tests/ --durations=30
 
   # === DOCS STAGE ===
 

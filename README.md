@@ -143,8 +143,8 @@ make install    # Install all dependencies
 
 ### Requirements
 
-- Python >= 3.11
-- JAX >= 0.8.0
+- Python >= 3.12
+- JAX >= 0.11.1
 - Flax >= 0.12.0
 - Chex >= 0.1.91
 - Plotly >= 6.4.0

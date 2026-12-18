@@ -35,8 +35,8 @@ from metalog_jax.utils import (
 class _CompileCounter:
     """Count XLA compilations, from the event jax.monitoring records for each.
 
-    jax 0.8.0, the oldest supported version, can't unregister a listener, so one
-    counter is registered for the whole test session.
+    One counter is registered for the whole test session and never
+    unregistered.
     """
 
     EVENT = "/jax/core/compile/backend_compile_duration"
