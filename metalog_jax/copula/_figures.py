@@ -22,6 +22,12 @@ rows and columns sit on the variables' positions, 0 to k - 1, and the labels
 are the axes' tick text, so two variables with one label keep a row and a
 column each.
 
+A scenario's density, cumulative and survival views are a wrapped grid of
+panels, one per variable, with the marginal's curve and each scenario's
+curves and marks as lines. Each scenario has its own color, dash style and
+legend group, set by its position in the batch, so scenarios with one name
+keep a legend entry each.
+
 Equal inputs give figures with an equal ``to_dict()``: the traces are added in
 a fixed order (the panels row by row from the top, each row from the left, so
 by variable, and within a panel by series) and no trace has a generated ID.
@@ -39,13 +45,18 @@ Classes:
     _MarkerStyle: The name and marker of a series of points (private).
     _LineStyle: The name and line of a curve (private).
     _SurfaceStyle: How a view draws a pair panel and a curve (private).
+    _ScenarioLineStyles: The lines of a scenario's curve figure (private).
+    _Series: A series of lines in a scenario's curve figure (private).
+    _CurvePanel: What a variable's panel of a scenario figure shares (private).
 
 Functions:
     samples_pair_grid: The samples view: scatters, histograms and curves.
     exact_pair_grid: The density, cumulative or survival view.
     dependence_matrix: The dependence view: Kendall's tau of every pair.
+    scenario_curves: A scenario's density, cumulative or survival view.
     _title: The title of a view of a family on a scale (private).
     _dependence_title: The title of a family's dependence view (private).
+    _fixed_statement: A title's statement of fixed variables (private).
     _panels: The panels of a pair grid, in drawing order (private).
     _horizontal_axis_id: The ID of a panel's horizontal axis (private).
     _pair_grid: An empty pair grid with matched, labelled axes (private).
@@ -55,13 +66,20 @@ Functions:
     _histogram: The histogram of one series in a diagonal panel (private).
     _curve: A curve in a variable's panel (private).
     _surface: The cells or contours of one pair panel (private).
-    _name_each_series_once: Give each trace name one legend entry (private).
+    _name_each_series_once: Give each legend group one entry (private).
+    _scenario_panel: Where a variable's panel is in a scenario figure (private).
+    _scenario_grid: The empty wrapped grid of a scenario figure (private).
+    _scenario_series: Each scenario's legend group and line (private).
+    _series_line: One line of a series in a scenario figure (private).
+    _curve_hover: A curve's hover template in a scenario figure (private).
+    _marked_values: Where a scenario marks a variable's panel (private).
+    _scenario_lines: A scenario's curve and marks in a panel (private).
     _label_axis: A matrix axis that shows labels at positions (private).
     _cell_labels: The row and column labels of a matrix's cells (private).
 
 See Also:
     metalog_jax.copula.plot: Validates a plot's arguments and shows the figure.
-    metalog_jax.copula.enums: ``_PlotPairGrid``, the limits used here.
+    metalog_jax.copula.enums: ``_PlotPairGrid`` and ``_PlotScenarios``, the limits used here.
     plotly.subplots.make_subplots: The grid of panels.
 """
 
@@ -73,10 +91,12 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from metalog_jax.copula.enums import (
+    ConditionMode,
     CopulaFamily,
     CopulaPlotOptions,
     CopulaPlotScale,
     _PlotPairGrid,
+    _PlotScenarios,
 )
 
 
@@ -125,6 +145,54 @@ class _SurfaceStyle(NamedTuple):
 
     trace_type: type[go.Heatmap] | type[go.Contour]
     curve: _LineStyle
+
+
+class _ScenarioLineStyles(NamedTuple):
+    """The color and dash style of every line of a scenario's curve figure.
+
+    Each style is a pair (color, dash): the line's color as a hexadecimal
+    string and Plotly's name of its dash style, or a list of dash lengths in
+    pixels, which Plotly accepts in the same attribute.
+
+    Attributes:
+        marginal: The style of the marginal's curves.
+        by_position: The style of each scenario's curves and marks, by the
+            scenario's position in its batch, position 0 first. A single
+            scenario takes position 0's.
+    """
+
+    marginal: tuple[str, str]
+    by_position: tuple[tuple[str, str], ...]
+
+
+class _Series(NamedTuple):
+    """A series of lines in a scenario's curve figure, drawn in many panels.
+
+    Attributes:
+        name: The series' name, in the legend and in hover text.
+        group: The series' legend group, which is its own whatever its name.
+        color: The lines' color, as a hexadecimal string.
+        dash: The lines' dash style.
+    """
+
+    name: str
+    group: str
+    color: str
+    dash: str
+
+
+class _CurvePanel(NamedTuple):
+    """What every line of a variable's panel in a scenario figure shares.
+
+    Attributes:
+        label: The variable's label.
+        number: The name of the number the panel's curves plot.
+        marginal_y: The plotted number along the marginal's curve.
+    """
+
+    label: str
+    number: str
+    marginal_y: np.ndarray
 
 
 # The fixed phrase by which a title names each view, family and scale. The
@@ -216,6 +284,39 @@ _HISTOGRAM_OPACITY: Final = 0.5
 _DENSITY_NORMALIZATION: Final = "probability density"
 # The title of a diagonal panel's vertical axis.
 _DENSITY_AXIS_TITLE: Final = "density"
+# A scenario's samples view states each fixed variable after the view's own
+# phrases, as ``label = value``, the value to 6 significant digits with
+# trailing zeros dropped.
+_FIXED_VARIABLES_PREFIX: Final = "; "
+_FIXED_VARIABLES_SEPARATOR: Final = ", "
+_FIXED_VARIABLE: Final = "{label} = {value:.6g}"
+
+# The lines of a scenario's curve figure: the marginal's curve and up to
+# ``_PlotScenarios.MAX_SCENARIOS`` scenarios' curves and marks. No two share a
+# color or a dash style, so they are told apart without color too. Plotly
+# names six dash styles; scenarios 5 to 7 take lists of dash lengths. The
+# colors are the Okabe-Ito palette, and the marginal is the neutral gray of a
+# variable's own curve.
+_SCENARIO_LINE_STYLES: Final = _ScenarioLineStyles(
+    marginal=(_CURVE_COLOR, "solid"),
+    by_position=(
+        ("#0072B2", "dash"),
+        ("#D55E00", "dot"),
+        ("#009E73", "dashdot"),
+        ("#CC79A7", "longdash"),
+        ("#E69F00", "longdashdot"),
+        ("#56B4E9", "12px,3px,3px,3px,3px,3px"),
+        ("#000000", "2px,6px"),
+        ("#F0E442", "16px,4px,2px,4px,2px,4px"),
+    ),
+)
+# The legend names of the marginal's curve and of a scenario drawn alone.
+_MARGINAL_NAME: Final = "marginal"
+_LONE_SCENARIO_NAME: Final = "conditional"
+# Legend groups go by series, not by name, so scenarios with one label, or a
+# scenario labelled like the marginal, keep a legend entry each.
+_MARGINAL_GROUP: Final = "marginal"
+_SCENARIO_GROUP: Final = "scenario {position}"
 
 
 def _title(
@@ -264,6 +365,31 @@ def _dependence_title(family: CopulaFamily) -> str:
         phrases.append(_DEPENDENCE_VALUES_PHRASES[family])
     view = _VIEW_PHRASES[CopulaPlotOptions.DEPENDENCE]
     return f"{view}: {', '.join(phrases)}"
+
+
+def _fixed_statement(fixed: Sequence[tuple[str, float]]) -> str:
+    """Return what a title adds to state a scenario's fixed variables.
+
+    Args:
+        fixed: The fixed variables, as (label, value) pairs.
+
+    Returns:
+        Each variable as ``label = value``, in the order given, the value to 6
+        significant digits with trailing zeros dropped, after a separator
+        from the title's phrases; an empty string when nothing is fixed.
+
+    Example:
+        >>> _fixed_statement([("weeks", 14.0), ("cost", 0.123456789)])
+        '; weeks = 14, cost = 0.123457'
+        >>> _fixed_statement([])
+        ''
+    """
+    if not fixed:
+        return ""
+    statements = [
+        _FIXED_VARIABLE.format(label=label, value=value) for label, value in fixed
+    ]
+    return _FIXED_VARIABLES_PREFIX + _FIXED_VARIABLES_SEPARATOR.join(statements)
 
 
 def _panels(num_variables: int) -> list[tuple[int, int]]:
@@ -515,12 +641,12 @@ def _surface(
 
 
 def _name_each_series_once(figure: go.Figure) -> None:
-    """Give each trace name one legend entry, on the first trace with it.
+    """Give each legend group one legend entry, on the first trace in it.
 
-    A series or a curve is drawn in many panels under one name. Its first
-    trace gets the legend entry and the others none, and since they share a
-    legend group the entry shows and hides them all. A trace that was built
-    without a legend entry stays without one.
+    A series or a curve is drawn in many panels in one legend group. Its
+    first trace gets the legend entry and the others none, and the entry
+    shows and hides them all. A trace that was built without a legend entry
+    stays without one.
 
     Args:
         figure: The figure, with all its traces added.
@@ -529,8 +655,8 @@ def _name_each_series_once(figure: go.Figure) -> None:
     for trace in figure.data:
         if trace.showlegend is False:
             continue
-        trace.showlegend = trace.name not in named
-        named.add(trace.name)
+        trace.showlegend = trace.legendgroup not in named
+        named.add(trace.legendgroup)
 
 
 def samples_pair_grid(
@@ -541,6 +667,7 @@ def samples_pair_grid(
     labels: Sequence[str],
     family: CopulaFamily,
     scale: CopulaPlotScale,
+    fixed: Sequence[tuple[str, float]] = (),
 ) -> go.Figure:
     """Build the samples view of k variables as a pair grid.
 
@@ -549,7 +676,8 @@ def samples_pair_grid(
     variable's density curve. Every scatter and curve is a ``go.Scattergl``
     when the pair panels hold more than ``_PlotPairGrid.WEBGL_POINTS`` points
     together (n times the k(k - 1)/2 pair panels), and a ``go.Scatter``
-    otherwise. The figure has no color bar, and it isn't displayed.
+    otherwise. One variable is a single panel: its histogram under its curve.
+    The figure has no color bar, and it isn't displayed.
 
     Args:
         samples: The samples, shape (n, k) and float64: one row per sample
@@ -560,10 +688,14 @@ def samples_pair_grid(
         labels: The variables' labels, k strings.
         family: The copula family the title names.
         scale: The scale the title names.
+        fixed: A scenario's fixed variables, which the grid doesn't show, as
+            (label, value) pairs. They change only the title. Empty for a
+            joint model.
 
     Returns:
         A new figure whose title holds the fixed phrases of the samples view,
-        the family and the scale.
+        the family and the scale, and then each fixed variable, in the order
+        given, as ``label = value`` with the value to 6 significant digits.
 
     Example:
         >>> import numpy as np
@@ -583,11 +715,22 @@ def samples_pair_grid(
         ['Histogram', 'Scatter', 'Scatter', 'Histogram', 'Scatter']
         >>> [trace.name for trace in figure.data if trace.showlegend]
         ['density', 'model']
+        >>> _figures.samples_pair_grid(
+        ...     samples=np.array([[0.2], [0.5], [0.7]]),
+        ...     curve_x=np.array([[0.0, 1.0]]),
+        ...     curve_density=np.ones((1, 2)),
+        ...     labels=["cost"],
+        ...     family=CopulaFamily.STUDENT_T,
+        ...     scale=CopulaPlotScale.DATA,
+        ...     fixed=[("weeks", 14.0)],
+        ... ).layout.title.text
+        "Samples: Student-t copula, variables' own scales; weeks = 14"
     """
     num_samples, num_variables = samples.shape
     num_pairs = num_variables * (num_variables - 1) // 2
     scatter_type = _scatter_type(num_samples * num_pairs)
-    figure = _pair_grid(labels, _title(CopulaPlotOptions.SAMPLES, family, scale))
+    title = _title(CopulaPlotOptions.SAMPLES, family, scale) + _fixed_statement(fixed)
+    figure = _pair_grid(labels, title)
     _title_diagonal_axes(figure, num_variables, _DENSITY_AXIS_TITLE)
     for row, column in _panels(num_variables):
         x = samples[:, column]
@@ -710,6 +853,320 @@ def exact_pair_grid(
         "colorbar": {"title": {"text": _VIEW_PHRASES[view]}},
     }
     figure.update_layout({_COLOR_AXIS: color_axis}, legend=_LEGEND_IN_EMPTY_CORNER)
+    _name_each_series_once(figure)
+    return figure
+
+
+def _scenario_panel(variable: int) -> tuple[int, int]:
+    """Return where a variable's panel is in a scenario's curve figure.
+
+    Args:
+        variable: The variable's position among the plotted variables.
+
+    Returns:
+        The panel's row and column, counted from 0 at the top left: the
+        panels fill rows of ``_PlotScenarios.SCENARIO_COLUMNS``, each from the
+        left.
+
+    Example:
+        >>> _scenario_panel(5)
+        (1, 1)
+    """
+    return divmod(variable, _PlotScenarios.SCENARIO_COLUMNS.value)
+
+
+def _scenario_grid(labels: Sequence[str], number: str, title: str) -> go.Figure:
+    """Build the empty wrapped grid of a scenario's curve figure.
+
+    Variable i's panel is in row i // C and column i % C, counted from 0 at
+    the top left, where C is ``_PlotScenarios.SCENARIO_COLUMNS``. The last row
+    has no panel after the last variable's.
+
+    Args:
+        labels: The variables' labels, k strings.
+        number: The name of the number the curves plot, which titles every
+            panel's vertical axis.
+        title: The figure's title.
+
+    Returns:
+        A figure with no trace and one panel per variable, whose horizontal
+        axis is titled with the variable's label.
+
+    Example:
+        >>> figure = _scenario_grid(["cost", "weeks"], "density", "A title")
+        >>> figure.layout.xaxis2.title.text, figure.layout.yaxis2.title.text
+        ('weeks', 'density')
+    """
+    num_variables = len(labels)
+    across = min(num_variables, _PlotScenarios.SCENARIO_COLUMNS.value)
+    num_rows = -(-num_variables // across)
+    specs = [
+        [
+            {} if row * across + column < num_variables else None
+            for column in range(across)
+        ]
+        for row in range(num_rows)
+    ]
+    figure = make_subplots(rows=num_rows, cols=across, specs=specs)
+    for variable, label in enumerate(labels):
+        row, column = _scenario_panel(variable)
+        cell = {"row": row + 1, "col": column + 1}
+        figure.update_xaxes(title_text=label, **cell)
+        figure.update_yaxes(title_text=number, **cell)
+    figure.update_layout(title_text=title)
+    return figure
+
+
+def _scenario_series(names: Sequence[str]) -> list[_Series]:
+    """Give each scenario of a batch its legend group and line style.
+
+    Args:
+        names: The scenarios' names, in the batch's order.
+
+    Returns:
+        Each scenario's series, styled and grouped by its position.
+
+    Example:
+        >>> _scenario_series(["low", "low"])[1]
+        _Series(name='low', group='scenario 1', color='#D55E00', dash='dot')
+    """
+    styles = _SCENARIO_LINE_STYLES.by_position
+    return [
+        _Series(name, _SCENARIO_GROUP.format(position=position), *styles[position])
+        for position, name in enumerate(names)
+    ]
+
+
+def _series_line(
+    x: Sequence[float] | np.ndarray,
+    y: Sequence[float] | np.ndarray,
+    *,
+    series: _Series,
+    hover: str,
+) -> go.Scatter:
+    """Build one line of a series in a scenario's curve figure.
+
+    Args:
+        x: The line's horizontal positions.
+        y: The line's heights.
+        series: The series' name, legend group and line.
+        hover: The line's hover template.
+
+    Returns:
+        The trace, with every point as given.
+    """
+    return go.Scatter(
+        x=x,
+        y=y,
+        mode="lines",
+        name=series.name,
+        legendgroup=series.group,
+        line={"color": series.color, "dash": series.dash},
+        hovertemplate=hover,
+    )
+
+
+def _curve_hover(panel: _CurvePanel, name: str) -> str:
+    """Return a curve's hover template in a scenario's curve figure.
+
+    Args:
+        panel: The variable's label and the name of the plotted number.
+        name: The curve's name.
+
+    Returns:
+        The variable's label and value, the plotted number under its name,
+        and the curve's name.
+
+    Example:
+        >>> _curve_hover(_CurvePanel("cost", "density", np.ones(2)), "marginal")
+        'cost: %{x}<br>density: %{y}<extra>marginal</extra>'
+    """
+    return f"{panel.label}: %{{x}}<br>{panel.number}: %{{y}}<extra>{name}</extra>"
+
+
+def _marked_values(mode: int, lower: float, upper: float) -> list[float]:
+    """List where a scenario marks a variable's panel.
+
+    Args:
+        mode: How the scenario conditions the variable, a ``ConditionMode``
+            value.
+        lower: The fixed value of an ``EQUAL`` variable, or an interval's
+            lower end.
+        upper: An interval's upper end.
+
+    Returns:
+        The fixed value of an ``EQUAL`` variable, the finite ends of an
+        ``INTERVAL`` variable, lower first, and nothing for a ``FREE`` one.
+
+    Example:
+        >>> _marked_values(ConditionMode.INTERVAL.value, -np.inf, 12.0)
+        [12.0]
+        >>> _marked_values(ConditionMode.FREE.value, 1.0, 2.0)
+        []
+    """
+    if mode == ConditionMode.EQUAL:
+        return [lower]
+    if mode == ConditionMode.INTERVAL:
+        return [end for end in (lower, upper) if np.isfinite(end)]
+    return []
+
+
+def _scenario_lines(
+    curve: tuple[np.ndarray, np.ndarray],
+    condition: tuple[int, float, float],
+    *,
+    panel: _CurvePanel,
+    series: _Series,
+) -> list[go.Scatter]:
+    """Build one scenario's curve and marks in a variable's panel.
+
+    A mark is a vertical line from the lowest to the highest point of the
+    marginal's curve and the scenario's own curve in the panel, so it doesn't
+    depend on the other scenarios of a batch.
+
+    Args:
+        curve: The scenario's curve, as its horizontal positions and heights.
+            Ignored for an ``EQUAL`` variable, which has no curve.
+        condition: The variable's ``ConditionMode`` value and its lower and
+            upper entries, as the scenario stores them.
+        panel: What every line of the panel shares.
+        series: The scenario's series.
+
+    Returns:
+        The scenario's curve, unless the variable is ``EQUAL``, and then a
+        mark at each value ``_marked_values`` lists.
+    """
+    mode, lower, upper = condition
+    lines = []
+    heights = [panel.marginal_y]
+    if mode != ConditionMode.EQUAL:
+        x, y = curve
+        lines.append(
+            _series_line(x, y, series=series, hover=_curve_hover(panel, series.name))
+        )
+        heights.append(y)
+    span = [float(min(map(np.min, heights))), float(max(map(np.max, heights)))]
+    mark_hover = f"{panel.label}: %{{x}}<extra>{series.name}</extra>"
+    lines.extend(
+        _series_line([value, value], span, series=series, hover=mark_hover)
+        for value in _marked_values(mode, lower, upper)
+    )
+    return lines
+
+
+def scenario_curves(
+    *,
+    view: CopulaPlotOptions,
+    marginal_x: np.ndarray,
+    marginal_y: np.ndarray,
+    conditional_x: np.ndarray,
+    conditional_y: np.ndarray,
+    modes: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    labels: Sequence[str],
+    family: CopulaFamily,
+    scenario_labels: Sequence[str] | None = None,
+) -> go.Figure:
+    """Build the density, cumulative or survival view of S scenarios' variables.
+
+    One panel per variable, ``_PlotScenarios.SCENARIO_COLUMNS`` across and as
+    many rows as needed, filled row by row from the top left. A panel shows
+    the variable's marginal curve and then each scenario's lines, scenario by
+    scenario: for a ``FREE`` variable its conditional curve, for an
+    ``INTERVAL`` variable that curve and a vertical mark at each finite end,
+    and for an ``EQUAL`` variable a mark at the value and no curve. A mark
+    spans the marginal's curve and the scenario's own, so a scenario of a
+    batch is drawn as it is drawn alone. Every line is a ``go.Scatter``. The
+    marginal is solid gray, and each scenario has the color and dash style of
+    its position in the batch, a single scenario position 0's, on its curves
+    and marks alike. The legend has one entry for the marginal and one per
+    scenario, each showing and hiding all its lines. The figure has no color
+    bar, and it isn't displayed.
+
+    Args:
+        view: The plot type: ``PDF``, ``CDF`` or ``SF``.
+        marginal_x: Each variable's values along its marginal curve, shape
+            (k, P) and float64.
+        marginal_y: The marginal's density, cumulative or survival probability
+            at ``marginal_x``, shape (k, P).
+        conditional_x: Each scenario's values along each variable's
+            conditional curve, shape (S, k, P). A single scenario keeps the
+            leading axis, of length 1.
+        conditional_y: The conditional density, cumulative or survival
+            probability at ``conditional_x``, shape (S, k, P).
+        modes: Each scenario's ``ConditionMode`` value of each variable,
+            shape (S, k).
+        lower: The fixed value of an ``EQUAL`` variable and the lower end of
+            an ``INTERVAL`` one, shape (S, k).
+        upper: The upper end of an ``INTERVAL`` variable, shape (S, k).
+        labels: The variables' labels, k strings.
+        family: The copula family the title names.
+        scenario_labels: The scenarios' names, S strings, or None for a
+            single scenario, which is named "conditional".
+
+    Returns:
+        A new figure whose title holds the fixed phrases of the view, the
+        family and the variables' own scales.
+
+    Example:
+        >>> import numpy as np
+        >>> from metalog_jax.copula import _figures
+        >>> from metalog_jax.copula.enums import (
+        ...     ConditionMode,
+        ...     CopulaFamily,
+        ...     CopulaPlotOptions,
+        ... )
+        >>> free, equal = ConditionMode.FREE.value, ConditionMode.EQUAL.value
+        >>> figure = _figures.scenario_curves(
+        ...     view=CopulaPlotOptions.CDF,
+        ...     marginal_x=np.array([[0.0, 1.0], [0.0, 1.0]]),
+        ...     marginal_y=np.array([[0.1, 0.9], [0.1, 0.9]]),
+        ...     conditional_x=np.array([[[0.2, 0.8], [0.0, 1.0]]]),
+        ...     conditional_y=np.array([[[0.1, 0.9], [0.1, 0.9]]]),
+        ...     modes=np.array([[free, equal]]),
+        ...     lower=np.array([[0.0, 0.5]]),
+        ...     upper=np.array([[0.0, 0.0]]),
+        ...     labels=["cost", "weeks"],
+        ...     family=CopulaFamily.STUDENT_T,
+        ... )
+        >>> figure.layout.title.text
+        "Cumulative probability: Student-t copula, variables' own scales"
+        >>> [trace.name for trace in figure.data]
+        ['marginal', 'conditional', 'marginal', 'conditional']
+        >>> [trace.line.dash for trace in figure.data[:2]]
+        ['solid', 'dash']
+        >>> figure.data[3].x
+        (0.5, 0.5)
+    """
+    names = [_LONE_SCENARIO_NAME] if scenario_labels is None else scenario_labels
+    number = _SURFACE_STYLES[view].curve.name
+    title = _title(view, family, CopulaPlotScale.DATA)
+    figure = _scenario_grid(labels, number, title)
+    color, dash = _SCENARIO_LINE_STYLES.marginal
+    marginal = _Series(_MARGINAL_NAME, _MARGINAL_GROUP, color, dash)
+    batch = list(enumerate(_scenario_series(names)))
+    for variable, label in enumerate(labels):
+        panel = _CurvePanel(label, number, marginal_y[variable])
+        hover = _curve_hover(panel, marginal.name)
+        lines = [
+            _series_line(
+                marginal_x[variable], panel.marginal_y, series=marginal, hover=hover
+            )
+        ]
+        for scenario, series in batch:
+            curve = (
+                conditional_x[scenario, variable],
+                conditional_y[scenario, variable],
+            )
+            condition = (
+                int(modes[scenario, variable]),
+                float(lower[scenario, variable]),
+                float(upper[scenario, variable]),
+            )
+            lines += _scenario_lines(curve, condition, panel=panel, series=series)
+        row, column = _scenario_panel(variable)
+        figure.add_traces(lines, rows=row + 1, cols=column + 1)
     _name_each_series_once(figure)
     return figure
 
