@@ -55,13 +55,30 @@ The kernels under test:
   the grid lines' values are traced, so every pair of every model shares one
   compiled function per resolution.
 
+- ``student_t_dependence(correlation, variables)`` is Kendall's tau of every
+  pair of the chosen variables of a Student-t copula: (2/pi) arcsin(rho), with
+  rho the pair's entry of ``correlation``, the model's whole (d, d) float64
+  correlation matrix. ``variables`` is a tuple of k distinct column indexes.
+  The result is a (k, k) float64 array whose entry [a, b] belongs to
+  variables[a] and variables[b]: exactly symmetric, with a diagonal of
+  exactly 1.
+- ``empirical_beta_dependence(ranks, num_rows, variables)`` is Kendall's tau-b
+  of every pair of the chosen columns of an empirical beta copula's ranks.
+  ``ranks`` is the model's whole (n_pad, d) float64 matrix of padded average
+  ranks, ``num_rows`` the true row count n and ``variables`` a tuple of k
+  distinct column indexes. The result is laid out as
+  ``student_t_dependence``'s: (k, k) float64, exactly symmetric, with a
+  diagonal of exactly 1.
+
 For the empirical beta kernels n_pad, the number of plotted variables and the
 number of grid lines are static and the true row count n is traced, so two row
 counts in one power-of-two band run through one compiled function. Their
 references are the row-by-row means of ``scipy.special.betainc`` and
 ``betaincc``. The bivariate t grid's references are the Dunnett-Sobel closed
 form at an integer ``df`` and ``scipy.integrate.dblquad`` of the pair's density
-at any ``df`` of at least 1. All are in ``tests/unit/copula/reference.py``. The
+at any ``df`` of at least 1. The dependence values' references are
+(2/pi) arcsin(rho) in NumPy and ``scipy.stats.kendalltau``, one pair of
+columns at a time. All are in ``tests/unit/copula/reference.py``. The
 grid lines are those of a pair panel at the default resolution, unless a test
 says otherwise: the probabilities that split ``_PlotCurve.WINDOW`` into
 ``_PlotResolution.RESOLUTION`` equal steps, ends included.
@@ -885,6 +902,236 @@ def _t_model() -> StudentTMetalogCopula:
     )
 
 
+# A Student-t dependence value is (2/pi) arcsin of one stored number, and an
+# empirical beta one is a ratio of exact integer counts of pairs of rows, so
+# the kernel and the reference differ only by the rounding of an arcsine, or of
+# a division and two square roots: a few units of 1e-16. 1e-12 allows that and
+# nothing else: a pair read from the wrong columns, tau-a in place of tau-b or
+# a padded row counted as a real one moves a value by 1e-3 or more.
+_DEPENDENCE_ATOL = 1e-12
+
+# Two variables, the most a pair grid draws, and the design-scale 20.
+_DEPENDENCE_COLUMN_COUNTS = (2, 12, 20)
+
+# Selections that drop columns and don't keep their order, by column count.
+_DEPENDENCE_SELECTIONS = {2: (1, 0), 12: (7, 0, 3), 20: (19, 4, 11, 0)}
+
+# The smallest row count and one in a larger power-of-two band.
+_DEPENDENCE_ROW_COUNTS = (50, 5_000)
+
+# Correlations next to the ends of the arcsine's domain, where it is steepest.
+_T_DEPENDENCES = (*_DEPENDENCES, ("nearly_one", 0.999), ("nearly_minus_one", -0.999))
+
+# A second Student-t correlation's strength, for the compilation count.
+_OTHER_STRENGTH = 0.3
+
+
+class _DependenceCase(NamedTuple):
+    """One dataset the empirical beta dependence values are checked on.
+
+    Attributes:
+        num_columns: The number of columns d.
+        dependence: The correlation of the data's first two columns.
+        num_rows: The number of rows n.
+        ties: Whether the data is rounded to whole numbers, which leaves about
+            7 distinct values a column, so a large share of the pairs of rows
+            is tied in a column.
+    """
+
+    num_columns: int
+    dependence: float
+    num_rows: int
+    ties: bool
+
+
+def _t_dependence_kernel() -> Callable[..., Any]:
+    """Return the Student-t dependence kernel, importing its module on first use.
+
+    Returns:
+        Callable[..., Any]: ``_plot_kernels.student_t_dependence``.
+    """
+    module = importlib.import_module("metalog_jax.copula._plot_kernels")
+    return module.student_t_dependence
+
+
+def _beta_dependence_kernel() -> Callable[..., Any]:
+    """Return the empirical beta dependence kernel, importing its module on first use.
+
+    Returns:
+        Callable[..., Any]: ``_plot_kernels.empirical_beta_dependence``.
+    """
+    module = importlib.import_module("metalog_jax.copula._plot_kernels")
+    return module.empirical_beta_dependence
+
+
+def _factor_correlation(num_columns: int, dependence: float) -> np.ndarray:
+    """A one-factor correlation matrix whose pairs all differ.
+
+    Entry [i, j] is a_i a_j off the diagonal, with
+    a_j = sign_j sqrt(|rho|) (1 - j / (2 d)) and rho the dependence. Every
+    sign is +1 when rho is positive. When it is negative the signs alternate,
+    so the matrix has entries of both signs. The loadings shrink along the
+    columns, so no two pairs of a row share a value and a column read from the
+    wrong place shows.
+
+    Args:
+        num_columns: The number of variables d.
+        dependence: rho, the correlation the first pair is close to.
+
+    Returns:
+        np.ndarray: The (d, d) float64 matrix, exactly symmetric with a
+        diagonal of exactly 1.
+    """
+    columns = np.arange(num_columns)
+    signs = np.where((columns % 2 == 1) & (dependence < 0.0), -1.0, 1.0)
+    loadings = signs * np.sqrt(abs(dependence)) * (1.0 - columns / (2 * num_columns))
+    correlation = np.outer(loadings, loadings)
+    np.fill_diagonal(correlation, 1.0)
+    return correlation
+
+
+def _arcsine_tau(correlation: np.ndarray) -> np.ndarray:
+    """Kendall's tau of an elliptical copula's pairs, (2/pi) arcsin(rho).
+
+    Args:
+        correlation: Correlations rho, of any shape.
+
+    Returns:
+        np.ndarray: The values of tau, in the same shape.
+    """
+    return 2.0 / np.pi * np.arcsin(correlation)
+
+
+def _all_columns(num_columns: int) -> tuple[int, ...]:
+    """The selection of every column, in the model's order.
+
+    Args:
+        num_columns: The number of columns d.
+
+    Returns:
+        tuple[int, ...]: 0 to d - 1.
+    """
+    return tuple(range(num_columns))
+
+
+def _t_dependence_cases() -> list[tuple[str, int, float]]:
+    """Every column count with every correlation strength.
+
+    Returns:
+        list[tuple[str, int, float]]: (name, num_columns, dependence) named
+        parameters.
+    """
+    return [
+        (f"d{num_columns}_{name}", num_columns, dependence)
+        for num_columns in _DEPENDENCE_COLUMN_COUNTS
+        for name, dependence in _T_DEPENDENCES
+    ]
+
+
+@functools.cache
+def _dependence_ranks(case: _DependenceCase) -> np.ndarray:
+    """Average ranks of a case's data, unpadded.
+
+    Args:
+        case: The dataset.
+
+    Returns:
+        np.ndarray: scipy's average ranks, column by column, (n, d).
+    """
+    tie_free = _PairCase(case.num_columns, case.dependence, case.num_rows, ties=False)
+    data = _pair_data(tie_free)
+    return stats.rankdata(np.round(data) if case.ties else data, axis=0)
+
+
+def _reference_tau_b(columns: np.ndarray) -> np.ndarray:
+    """Kendall's tau-b of every pair of columns, one scipy call a pair.
+
+    Args:
+        columns: The (n, d) data or average ranks.
+
+    Returns:
+        np.ndarray: The (d, d) matrix, with 1 on the diagonal.
+    """
+    num_columns = columns.shape[1]
+    tau = np.eye(num_columns)
+    for first, second in itertools.combinations(range(num_columns), 2):
+        value = reference.kendall_tau_b(columns[:, first], columns[:, second])
+        tau[first, second] = tau[second, first] = value
+    return tau
+
+
+@functools.cache
+def _reference_dependence(case: _DependenceCase) -> np.ndarray:
+    """The reference tau-b matrix of every column of a case.
+
+    Args:
+        case: The dataset.
+
+    Returns:
+        np.ndarray: The (d, d) matrix.
+    """
+    return _reference_tau_b(_dependence_ranks(case))
+
+
+def _beta_dependence(case: _DependenceCase, variables: tuple[int, ...]) -> np.ndarray:
+    """The kernel's tau-b matrix of a case's chosen columns.
+
+    Args:
+        case: The dataset.
+        variables: The chosen columns.
+
+    Returns:
+        np.ndarray: The kernel's result as a NumPy array.
+    """
+    kernel = _beta_dependence_kernel()
+    ranks = _pad(_dependence_ranks(case))
+    return np.asarray(kernel(ranks, case.num_rows, variables))
+
+
+def _dependence_case_name(case: _DependenceCase, dependence_name: str) -> str:
+    """The name of a dataset's named parameter.
+
+    Args:
+        case: The dataset.
+        dependence_name: The name of its dependence.
+
+    Returns:
+        str: The column count, dependence, row count and whether it has ties.
+    """
+    ties = "tied" if case.ties else "tie_free"
+    return f"d{case.num_columns}_{dependence_name}_n{case.num_rows}_{ties}"
+
+
+def _dependence_cases() -> list[tuple[str, _DependenceCase]]:
+    """Every column count, dependence and row count, with and without ties.
+
+    Returns:
+        list[tuple[str, _DependenceCase]]: (name, case) named parameters.
+    """
+    cases = [
+        (name, _DependenceCase(num_columns, dependence, num_rows, ties))
+        for num_columns in _DEPENDENCE_COLUMN_COUNTS
+        for name, dependence in _DEPENDENCES
+        for num_rows in _DEPENDENCE_ROW_COUNTS
+        for ties in (False, True)
+    ]
+    return [(_dependence_case_name(case, name), case) for name, case in cases]
+
+
+def _selection_cases() -> list[tuple[str, _DependenceCase]]:
+    """A tied and a tie-free dataset of mixed signs for every column count.
+
+    Returns:
+        list[tuple[str, _DependenceCase]]: (name, case) named parameters.
+    """
+    cases = [
+        _DependenceCase(num_columns, -0.6, _DEPENDENCE_ROW_COUNTS[0], ties)
+        for num_columns in _DEPENDENCE_COLUMN_COUNTS
+        for ties in (False, True)
+    ]
+    return [(_dependence_case_name(case, "negative"), case) for case in cases]
+
+
 class EmpiricalBetaMarginTest(parameterized.TestCase):
     """The empirical beta copula's one-variable margin at the grid lines."""
 
@@ -1331,6 +1578,151 @@ class BivariateTGridTest(parameterized.TestCase):
             (-0.95, 5.0, lines),
             (0.3, 25.2, lines),
             (0.3, 5.0, other_lines),
+        )
+        messages = _record_jax_log(self)
+
+        kernel(*inputs[0])
+        with jax.log_compiles():
+            for arguments in inputs[1:]:
+                kernel(*arguments)
+
+        compiled = [m for m in messages if m.startswith(_COMPILE_MESSAGE)]
+        self.assertEqual(compiled, [])
+
+
+class DependenceTest(parameterized.TestCase):
+    """Kendall's tau of every pair of chosen variables, for both families."""
+
+    def _assert_tau_matrix(self, tau: np.ndarray, size: int) -> None:
+        """Assert that a result is a matrix of Kendall's tau values.
+
+        A figure's lower triangle must mirror its upper one and a variable's
+        tau with itself is 1 by definition, so both are compared exactly, not
+        within a tolerance.
+
+        Args:
+            tau: The kernel's result.
+            size: The number of chosen variables k.
+        """
+        self.assertEqual(tau.dtype, np.float64)
+        self.assertEqual(tau.shape, (size, size))
+        np.testing.assert_array_equal(tau, tau.T)
+        np.testing.assert_array_equal(np.diag(tau), np.ones(size))
+        self.assertTrue(np.all((tau >= -1.0) & (tau <= 1.0)))
+
+    @parameterized.named_parameters(*_t_dependence_cases())
+    def test_student_t_values_match_arcsine(
+        self, num_columns: int, dependence: float
+    ) -> None:
+        """Every pair's value is (2/pi) arcsin of the pair's correlation."""
+        correlation = _factor_correlation(num_columns, dependence)
+        kernel = _t_dependence_kernel()
+        actual = np.asarray(kernel(correlation, _all_columns(num_columns)))
+        self._assert_tau_matrix(actual, num_columns)
+        np.testing.assert_allclose(
+            actual, _arcsine_tau(correlation), rtol=0.0, atol=_DEPENDENCE_ATOL
+        )
+        # tau has the sign of the correlation, and is 0 exactly where it is.
+        np.testing.assert_array_equal(np.sign(actual), np.sign(correlation))
+
+    @parameterized.named_parameters(*_t_dependence_cases())
+    def test_student_t_selection_keeps_its_order(
+        self, num_columns: int, dependence: float
+    ) -> None:
+        """A selection's matrix holds its variables' pairs, in its order."""
+        correlation = _factor_correlation(num_columns, dependence)
+        variables = _DEPENDENCE_SELECTIONS[num_columns]
+        kernel = _t_dependence_kernel()
+        actual = np.asarray(kernel(correlation, variables))
+        expected = _arcsine_tau(correlation[np.ix_(variables, variables)])
+        self._assert_tau_matrix(actual, len(variables))
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=_DEPENDENCE_ATOL)
+
+    def test_student_t_values_come_from_a_model_correlation(self) -> None:
+        """A model's stored correlation gives the model's pairs' values."""
+        model = _t_model()
+        kernel = _t_dependence_kernel()
+        actual = np.asarray(kernel(model.correlation, _all_columns(model.dim)))
+        expected = _arcsine_tau(np.array(_T_MODEL_CORRELATION))
+        self._assert_tau_matrix(actual, model.dim)
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=_DEPENDENCE_ATOL)
+
+    def test_student_t_new_values_compile_nothing(self) -> None:
+        """A new correlation or selection of the same size reuses the compilation."""
+        kernel = _t_dependence_kernel()
+        num_columns = _DEPENDENCE_COLUMN_COUNTS[1]
+        variables = _DEPENDENCE_SELECTIONS[num_columns]
+        correlation = _factor_correlation(num_columns, -0.6)
+        inputs = (
+            (correlation, variables),
+            (_factor_correlation(num_columns, _OTHER_STRENGTH), variables),
+            (correlation, variables[::-1]),
+        )
+        messages = _record_jax_log(self)
+
+        kernel(*inputs[0])
+        with jax.log_compiles():
+            for arguments in inputs[1:]:
+                kernel(*arguments)
+
+        compiled = [m for m in messages if m.startswith(_COMPILE_MESSAGE)]
+        self.assertEqual(compiled, [])
+
+    @parameterized.named_parameters(*_dependence_cases())
+    def test_empirical_beta_values_match_reference(self, case: _DependenceCase) -> None:
+        """Every pair's value is scipy's tau-b of the two rank columns."""
+        ranks = _dependence_ranks(case)
+        actual = _beta_dependence(case, _all_columns(case.num_columns))
+        # Only the tied fixtures exercise half ranks, and theirs are heavy: a
+        # column has fewer distinct ranks than a fifth of its rows.
+        self.assertEqual(bool(np.any(ranks % 1 == 0.5)), case.ties)
+        if case.ties:
+            self.assertLess(np.unique(ranks[:, 0]).size, case.num_rows / 5)
+        self._assert_tau_matrix(actual, case.num_columns)
+        np.testing.assert_allclose(
+            actual, _reference_dependence(case), rtol=0.0, atol=_DEPENDENCE_ATOL
+        )
+
+    @parameterized.named_parameters(*_selection_cases())
+    def test_empirical_beta_selection_keeps_its_order(
+        self, case: _DependenceCase
+    ) -> None:
+        """A selection's matrix holds its columns' pairs, in its order."""
+        variables = _DEPENDENCE_SELECTIONS[case.num_columns]
+        actual = _beta_dependence(case, variables)
+        expected = _reference_dependence(case)[np.ix_(variables, variables)]
+        self._assert_tau_matrix(actual, len(variables))
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=_DEPENDENCE_ATOL)
+
+    def test_empirical_beta_values_come_from_a_model_ranks(self) -> None:
+        """A fitted model's stored ranks give the tau-b of the data it was fit to."""
+        model = _fitted_model()
+        kernel = _beta_dependence_kernel()
+        variables = _all_columns(model.dim)
+        actual = np.asarray(kernel(model.ranks, model.num_rows, variables))
+        data = _pair_data(_PairCase(model.dim, -0.6, _MODEL_ROW_COUNT, ties=False))
+        self._assert_tau_matrix(actual, model.dim)
+        # Ranking is increasing, so the ranks' tau-b is the data's.
+        np.testing.assert_allclose(
+            actual, _reference_tau_b(data), rtol=0.0, atol=_DEPENDENCE_ATOL
+        )
+
+    def test_empirical_beta_new_values_in_one_band_compile_nothing(self) -> None:
+        """New ranks, a new selection or a row count in the band reuse it."""
+        first, same_band = _BAND_ROW_COUNTS
+        self.assertEqual(padded_row_count(first), padded_row_count(same_band))
+        kernel = _beta_dependence_kernel()
+        num_columns = _DEPENDENCE_COLUMN_COUNTS[1]
+        variables = _DEPENDENCE_SELECTIONS[num_columns]
+        ranks, tied, more = (
+            _pad(_dependence_ranks(_DependenceCase(num_columns, 0.8, num_rows, ties)))
+            for num_rows, ties in ((first, False), (first, True), (same_band, False))
+        )
+        inputs = (
+            (ranks, first, variables),
+            (tied, first, variables),
+            (ranks, first, variables[::-1]),
+            (more, same_band, variables),
         )
         messages = _record_jax_log(self)
 
