@@ -1,7 +1,7 @@
 # Copyright: Travis Jefferies 2026
 """Tests for the plot kernels in metalog_jax.copula._plot_kernels.
 
-The kernel under test:
+The kernels under test:
 
 - ``empirical_beta_margin(ranks, num_rows, probabilities)`` is the empirical
   beta copula's one-variable cumulative margin of each plotted variable,
@@ -14,14 +14,34 @@ The kernel under test:
   probability is the difference of two neighboring values along a row, and the
   copula-scale density drawn on a diagonal panel is that difference over the
   grid spacing.
+- ``empirical_beta_pair_grid(ranks, num_rows, probabilities, *, row_tile=...)``
+  takes the same three arguments and returns every pair of plotted variables'
+  margin on the product of the grid lines, as an object with four float64
+  array attributes. With F_ri the CDF of Beta(R_ri, n + 1 - R_ri):
 
-n_pad and the number of grid lines are static and the true row count n is
-traced, so two row counts in one power-of-two band run through one compiled
-function. The reference is the mean over the rows of
-``scipy.special.betainc``, from ``tests/unit/copula/reference.py``. The grid
-lines are those of a pair panel at the default resolution: the probabilities
-that split ``_PlotCurve.WINDOW`` into ``_PlotResolution.RESOLUTION`` equal
-steps, ends included.
+  - ``cumulative``, (k, k, m, m): entry [i, j, a, b] is
+    (1/n) sum_r F_ri(u_a) F_rj(u_b), the probability that variable i is at or
+    below grid line a and variable j at or below grid line b.
+  - ``survival``, (k, k, m, m): (1/n) sum_r (1 - F_ri(u_a)) (1 - F_rj(u_b)),
+    the probability that both exceed their grid lines.
+  - ``cell_probability``, (k, k, m - 1, m - 1): entry [i, j, a, b] is the
+    probability of the cell between grid lines a and a + 1 of variable i and b
+    and b + 1 of variable j: the second difference of ``cumulative``, floored
+    at 0.
+  - ``margin``, (k, m): what ``empirical_beta_margin`` returns.
+
+  Entry [i, i] is a variable paired with itself, not its margin. The keyword
+  ``row_tile`` is the static number of rows the kernel sums at a time,
+  ``_PlotKernel.ROW_TILE`` unless given; at or above n_pad it makes the kernel
+  sum every row in one tile.
+
+n_pad, the number of plotted variables and the number of grid lines are static
+and the true row count n is traced, so two row counts in one power-of-two band
+run through one compiled function. The references are the row-by-row means of
+``scipy.special.betainc`` and ``betaincc``, from
+``tests/unit/copula/reference.py``. The grid lines are those of a pair panel at
+the default resolution: the probabilities that split ``_PlotCurve.WINDOW`` into
+``_PlotResolution.RESOLUTION`` equal steps, ends included.
 
 The kernel module is imported inside a helper, so this module still collects
 while the kernel module doesn't exist.
@@ -29,17 +49,22 @@ while the kernel module doesn't exist.
 
 import functools
 import importlib
+import itertools
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
 from scipy import stats
 
+from metalog_jax.base import MetalogBoundedness, MetalogFitMethod, MetalogParameters
 from metalog_jax.copula._ranks import pad_rows, padded_row_count
-from metalog_jax.copula.enums import _PlotCurve, _PlotResolution
+from metalog_jax.copula.base import MetalogCopula
+from metalog_jax.copula.enums import _PlotCurve, _PlotKernel, _PlotResolution
+from metalog_jax.copula.fit import fit_copula
 from tests.unit.copula import reference
 
 # The margin is a mean over the rows of I_u(R, n + 1 - R). The copula's rank
@@ -68,6 +93,76 @@ _ROW_COUNTS = (50, 5_000, 100_000)
 _BAND_ROW_COUNTS = (5_000, 6_000)
 
 _COMPILE_MESSAGE = "Compiling "
+
+# A pair value is a mean over the rows of a product of two beta CDFs, or of two
+# of their complements. The rank lattice gives each factor within a relative
+# 1e-10 of scipy's, so a product is within a relative 2e-10 and, at worst, a
+# pair value within an absolute 2e-10: above this tolerance. The tolerance
+# therefore rests on the lattice's errors being smaller than their bound, which
+# is why the largest error measured over every case of
+# ``_pair_cases`` is recorded here.
+#
+# LARGEST MEASURED ERROR (absolute, against the row-by-row reference), to be
+# filled in by the change that adds the kernel:
+#     cumulative: <not yet measured>
+#     survival:   <not yet measured>
+_PAIR_ATOL = 1e-10
+
+# In the upper tail a joint exceedance probability is far below 1, and
+# 1 - F_i - F_j + F_ij would leave it with the rounding error of numbers near
+# 1: an absolute 1e-16, a relative error of 1e-6 or worse for the values of the
+# negatively dependent cases. Each complement comes from the lattice within a
+# relative 1e-10, so a product of two, and a mean of such products, is within a
+# relative 2e-10.
+_UPPER_TAIL_RTOL = 2e-10
+
+# What the rank lattice drops outside its window is below 1e-30 a factor, so
+# an exceedance probability this small is compared absolutely.
+_UPPER_TAIL_ATOL = 1e-28
+
+# The grid lines at or above 0.9: the upper tail of both variables.
+_UPPER_TAIL_START = 0.9
+
+# A cell's probability combines four cumulative values, each within an absolute
+# 2e-10 of the reference at worst, so it is within 8e-10: inside 1e-8. The
+# floor at 0 moves a cell by no more than that.
+_CELL_ATOL = 1e-8
+
+# A panel's cells telescope to its cumulative values at the window's four
+# corners, so the two differ by rounding and by what the floor at 0 removed,
+# far inside 1e-6. A cell dropped or counted twice moves the sum by about
+# 1e-3, a cell's typical probability.
+_CELL_SUM_ATOL = 1e-6
+
+# Two orders of the same handful of additions of numbers no larger than 1
+# differ by a few units of 1e-16. 1e-14 allows that and nothing else.
+_ROUNDING_ATOL = 1e-14
+
+# Summing the rows in one tile or in several changes only the order of the
+# additions of a mean of numbers no larger than 1: about 1e-16. 1e-13 allows
+# that; a row dropped, masked wrongly or counted twice at a tile's edge moves
+# a value by about 1/n, 2e-4 here.
+_TILE_ATOL = 1e-13
+
+# Neighboring values along a grid axis may step the wrong way by the absolute
+# tolerance of the values themselves, 1e-10, and no more.
+_MONOTONE_ATOL = 1e-10
+
+_PAIR_COLUMN_COUNTS = (2, 4)
+
+# The correlation of the data's first two columns: independent columns, a
+# strong positive and a moderate negative dependence.
+_DEPENDENCES = (("independent", 0.0), ("positive", 0.8), ("negative", -0.6))
+
+# The fitted model the pair grid is checked against: 4 columns and 300 rows.
+_MODEL_ROW_COUNT = 300
+_MODEL_IDS = (101, 205, 330, 412)
+_MODEL_SUPPORT = (-10.0, 10.0)
+# A value above every marginal's support, where its CDF is 1.
+_ABOVE_SUPPORT = 11.0
+
+# A second window of grid lines, with as many lines as the first.
+_OTHER_WINDOW = (0.01, 0.99)
 
 
 def _margin_kernel() -> Callable[..., Any]:
@@ -167,6 +262,270 @@ def _reference_cases() -> list[tuple[str, int, bool]]:
     ]
 
 
+class _PairCase(NamedTuple):
+    """One dataset the pair grid is checked on.
+
+    Attributes:
+        num_columns: The number of columns d, all of them plotted.
+        dependence: The correlation of the first two columns.
+        num_rows: The number of rows n.
+        ties: Whether the data is rounded so that it has ties.
+    """
+
+    num_columns: int
+    dependence: float
+    num_rows: int
+    ties: bool
+
+
+class _PairGrid(NamedTuple):
+    """The pair-grid kernel's result as NumPy arrays.
+
+    Attributes:
+        cumulative: (k, k, m, m) cumulative probabilities.
+        survival: (k, k, m, m) joint exceedance probabilities.
+        cell_probability: (k, k, m - 1, m - 1) cell probabilities.
+        margin: (k, m) one-variable cumulative margins.
+    """
+
+    cumulative: np.ndarray
+    survival: np.ndarray
+    cell_probability: np.ndarray
+    margin: np.ndarray
+
+
+def _pair_grid_kernel() -> Callable[..., Any]:
+    """Return the pair-grid kernel, importing its module on first use.
+
+    Returns:
+        Callable[..., Any]: ``_plot_kernels.empirical_beta_pair_grid``.
+    """
+    module = importlib.import_module("metalog_jax.copula._plot_kernels")
+    return module.empirical_beta_pair_grid
+
+
+def _as_numpy(result: Any) -> _PairGrid:
+    """Read the four arrays of a kernel result by their attribute names.
+
+    Args:
+        result: What the pair-grid kernel returned.
+
+    Returns:
+        _PairGrid: The arrays as NumPy arrays.
+    """
+    return _PairGrid(
+        np.asarray(result.cumulative),
+        np.asarray(result.survival),
+        np.asarray(result.cell_probability),
+        np.asarray(result.margin),
+    )
+
+
+@functools.cache
+def _pair_data(case: _PairCase) -> np.ndarray:
+    """Fixed data whose columns share one factor.
+
+    Column j is sign_j sqrt(|rho|) z + sqrt(1 - |rho|) e_j with z and the e_j
+    independent standard normals and rho the case's dependence. Every sign is
+    +1 when rho is positive. When it is negative the signs alternate, so
+    columns 0 and 1 have correlation rho and columns 0 and 2 have -rho.
+
+    Args:
+        case: The dataset's shape, dependence and whether it has ties.
+
+    Returns:
+        np.ndarray: The (n, d) data.
+    """
+    rng = np.random.default_rng(_SEED)
+    shared = rng.standard_normal((case.num_rows, 1))
+    noise = rng.standard_normal((case.num_rows, case.num_columns))
+    odd_column = np.arange(case.num_columns) % 2 == 1
+    signs = np.where(odd_column & (case.dependence < 0.0), -1.0, 1.0)
+    strength = abs(case.dependence)
+    data = signs * np.sqrt(strength) * shared + np.sqrt(1.0 - strength) * noise
+    if case.ties:
+        data = np.round(data * _TIE_GRID) / _TIE_GRID
+    return data
+
+
+@functools.cache
+def _pair_ranks(case: _PairCase) -> np.ndarray:
+    """Average ranks of a case's data, unpadded.
+
+    Args:
+        case: The dataset.
+
+    Returns:
+        np.ndarray: scipy's average ranks, column by column, (n, d).
+    """
+    return stats.rankdata(_pair_data(case), axis=0)
+
+
+def _pad(ranks: np.ndarray) -> jax.Array:
+    """Pad ranks as a fitted model stores them.
+
+    Args:
+        ranks: The (n, k) average ranks.
+
+    Returns:
+        jax.Array: (n_pad, k) float64 ranks, real rows first, 0 in the padded
+        rows.
+    """
+    return pad_rows(ranks, padded_row_count(ranks.shape[0]))[0]
+
+
+@functools.cache
+def _reference_pair_grid(case: _PairCase) -> tuple[np.ndarray, np.ndarray]:
+    """The reference cumulative and survival values of a case, at the grid lines.
+
+    Args:
+        case: The dataset.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: ``cumulative`` and ``survival``, each
+        (d, d, G + 1, G + 1) and indexed as the kernel's.
+    """
+    return reference.empirical_beta_pair_grid(_pair_ranks(case), _grid_lines())
+
+
+@functools.cache
+def _pair_grid(case: _PairCase) -> _PairGrid:
+    """The kernel's pair grid of a case, at the grid lines.
+
+    Args:
+        case: The dataset.
+
+    Returns:
+        _PairGrid: The kernel's four arrays.
+    """
+    kernel = _pair_grid_kernel()
+    return _as_numpy(kernel(_pad(_pair_ranks(case)), case.num_rows, _grid_lines()))
+
+
+def _pair_cases() -> list[tuple[str, _PairCase]]:
+    """Every column count, dependence and row count, with and without ties.
+
+    Returns:
+        list[tuple[str, _PairCase]]: (name, case) named parameters.
+    """
+    return [
+        (
+            f"d{num_columns}_{name}_n{num_rows}_{'tied' if ties else 'tie_free'}",
+            _PairCase(num_columns, dependence, num_rows, ties),
+        )
+        for num_columns in _PAIR_COLUMN_COUNTS
+        for name, dependence in _DEPENDENCES
+        for num_rows in _ROW_COUNTS
+        for ties in (False, True)
+    ]
+
+
+def _second_differences(cumulative: np.ndarray) -> np.ndarray:
+    """Each cell's probability from the cumulative values at its four corners.
+
+    Args:
+        cumulative: (..., m, m) cumulative values on a product grid.
+
+    Returns:
+        np.ndarray: (..., m - 1, m - 1) second differences, not floored.
+    """
+    return np.diff(np.diff(cumulative, axis=-2), axis=-1)
+
+
+def _window_probability(cumulative: np.ndarray) -> np.ndarray:
+    """The probability of the whole window, by inclusion-exclusion.
+
+    Args:
+        cumulative: (..., m, m) cumulative values on a product grid.
+
+    Returns:
+        np.ndarray: (...) the cumulative values at the window's four corners,
+        combined as upper-upper - lower-upper - upper-lower + lower-lower.
+    """
+    return (
+        cumulative[..., -1, -1]
+        - cumulative[..., 0, -1]
+        - cumulative[..., -1, 0]
+        + cumulative[..., 0, 0]
+    )
+
+
+def _swap_pair(values: np.ndarray) -> np.ndarray:
+    """Exchange the two variables of every pair.
+
+    Args:
+        values: (k, k, a, a) values indexed [i, j, line of i, line of j].
+
+    Returns:
+        np.ndarray: The values indexed [j, i, line of j, line of i].
+    """
+    return values.transpose(1, 0, 3, 2)
+
+
+@functools.cache
+def _fitted_model() -> MetalogCopula:
+    """A 4-variable empirical beta model fitted to 300 rows.
+
+    The marginals are bounded, so a value above the upper bound is above a
+    marginal's support.
+
+    Returns:
+        MetalogCopula: The fitted model.
+    """
+    lower, upper = _MODEL_SUPPORT
+    marginal = MetalogParameters(
+        boundedness=MetalogBoundedness.BOUNDED,
+        method=MetalogFitMethod.Feasible,
+        lower_bound=lower,
+        upper_bound=upper,
+        num_terms=5,
+    )
+    case = _PairCase(len(_MODEL_IDS), -0.6, _MODEL_ROW_COUNT, ties=False)
+    return fit_copula(jnp.asarray(_pair_data(case)), marginal, _MODEL_IDS)
+
+
+def _model_pair_cdf(model: MetalogCopula, lines: np.ndarray) -> np.ndarray:
+    """Every pair's cumulative values from the model's own joint CDF.
+
+    Variables i and j sit at their marginal quantiles of the grid lines and
+    every other variable above its support, where its marginal CDF is 1 and it
+    drops out of the copula.
+
+    Args:
+        model: The fitted model, of d variables.
+        lines: The (m,) grid lines on the copula scale.
+
+    Returns:
+        np.ndarray: (d, d, m, m) values indexed as the kernel's. An entry
+        [i, i] has every variable above its support and isn't a pair's value.
+    """
+    quantiles = [np.asarray(marginal.ppf(lines)) for marginal in model.marginals]
+    dim, count = len(quantiles), lines.shape[0]
+    points = np.full((dim, dim, count, count, dim), _ABOVE_SUPPORT)
+    for first, second in itertools.permutations(range(dim), 2):
+        points[first, second, :, :, first] = quantiles[first][:, None]
+        points[first, second, :, :, second] = quantiles[second][None, :]
+    return np.asarray(model.cdf(points))
+
+
+def _record_jax_log(test: absltest.TestCase) -> list[str]:
+    """Collect the messages JAX logs until the test ends.
+
+    Args:
+        test: The running test, which removes the handler when it ends.
+
+    Returns:
+        list[str]: The list the messages are appended to.
+    """
+    messages: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: messages.append(record.getMessage())
+    logger = logging.getLogger("jax")
+    logger.addHandler(handler)
+    test.addCleanup(logger.removeHandler, handler)
+    return messages
+
+
 class EmpiricalBetaMarginTest(parameterized.TestCase):
     """The empirical beta copula's one-variable margin at the grid lines."""
 
@@ -213,6 +572,166 @@ class EmpiricalBetaMarginTest(parameterized.TestCase):
         with jax.log_compiles():
             for ranks, num_rows in inputs[1:]:
                 kernel(ranks, num_rows, lines)
+
+        compiled = [m for m in messages if m.startswith(_COMPILE_MESSAGE)]
+        self.assertEqual(compiled, [])
+
+
+class EmpiricalBetaPairGridTest(parameterized.TestCase):
+    """Every pair margin of the empirical beta copula on the grid lines."""
+
+    @parameterized.named_parameters(*_pair_cases())
+    def test_pair_values_match_reference(self, case: _PairCase) -> None:
+        """Cumulative and survival values match the row-by-row means."""
+        expected_cumulative, expected_survival = _reference_pair_grid(case)
+        actual = _pair_grid(case)
+        # Only the tied fixtures exercise half ranks.
+        self.assertEqual(bool(np.any(_pair_ranks(case) % 1 == 0.5)), case.ties)
+        for values, expected in (
+            (actual.cumulative, expected_cumulative),
+            (actual.survival, expected_survival),
+        ):
+            self.assertEqual(values.dtype, np.float64)
+            self.assertEqual(values.shape, expected.shape)
+            np.testing.assert_allclose(values, expected, rtol=0.0, atol=_PAIR_ATOL)
+
+    @parameterized.named_parameters(*_pair_cases())
+    def test_margin_matches_reference(self, case: _PairCase) -> None:
+        """Each variable's margin matches the row-by-row mean."""
+        expected = reference.empirical_beta_margin_cdf(
+            _pair_ranks(case), _grid_lines()
+        ).T
+        actual = _pair_grid(case).margin
+        self.assertEqual(actual.dtype, np.float64)
+        self.assertEqual(actual.shape, expected.shape)
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=_MARGIN_ATOL)
+
+    @parameterized.named_parameters(*_pair_cases())
+    def test_upper_tail_survival_keeps_relative_accuracy(self, case: _PairCase) -> None:
+        """Small joint exceedance probabilities aren't lost to cancellation."""
+        tail = _grid_lines() >= _UPPER_TAIL_START
+        corner = np.ix_(tail, tail)
+        expected = _reference_pair_grid(case)[1][:, :, *corner]
+        actual = _pair_grid(case).survival[:, :, *corner]
+        self.assertGreater(expected.shape[-1], 1)
+        np.testing.assert_allclose(
+            actual, expected, rtol=_UPPER_TAIL_RTOL, atol=_UPPER_TAIL_ATOL
+        )
+
+    @parameterized.named_parameters(*_pair_cases())
+    def test_cells_match_reference_differences(self, case: _PairCase) -> None:
+        """Each cell's probability matches the reference's second difference."""
+        expected = _second_differences(_reference_pair_grid(case)[0])
+        actual = _pair_grid(case).cell_probability
+        resolution = _PlotResolution.RESOLUTION.value
+        self.assertEqual(actual.dtype, np.float64)
+        self.assertEqual(actual.shape[2:], (resolution, resolution))
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=_CELL_ATOL)
+
+    @parameterized.named_parameters(*_pair_cases())
+    def test_cells_sum_to_window_probability(self, case: _PairCase) -> None:
+        """A panel's cells sum to inclusion-exclusion at the window's corners."""
+        grid = _pair_grid(case)
+        np.testing.assert_allclose(
+            grid.cell_probability.sum(axis=(2, 3)),
+            _window_probability(grid.cumulative),
+            rtol=0.0,
+            atol=_CELL_SUM_ATOL,
+        )
+
+    @parameterized.named_parameters(*_pair_cases())
+    def test_cells_are_floored_second_differences(self, case: _PairCase) -> None:
+        """A cell is the second difference of the cumulative values, or 0."""
+        grid = _pair_grid(case)
+        differences = _second_differences(grid.cumulative)
+        self.assertGreaterEqual(grid.cell_probability.min(), 0.0)
+        np.testing.assert_allclose(
+            grid.cell_probability,
+            np.maximum(differences, 0.0),
+            rtol=0.0,
+            atol=_ROUNDING_ATOL,
+        )
+        # The floor removes no more than a cell's tolerance.
+        self.assertGreaterEqual(differences.min(), -_CELL_ATOL)
+
+    @parameterized.named_parameters(*_pair_cases())
+    def test_exchanged_pair_is_the_transpose(self, case: _PairCase) -> None:
+        """Pair (j, i)'s panel is the transpose of pair (i, j)'s."""
+        grid = _pair_grid(case)
+        for values in (grid.cumulative, grid.survival, grid.cell_probability):
+            np.testing.assert_allclose(
+                values, _swap_pair(values), rtol=0.0, atol=_ROUNDING_ATOL
+            )
+
+    @parameterized.named_parameters(*_pair_cases())
+    def test_values_are_monotone_probabilities(self, case: _PairCase) -> None:
+        """Cumulative values rise and survival values fall along both axes."""
+        grid = _pair_grid(case)
+        for values in grid:
+            self.assertTrue(np.all((values >= 0.0) & (values <= 1.0)))
+        for axis in (2, 3):
+            rise = np.diff(grid.cumulative, axis=axis)
+            fall = np.diff(grid.survival, axis=axis)
+            self.assertGreaterEqual(rise.min(), -_MONOTONE_ATOL)
+            self.assertLessEqual(fall.max(), _MONOTONE_ATOL)
+        self.assertGreaterEqual(np.diff(grid.margin, axis=1).min(), -_MONOTONE_ATOL)
+
+    def test_cumulative_matches_model_cdf(self) -> None:
+        """A pair's values equal the 4-variable model's CDF with the rest above."""
+        kernel = _pair_grid_kernel()
+        model = _fitted_model()
+        lines = _grid_lines()
+        expected = _model_pair_cdf(model, lines)
+        actual = np.asarray(kernel(model.ranks, model.num_rows, lines).cumulative)
+        pairs = ~np.eye(model.dim, dtype=bool)
+        self.assertGreater(model.dim, _NUM_COLUMNS)
+        # The model reads the same beta CDFs from the same lattice, one query
+        # at a time, so the two agree far inside the absolute 1e-10 that each
+        # holds against scipy.
+        np.testing.assert_allclose(
+            actual[pairs], expected[pairs], rtol=0.0, atol=_PAIR_ATOL
+        )
+
+    def test_many_row_tiles_match_one_tile(self) -> None:
+        """More rows than one tile holds give what one tile of all rows gives."""
+        kernel = _pair_grid_kernel()
+        case = _PairCase(_NUM_COLUMNS, 0.8, _BAND_ROW_COUNTS[0], ties=True)
+        num_padded_rows = padded_row_count(case.num_rows)
+        # The second default tile is part real rows and part padded rows.
+        self.assertGreater(case.num_rows, _PlotKernel.ROW_TILE.value)
+        self.assertLess(case.num_rows, num_padded_rows)
+        ranks = _pad(_pair_ranks(case))
+        lines = _grid_lines()
+        tiled = _as_numpy(kernel(ranks, case.num_rows, lines))
+        whole = _as_numpy(kernel(ranks, case.num_rows, lines, row_tile=num_padded_rows))
+        for actual, expected in zip(tiled, whole, strict=True):
+            np.testing.assert_allclose(actual, expected, rtol=0.0, atol=_TILE_ATOL)
+
+    def test_new_inputs_in_one_band_compile_nothing(self) -> None:
+        """New ranks, variables, grid lines or a row count in the band reuse it."""
+        first, same_band = _BAND_ROW_COUNTS
+        self.assertEqual(padded_row_count(first), padded_row_count(same_band))
+        kernel = _pair_grid_kernel()
+        lines = _grid_lines()
+        low, high = _OTHER_WINDOW
+        other_lines = np.linspace(low, high, lines.shape[0])
+        wide = len(_MODEL_IDS)
+        ranks = _pair_ranks(_PairCase(wide, 0.8, first, ties=False))
+        tied = _pair_ranks(_PairCase(wide, 0.8, first, ties=True))
+        more = _pair_ranks(_PairCase(wide, 0.8, same_band, ties=False))
+        inputs = (
+            (_pad(ranks[:, (0, 1)]), first, lines),
+            (_pad(tied[:, (0, 1)]), first, lines),
+            (_pad(ranks[:, (3, 1)]), first, lines),
+            (_pad(ranks[:, (0, 1)]), first, other_lines),
+            (_pad(more[:, (0, 1)]), same_band, lines),
+        )
+        messages = _record_jax_log(self)
+
+        kernel(*inputs[0])
+        with jax.log_compiles():
+            for arguments in inputs[1:]:
+                kernel(*arguments)
 
         compiled = [m for m in messages if m.startswith(_COMPILE_MESSAGE)]
         self.assertEqual(compiled, [])
