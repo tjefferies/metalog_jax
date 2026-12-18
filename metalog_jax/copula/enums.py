@@ -264,6 +264,14 @@ class _Blocks(Enum):
             with tiles of 4, 8.1-8.4 s with 8 and 13.9 s with 16. Tiles of 32
             with opening blocks of 128 points took 7.4 s, but a call is padded
             to a whole tile, so one query alone took three times as long.
+        MIXTURE_TERMS: The most beta mixture terms per query tile of an
+            empirical beta scenario's conditional densities, each variable's
+            own: a tile holds this many divided by the rank lattice's 2 n_pad
+            points, at most QUERY and at least 1, so each of its float64
+            temporaries is about 8 MB whatever n is. Measured at n = 100,000,
+            d = 20 and 201 points: 0.8-1.3 s a call with budgets from 262,144
+            to 16,777,216 terms, so the size matters little and the smaller
+            memory wins.
     """
 
     QUERY = 256
@@ -274,6 +282,7 @@ class _Blocks(Enum):
     LATTICE_POINTS = 2048
     LATTICE_OPENING_POINTS = 512
     LATTICE_QUERIES = 8
+    MIXTURE_TERMS = 1_048_576
 
 
 @unique

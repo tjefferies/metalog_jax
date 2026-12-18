@@ -76,6 +76,7 @@ _TUNING_ENUMS = (
             "LATTICE_POINTS",
             "LATTICE_OPENING_POINTS",
             "LATTICE_QUERIES",
+            "MIXTURE_TERMS",
         ),
     ),
     ("rank_lattice", _RankLattice, ("WINDOW",)),
