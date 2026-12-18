@@ -27,7 +27,11 @@ under tail intervals. The batch classes last check (K, d) conditions against
 the K conditions one at a time, and (d,) and (B, d) conditions on a batched
 model of B fits against each fit conditioned alone, then the batched model's
 errors, shapes, checkified jax.jit route and compilations, and a (K, d) batch
-under a checkified jax.jit and with one bad row.
+under a checkified jax.jit and with one bad row. The last class checks each
+variable's conditional density, ``_conditional_marginal_logpdf_logits``,
+against the reference's beta mixture and the central difference of ``cdf`` on
+data with independence, positive and negative dependence, and its EQUAL
+columns, support, tails, jax.jit and jax.vmap.
 
 Row weights are compared after normalization, log_weights - log_normalizer:
 the reference's raw weights include log(1/n), and the scenario's needn't.
@@ -67,6 +71,7 @@ from metalog_jax.metalog import fit
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
 from tests.unit.copula import reference
 from tests.unit.copula.test_fit import _compilations
+from tests.unit.copula.test_reference import _beta_reference_pdf
 
 _FREE = ConditionMode.FREE.value
 _EQUAL = ConditionMode.EQUAL.value
@@ -2982,6 +2987,368 @@ class BatchChecksTest(parameterized.TestCase):
                 _assert_trees_identical(
                     _batch_slice(batched, k),
                     model.condition(*(array[k] for array in arrays)),
+                )
+
+
+# Each variable's conditional density, _conditional_marginal_logpdf_logits:
+# (T, d) copula-scale logits to the (T, d) log densities, with respect to u, of
+# each variable given the scenario's conditions, an EQUAL column exactly 0.
+#
+# The data: 200 rows of normal data with independence, strong positive
+# dependence (correlation 0.8) or negative dependence (-0.8 at d = 2, and
+# -0.8 / 3 between every pair at d = 4, inside the -1/3 below which an
+# equicorrelation isn't positive definite), with and without ties.
+_MARGINAL_DENSITY_SEED = 20261219
+_MARGINAL_DENSITY_DIMS = (2, 4)
+_MARGINAL_DENSITY_DEPENDENCE = {
+    "independent": 0.0,
+    "positive": _DEPENDENCE,
+    "negative": -_DEPENDENCE,
+}
+# Conditions with FREE and INTERVAL variables, at d = 4 an EQUAL one too and an
+# interval with an infinite end, in the notation of _CONDITIONS.
+_MARGINAL_DENSITY_CONDITIONS = {
+    2: ((_INTERVAL, 0.3, 0.8), (_FREE,)),
+    4: ((_EQUAL, 0.4), (_INTERVAL, 0.2, 0.75), (_FREE,), (_INTERVAL, 0.0, 0.6)),
+}
+# Copula-scale points at least 0.05 from every interval end, below, inside and
+# above the intervals; column k takes them rolled by k, so no two columns are
+# queried at the same points.
+_MARGINAL_DENSITY_GRID = np.array([0.02, 0.1, 0.25, 0.4, 0.55, 0.7, 0.85, 0.97])
+# Logits for an EQUAL column, which the kernel must ignore, whatever they are.
+_EQUAL_COLUMN_LOGITS = np.array(
+    [-np.inf, -800.0, -3.0, 0.0, 2.5, 800.0, np.inf, np.nan]
+)
+# Query tiles of one point, a few and the whole grid.
+_MARGINAL_DENSITY_TILES = (("one_point", 1), ("three_points", 3), ("grid", 8))
+
+# Tolerances, for each variable's conditional density:
+# - against the mixture reference and the central difference of cdf: a
+#   relative 1e-6, at the scenario's own quantiles from 0.001 to 0.999, the
+#   points a density curve is drawn at. A mixture over the differenced
+#   lattice_weights and the reference are the same sum in a different order:
+#   measured within 4e-15 of each other in NumPy, and within 3e-10 on every
+#   case here, tail intervals down to 1e-12 included, in JAX with its betaln.
+# - on the fixed grid, below and above each conditional's bulk, the relative
+#   1e-6 or an absolute 1e-12: the lattice weights are differences of
+#   cumulative sums, so each holds an absolute rounding of about 1e-16 of its
+#   column's total, which a density of 1e-19 deep in a conditional's tail
+#   can't resolve relatively. Measured: within 3e-10 relative wherever the
+#   density is above 1e-6, and 1e-20 absolute below it.
+# - the central difference takes a step of 1e-6 in probability (1e-6 over the
+#   marginal's density, in the variable's units). Measured within 2e-7 of the
+#   reference: the truncation error of the steep beta densities of the extreme
+#   ranks near p = 0.001 and 0.999, which a step of 1e-5 leaves at 2e-5.
+# - a batch of scenarios under jax.vmap against each scenario alone: the
+#   absolute 1e-8 on a log density that the batch tests above use.
+_MARGINAL_DENSITY_RTOL = 1e-6
+_MARGINAL_DENSITY_ATOL = 1e-12
+_MARGINAL_DENSITY_STEP = 1e-6
+
+
+def _dependence_ranks(dependence, dim, ties):
+    """Average ranks of equicorrelated normal data, unpadded, (200, d).
+
+    Args:
+        dependence: A key of ``_MARGINAL_DENSITY_DEPENDENCE``.
+        dim: The number of columns d.
+        ties: Whether to round the data so that it has ties.
+
+    Returns:
+        np.ndarray: scipy's average ranks, column by column.
+    """
+    level = _MARGINAL_DENSITY_DEPENDENCE[dependence]
+    off_diagonal = level / (dim - 1) if level < 0.0 else level
+    correlation = np.full((dim, dim), off_diagonal) + (1.0 - off_diagonal) * np.eye(dim)
+    rng = np.random.default_rng(_MARGINAL_DENSITY_SEED)
+    data = rng.standard_normal((_NUM_ROWS, dim)) @ np.linalg.cholesky(correlation).T
+    if ties:
+        data = np.round(data * _TIE_GRID) / _TIE_GRID
+    return stats.rankdata(data, axis=0)
+
+
+@functools.cache
+def _dependence_scenario(dependence, dim, ties):
+    """The scenario of the d-variable condition on one data set, built once.
+
+    Args:
+        dependence: A key of ``_MARGINAL_DENSITY_DEPENDENCE``.
+        dim: The number of columns d, 2 or 4.
+        ties: Whether the data has ties.
+
+    Returns:
+        EmpiricalBetaConditionalMetalogCopula: The scenario.
+    """
+    model = _model(_dependence_ranks(dependence, dim, ties))
+    return _condition_model(model, _MARGINAL_DENSITY_CONDITIONS[dim])
+
+
+def _dependence_cases():
+    """Every dependence, d and ties.
+
+    Returns:
+        list[tuple]: (name, dependence, d, ties) named parameters.
+    """
+    return [
+        (f"{dependence}_d{dim}_{'tied' if ties else 'tie_free'}", dependence, dim, ties)
+        for dependence, dim, ties in itertools.product(
+            _MARGINAL_DENSITY_DEPENDENCE, _MARGINAL_DENSITY_DIMS, (False, True)
+        )
+    ]
+
+
+def _with_equal_cases():
+    """The named mixed conditions that have an EQUAL variable.
+
+    Returns:
+        list[tuple]: (name, condition name, ties) named parameters.
+    """
+    return [
+        case
+        for case in _reference_cases()
+        if any(mode == _EQUAL for mode, *_ in _CONDITIONS[case[1]])
+    ]
+
+
+def _marginal_logpdf(scenario, t):
+    """The kernel's (T, d) conditional log densities, as NumPy.
+
+    Args:
+        scenario: The scenario.
+        t: The (T, d) copula-scale logits.
+
+    Returns:
+        np.ndarray: The (T, d) log densities.
+    """
+    return np.asarray(scenario._conditional_marginal_logpdf_logits(jnp.asarray(t)))
+
+
+def _grid_logits(dim):
+    """The fixed grid's logits, rolled by k in column k.
+
+    Args:
+        dim: The number of columns d.
+
+    Returns:
+        np.ndarray: The (8, d) logits.
+    """
+    return np.column_stack(
+        [special.logit(np.roll(_MARGINAL_DENSITY_GRID, k)) for k in range(dim)]
+    )
+
+
+def _quantile_logits(scenario):
+    """The logits of the scenario's quantiles at p from 0.001 to 0.999.
+
+    Args:
+        scenario: The scenario.
+
+    Returns:
+        np.ndarray: The (7, d) logits; an EQUAL column holds its value's logit.
+    """
+    p = jnp.asarray(_probabilities(_PROBABILITIES, scenario.modes.shape[-1]))
+    return np.asarray(scenario.parent._marginal_logits(scenario.ppf(p)))
+
+
+def _cdf_slopes(scenario, t):
+    """Each variable's copula-scale density from the scenario's cdf.
+
+    The central difference of ``scenario.cdf`` at x = the marginal's quantile
+    at t is the density on the variable's own scale, c(u) f_k(x); dividing by
+    the marginal's density f_k(x) gives c. The step is 1e-6 in probability.
+
+    Args:
+        scenario: The scenario.
+        t: The (T, d) copula-scale logits.
+
+    Returns:
+        np.ndarray: The (T, d) densities with respect to u; an EQUAL column's
+        is meaningless.
+    """
+    columns = list(zip(scenario.parent.marginals, jnp.asarray(t).T, strict=True))
+    x = np.column_stack([np.asarray(m._ppf_logit(logit)) for m, logit in columns])
+    density = np.exp(
+        np.column_stack([np.asarray(m._logpdf_logit(logit)) for m, logit in columns])
+    )
+
+    def cdf(values):
+        return np.asarray(scenario.cdf(jnp.asarray(values)))
+
+    steps = _MARGINAL_DENSITY_STEP / density
+    return reference.central_difference(cdf, x, steps) / density
+
+
+def _not_equal(scenario):
+    """The mask of the scenario's non-EQUAL variables.
+
+    Args:
+        scenario: The scenario.
+
+    Returns:
+        np.ndarray: The (d,) boolean mask.
+    """
+    return np.asarray(scenario.modes) != _EQUAL
+
+
+def _assert_matches_the_mixture(scenario, t, atol=0.0):
+    """Assert the exponentiated kernel is the mixture reference off EQUAL.
+
+    Args:
+        scenario: The scenario.
+        t: The (T, d) copula-scale logits.
+        atol: The absolute tolerance beside the relative 1e-6.
+    """
+    free = _not_equal(scenario)
+    np.testing.assert_allclose(
+        np.exp(_marginal_logpdf(scenario, t))[:, free],
+        _beta_reference_pdf(scenario, t)[:, free],
+        rtol=_MARGINAL_DENSITY_RTOL,
+        atol=atol,
+    )
+
+
+class ConditionalMarginalDensityTest(parameterized.TestCase):
+    """Each variable's conditional density is the beta mixture and cdf's slope.
+
+    Free and INTERVAL variables match the mixture reference and the central
+    difference of ``scenario.cdf``; an INTERVAL variable's mixture uses the
+    lattice weights as they are, restricted to (lower, upper], since those
+    weights times the rows' interval masses already sum to 1.
+    """
+
+    @parameterized.named_parameters(*_MARGINAL_DENSITY_TILES)
+    def test_shape_and_dtype(self, num_points):
+        """(T, d) float64 logits give (T, d) float64 log densities."""
+        scenario = _dependence_scenario("positive", 4, True)
+        t = _grid_logits(4)[:num_points]
+        log_density = scenario._conditional_marginal_logpdf_logits(jnp.asarray(t))
+        self.assertEqual(log_density.shape, (num_points, 4))
+        self.assertEqual(log_density.dtype, _FLOAT64)
+
+    @parameterized.named_parameters(*_dependence_cases())
+    def test_matches_the_mixture_at_the_quantiles(self, dependence, dim, ties):
+        """At the scenario's quantiles the densities match within a relative 1e-6."""
+        scenario = _dependence_scenario(dependence, dim, ties)
+        _assert_matches_the_mixture(scenario, _quantile_logits(scenario))
+
+    @parameterized.named_parameters(*_dependence_cases())
+    def test_matches_the_mixture_on_a_grid(self, dependence, dim, ties):
+        """Below, inside and above the intervals the densities match."""
+        scenario = _dependence_scenario(dependence, dim, ties)
+        _assert_matches_the_mixture(
+            scenario, _grid_logits(dim), atol=_MARGINAL_DENSITY_ATOL
+        )
+
+    @parameterized.named_parameters(*_dependence_cases())
+    def test_is_the_derivative_of_the_scenario_cdf(self, dependence, dim, ties):
+        """At the scenario's quantiles the densities are cdf's central difference."""
+        scenario = _dependence_scenario(dependence, dim, ties)
+        t = _quantile_logits(scenario)
+        free = _not_equal(scenario)
+        np.testing.assert_allclose(
+            np.exp(_marginal_logpdf(scenario, t))[:, free],
+            _cdf_slopes(scenario, t)[:, free],
+            rtol=_MARGINAL_DENSITY_RTOL,
+        )
+
+    @parameterized.named_parameters(*_reference_cases())
+    def test_mixed_conditions_match_the_mixture(self, name, ties):
+        """Each boundedness type, FREE or INTERVAL, matches at the quantiles."""
+        _, scenario, _ = _case(name, ties)
+        _assert_matches_the_mixture(scenario, _quantile_logits(scenario))
+
+    @parameterized.named_parameters(*_ACCURACY_CASES)
+    def test_tail_intervals_match_the_mixture(self, columns, probability):
+        """Down to an interval probability of 1e-12 the densities match."""
+        del probability
+        scenario = _tail_scenario(columns)
+        _assert_matches_the_mixture(scenario, _quantile_logits(scenario))
+
+    @parameterized.named_parameters(*_VALIDITY_CASES)
+    def test_below_1e_12_is_finite_and_non_negative(self, columns, probability):
+        """Below 1e-12 the densities at samples and on the grid are valid."""
+        del probability
+        scenario = _tail_scenario(columns)
+        samples = scenario.rvs(_jax_params(_VALIDITY_SAMPLE_SIZE))
+        t = np.concatenate(
+            [
+                np.asarray(scenario.parent._marginal_logits(samples)),
+                _grid_logits(_TAIL_DIM),
+            ]
+        )
+        log_density = _marginal_logpdf(scenario, t)
+        self.assertFalse(np.any(np.isnan(log_density)))
+        density = np.exp(log_density)
+        self.assertTrue(np.all(np.isfinite(density)))
+        self.assertTrue(np.all(density >= 0.0))
+
+    @parameterized.named_parameters(*_with_equal_cases())
+    def test_equal_column_is_exactly_zero_whatever_the_logits(self, name, ties):
+        """An EQUAL column is 0 at any logit, infinite and NaN included."""
+        _, scenario, _ = _case(name, ties)
+        equal = ~_not_equal(scenario)
+        t = _grid_logits(equal.size)
+        t[:, equal] = _EQUAL_COLUMN_LOGITS[:, None]
+        log_density = _marginal_logpdf(scenario, t)
+        np.testing.assert_array_equal(log_density[:, equal], 0.0)
+
+    @parameterized.named_parameters(("d2", 2), ("d4", 4))
+    def test_outside_the_interval_and_at_infinite_logits_is_minus_inf(self, dim):
+        """Off (lower, upper], and at an infinite logit, the log density is -inf.
+
+        Each INTERVAL column takes logits below its lower end, on it, on its
+        upper end, above it, -inf and +inf; only the upper end is inside. Each
+        FREE column takes -inf and +inf.
+        """
+        scenario = _dependence_scenario("positive", dim, True)
+        modes = np.asarray(scenario.modes)
+        lower = np.asarray(scenario.lower_logit)
+        upper = np.asarray(scenario.upper_logit)
+        infinite = np.full(dim, np.inf)
+        interval = np.stack(
+            [lower - 1.0, lower, upper, upper + 1.0, -infinite, infinite]
+        )
+        free = np.tile([[-np.inf], [np.inf]], (3, dim))
+        t = np.where(modes == _INTERVAL, interval, free)
+        log_density = _marginal_logpdf(scenario, t)
+        inside = (np.arange(6) == 2)[:, None] & (modes == _INTERVAL)
+        outside = ~inside & (modes != _EQUAL)
+        np.testing.assert_array_equal(log_density[outside], -np.inf)
+        self.assertTrue(np.all(np.isfinite(log_density[inside])))
+
+    @parameterized.named_parameters(*_dependence_cases())
+    def test_jit_is_identical_to_eager(self, dependence, dim, ties):
+        """Under jax.jit the log densities are the eager ones, bit for bit."""
+        scenario = _dependence_scenario(dependence, dim, ties)
+        t = jnp.asarray(np.concatenate([_grid_logits(dim), _quantile_logits(scenario)]))
+
+        def kernel(scenario, t):
+            return scenario._conditional_marginal_logpdf_logits(t)
+
+        np.testing.assert_array_equal(
+            np.asarray(jax.jit(kernel)(scenario, t)), np.asarray(kernel(scenario, t))
+        )
+
+    @parameterized.named_parameters(*_BATCH_TIES)
+    def test_vmap_over_a_batch_matches_each_scenario_alone(self, ties):
+        """Under jax.vmap, slice k is scenario k's log densities at its own logits."""
+        _, batched, singles = _batch_case(ties)
+        t = np.stack([_quantile_logits(single) for single in singles])
+
+        def kernel(scenario, t):
+            return scenario._conditional_marginal_logpdf_logits(t)
+
+        log_density = np.asarray(jax.vmap(kernel)(batched, jnp.asarray(t)))
+        self.assertEqual(log_density.shape, t.shape)
+        for k, single in enumerate(singles):
+            with self.subTest(k=k):
+                equal = ~_not_equal(single)
+                np.testing.assert_array_equal(log_density[k][:, equal], 0.0)
+                np.testing.assert_allclose(
+                    log_density[k],
+                    _marginal_logpdf(single, t[k]),
+                    rtol=0,
+                    atol=_LOG_DENSITY_ATOL,
                 )
 
 
