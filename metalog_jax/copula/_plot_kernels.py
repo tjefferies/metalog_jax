@@ -29,8 +29,7 @@ Functions:
 
 See Also:
     metalog_jax.copula._lattice: The rank lattice the beta CDFs are read from.
-    metalog_jax.copula._ranks: ``pad_rows`` and ``padded_row_count``, which lay
-        the ranks out as this module reads them.
+    metalog_jax.copula._ranks: Pads the ranks into the layout read here.
     metalog_jax.copula.enums: ``_PlotKernel``, the tile size used here.
     metalog_jax.copula.empirical_beta: The model whose margins these are.
     scipy.special.betainc: The reference the tests compare against.

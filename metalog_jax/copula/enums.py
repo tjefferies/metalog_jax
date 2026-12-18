@@ -36,8 +36,8 @@ Example:
     <CopulaFamily.EMPIRICAL_BETA: 0>
 
 See Also:
-    metalog_jax.base.enums: CustomIntEnum, the base of the public enums, and
-        MetalogPlotOptions, the plot types of a single metalog.
+    metalog_jax.base.enums: CustomIntEnum, the base of the public enums.
+    metalog_jax.base.enums: MetalogPlotOptions, a single metalog's plot types.
     metalog_jax.copula: The copula package these enums configure.
 
 References:

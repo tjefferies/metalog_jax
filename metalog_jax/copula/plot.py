@@ -98,10 +98,8 @@ Example:
 See Also:
     metalog_jax.copula._figures: Draws the arrays the builders compute.
     metalog_jax.copula._plot_kernels: The empirical beta copula's margin.
-    metalog_jax.copula.base: MetalogCopula and ConditionalMetalogCopula, whose
-        ``plot`` methods call this module.
-    metalog_jax.copula.enums: CopulaPlotOptions, CopulaPlotScale and the plot
-        tuning enums that hold every limit and default used here.
+    metalog_jax.copula.base: The models whose ``plot`` methods call this module.
+    metalog_jax.copula.enums: The plot enums, with every limit and default used.
     metalog_jax.utils: assert_condition, which the value checks go through.
 """
 
