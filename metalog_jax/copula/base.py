@@ -67,6 +67,13 @@ jitted ``_condition_fits`` on a direct call, and one fit after another through
 evaluators, which run a family's four conditional kernels through the same
 query tiles and marginal conversions as the model's.
 
+``MetalogCopula.plot`` and ``ConditionalMetalogCopula.plot`` draw a model and
+a scenario as Plotly figures. Each is a thin method: it imports
+``metalog_jax.copula.plot`` when it is called and hands its arguments to
+``plot_model`` or ``plot_scenario``, which validate them and build the figure.
+So importing this module, or ``metalog_jax.copula``, doesn't load the plotting
+module, and that module can import the model classes from here.
+
 Classes:
     MetalogCopula: Abstract joint model of metalog marginals and a copula.
     ConditionalMetalogCopula: Abstract model conditioned on a scenario.
@@ -134,6 +141,7 @@ Example:
 See Also:
     metalog_jax.copula.enums: The family and estimator enums stored on the model.
     metalog_jax.base.core: MetalogBase, the class of each marginal.
+    metalog_jax.copula.plot: What the two ``plot`` methods call.
 
 References:
     Sklar, A. (1959). Fonctions de répartition à n dimensions et leurs marges.
@@ -151,7 +159,7 @@ import math
 import operator
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import chex
 import jax
@@ -169,11 +177,13 @@ from metalog_jax.base.core import (
     _jax_uniforms,
     _LogitScale,
 )
-from metalog_jax.base.enums import MetalogBoundedness
+from metalog_jax.base.enums import MetalogBoundedness, MetalogPlotOptions
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula.enums import (
     ConditionMode,
     CopulaFamily,
+    CopulaPlotOptions,
+    CopulaPlotScale,
     DependenceEstimator,
     _Blocks,
     _UniformClamp,
@@ -185,6 +195,9 @@ from metalog_jax.utils import (
     JaxUniformDistributionParameters,
     assert_condition,
 )
+
+if TYPE_CHECKING:
+    import plotly.graph_objects as go
 
 # The fewest variables a copula joins
 _MIN_DIM = 2
@@ -2517,6 +2530,136 @@ class MetalogCopula:
             error.throw()
         return scenario
 
+    # Plotting
+
+    def plot(
+        self,
+        plot_option: CopulaPlotOptions | MetalogPlotOptions,
+        *,
+        scale: CopulaPlotScale = CopulaPlotScale.DATA,
+        variables: Sequence[int] | None = None,
+        labels: Sequence[str] | None = None,
+        rv_params: MetalogRandomVariableParameters | None = None,
+        resolution: int | None = None,
+        data: ArrayLike | None = None,
+    ) -> "go.Figure":
+        """Plot the joint model as an interactive Plotly figure.
+
+        The call is ``Metalog.plot``'s: the plot type comes first and is
+        positional, the figure is displayed with ``fig.show()``, through
+        Plotly's configured renderer, and then returned, and a model with an
+        unfitted marginal raises ``NotFittedError``. ``PDF``, ``CDF`` and
+        ``SF`` have the same names and integer values in ``CopulaPlotOptions``
+        and ``MetalogPlotOptions``, and a member of either enum is accepted,
+        so ``model.plot(MetalogPlotOptions.CDF)`` works as it does on a
+        ``Metalog``. No file is written.
+
+        Three things differ from ``Metalog.plot``:
+
+        - a value that isn't a plot type raises ``ValueError``, where
+          ``Metalog.plot`` returns an empty figure;
+        - each variable's window ends at its 0.999 quantile, where
+          ``Metalog.plot``'s curve ends at 0.9999;
+        - there are further arguments, each optional and keyword-only.
+
+        ``SAMPLES``, ``PDF``, ``CDF`` and ``SF`` give a grid of the plotted
+        variables, a panel per pair below the diagonal and a panel per
+        variable on it. ``DEPENDENCE`` gives one matrix of Kendall's tau for
+        every pair.
+
+        Plotting is a host-side operation on one concrete model: it can't run
+        inside ``jax.jit``, ``jax.vmap`` or ``jax.grad``, and it takes one
+        model of a batch of fits, not the batch. Every argument is checked
+        before anything is computed for the figure, and a rejected call
+        displays nothing and returns no figure. When a call breaks several
+        rules, which one the error names isn't promised. The plotting module,
+        ``metalog_jax.copula.plot``, is imported by the first call, not with
+        the package.
+
+        Args:
+            plot_option: The plot type, a member of ``CopulaPlotOptions`` or
+                of ``MetalogPlotOptions``. A bare value equal to a member's
+                isn't one.
+            scale: The scale the figure is drawn on: ``DATA``, the variables'
+                own scales, or ``COPULA``, the copula's uniforms.
+            variables: The column positions to plot, distinct and from 0 to
+                d - 1; None for every column, in column order.
+            labels: One label per plotted variable; None for
+                ``column {position} (ID {variable_id})``.
+            rv_params: The sampling settings, for ``SAMPLES`` only; None for
+                the seed ``_PlotSampling.SEED`` and
+                ``_PlotSampling.SAMPLE_SIZE`` samples.
+            resolution: The cells along each axis of a pair panel, for
+                ``PDF``, ``CDF`` and ``SF`` only; None for
+                ``_PlotResolution.RESOLUTION``.
+            data: (n, d) finite data on the variables' own scales to overlay,
+                for ``SAMPLES`` only.
+
+        Returns:
+            go.Figure: The figure, after ``fig.show()``.
+
+        Raises:
+            NotFittedError: If a marginal isn't fitted.
+            ValueError: If a leaf of the model, or ``data``, is a JAX tracer;
+                ``plot_option`` isn't a member of either plot-type enum, or
+                ``scale`` of ``CopulaPlotScale``; the model is a batch of
+                fits (the error says to plot one model of the batch);
+                ``variables`` is empty, repeats a position, or holds anything
+                but integers from 0 to d - 1; a pair grid would show fewer
+                than 2 or more than ``_PlotPairGrid.MAX_PAIR_VARIABLES``
+                variables, by default or by selection (the error states the
+                limit, how to choose variables, and that ``DEPENDENCE`` shows
+                every variable); ``DEPENDENCE`` has fewer than 2 variables;
+                ``labels`` isn't one string per plotted variable;
+                ``resolution`` isn't an integer from
+                ``_PlotResolution.MIN_RESOLUTION`` to ``MAX_RESOLUTION``, or
+                is given with ``SAMPLES`` or ``DEPENDENCE``; ``rv_params``
+                isn't a ``MetalogRandomVariableParameters``, is given with a
+                plot type other than ``SAMPLES``, or holds settings the
+                model's own sampling operation rejects (the error carries
+                that operation's message); ``data`` isn't (n, d) with at
+                least one row, holds a NaN or an infinity, or is given with a
+                plot type other than ``SAMPLES``.
+            NotImplementedError: If the request is valid and its view isn't
+                built yet, naming it.
+            checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+
+        Example:
+            >>> import numpy as np
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.copula.fit import fit_copula
+            >>> rng = np.random.default_rng(0)
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.Feasible,
+            ...     lower_bound=0.0, upper_bound=0.0, num_terms=5
+            ... )
+            >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
+            >>> model.plot(CopulaPlotOptions.CDF.value)
+            Traceback (most recent call last):
+                ...
+            ValueError: plot_option must be a member of CopulaPlotOptions or \
+MetalogPlotOptions, got 2
+
+        See Also:
+            metalog_jax.copula.plot.plot_model: The function this calls.
+            metalog_jax.base.core.MetalogBase.plot: One variable's plot.
+        """  # noqa: DOC502 -- plot_model raises these
+        # Imported here so that importing the copula doesn't load its plotting
+        from metalog_jax.copula import plot as copula_plot
+
+        return copula_plot.plot_model(
+            self,
+            plot_option,
+            scale=scale,
+            variables=variables,
+            labels=labels,
+            rv_params=rv_params,
+            resolution=resolution,
+            data=data,
+        )
+
     # Saving and loading
 
     def dumps(self) -> str:
@@ -3112,6 +3255,143 @@ class ConditionalMetalogCopula:
         """  # noqa: DOC502 -- the parent's helper raises these
         self.parent._assert_marginals_fitted()
         return _conditional_sample_values(self, rv_params)
+
+    # Plotting
+
+    def plot(
+        self,
+        plot_option: CopulaPlotOptions | MetalogPlotOptions,
+        *,
+        variables: Sequence[int] | None = None,
+        labels: Sequence[str] | None = None,
+        scenario_labels: Sequence[str] | None = None,
+        rv_params: MetalogRandomVariableParameters | None = None,
+        scale: CopulaPlotScale = CopulaPlotScale.DATA,
+        data: None = None,
+        resolution: None = None,
+    ) -> "go.Figure":
+        """Plot the scenario as an interactive Plotly figure.
+
+        The call is ``Metalog.plot``'s: the plot type comes first and is
+        positional, the figure is displayed with ``fig.show()``, through
+        Plotly's configured renderer, and then returned, and a scenario whose
+        parent has an unfitted marginal raises ``NotFittedError``. ``PDF``,
+        ``CDF`` and ``SF`` have the same names and integer values in
+        ``CopulaPlotOptions`` and ``MetalogPlotOptions``, and a member of
+        either enum is accepted, so ``scenario.plot(MetalogPlotOptions.CDF)``
+        works as it does on a ``Metalog``. No file is written.
+
+        Three things differ from ``Metalog.plot``:
+
+        - a value that isn't a plot type raises ``ValueError``, where
+          ``Metalog.plot`` returns an empty figure;
+        - each variable's window ends at its 0.999 quantile, where
+          ``Metalog.plot``'s curve ends at 0.9999;
+        - there are further arguments, each optional and keyword-only.
+
+        ``PDF``, ``CDF`` and ``SF`` give one panel per plotted variable, with
+        the variable's conditional curve beside its marginal's and a mark at
+        each condition. ``SAMPLES`` gives a grid of the plotted variables
+        that aren't ``EQUAL``. A scenario has no ``DEPENDENCE`` view, and is
+        drawn on the variables' own scales only. A batch of scenarios of one
+        model (from ``condition`` with (K, d) arrays) is drawn together for
+        ``PDF``, ``CDF`` and ``SF``.
+
+        ``scale``, ``data`` and ``resolution`` are accepted so that giving
+        them raises the ``ValueError`` below and not Python's
+        unknown-argument error.
+
+        Plotting is a host-side operation on a concrete scenario: it can't
+        run inside ``jax.jit``, ``jax.vmap`` or ``jax.grad``, and it takes a
+        scenario of one model, not of a batch of fits. Every argument is
+        checked before anything is computed for the figure, and a rejected
+        call displays nothing and returns no figure. When a call breaks
+        several rules, which one the error names isn't promised. The plotting
+        module, ``metalog_jax.copula.plot``, is imported by the first call,
+        not with the package.
+
+        Args:
+            plot_option: The plot type, a member of ``CopulaPlotOptions`` or
+                of ``MetalogPlotOptions``. A bare value equal to a member's
+                isn't one.
+            variables: The column positions to plot, one or more, distinct
+                and from 0 to d - 1; None for every column, in column order.
+            labels: One label per plotted variable; None for
+                ``column {position} (ID {variable_id})``.
+            scenario_labels: One name per scenario of a batch; None for
+                ``scenario {position}``, counted from 0.
+            rv_params: The sampling settings, for ``SAMPLES`` only; None for
+                the seed ``_PlotSampling.SEED`` and
+                ``_PlotSampling.SAMPLE_SIZE`` samples.
+            scale: ``CopulaPlotScale.DATA``, the only scale a scenario has.
+            data: Not supported: anything but None is rejected.
+            resolution: Not supported: anything but None is rejected.
+
+        Returns:
+            go.Figure: The figure, after ``fig.show()``.
+
+        Raises:
+            NotFittedError: If a marginal of the parent model isn't fitted.
+            ValueError: If a leaf of the scenario, or ``data``, is a JAX
+                tracer; ``plot_option`` isn't a member of either plot-type
+                enum, or ``scale`` of ``CopulaPlotScale``; it is a scenario
+                of a batch of fits (the error says to plot one model of the
+                batch); a batch has more than
+                ``_PlotScenarios.MAX_SCENARIOS`` scenarios, or is given with
+                ``SAMPLES``; ``variables`` is empty, repeats a position, or
+                holds anything but integers from 0 to d - 1; with
+                ``SAMPLES``, every plotted variable is ``EQUAL``, or more
+                than ``_PlotPairGrid.MAX_PAIR_VARIABLES`` aren't; ``labels``
+                isn't one string per plotted variable; ``scenario_labels``
+                isn't one string per scenario of a batch, or is given for a
+                single scenario; ``resolution`` or ``data`` is given;
+                ``rv_params`` isn't a ``MetalogRandomVariableParameters``, is
+                given with a plot type other than ``SAMPLES``, or holds
+                settings the scenario's own sampling operation rejects (the
+                error carries that operation's message); ``scale`` is
+                ``COPULA``; or the plot type is ``DEPENDENCE``.
+            NotImplementedError: If the request is valid and its view isn't
+                built yet, naming it.
+            checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+
+        Example:
+            >>> import numpy as np
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.copula.fit import fit_copula
+            >>> rng = np.random.default_rng(0)
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.Feasible,
+            ...     lower_bound=0.0, upper_bound=0.0, num_terms=5
+            ... )
+            >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
+            >>> modes = (ConditionMode.EQUAL.value, ConditionMode.FREE.value)
+            >>> scenario = model.condition(modes, (0.3, 0.0), (0.0, 0.0))
+            >>> scenario.plot(CopulaPlotOptions.DEPENDENCE)
+            Traceback (most recent call last):
+                ...
+            ValueError: A scenario has no CopulaPlotOptions.DEPENDENCE view: plot \
+the dependence of its parent model
+
+        See Also:
+            metalog_jax.copula.plot.plot_scenario: The function this calls.
+            metalog_jax.base.core.MetalogBase.plot: One variable's plot.
+        """  # noqa: DOC502 -- plot_scenario raises these
+        # Imported here so that importing the copula doesn't load its plotting
+        from metalog_jax.copula import plot as copula_plot
+
+        return copula_plot.plot_scenario(
+            self,
+            plot_option,
+            variables=variables,
+            labels=labels,
+            scenario_labels=scenario_labels,
+            rv_params=rv_params,
+            scale=scale,
+            data=data,
+            resolution=resolution,
+        )
 
     # Saving and loading
 
