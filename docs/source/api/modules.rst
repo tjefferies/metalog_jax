@@ -134,6 +134,76 @@ Engine
    :no-undoc-members:
    :show-inheritance:
 
+Copulas
+-------
+
+.. automodule:: metalog_jax.copula
+   :no-members:
+
+Enumerations
+~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula.enums
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Special Functions
+~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._special
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Ranks and Kendall's Tau
+~~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._ranks
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Rank Lattice Beta CDFs
+~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._lattice
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Base Copula Model
+~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula.base
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Empirical Beta Copula
+~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula.empirical_beta
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Student-t Copula
+~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula.student_t
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Fitting
+~~~~~~~
+
+.. automodule:: metalog_jax.copula.fit
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 Utilities
 ---------
 

@@ -8,9 +8,11 @@ a compilation.
 # Copyright: Travis Jefferies 2026
 
 from itertools import pairwise
+from typing import NamedTuple
 
 import jax.numpy as jnp
 import numpy as np
+from hypothesis import assume
 from hypothesis import strategies as st
 from jax.experimental import checkify
 from scipy import stats
@@ -22,6 +24,7 @@ from metalog_jax.base import (
     MetalogParameters,
     SPTMetalogParameters,
 )
+from metalog_jax.copula.enums import ConditionMode, CopulaFamily
 from metalog_jax.feasibility import (
     DEFAULT_TERM_ORDER,
     TermOrder,
@@ -37,6 +40,41 @@ FIT_METHODS = (MetalogFitMethod.Feasible, MetalogFitMethod.OLS, MetalogFitMethod
 NUM_TERMS = (3, 5, 7, 9)
 SAMPLE_SIZE = 200
 GRID_SIZE = 16
+
+COPULA_DIMS = (2, 4)
+# Two sizes in neighbouring power-of-two padding bands (256 and 512 rows)
+COPULA_SAMPLE_SIZES = (200, 500)
+TERM_ORDERS = tuple(TermOrder)
+# Gaussian copula correlations: independence, strong positive, negative dependence
+DEPENDENCE = (0.0, 0.8, -0.6)
+# Student-t copula degrees of freedom: heavy tails, and moderate ones. Both lie on
+# the profile likelihood's grid.
+STUDENT_T_DF = (3.0, 10.0)
+# Rows of a Student-t recovery dataset: enough for the profile likelihood to
+# recover nu within sampling error
+STUDENT_T_SAMPLE_SIZE = 5000
+# Small and large stream IDs, up to the largest int32, so ID handling is exercised
+COPULA_VARIABLE_IDS = (0, 1, 2, 7, 1_000, 65_536, 2**31 - 2, 2**31 - 1)
+# The families every copula property runs over, from a fixed list
+COPULA_FAMILIES = (CopulaFamily.EMPIRICAL_BETA, CopulaFamily.STUDENT_T)
+CONDITION_MODES = tuple(ConditionMode)
+# The modes each family conditions on: Student-t takes exact values only, and
+# rejects every interval, a whole-line one included
+FAMILY_CONDITION_MODES = {
+    CopulaFamily.EMPIRICAL_BETA: CONDITION_MODES,
+    CopulaFamily.STUDENT_T: (ConditionMode.FREE, ConditionMode.EQUAL),
+}
+# The modes that leave a variable unconstrained: FREE, and for the empirical beta
+# family an interval from -inf to +inf
+FAMILY_UNCONSTRAINED_MODES = {
+    CopulaFamily.EMPIRICAL_BETA: (ConditionMode.FREE, ConditionMode.INTERVAL),
+    CopulaFamily.STUDENT_T: (ConditionMode.FREE,),
+}
+# Copula-scale levels an EQUAL value sits at: inside the support, out of the tails
+CONDITION_VALUE_LEVELS = (0.1, 0.25, 0.5, 0.75, 0.9)
+# Copula-scale interval ends, at least 0.2 apart, so no condition is near the
+# 1e-300 rejection limit; 0 stands for -inf and 1 for +inf
+CONDITION_INTERVAL_LEVELS = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 
 
 MIRROR_BOUNDEDNESS = {
@@ -486,3 +524,264 @@ def hdr_streams(draw):
     k = draw(st.integers(1, n - 1))
     fields = ("variable", "entity", "time", "agent")
     return n, k, {name: draw(st.integers(0, 1_000_000)) for name in fields}
+
+
+class CopulaDataset(NamedTuple):
+    """One draw of copula_datasets(): data, its marginal settings and its IDs.
+
+    Attributes:
+        data: Shape (n, d) float64 sample, tie-free in every column.
+        boundedness: Each column's MetalogBoundedness, length d.
+        lower_bounds: Each column's lower bound; 0 where the type doesn't use it.
+        upper_bounds: Each column's upper bound; 0 where the type doesn't use it.
+        term_order: The TermOrder shared by every marginal.
+        variable_ids: d distinct non-negative stream IDs, in column order.
+        correlation: The (d, d) Gaussian copula correlation the data was drawn from.
+    """
+
+    data: np.ndarray
+    boundedness: tuple[MetalogBoundedness, ...]
+    lower_bounds: tuple[float, ...]
+    upper_bounds: tuple[float, ...]
+    term_order: TermOrder
+    variable_ids: tuple[int, ...]
+    correlation: np.ndarray
+
+
+# Fixed supports: exp onto (0, inf), -exp onto (-inf, 0), the logistic onto (0, 1)
+SUPPORT_BOUNDS = {
+    MetalogBoundedness.UNBOUNDED: (0.0, 0.0),
+    MetalogBoundedness.STRICTLY_LOWER_BOUND: (0.0, 0.0),
+    MetalogBoundedness.STRICTLY_UPPER_BOUND: (0.0, 0.0),
+    MetalogBoundedness.BOUNDED: (0.0, 1.0),
+}
+
+
+def dependence_correlation(dim, rho):
+    """The (dim, dim) Gaussian copula correlation for one DEPENDENCE level.
+
+    A non-negative rho goes on every off-diagonal entry. A negative rho goes only
+    on the pairs (0, 1), (2, 3), ..., with 0 elsewhere: equicorrelation is positive
+    definite only for rho > -1 / (dim - 1), which -0.6 breaks at dim = 4, while the
+    block-diagonal matrix has eigenvalues 1 +- rho.
+
+    Args:
+        dim: Number of variables.
+        rho: Correlation, one of DEPENDENCE.
+
+    Returns:
+        The positive definite correlation matrix, float64.
+    """
+    if rho >= 0:
+        return (1 - rho) * np.eye(dim) + rho * np.ones((dim, dim))
+    correlation = np.eye(dim)
+    for j in range(0, dim - 1, 2):
+        correlation[j, j + 1] = correlation[j + 1, j] = rho
+    return correlation
+
+
+def gaussian_kendall_tau(correlation):
+    """Kendall's tau of a Gaussian copula, (2 / pi) arcsin(rho), elementwise.
+
+    Args:
+        correlation: Correlation matrix or entries.
+
+    Returns:
+        The population Kendall's tau for each entry.
+    """
+    return 2 / np.pi * np.arcsin(correlation)
+
+
+def to_support(z, boundedness):
+    """Map standard normal draws onto the support SUPPORT_BOUNDS gives the type.
+
+    Args:
+        z: Standard normal draws.
+        boundedness: The column's MetalogBoundedness.
+
+    Returns:
+        A strictly increasing transform of z inside the support.
+    """
+    if boundedness == MetalogBoundedness.STRICTLY_LOWER_BOUND:
+        return np.exp(z)
+    if boundedness == MetalogBoundedness.STRICTLY_UPPER_BOUND:
+        return -np.exp(-z)
+    if boundedness == MetalogBoundedness.BOUNDED:
+        return 1 / (1 + np.exp(-z))
+    return z
+
+
+def is_tie_free(data):
+    """Whether no column of the (n, d) data repeats a value."""
+    return all(np.unique(column).size == column.size for column in data.T)
+
+
+@st.composite
+def copula_variable_ids(draw, dim):
+    """Distinct IDs from COPULA_VARIABLE_IDS, dim of them, in a drawn order."""
+    return tuple(draw(st.permutations(COPULA_VARIABLE_IDS))[:dim])
+
+
+@st.composite
+def copula_datasets(draw, dim=None, num_rows=None, dependence=None, boundedness=None):
+    """Seeded Gaussian copula data with per-column metalog settings and stream IDs.
+
+    Draws n rows from a Gaussian copula with dependence_correlation(), then maps
+    each column onto the support of its own boundedness by a strictly increasing
+    transform, so the copula (and Kendall's tau) is the Gaussian one. Continuous
+    draws are tie-free with probability 1, and a draw with a tie is rejected, so
+    the uniform-margin check scoped to tie-free data always applies.
+
+    Args:
+        draw: Hypothesis's draw function.
+        dim: Number of variables, or None to draw from COPULA_DIMS; ignored when
+            boundedness is given.
+        num_rows: Number of rows, or None to draw from COPULA_SAMPLE_SIZES.
+        dependence: Correlation, or None to draw from DEPENDENCE.
+        boundedness: Each column's MetalogBoundedness, or None to draw each from
+            BOUNDEDNESS. A fixed mix keeps the marginals' static fields fixed.
+
+    Returns:
+        A CopulaDataset.
+    """
+    if boundedness is not None:
+        dim = len(boundedness)
+    elif dim is None:
+        dim = draw(st.sampled_from(COPULA_DIMS))
+    if num_rows is None:
+        num_rows = draw(st.sampled_from(COPULA_SAMPLE_SIZES))
+    if dependence is None:
+        dependence = draw(st.sampled_from(DEPENDENCE))
+    if boundedness is None:
+        boundedness = tuple(draw(st.sampled_from(BOUNDEDNESS)) for _ in range(dim))
+    correlation = dependence_correlation(dim, dependence)
+    rng = np.random.default_rng(draw(st.integers(0, 2**32 - 1)))
+    z = rng.multivariate_normal(np.zeros(dim), correlation, size=num_rows)
+    data = np.column_stack([to_support(z[:, j], b) for j, b in enumerate(boundedness)])
+    assume(is_tie_free(data))
+    return CopulaDataset(
+        data=data,
+        boundedness=boundedness,
+        lower_bounds=tuple(SUPPORT_BOUNDS[b][0] for b in boundedness),
+        upper_bounds=tuple(SUPPORT_BOUNDS[b][1] for b in boundedness),
+        term_order=draw(st.sampled_from(TERM_ORDERS)),
+        variable_ids=draw(copula_variable_ids(dim)),
+        correlation=correlation,
+    )
+
+
+class CopulaCondition(NamedTuple):
+    """One draw of copula_conditions(): a mode and two copula-scale levels each.
+
+    The levels are on the copula scale, so a test maps them onto each variable's
+    scale through its fitted marginal's ppf, with level 0 as -inf and 1 as +inf.
+
+    Attributes:
+        modes: Each variable's ConditionMode, length d.
+        lower_levels: The EQUAL value's level, the INTERVAL's lower end, or 0
+            (ignored) for FREE.
+        upper_levels: The INTERVAL's upper end, or the lower level (EQUAL) or 1
+            (FREE), both ignored.
+    """
+
+    modes: tuple[ConditionMode, ...]
+    lower_levels: tuple[float, ...]
+    upper_levels: tuple[float, ...]
+
+
+@st.composite
+def copula_condition_levels(draw, mode):
+    """The (lower, upper) copula-scale levels of one variable's condition.
+
+    Args:
+        draw: Hypothesis's draw function.
+        mode: The variable's ConditionMode.
+
+    Returns:
+        tuple[float, float]: An EQUAL value's level twice, an INTERVAL's two
+            distinct ends in order, or (0, 1) for FREE.
+    """
+    if mode == ConditionMode.EQUAL:
+        level = draw(st.sampled_from(CONDITION_VALUE_LEVELS))
+        return level, level
+    if mode == ConditionMode.INTERVAL:
+        ends = draw(
+            st.lists(
+                st.sampled_from(CONDITION_INTERVAL_LEVELS),
+                min_size=2,
+                max_size=2,
+                unique=True,
+            )
+        )
+        return min(ends), max(ends)
+    return CONDITION_INTERVAL_LEVELS[0], CONDITION_INTERVAL_LEVELS[-1]
+
+
+@st.composite
+def copula_conditions(draw, dim, modes=CONDITION_MODES):
+    """A condition on dim variables, any mix of the given modes.
+
+    Args:
+        draw: Hypothesis's draw function.
+        dim: Number of variables d.
+        modes: The ConditionModes to draw from; FAMILY_CONDITION_MODES gives the
+            ones each family accepts.
+
+    Returns:
+        A CopulaCondition.
+    """
+    modes = tuple(draw(st.sampled_from(modes)) for _ in range(dim))
+    levels = [draw(copula_condition_levels(mode)) for mode in modes]
+    return CopulaCondition(
+        modes=modes,
+        lower_levels=tuple(lower for lower, _ in levels),
+        upper_levels=tuple(upper for _, upper in levels),
+    )
+
+
+def copula_families():
+    """A copula family from COPULA_FAMILIES (shrinking prefers empirical beta)."""
+    return st.sampled_from(COPULA_FAMILIES)
+
+
+class StudentTCopulaDataset(NamedTuple):
+    """One draw of student_t_copula_datasets(): data and the parameters behind it.
+
+    Attributes:
+        data: Shape (STUDENT_T_SAMPLE_SIZE, d) float64 multivariate t sample.
+        correlation: The (d, d) correlation matrix the data was drawn with.
+        df: The degrees of freedom the data was drawn with.
+    """
+
+    data: np.ndarray
+    correlation: np.ndarray
+    df: float
+
+
+@st.composite
+def student_t_copula_datasets(draw, dim=None, dependence=None, df=None):
+    """Seeded multivariate t data with a known correlation and degrees of freedom.
+
+    The rows come from ``scipy.stats.multivariate_t`` with a zero location, so
+    their copula is the Student-t copula with the same correlation and degrees
+    of freedom (Demarta & McNeil 2005). The margins are t, on the real line.
+
+    Args:
+        draw: Hypothesis's draw function.
+        dim: Number of variables, or None to draw from COPULA_DIMS.
+        dependence: Correlation, or None to draw from DEPENDENCE.
+        df: Degrees of freedom, or None to draw from STUDENT_T_DF.
+
+    Returns:
+        A StudentTCopulaDataset.
+    """
+    dim = draw(st.sampled_from(COPULA_DIMS)) if dim is None else dim
+    if dependence is None:
+        dependence = draw(st.sampled_from(DEPENDENCE))
+    df = draw(st.sampled_from(STUDENT_T_DF)) if df is None else df
+    correlation = dependence_correlation(dim, dependence)
+    rng = np.random.default_rng(draw(st.integers(0, 2**32 - 1)))
+    data = stats.multivariate_t(np.zeros(dim), correlation, df=df).rvs(
+        size=STUDENT_T_SAMPLE_SIZE, random_state=rng
+    )
+    return StudentTCopulaDataset(data=data, correlation=correlation, df=df)

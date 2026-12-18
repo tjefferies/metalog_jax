@@ -1,0 +1,2891 @@
+# Copyright: Travis Jefferies 2026
+"""Integration tests for the metalog copula's two families, end to end.
+
+These tests turn eight end-to-end scenarios (all of 1 to 4 and 6 to 8, and the
+empirical beta parts of 2 and 5) into automated checks of ``fit_copula``, the
+fitted ``MetalogCopula`` and its conditioned scenarios,
+``ConditionalMetalogCopula``:
+
+1. **Fit and sample.** 5,000 rows of a 3-variable ``scipy.stats.multivariate_t``
+   (shape correlation 0.6, 5 degrees of freedom), mapped through exp, logistic
+   and identity, fit with one ``MetalogParameters`` per column. The model holds 3
+   certified marginals; 10,000 ``rvs`` rows keep the data's Kendall's tau; each
+   sampled column passes a KS test against its marginal.
+2. **Densities and CDFs.** ``logpdf``, ``cdf`` and ``copula_cdf`` at 100 interior
+   points: finite log densities, CDFs in [0, 1] and non-decreasing in every
+   coordinate.
+3. **Pre-fitted marginal.** Column 0's metalog fitted on 50,000 extra history
+   rows and passed as its entry is kept identical, and a data value below its
+   lower bound fails naming column 0.
+4. **Save and reload.** Scenario 1's model reloaded by ``MetalogCopula.loads``
+   from ``dumps``, and by ``MetalogCopula.load`` from a file ``save`` wrote,
+   gives identical ``logpdf``, ``cdf`` and ``rvs`` (same seed). The JSON holds
+   the ranks but no data value, and each marginal in the existing metalog JSON
+   format. Scenario 5's conditioned scenario, reloaded the same two ways, gives
+   identical ``logpdf``, ``cdf``, ``ppf`` and ``rvs``; its JSON holds the
+   model, the modes, and the bounds as given with ``null`` for ±∞.
+5. **Conditioning.** Scenario 1's model with column 0 ``EQUAL`` at 14, column 1
+   an ``INTERVAL`` above its 0.9 quantile and column 2 ``FREE``: every sample
+   satisfies the condition, ``cdf(ppf(p))`` is p for column 2 within 1e-10, and
+   a second mode pattern compiles nothing new.
+6. **Conditioning edges.** ``EQUAL`` on column 0's lower bound 0 fails as below
+   it does, while an ``INTERVAL`` from 0 is accepted; an interval reaching below
+   the support is clipped but stored as given; every mode ``FREE``, or every
+   variable in (-inf, inf), gives the model's outputs; every mode ``EQUAL`` repeats
+   its values with ``logpdf`` 0; an interval above column 1's 1 - 1e-12
+   quantile keeps accurate quantiles, and one of probability below 1e-300
+   fails; and a (4, 3) batch of conditions matches the 4 taken alone.
+7. **Streams.** Scenario 1's model sampled with ``HDRPRNGParameters(trial=1)``
+   twice gives identical draws. Refitted with a 4th variable, ID 400, and the
+   row stream ID kept, IDs 101, 205 and 330 sample as before; refitted with
+   the columns reordered, it gives the same samples with the columns
+   reordered. ``jax.vmap`` of ``rvs`` over 4 seeds is the 4 seeds one at a
+   time, bit for bit. A saved file edited to repeat a variable ID, or to hold
+   row stream ID -1, fails to load, the second with the error ``fit_copula`` gives for
+   ``row_stream_id=-1``. Only the public API is used, and it takes no
+   uniforms, so "the same uniforms give the same samples" is checked where the
+   uniforms are known to agree: a scenario with every variable ``EQUAL`` draws
+   none, and samples identically from HDR and from jax.random.
+   tests/unit/copula/test_sampling.py replays one generator's uniforms into
+   the other.
+8. **Batching and compilation.** 8 datasets of 1,000 rows of scenario 1's kind
+   fitted in one ``fit_copula`` call on (8, 1000, 3) data, for both families.
+   Each slice has the ranks, or the correlation and nu, of that dataset fitted
+   alone, bit for bit, and marginal coefficients within 1e-7 of the largest.
+   A batch of 1,010 rows fitted after it compiles nothing but steps that take
+   an array of 1,010 rows (``jax.log_compiles``), each column's marginal
+   quantile step among them. One NaN, or one constant column, in one dataset
+   fails the whole batch with the error that dataset gives alone. ``condition``
+   on the batched model takes one (3,) condition for all 8 fits, or an (8, 3)
+   array of one per fit, and each slice matches that fit conditioned alone;
+   the Student-t conditions are ``EQUAL`` ones, as in scenario 5.
+
+A cross-product covers the four boundedness types, the three fit methods and
+both term orders at d = 2: each sampled column lies inside its marginal's
+support and passes a KS test against it. Each boundedness type maps the
+multivariate t data into its support, as tests/integration/test_metalog_ks.py
+fits each boundedness type to a distribution on its support. Scenario 5's mixed
+condition runs on each boundedness type in turn, with every column of that
+type, so the type is both conditioned and queried; the scenario's ``ppf``,
+``cdf`` and ``logpdf`` are held to the NumPy reference of
+tests/unit/copula/reference.py within the copula's tolerances, and its samples
+satisfy the condition.
+
+The empirical beta copula's margins are exactly uniform for tie-free data, and
+every column here is continuous, so each sampled column follows its marginal
+exactly and the KS null hypothesis holds. Every seed is fixed.
+
+The Student-t family (``family=CopulaFamily.STUDENT_T``, nu by profile
+likelihood) has its own parts:
+
+- **Scenario 2, densities.** Scenario 1's data fitted with the t family:
+  ``logpdf`` finite and ``pdf`` positive at the 100 interior points, and
+  ``logpdf`` and ``copula_logpdf`` within an absolute 1e-8 of
+  ``scipy.stats.multivariate_t`` over its t marginals. The t ``cdf``,
+  ``copula_cdf`` and ``cdf_with_error`` checks of scenario 2 are left out
+  until the multivariate t CDF exists.
+- **Scenario 4.** The t model and an ``EQUAL`` scenario on it, reloaded both
+  ways, give identical outputs (the scenario's per-variable ``cdf`` included,
+  the model's joint ``cdf`` left out); the model's parameters hold exactly
+  ``correlation``, ``df``, ``df_method`` and ``projected``.
+- **Scenario 5.** Scenario 5's mixed condition fails on the t model with the
+  ``INTERVAL`` error that points to the empirical beta family; column 0
+  ``EQUAL`` at 14 gives samples that repeat it and ``cdf(ppf(p)) = p`` for the
+  free columns; a second ``EQUAL`` pattern compiles nothing new.
+- **Scenario 7.** The t sampler's first variable returns its own uniform on the
+  copula scale, so a model fitted with each ID first in turn shows each ID
+  drawing the public ``hdrprng`` stream of that ID at trials 1 + i, whatever
+  the column order and with ID 400 added; the samples aren't compared across
+  orders, because they may differ. A scenario with ID 101 ``EQUAL`` at 14 gives
+  back the stream of its first free variable through its conditional ``cdf``,
+  in every order. Repeated draws, the seed batch, the repeated variable ID and
+  the every-``EQUAL`` scenario are checked as for the empirical beta family.
+- **The coverage matrix.** Every boundedness type, fit method and term order, at
+  d = 2 and 4, on data with no, +0.8 and -0.6 dependence: the correlation is
+  sin(pi tau_b / 2) of the data and nu a grid value, samples lie inside the
+  support, each sampled column passes KS against its marginal, each pair's
+  sample tau is (2/pi) arcsin rho, and ``logpdf`` matches scipy. A t copula with
+  rho = 0 isn't the independence copula (its tails stay dependent), so
+  "independent" names the data, and nothing asserts independent outputs.
+- **Conditioning on each boundedness type.** Column 0 ``EQUAL`` at its 0.75
+  quantile and columns 1 and 2 ``FREE``, every column of one type, so the type
+  is conditioned and queried at once: ``ppf``, ``cdf`` and ``logpdf`` against
+  the index-sliced NumPy reference of tests/unit/copula/reference.py, mapped to
+  each variable's scale through its marginal.
+
+The t copula's margins are exactly uniform too, so its KS tests share the
+module's Bonferroni split. The ``metalog_jax.copula.student_t`` module is
+imported when a test runs, so the empirical beta tests collect and run while it
+is missing.
+"""
+
+import contextlib
+import functools
+import importlib
+import itertools
+import json
+import logging
+import pathlib
+import re
+import tempfile
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from absl.testing import absltest, parameterized
+from jax.experimental import checkify
+from scipy import special, stats
+
+from metalog_jax.base import (
+    MetalogBoundedness,
+    MetalogFitMethod,
+    MetalogInputData,
+    MetalogParameters,
+    MetalogRandomVariableParameters,
+)
+from metalog_jax.copula import base as copula_base
+from metalog_jax.copula.base import MetalogCopula
+from metalog_jax.copula.enums import (
+    ConditionMode,
+    CopulaFamily,
+    DegreesOfFreedomMethod,
+    _DfGrid,
+)
+from metalog_jax.copula.fit import fit_copula
+from metalog_jax.feasibility import TermOrder, get_engine, is_feasible
+from metalog_jax.metalog import fit
+from metalog_jax.utils import (
+    DEFAULT_Y,
+    HDRPRNGParameters,
+    JaxUniformDistributionParameters,
+    hdrprng,
+)
+from tests.unit.copula import reference
+
+_DATA_SEED = 20261211
+_CROSS_PRODUCT_DATA_SEED = 20261212
+_SAMPLE_SEED = 7
+_POINTS_SEED = 11
+
+# The multivariate t of scenario 1
+_SHAPE_CORRELATION = 0.6
+_DEGREES_OF_FREEDOM = 5
+
+_IDS = (101, 205, 330)
+_NUM_ROWS = 5_000
+_NUM_HISTORY_ROWS = 50_000
+_NUM_DRAWS = 10_000
+_NUM_POINTS = 100
+
+# Seven terms, so the two term orders span different functions (they agree for
+# up to 6 terms; see MetalogParameters.term_order).
+_NUM_TERMS = 7
+
+# The cross-product fits 2 columns of 1,000 rows and draws 2,000 rows per case:
+# enough for a KS test to catch a wrong marginal or a wrong copula margin, and
+# small enough that the 24 cases stay cheap.
+_CROSS_PRODUCT_IDS = (3, 8)
+_CROSS_PRODUCT_NUM_ROWS = 1_000
+_CROSS_PRODUCT_NUM_DRAWS = 2_000
+
+# Interior points sit on the copula scale in [0.05, 0.95], away from the
+# marginals' tails. A coordinate stepped up by 0.02 stays inside (0, 1).
+_INTERIOR_LOW = 0.05
+_INTERIOR_HIGH = 0.95
+_PROBABILITY_STEP = 0.02
+
+# Sampling error at fixed seeds: tau within 0.03 at 5,000 rows and 10,000 draws
+_TAU_TOLERANCE = 0.03
+
+# The family-wise false-failure rate of this module's KS tests, split evenly
+# across the tests by Bonferroni. Each column follows its marginal exactly, so a
+# correct implementation fails one of them with probability at most 0.001, the
+# significance level tests/integration/test_metalog_ks.py uses.
+_KS_FAMILY_ALPHA = 1e-3
+
+# The empirical beta cdf and copula_cdf are within an absolute 1e-10 of their
+# reference, so a decrease smaller than that as a coordinate grows is rounding,
+# not a decreasing CDF.
+_CDF_MONOTONE_ATOL = 1e-10
+
+_FREE = ConditionMode.FREE.value
+_EQUAL = ConditionMode.EQUAL.value
+_INTERVAL = ConditionMode.INTERVAL.value
+
+# Quickstart.md scenario 5: column 0 EQUAL at 14, column 1 an INTERVAL above its
+# marginal's 0.9 quantile (q90), column 2 FREE.
+_SCENARIO_EQUAL_VALUE = 14.0
+_INTERVAL_LEVEL = 0.9
+_FREE_COLUMN = 2
+
+# The boundedness cases condition column 0 at its marginal's 0.75 quantile, as
+# scenario 5's 14 is a fixed value inside column 0's upper tail. They fit 1,000
+# rows of 3 columns per type: enough rows for the reference to differ from the
+# marginals, and few enough for its one scipy call per row.
+_EQUAL_LEVEL = 0.75
+_CONDITIONING_DATA_SEED = 20261213
+_CONDITIONING_NUM_ROWS = 1_000
+
+# The range of p the conditional ppf's accuracy covers, 0.001 to 0.999, with
+# 0.9 for scenario 5's cdf(ppf(p)) check; interior probabilities whose
+# reference quantiles lie inside the conditioned support; and marginal levels
+# that fall below, inside and above column 1's interval.
+_PROBABILITIES = np.array([0.001, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999])
+_INTERIOR_PROBABILITIES = np.array([0.05, 0.3, 0.6, 0.95])
+_GRID_LEVELS = np.array([0.02, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9, 0.98])
+
+# Conditions given as marginal levels: one (mode, lower level, upper level) per
+# column, level 0 meaning -inf and level 1 +inf. The second pattern puts every
+# mode on a different column from scenario 5's; the batch adds it, a third
+# pattern and every mode FREE to scenario 5's condition.
+_SECOND_PATTERN = ((_FREE, 0.0, 1.0), (_EQUAL, 0.5, 1.0), (_INTERVAL, 0.0, 0.5))
+_BATCH_CONDITIONS = (
+    _SECOND_PATTERN,
+    ((_INTERVAL, 0.1, 0.6), (_FREE, 0.0, 1.0), (_EQUAL, 0.3, 1.0)),
+    ((_FREE, 0.0, 1.0),) * 3,
+)
+
+# Quickstart.md scenario 6: an interval starting below column 0's bound 0, and
+# its upper end
+_BELOW_SUPPORT = -0.2
+_INTERVAL_TOP = 5.0
+# The far-tail interval lies above column 1's 1 - 1e-12 quantile; at
+# p = 1 - 1e-6 its ppf is only promised valid.
+_FAR_TAIL_PROBABILITY = 1e-12
+_EXTREME_PROBABILITY = 1.0 - 1e-6
+# A copula-scale logit whose upper tail has probability e^-400, about 1e-174
+_TAIL_LOGIT = 400.0
+
+# The empirical beta conditionals' tolerances: ppf a relative 1e-8 for p from
+# 0.001 to 0.999, cdf an absolute 1e-10, and logpdf an absolute 1e-8 on the log
+# density. A scenario with every mode FREE, or whole-line intervals, is held to
+# the same values against the model, and so is a Student-t EQUAL conditional
+# against its index-sliced reference.
+_CONDITIONAL_PPF_RTOL = 1e-8
+_CONDITIONAL_CDF_ATOL = 1e-10
+_CONDITIONAL_LOGPDF_ATOL = 1e-8
+
+
+def _support_params(boundedness, method, term_order):
+    """Return the marginal settings whose support holds _TO_SUPPORT's data.
+
+    Args:
+        boundedness: The marginal's boundedness type.
+        method: The marginal's fit method.
+        term_order: The marginal's term order.
+
+    Returns:
+        MetalogParameters: Lower bound 0 and, for BOUNDED, upper bound 1;
+            STRICTLY_UPPER_BOUND's upper bound is 0.
+    """
+    upper_bound = 1.0 if boundedness == MetalogBoundedness.BOUNDED else 0.0
+    return MetalogParameters(
+        boundedness=boundedness,
+        method=method,
+        lower_bound=0.0,
+        upper_bound=upper_bound,
+        num_terms=_NUM_TERMS,
+        term_order=term_order,
+    )
+
+
+# Increasing maps from the real line into each boundedness type's support, as
+# _support_params sets it: identity, exp onto (0, inf), z -> -exp(-z) onto
+# (-inf, 0), and the logistic function onto (0, 1).
+_TO_SUPPORT = {
+    MetalogBoundedness.UNBOUNDED: lambda z: z,
+    MetalogBoundedness.STRICTLY_LOWER_BOUND: np.exp,
+    MetalogBoundedness.STRICTLY_UPPER_BOUND: lambda z: -np.exp(-z),
+    MetalogBoundedness.BOUNDED: special.expit,
+}
+
+# Quickstart.md scenario 1's columns: exp, logistic and identity
+_SCENARIO_BOUNDEDNESS = (
+    MetalogBoundedness.STRICTLY_LOWER_BOUND,
+    MetalogBoundedness.BOUNDED,
+    MetalogBoundedness.UNBOUNDED,
+)
+_SCENARIO_ENTRIES = [
+    _support_params(boundedness, MetalogFitMethod.Feasible, TermOrder.METALOG_2)
+    for boundedness in _SCENARIO_BOUNDEDNESS
+]
+
+_CROSS_PRODUCT = tuple(
+    itertools.product(MetalogBoundedness, MetalogFitMethod, TermOrder)
+)
+_CROSS_PRODUCT_CASES = tuple(
+    (
+        f"{boundedness.name.lower()}_{method.name.lower()}_{order.name.lower()}",
+        boundedness,
+        method,
+        order,
+    )
+    for boundedness, method, order in _CROSS_PRODUCT
+)
+
+# One KS test per sampled column: scenario 1's columns and the cross-product's
+_BOUNDEDNESS_CASES = tuple(
+    (boundedness.name.lower(), boundedness) for boundedness in MetalogBoundedness
+)
+
+# The Student-t coverage matrix: the cross-product above at d = 2 and 4, on data
+# drawn with every pair independent, every pair at +0.8, or neighbouring columns
+# at -0.6 and columns two apart at +0.6 (an equicorrelation of -0.6 isn't
+# positive definite at d = 4). Its sizes are the cross-product's: 1,000 rows and
+# 2,000 draws per case. A case of d columns takes the first d _STUDENT_T_IDS.
+_STUDENT_T = CopulaFamily.STUDENT_T
+_STUDENT_T_DATA_SEED = 20261214
+_STUDENT_T_IDS = (3, 8, 13, 21)
+_STUDENT_T_DIMS = (2, 4)
+_STUDENT_T_DEPENDENCE = (("independent", 0.0), ("positive", 0.8), ("negative", -0.6))
+_STUDENT_T_MATRIX = tuple(
+    itertools.product(_CROSS_PRODUCT, _STUDENT_T_DIMS, _STUDENT_T_DEPENDENCE)
+)
+_STUDENT_T_CASES = tuple(
+    (
+        f"{name}_d{dim}_{dependence_name}",
+        boundedness,
+        method,
+        order,
+        dim,
+        dependence,
+    )
+    for ((name, boundedness, method, order), dim, (dependence_name, dependence)) in (
+        itertools.product(_CROSS_PRODUCT_CASES, _STUDENT_T_DIMS, _STUDENT_T_DEPENDENCE)
+    )
+)
+_STUDENT_T_NUM_POINTS = 20
+
+# rho = sin(pi tau_b / 2) from the exact tau-b: the library's tau-b and scipy's
+# are ratios of the same pair counts, and one sine adds an ulp, so 1e-14 allows
+# rounding and nothing more (as tests/unit/copula/test_student_t.py argues).
+_RHO_ATOL = 1e-14
+
+# The sample tau of a pair against the t copula's closed form (2/pi) arcsin rho.
+# At 2,000 draws tau's standard error is at most sqrt(4 / (9 * 2,000)) = 0.015.
+# The matrix compares 72 pairs at d = 2 and 432 at d = 4; a Bonferroni split of
+# a 1e-3 family-wise rate over 504 comparisons is 4.8 standard errors, 0.072.
+_STUDENT_T_TAU_TOLERANCE = 0.075
+
+# The Student-t copula_logpdf and logpdf: an absolute 1e-8 on the log density
+# against scipy.stats.multivariate_t with t marginals.
+_STUDENT_T_LOGPDF_ATOL = 1e-8
+
+# Quickstart.md scenario 7. HDR draws start at trial 1, with the entity, time
+# and agent coordinates at their defaults. Each comparison is bit-for-bit or
+# against a stream, where a wrong stream moves every draw, so 1,000 draws, and
+# 64 per seed of the batch, are enough.
+_HDR_FIRST_TRIAL = 1
+_STREAM_NUM_DRAWS = 1_000
+_BATCH_SEEDS = (3, 8, 21, 34)
+_BATCH_NUM_DRAWS = 64
+# The refit's 4th variable: ID 400, the identity column plus seeded standard
+# normal noise, so it depends on the other three.
+_ADDED_ID = 400
+_ADDED_COLUMN_SEED = 20261215
+_ADDED_ENTRY = _support_params(
+    MetalogBoundedness.UNBOUNDED, MetalogFitMethod.Feasible, TermOrder.METALOG_2
+)
+# Column orders of the refits, as indices into scenario 1's columns. The two
+# rotations put IDs 205 and 330 first, where a Student-t model shows a
+# variable's stream (see StudentTStreamsScenarioTest).
+_AS_FITTED = (0, 1, 2)
+_REORDERINGS = (("id_205_first", (1, 2, 0)), ("id_330_first", (2, 0, 1)))
+_ORDERS = (("as_fitted", _AS_FITTED), *_REORDERINGS)
+_SAMPLERS = (("rvs", "rvs"), ("copula_rvs", "copula_rvs"))
+_REORDERED_SAMPLERS = tuple(
+    (f"{name}_{method}", order, method)
+    for name, order in _REORDERINGS
+    for method, _ in _SAMPLERS
+)
+# A stream read back from a Student-t model's samples went through a t quantile
+# and a t CDF, and for a conditioned scenario through the marginal's quantile
+# and the conditional CDF too. The round trip returns the uniform within an
+# absolute 1e-10, the tolerance of the conditional cdf; the stream of another
+# ID differs by about 1/3 on average.
+_STREAM_ATOL = 1e-10
+
+# Quickstart.md scenario 8: 8 datasets of 1,000 rows of scenario 1's kind, and
+# 8 more of 1,010 rows, a row count in the same power-of-two band (513 to 1,024
+# rows pad to 1,024). One dataset of a batch is the one made to fail; 0.25 is
+# inside column 1's support (0, 1), so only its being constant is wrong.
+_FAMILIES = (
+    ("empirical_beta", CopulaFamily.EMPIRICAL_BETA),
+    ("student_t", _STUDENT_T),
+)
+_DATASETS_SEED = 20261216
+_SAME_BAND_DATASETS_SEED = 20261217
+_NUM_DATASETS = 8
+_DATASET_NUM_ROWS = 1_000
+_SAME_BAND_NUM_ROWS = 1_010
+_FAILING_DATASET = 5
+_NAN_ROW = 17
+_CONSTANT_COLUMN = 1
+_CONSTANT_VALUE = 0.25
+# The leaves scenario 8 names for each family: the ranks, or rho and nu. A
+# batched fit gives them bit for bit (sorts, integer counts and an argmax).
+_COPULA_PARAMETERS = {
+    CopulaFamily.EMPIRICAL_BETA: ("ranks",),
+    _STUDENT_T: ("correlation", "df"),
+}
+# Marginal coefficients of a batched fit agree with the single fit to within
+# 1e-7 of the largest coefficient: the existing Feasible solver's tolerance
+# across batch sizes.
+_COEFFICIENT_RELATIVE_TOLERANCE = 1e-7
+# One condition per fit, as marginal levels of that fit, the patterns taken in
+# turn: scenario 5's and two more for the empirical beta family, and two EQUAL
+# patterns for the Student-t family, which takes no INTERVAL.
+_UNCONDITIONED = (_FREE, 0.0, 1.0)
+_PER_FIT_PATTERNS = {
+    CopulaFamily.EMPIRICAL_BETA: (
+        (
+            (_EQUAL, _EQUAL_LEVEL, 1.0),
+            (_INTERVAL, _INTERVAL_LEVEL, 1.0),
+            _UNCONDITIONED,
+        ),
+        _SECOND_PATTERN,
+        ((_INTERVAL, 0.1, 0.6), _UNCONDITIONED, (_EQUAL, 0.3, 1.0)),
+    ),
+    _STUDENT_T: (
+        ((_EQUAL, _EQUAL_LEVEL, 1.0), _UNCONDITIONED, _UNCONDITIONED),
+        (_UNCONDITIONED, (_EQUAL, 0.5, 1.0), (_EQUAL, 0.3, 1.0)),
+    ),
+}
+_CONDITION_SHAPES = tuple(
+    (f"{family_name}_{shape_name}", family, per_fit)
+    for family_name, family in _FAMILIES
+    for shape_name, per_fit in (
+        ("one_condition_for_all", False),
+        ("one_condition_per_fit", True),
+    )
+)
+_COMPILE_MESSAGE = "Compiling "
+_QUANTILE_STEP = re.compile(r"\bquantile\b")
+
+_NUM_KS_TESTS = (
+    len(_IDS)
+    + len(_CROSS_PRODUCT) * len(_CROSS_PRODUCT_IDS)
+    + sum(dim for _, dim, _ in _STUDENT_T_MATRIX)
+)
+_KS_ALPHA = _KS_FAMILY_ALPHA / _NUM_KS_TESTS
+
+
+def _multivariate_t_rows(seed, num_rows, dim):
+    """Draw rows of the scenario's multivariate t, on the real line.
+
+    Args:
+        seed: The NumPy generator seed.
+        num_rows: The number of rows.
+        dim: The number of columns.
+
+    Returns:
+        np.ndarray: A (num_rows, dim) sample with equal pairwise shape
+            correlation _SHAPE_CORRELATION and _DEGREES_OF_FREEDOM.
+    """
+    shape = np.full((dim, dim), _SHAPE_CORRELATION)
+    np.fill_diagonal(shape, 1.0)
+    distribution = stats.multivariate_t(
+        loc=np.zeros(dim),
+        shape=shape,
+        df=_DEGREES_OF_FREEDOM,
+        seed=np.random.default_rng(seed),
+    )
+    return distribution.rvs(size=num_rows)
+
+
+def _map_columns(rows, boundedness_types):
+    """Map each column into its boundedness type's support.
+
+    Args:
+        rows: A (n, d) sample on the real line.
+        boundedness_types: One boundedness type per column.
+
+    Returns:
+        np.ndarray: The (n, d) mapped sample.
+    """
+    return np.column_stack(
+        [
+            _TO_SUPPORT[boundedness](rows[:, j])
+            for j, boundedness in enumerate(boundedness_types)
+        ]
+    )
+
+
+@functools.cache
+def _scenario_data():
+    """Draw scenario 1's data once.
+
+    Returns:
+        np.ndarray: The (5,000, 3) mapped data.
+    """
+    rows = _multivariate_t_rows(_DATA_SEED, _NUM_ROWS, len(_IDS))
+    return _map_columns(rows, _SCENARIO_BOUNDEDNESS)
+
+
+@functools.cache
+def _scenario_fit():
+    """Fit scenario 1's data once, for every test that uses it.
+
+    Returns:
+        tuple: The (5,000, 3) mapped data and the fitted model.
+    """
+    data = _scenario_data()
+    return data, fit_copula(data, _SCENARIO_ENTRIES, list(_IDS))
+
+
+@functools.cache
+def _student_t_scenario_fit():
+    """Fit scenario 1's data with the Student-t family once, nu by profile likelihood.
+
+    Returns:
+        tuple: The (5,000, 3) mapped data and the fitted Student-t model.
+    """
+    data = _scenario_data()
+    return data, fit_copula(data, _SCENARIO_ENTRIES, list(_IDS), family=_STUDENT_T)
+
+
+def _student_t():
+    """Return the Student-t module, imported when a test runs.
+
+    Returns:
+        module: ``metalog_jax.copula.student_t``.
+    """
+    return importlib.import_module("metalog_jax.copula.student_t")
+
+
+def _assert_settings_match(test_case, marginal, entry):
+    """Assert a fitted marginal carries the static settings of its entry.
+
+    Args:
+        test_case: The running test case.
+        marginal: The fitted metalog.
+        entry: The MetalogParameters it was fitted with.
+    """
+    params = marginal.metalog_params
+    for name in ("boundedness", "method", "num_terms", "term_order"):
+        test_case.assertEqual(getattr(params, name), getattr(entry, name), name)
+
+
+def _rv_params(size):
+    """Return jax.random sampling parameters with the module's sample seed.
+
+    Args:
+        size: The number of draws.
+
+    Returns:
+        MetalogRandomVariableParameters: The sampling parameters.
+    """
+    return MetalogRandomVariableParameters(
+        prng_params=JaxUniformDistributionParameters(_SAMPLE_SEED), size=size
+    )
+
+
+def _ks_pvalue(samples, marginal):
+    """Return the KS p-value of samples against a marginal's CDF.
+
+    Args:
+        samples: One sampled column, shape (size,).
+        marginal: The fitted metalog the column should follow.
+
+    Returns:
+        float: The two-sided one-sample KS p-value.
+    """
+    return stats.kstest(
+        samples, lambda x: np.asarray(marginal.cdf(jnp.asarray(x)))
+    ).pvalue
+
+
+def _assert_trees_identical(actual, expected):
+    """Assert two pytrees share structure and static fields, and every leaf.
+
+    Args:
+        actual: The pytree under test.
+        expected: The reference pytree.
+    """
+    np.testing.assert_equal(
+        jax.tree_util.tree_structure(actual), jax.tree_util.tree_structure(expected)
+    )
+    expected_leaves = jax.tree_util.tree_leaves(expected)
+    actual_leaves = jax.tree_util.tree_leaves_with_path(actual)
+    for (path, actual_leaf), expected_leaf in zip(
+        actual_leaves, expected_leaves, strict=True
+    ):
+        np.testing.assert_array_equal(
+            actual_leaf, expected_leaf, err_msg=jax.tree_util.keystr(path)
+        )
+
+
+class FitAndSampleScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 1: fit 3 mapped t columns, then sample."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit the scenario's data once and draw 10,000 joint rows."""
+        super().setUpClass()
+        cls.data, cls.model = _scenario_fit()
+        cls.samples = np.asarray(cls.model.rvs(_rv_params(_NUM_DRAWS)))
+
+    def test_model_holds_three_certified_marginals(self):
+        """Each column has a marginal with its settings that passes the certificate."""
+        self.assertLen(self.model.marginals, len(_IDS))
+        for marginal, entry in zip(
+            self.model.marginals, _SCENARIO_ENTRIES, strict=True
+        ):
+            _assert_settings_match(self, marginal, entry)
+            engine = get_engine(marginal.num_terms, marginal.term_order)
+            self.assertTrue(bool(is_feasible(engine, marginal.a)))
+
+    def test_rvs_returns_one_row_per_draw(self):
+        """Sampling returns a (size, d) array of finite values."""
+        self.assertEqual(self.samples.shape, (_NUM_DRAWS, len(_IDS)))
+        self.assertTrue(np.all(np.isfinite(self.samples)))
+
+    @parameterized.named_parameters(
+        ("exp_and_logistic", 0, 1),
+        ("exp_and_identity", 0, 2),
+        ("logistic_and_identity", 1, 2),
+    )
+    def test_samples_keep_the_data_kendall_tau(self, first, second):
+        """Each pair's sample tau is within sampling error of the data's tau."""
+        data_tau = stats.kendalltau(self.data[:, first], self.data[:, second])
+        sample_tau = stats.kendalltau(self.samples[:, first], self.samples[:, second])
+        np.testing.assert_allclose(
+            sample_tau.statistic, data_tau.statistic, rtol=0, atol=_TAU_TOLERANCE
+        )
+
+    @parameterized.named_parameters(
+        ("exp", 0),
+        ("logistic", 1),
+        ("identity", 2),
+    )
+    def test_each_sampled_column_follows_its_marginal(self, column):
+        """A KS test doesn't reject the sampled column against its marginal."""
+        pvalue = _ks_pvalue(self.samples[:, column], self.model.marginals[column])
+        self.assertGreater(pvalue, _KS_ALPHA)
+
+
+class DensityAndCdfScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 2, empirical beta: densities and CDFs inside."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit scenario 1's model and place 100 interior points.
+
+        The points are uniform on [0.05, 0.95]^3 on the copula scale, mapped to
+        each variable's scale by its marginal's ppf.
+        """
+        super().setUpClass()
+        _, cls.model = _scenario_fit()
+        rng = np.random.default_rng(_POINTS_SEED)
+        cls.uniforms = rng.uniform(
+            _INTERIOR_LOW, _INTERIOR_HIGH, size=(_NUM_POINTS, len(_IDS))
+        )
+        cls.points = _to_variable_scale(cls.model, cls.uniforms)
+
+    def _stepped_uniforms(self, column):
+        """Return the interior points with one coordinate stepped up.
+
+        Args:
+            column: The coordinate to step up by _PROBABILITY_STEP.
+
+        Returns:
+            np.ndarray: A copy of the copula-scale points.
+        """
+        stepped = self.uniforms.copy()
+        stepped[:, column] += _PROBABILITY_STEP
+        return stepped
+
+    def test_log_density_is_finite_and_density_positive(self):
+        """The log density is finite and the density positive at interior points."""
+        logpdf = np.asarray(self.model.logpdf(self.points))
+        pdf = np.asarray(self.model.pdf(self.points))
+        self.assertEqual(logpdf.shape, (_NUM_POINTS,))
+        self.assertTrue(np.all(np.isfinite(logpdf)))
+        self.assertTrue(np.all(pdf > 0.0))
+
+    @parameterized.named_parameters(("cdf", "cdf"), ("copula_cdf", "copula_cdf"))
+    def test_cdf_lies_in_the_unit_interval(self, method):
+        """The joint and copula CDFs are in [0, 1] at every interior point."""
+        points = self.uniforms if method == "copula_cdf" else self.points
+        values = np.asarray(getattr(self.model, method)(points))
+        self.assertEqual(values.shape, (_NUM_POINTS,))
+        self.assertTrue(np.all((values >= 0.0) & (values <= 1.0)))
+
+    @parameterized.named_parameters(
+        ("exp", 0),
+        ("logistic", 1),
+        ("identity", 2),
+    )
+    def test_cdf_does_not_decrease_as_a_coordinate_grows(self, column):
+        """Stepping one coordinate up never lowers the joint cdf."""
+        stepped = _to_variable_scale(self.model, self._stepped_uniforms(column))
+        before = np.asarray(self.model.cdf(self.points))
+        after = np.asarray(self.model.cdf(stepped))
+        self.assertTrue(np.all(after >= before - _CDF_MONOTONE_ATOL))
+
+    @parameterized.named_parameters(
+        ("exp", 0),
+        ("logistic", 1),
+        ("identity", 2),
+    )
+    def test_copula_cdf_does_not_decrease_as_a_coordinate_grows(self, column):
+        """Stepping one uniform up never lowers copula_cdf."""
+        before = np.asarray(self.model.copula_cdf(self.uniforms))
+        after = np.asarray(self.model.copula_cdf(self._stepped_uniforms(column)))
+        self.assertTrue(np.all(after >= before - _CDF_MONOTONE_ATOL))
+
+
+class PrefittedMarginalScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 3: column 0's metalog fitted on a long history."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Draw the data and a 50,000-row history, and fit column 0's history.
+
+        The history comes from the same multivariate t as the data, after the
+        data's rows, and is mapped the same way.
+        """
+        super().setUpClass()
+        rows = _multivariate_t_rows(
+            _DATA_SEED, _NUM_ROWS + _NUM_HISTORY_ROWS, len(_IDS)
+        )
+        mapped = _map_columns(rows, _SCENARIO_BOUNDEDNESS)
+        cls.data = mapped[:_NUM_ROWS]
+        history = MetalogInputData.from_values(
+            jnp.asarray(mapped[_NUM_ROWS:, 0]), DEFAULT_Y, False
+        )
+        cls.supplied = fit(history, _SCENARIO_ENTRIES[0])
+        cls.entries = [cls.supplied, *_SCENARIO_ENTRIES[1:]]
+
+    def test_supplied_marginal_is_kept_identical(self):
+        """model.marginals[0] is the supplied metalog, bit for bit."""
+        model = fit_copula(self.data, self.entries, list(_IDS))
+        _assert_trees_identical(model.marginals[0], self.supplied)
+
+    def test_value_below_the_supplied_lower_bound_fails_naming_column_0(self):
+        """A column-0 value below the supplied marginal's bound 0 is rejected."""
+        data = self.data.copy()
+        data[5, 0] = -0.5
+        with self.assertRaisesRegex(ValueError, r"column 0\b"):
+            fit_copula(data, self.entries, list(_IDS))
+
+
+def _json_numbers(node):
+    """Yield every number in a parsed JSON value, at any depth.
+
+    Args:
+        node: A value json.loads returned.
+
+    Yields:
+        float: Each number, as a float.
+    """
+    if isinstance(node, dict):
+        for value in node.values():
+            yield from _json_numbers(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _json_numbers(value)
+    elif isinstance(node, (int, float)) and not isinstance(node, bool):
+        yield float(node)
+
+
+class SaveAndReloadScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 4, model part: dumps then loads, save then load."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit scenario 1's model once and serialize it."""
+        super().setUpClass()
+        cls.data, cls.model = _scenario_fit()
+        cls.saved = cls.model.dumps()
+        cls.points = cls.data[:_NUM_POINTS]
+
+    def _reloaded(self, route):
+        """Reload the model by one of the two routes.
+
+        Args:
+            route: "string" for dumps and loads, "file" for save and load.
+
+        Returns:
+            MetalogCopula: The reloaded model.
+        """
+        if route == "string":
+            return MetalogCopula.loads(self.saved)
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "model.json"
+            self.model.save(path)
+            return MetalogCopula.load(path)
+
+    @parameterized.named_parameters(("dumps_loads", "string"), ("save_load", "file"))
+    def test_reloaded_model_gives_identical_outputs(self, route):
+        """logpdf, cdf and rvs (same seed) are bit-for-bit those of the original."""
+        reloaded = self._reloaded(route)
+        for method in ("logpdf", "cdf"):
+            with self.subTest(method=method):
+                np.testing.assert_array_equal(
+                    getattr(reloaded, method)(self.points),
+                    getattr(self.model, method)(self.points),
+                )
+        np.testing.assert_array_equal(
+            reloaded.rvs(_rv_params(_NUM_DRAWS)),
+            self.model.rvs(_rv_params(_NUM_DRAWS)),
+        )
+
+    def test_json_holds_the_ranks_but_no_data_value(self):
+        """The parameters carry the ranks, and no number in the JSON is a datum."""
+        saved = json.loads(self.saved)
+        self.assertIn("ranks", saved["parameters"])
+        data_values = set(self.data.ravel().tolist())
+        self.assertEmpty(data_values.intersection(_json_numbers(saved)))
+
+    def test_each_marginal_is_in_the_metalog_json_format(self):
+        """Each marginal is its class name and json.loads(marginal.dumps())."""
+        saved = json.loads(self.saved)
+        self.assertLen(saved["marginals"], len(_IDS))
+        for column, (stored, marginal) in enumerate(
+            zip(saved["marginals"], self.model.marginals, strict=True)
+        ):
+            with self.subTest(column=column):
+                self.assertEqual(
+                    stored,
+                    {
+                        "type": type(marginal).__name__,
+                        "model": json.loads(marginal.dumps()),
+                    },
+                )
+
+
+def _scenario_condition(model, equal_value):
+    """Return scenario 5's mixed condition on a 3-variable model.
+
+    Column 0 is EQUAL at equal_value, column 1 an INTERVAL above its marginal's
+    0.9 quantile, and column 2 FREE.
+
+    Args:
+        model: The fitted 3-variable copula.
+        equal_value: Column 0's value, on its scale.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: The modes, lower and upper
+            arrays ``condition`` takes, each of shape (3,).
+    """
+    interval_lower = float(model.marginals[1].ppf(jnp.asarray(_INTERVAL_LEVEL)))
+    modes = np.array([_EQUAL, _INTERVAL, _FREE])
+    lower = np.array([equal_value, interval_lower, -np.inf])
+    upper = np.full(len(modes), np.inf)
+    return modes, lower, upper
+
+
+def _level_condition(model, condition):
+    """Return a condition given as marginal levels, on each variable's scale.
+
+    Args:
+        model: The fitted copula whose marginals map the levels.
+        condition: One (mode, lower level, upper level) per variable. Level 0 is
+            -inf, level 1 is +inf, and any other level is the marginal's
+            quantile there. EQUAL reads its lower level.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: The modes, lower and upper
+            arrays ``condition`` takes, each of shape (d,).
+    """
+
+    def value(marginal, level):
+        if level <= 0.0:
+            return -np.inf
+        if level >= 1.0:
+            return np.inf
+        return float(marginal.ppf(jnp.asarray(level)))
+
+    modes = np.array([mode for mode, _, _ in condition])
+    lower, upper = (
+        np.array(
+            [
+                value(marginal, entry[side])
+                for marginal, entry in zip(model.marginals, condition, strict=True)
+            ]
+        )
+        for side in (1, 2)
+    )
+    return modes, lower, upper
+
+
+def _to_variable_scale(model, uniforms):
+    """Map copula-scale points to each variable's scale by its marginal ppf.
+
+    Args:
+        model: The fitted copula.
+        uniforms: A (m, d) array in (0, 1).
+
+    Returns:
+        np.ndarray: The (m, d) points on the variables' scales.
+    """
+    return np.column_stack(
+        [
+            np.asarray(marginal.ppf(jnp.asarray(uniforms[:, j])))
+            for j, marginal in enumerate(model.marginals)
+        ]
+    )
+
+
+def _probability_rows(probabilities, dim):
+    """Repeat each probability across d columns.
+
+    Args:
+        probabilities: The probabilities, shape (m,).
+        dim: The number of variables.
+
+    Returns:
+        np.ndarray: A (m, d) array whose row i is probabilities[i].
+    """
+    return np.repeat(np.asarray(probabilities)[:, None], dim, axis=1)
+
+
+def _reference(model, modes, lower, upper):
+    """Return the NumPy reference of a conditioned empirical beta model.
+
+    Args:
+        model: The fitted empirical beta copula.
+        modes: The ConditionMode values, shape (d,).
+        lower: The EQUAL values and INTERVAL lower ends, shape (d,).
+        upper: The INTERVAL upper ends, shape (d,).
+
+    Returns:
+        reference.EmpiricalBetaConditionalReference: The reference, on the
+            model's unpadded ranks.
+    """
+    ranks = np.asarray(model.ranks)[: int(model.num_rows)]
+    return reference.EmpiricalBetaConditionalReference(
+        ranks, model.marginals, modes, lower, upper
+    )
+
+
+def _assert_quantiles_match(actual, expected, err_msg=""):
+    """Assert quantiles within a relative 1e-8 of each column's largest magnitude.
+
+    A column's quantiles can pass through 0, where a relative tolerance on each
+    value means nothing, so the 1e-8 is taken of the column's scale.
+
+    Args:
+        actual: (..., d) quantiles.
+        expected: (..., d) reference quantiles.
+        err_msg: Context for a failure.
+    """
+    expected = np.asarray(expected)
+    scale = np.max(np.abs(expected.reshape(-1, expected.shape[-1])), axis=0)
+    error = np.abs(np.asarray(actual) - expected)
+    bound = _CONDITIONAL_PPF_RTOL * scale + np.finfo(np.float64).tiny
+    np.testing.assert_array_less(
+        error, np.broadcast_to(bound, error.shape), err_msg=err_msg
+    )
+
+
+def _assert_samples_satisfy(test_case, samples, modes, lower, upper):
+    """Assert EQUAL columns repeat their value and INTERVAL ones lie inside.
+
+    Args:
+        test_case: The running test case.
+        samples: The (size, d) conditional samples.
+        modes: The ConditionMode values, shape (d,).
+        lower: The EQUAL values and INTERVAL lower ends, shape (d,).
+        upper: The INTERVAL upper ends, shape (d,).
+    """
+    test_case.assertTrue(np.all(np.isfinite(samples)))
+    for j, column in enumerate(samples.T):
+        if modes[j] == _EQUAL:
+            np.testing.assert_array_equal(column, np.full(len(column), lower[j]))
+        elif modes[j] == _INTERVAL:
+            test_case.assertTrue(np.all(column > lower[j]), msg=f"column {j}")
+            test_case.assertTrue(np.all(column <= upper[j]), msg=f"column {j}")
+
+
+class ConditionedSaveAndReloadScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 4, scenario part: a conditioned scenario reloaded."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Condition scenario 1's model on scenario 5's condition, and save it."""
+        super().setUpClass()
+        cls.data, cls.model = _scenario_fit()
+        cls.condition = _scenario_condition(cls.model, _SCENARIO_EQUAL_VALUE)
+        cls.scenario = cls.model.condition(*cls.condition)
+        cls.saved = cls.scenario.dumps()
+        cls.points = cls.data[:_NUM_POINTS]
+        cls.probabilities = _probability_rows(_PROBABILITIES, len(_IDS))
+
+    def _reloaded(self, route):
+        """Reload the scenario by one of the two routes.
+
+        Args:
+            route: "string" for dumps and loads, "file" for save and load.
+
+        Returns:
+            ConditionalMetalogCopula: The reloaded scenario.
+        """
+        scenario_class = copula_base.ConditionalMetalogCopula
+        if route == "string":
+            return scenario_class.loads(self.saved)
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "scenario.json"
+            self.scenario.save(path)
+            return scenario_class.load(path)
+
+    @parameterized.named_parameters(("dumps_loads", "string"), ("save_load", "file"))
+    def test_reloaded_scenario_gives_identical_outputs(self, route):
+        """logpdf, cdf, ppf and rvs (same seed) are bit-for-bit the original's."""
+        reloaded = self._reloaded(route)
+        queries = {
+            "logpdf": self.points,
+            "cdf": self.points,
+            "ppf": self.probabilities,
+        }
+        for method, query in queries.items():
+            with self.subTest(method=method):
+                np.testing.assert_array_equal(
+                    getattr(reloaded, method)(query),
+                    getattr(self.scenario, method)(query),
+                )
+        np.testing.assert_array_equal(
+            reloaded.rvs(_rv_params(_NUM_DRAWS)),
+            self.scenario.rvs(_rv_params(_NUM_DRAWS)),
+        )
+
+    def test_json_holds_the_parent_and_the_conditions_as_given(self):
+        """The file holds the parent, the modes, and the bounds with null for ±inf."""
+        saved = json.loads(self.saved)
+        modes, lower, _ = self.condition
+        self.assertEqual(saved["format"], "metalog_jax.copula.conditional")
+        self.assertEqual(saved["format_version"], 1)
+        self.assertEqual(saved["parent"], json.loads(self.model.dumps()))
+        self.assertEqual(saved["modes"], modes.tolist())
+        self.assertEqual(saved["lower"], [lower[0], lower[1], None])
+        self.assertEqual(saved["upper"], [None, None, None])
+
+
+class ConditioningScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 5, empirical beta: EQUAL, INTERVAL and FREE at once."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Condition scenario 1's model on column 0 = 14 and column 1 above q90."""
+        super().setUpClass()
+        cls.data, cls.model = _scenario_fit()
+        cls.condition = _scenario_condition(cls.model, _SCENARIO_EQUAL_VALUE)
+        cls.scenario = cls.model.condition(*cls.condition)
+
+    def test_samples_satisfy_the_condition(self):
+        """Every row has column 0 equal to 14 and column 1 above q90."""
+        samples = np.asarray(self.scenario.rvs(_rv_params(_NUM_DRAWS)))
+        self.assertEqual(samples.shape, (_NUM_DRAWS, len(_IDS)))
+        _assert_samples_satisfy(self, samples, *self.condition)
+
+    def test_cdf_inverts_ppf_of_the_free_variable(self):
+        """cdf(ppf(p)) is p for the free column 2, at p = 0.9 among others."""
+        probabilities = _probability_rows(_PROBABILITIES, len(_IDS))
+        quantiles = self.scenario.ppf(probabilities)
+        recovered = np.asarray(self.scenario.cdf(quantiles))
+        # Empirical beta conditional cdf: an absolute 1e-10
+        np.testing.assert_allclose(
+            recovered[:, _FREE_COLUMN],
+            probabilities[:, _FREE_COLUMN],
+            rtol=0,
+            atol=_CONDITIONAL_CDF_ATOL,
+        )
+
+    def test_a_second_pattern_compiles_nothing_new(self):
+        """A jitted condition-and-evaluate compiles once for two mode patterns."""
+
+        def evaluate(model, modes, lower, upper, points, probabilities):
+            scenario = model.condition(modes, lower, upper)
+            return (
+                scenario.logpdf(points),
+                scenario.cdf(points),
+                scenario.ppf(probabilities),
+            )
+
+        jitted = jax.jit(checkify.checkify(evaluate))
+        points = jnp.asarray(self.data[:_NUM_POINTS])
+        probabilities = jnp.asarray(_probability_rows(_PROBABILITIES, len(_IDS)))
+        second = _level_condition(self.model, _SECOND_PATTERN)
+        for modes, lower, upper in (self.condition, second):
+            error, _ = jitted(
+                self.model,
+                jnp.asarray(modes),
+                jnp.asarray(lower),
+                jnp.asarray(upper),
+                points,
+                probabilities,
+            )
+            error.throw()
+        self.assertEqual(jitted._cache_size(), 1)
+
+
+class ConditioningEdgesScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 6: the edges of conditioning, empirical beta."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit scenario 1's model, whose column 0 is bounded below by 0."""
+        super().setUpClass()
+        cls.data, cls.model = _scenario_fit()
+        cls.uniforms = np.random.default_rng(_POINTS_SEED).uniform(
+            _INTERIOR_LOW, _INTERIOR_HIGH, size=(_NUM_POINTS, len(_IDS))
+        )
+        cls.points = _to_variable_scale(cls.model, cls.uniforms)
+
+    def _condition_column_0(self, mode, lower, upper):
+        """Condition column 0 alone and leave the others FREE.
+
+        Args:
+            mode: Column 0's ConditionMode value.
+            lower: Column 0's EQUAL value or INTERVAL lower end.
+            upper: Column 0's INTERVAL upper end.
+
+        Returns:
+            ConditionalMetalogCopula: The scenario.
+        """
+        free = len(_IDS) - 1
+        return self.model.condition(
+            np.array([mode, *[_FREE] * free]),
+            np.array([lower, *[-np.inf] * free]),
+            np.array([upper, *[np.inf] * free]),
+        )
+
+    def test_equal_on_the_lower_bound_fails_as_below_it(self):
+        """EQUAL at the bound 0 fails with the same error as EQUAL at -1."""
+        errors = []
+        for value in (0.0, -1.0):
+            with self.assertRaises(ValueError) as raised:
+                self._condition_column_0(_EQUAL, value, np.inf)
+            errors.append(raised.exception)
+        self.assertIs(type(errors[0]), type(errors[1]))
+
+    def test_interval_from_the_lower_bound_is_accepted(self):
+        """INTERVAL (0, inf) is a valid condition, and its samples lie above 0."""
+        scenario = self._condition_column_0(_INTERVAL, 0.0, np.inf)
+        samples = np.asarray(scenario.rvs(_rv_params(_NUM_DRAWS)))
+        self.assertTrue(np.all(samples[:, 0] > 0.0))
+
+    def test_interval_below_the_support_is_clipped_but_stored_as_given(self):
+        """INTERVAL (-0.2, 5) gives the results of (0, 5), and keeps -0.2.
+
+        Both lower ends are at or below the support, so both become the same
+        copula-scale logit, -inf, and every output is identical.
+        """
+        clipped = self._condition_column_0(_INTERVAL, _BELOW_SUPPORT, _INTERVAL_TOP)
+        at_bound = self._condition_column_0(_INTERVAL, 0.0, _INTERVAL_TOP)
+        self.assertEqual(float(np.asarray(clipped.lower)[0]), _BELOW_SUPPORT)
+        outputs = {
+            "logpdf": lambda s: s.logpdf(self.points),
+            "cdf": lambda s: s.cdf(self.points),
+            "ppf": lambda s: s.ppf(self.uniforms),
+            "rvs": lambda s: s.rvs(_rv_params(_NUM_DRAWS)),
+        }
+        for name, output in outputs.items():
+            with self.subTest(method=name):
+                np.testing.assert_array_equal(output(clipped), output(at_bound))
+
+    @parameterized.named_parameters(
+        ("every_mode_free", _FREE),
+        ("whole_line_intervals", _INTERVAL),
+    )
+    def test_unconstrained_scenario_matches_the_model(self, mode):
+        """Every variable FREE, or in (-inf, inf), gives the model's own outputs."""
+        dim = len(_IDS)
+        scenario = self.model.condition(
+            np.full(dim, mode), np.full(dim, -np.inf), np.full(dim, np.inf)
+        )
+        # A scenario with every mode FREE, or whole-line intervals: logpdf an
+        # absolute 1e-8, cdf an absolute 1e-10, ppf a relative 1e-8
+        np.testing.assert_allclose(
+            np.asarray(scenario.logpdf(self.points)),
+            np.asarray(self.model.logpdf(self.points)),
+            rtol=0,
+            atol=_CONDITIONAL_LOGPDF_ATOL,
+        )
+        np.testing.assert_allclose(
+            np.asarray(scenario.cdf(self.points)),
+            self.uniforms,
+            rtol=0,
+            atol=_CONDITIONAL_CDF_ATOL,
+        )
+        _assert_quantiles_match(scenario.ppf(self.uniforms), self.points)
+
+    def test_every_mode_equal_repeats_the_values(self):
+        """Every variable EQUAL: rvs rows repeat the values, and logpdf is 0."""
+        dim = len(_IDS)
+        values = self.points[0]
+        scenario = self.model.condition(
+            np.full(dim, _EQUAL), values, np.full(dim, np.inf)
+        )
+        samples = np.asarray(scenario.rvs(_rv_params(_NUM_DRAWS)))
+        np.testing.assert_array_equal(samples, np.tile(values, (_NUM_DRAWS, 1)))
+        np.testing.assert_array_equal(
+            np.asarray(scenario.logpdf(self.points)), np.zeros(_NUM_POINTS)
+        )
+
+    def test_far_tail_interval_keeps_accurate_quantiles(self):
+        """Column 1 above its 1 - 1e-12 quantile: ppf matches the reference.
+
+        The interval's probability is 1e-12, the edge of the conditional
+        accuracy promise, so p from 0.001 to 0.999 is held to a relative 1e-8.
+        At p = 1 - 1e-6 the quantile is only promised valid: finite and inside
+        the interval.
+        """
+        dim = len(_IDS)
+        far_tail = float(
+            self.model.marginals[1].ppf(jnp.asarray(1.0 - _FAR_TAIL_PROBABILITY))
+        )
+        modes = np.array([_FREE, _INTERVAL, _FREE])
+        lower = np.array([-np.inf, far_tail, -np.inf])
+        upper = np.full(dim, np.inf)
+        scenario = self.model.condition(modes, lower, upper)
+        probabilities = _probability_rows(_PROBABILITIES, dim)
+        expected = _reference(self.model, modes, lower, upper).ppf(probabilities)
+        _assert_quantiles_match(scenario.ppf(probabilities), expected)
+        extreme = np.asarray(
+            scenario.ppf(_probability_rows([_EXTREME_PROBABILITY], dim))
+        )[0]
+        self.assertTrue(np.all(np.isfinite(extreme)))
+        self.assertGreater(extreme[1], far_tail)
+        self.assertLessEqual(extreme[1], float(self.model.marginals[1].upper_bound))
+
+    def test_interval_of_negligible_probability_fails(self):
+        """Columns 0 and 2 both in their e^-400 upper tails: below 1e-300, rejected.
+
+        Each tail alone has probability e^-400, about 1e-174, and the two
+        together at most n e^-800, about 1e-344.
+        """
+        tails = [
+            float(marginal._ppf_logit(jnp.asarray(_TAIL_LOGIT)))
+            for marginal in self.model.marginals
+        ]
+        modes = np.array([_INTERVAL, _FREE, _INTERVAL])
+        lower = np.array([tails[0], -np.inf, tails[2]])
+        with self.assertRaises(ValueError):
+            self.model.condition(modes, lower, np.full(len(_IDS), np.inf))
+
+    def test_batch_of_conditions_matches_conditions_one_at_a_time(self):
+        """(4, 3) arrays give a scenario whose slice k matches condition k alone.
+
+        A batch of conditions is promised to match, not to be identical, so each
+        output is held to its tolerance: logpdf an absolute 1e-8, cdf an
+        absolute 1e-10, ppf and rvs a relative 1e-8. A batched scenario's leaves
+        carry the leading axis, so it's evaluated through jax.vmap.
+        """
+        conditions = [
+            _scenario_condition(self.model, _SCENARIO_EQUAL_VALUE),
+            *(_level_condition(self.model, levels) for levels in _BATCH_CONDITIONS),
+        ]
+        modes, lower, upper = (
+            np.stack(parts) for parts in zip(*conditions, strict=True)
+        )
+        batched = self.model.condition(modes, lower, upper)
+        outputs = {
+            "logpdf": lambda s: s.logpdf(self.points),
+            "cdf": lambda s: s.cdf(self.points),
+            "ppf": lambda s: s.ppf(self.uniforms),
+            "rvs": lambda s: s.rvs(_rv_params(_NUM_DRAWS)),
+        }
+        batched_outputs = {
+            name: np.asarray(jax.vmap(output)(batched))
+            for name, output in outputs.items()
+        }
+        for k, condition in enumerate(conditions):
+            single = self.model.condition(*condition)
+            message = f"condition {k}"
+            np.testing.assert_allclose(
+                batched_outputs["logpdf"][k],
+                np.asarray(outputs["logpdf"](single)),
+                rtol=0,
+                atol=_CONDITIONAL_LOGPDF_ATOL,
+                err_msg=message,
+            )
+            np.testing.assert_allclose(
+                batched_outputs["cdf"][k],
+                np.asarray(outputs["cdf"](single)),
+                rtol=0,
+                atol=_CONDITIONAL_CDF_ATOL,
+                err_msg=message,
+            )
+            for name in ("ppf", "rvs"):
+                _assert_quantiles_match(
+                    batched_outputs[name][k],
+                    outputs[name](single),
+                    err_msg=f"{message}, {name}",
+                )
+
+
+class _ConditionedCase(NamedTuple):
+    """A boundedness type's model, condition, scenario and NumPy reference.
+
+    Attributes:
+        model: The fitted 3-variable copula.
+        condition: The modes, lower and upper arrays.
+        scenario: The conditioned scenario.
+        expected: The NumPy reference of the same condition.
+    """
+
+    model: MetalogCopula
+    condition: tuple
+    scenario: object
+    expected: reference.EmpiricalBetaConditionalReference
+
+
+class BoundednessMethodTermOrderTest(parameterized.TestCase):
+    """Every boundedness type, fit method and term order, at d = 2."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit and sample each of the 24 cases once.
+
+        Both columns of a case share its settings, broadcast as one entry, and
+        are mapped into its support from the same multivariate t rows.
+        """
+        super().setUpClass()
+        rows = _multivariate_t_rows(
+            _CROSS_PRODUCT_DATA_SEED,
+            _CROSS_PRODUCT_NUM_ROWS,
+            len(_CROSS_PRODUCT_IDS),
+        )
+        cls.fits = {}
+        for boundedness, method, order in _CROSS_PRODUCT:
+            data = _map_columns(rows, (boundedness,) * len(_CROSS_PRODUCT_IDS))
+            entry = _support_params(boundedness, method, order)
+            model = fit_copula(data, entry, list(_CROSS_PRODUCT_IDS))
+            samples = np.asarray(model.rvs(_rv_params(_CROSS_PRODUCT_NUM_DRAWS)))
+            cls.fits[boundedness, method, order] = (model, samples)
+
+    @parameterized.named_parameters(*_CROSS_PRODUCT_CASES)
+    def test_samples_lie_inside_the_support(self, boundedness, method, order):
+        """Every sampled value is finite and strictly inside its support."""
+        _, samples = self.fits[boundedness, method, order]
+        entry = _support_params(boundedness, method, order)
+        self.assertEqual(
+            samples.shape, (_CROSS_PRODUCT_NUM_DRAWS, len(_CROSS_PRODUCT_IDS))
+        )
+        self.assertTrue(np.all(np.isfinite(samples)))
+        if boundedness in {
+            MetalogBoundedness.STRICTLY_LOWER_BOUND,
+            MetalogBoundedness.BOUNDED,
+        }:
+            self.assertTrue(np.all(samples > entry.lower_bound))
+        if boundedness in {
+            MetalogBoundedness.STRICTLY_UPPER_BOUND,
+            MetalogBoundedness.BOUNDED,
+        }:
+            self.assertTrue(np.all(samples < entry.upper_bound))
+
+    @parameterized.named_parameters(*_CROSS_PRODUCT_CASES)
+    def test_each_sampled_column_follows_its_marginal(self, boundedness, method, order):
+        """A KS test doesn't reject either sampled column against its marginal."""
+        model, samples = self.fits[boundedness, method, order]
+        for column, marginal in enumerate(model.marginals):
+            with self.subTest(column=column):
+                _assert_settings_match(
+                    self, marginal, _support_params(boundedness, method, order)
+                )
+                pvalue = _ks_pvalue(samples[:, column], marginal)
+                self.assertGreater(pvalue, _KS_ALPHA)
+
+
+class ConditioningBoundednessTest(parameterized.TestCase):
+    """Scenario 5's mixed condition on each boundedness type, against the reference.
+
+    Every column of a case shares its boundedness type, so the type is
+    conditioned (column 0 EQUAL, column 1 INTERVAL) and queried (column 1
+    INTERVAL, column 2 FREE) at once.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit, condition and build the reference for each boundedness type once.
+
+        Each case's columns are mapped into its support from the same
+        multivariate t rows. Column 0 is EQUAL at its marginal's 0.75 quantile,
+        column 1 an INTERVAL above its 0.9 quantile to +inf, which a bounded or
+        upper-bounded marginal clips to its support, and column 2 FREE.
+        """
+        super().setUpClass()
+        rows = _multivariate_t_rows(
+            _CONDITIONING_DATA_SEED, _CONDITIONING_NUM_ROWS, len(_IDS)
+        )
+        cls.cases = {}
+        for boundedness in MetalogBoundedness:
+            data = _map_columns(rows, (boundedness,) * len(_IDS))
+            entry = _support_params(
+                boundedness, MetalogFitMethod.Feasible, TermOrder.METALOG_2
+            )
+            model = fit_copula(data, entry, list(_IDS))
+            equal_value = float(model.marginals[0].ppf(jnp.asarray(_EQUAL_LEVEL)))
+            condition = _scenario_condition(model, equal_value)
+            cls.cases[boundedness] = _ConditionedCase(
+                model=model,
+                condition=condition,
+                scenario=model.condition(*condition),
+                expected=_reference(model, *condition),
+            )
+
+    def _grid_points(self, case):
+        """Points below, inside and above column 1's interval, and inside it.
+
+        Args:
+            case: The boundedness type's conditioned case.
+
+        Returns:
+            np.ndarray: The grid's quantiles on each variable's scale, then the
+                reference's conditional quantiles at interior probabilities.
+        """
+        dim = len(_IDS)
+        grid = _to_variable_scale(case.model, _probability_rows(_GRID_LEVELS, dim))
+        inside = case.expected.ppf(_probability_rows(_INTERIOR_PROBABILITIES, dim))
+        return np.concatenate([grid, inside])
+
+    @parameterized.named_parameters(*_BOUNDEDNESS_CASES)
+    def test_samples_satisfy_the_condition(self, boundedness):
+        """EQUAL repeats its value and INTERVAL lies in (lower, upper]."""
+        case = self.cases[boundedness]
+        samples = np.asarray(case.scenario.rvs(_rv_params(_CROSS_PRODUCT_NUM_DRAWS)))
+        self.assertEqual(samples.shape, (_CROSS_PRODUCT_NUM_DRAWS, len(_IDS)))
+        _assert_samples_satisfy(self, samples, *case.condition)
+
+    @parameterized.named_parameters(*_BOUNDEDNESS_CASES)
+    def test_ppf_matches_the_reference(self, boundedness):
+        """Each variable's conditional quantile, at p from 0.001 to 0.999."""
+        case = self.cases[boundedness]
+        probabilities = _probability_rows(_PROBABILITIES, len(_IDS))
+        # Empirical beta conditional ppf: a relative 1e-8 for p in [0.001, 0.999]
+        _assert_quantiles_match(
+            case.scenario.ppf(probabilities), case.expected.ppf(probabilities)
+        )
+
+    @parameterized.named_parameters(*_BOUNDEDNESS_CASES)
+    def test_cdf_matches_the_reference(self, boundedness):
+        """Each variable's conditional CDF, 0 below the interval and 1 above it."""
+        case = self.cases[boundedness]
+        points = self._grid_points(case)
+        # Empirical beta conditional cdf: an absolute 1e-10
+        np.testing.assert_allclose(
+            np.asarray(case.scenario.cdf(points)),
+            case.expected.cdf(points),
+            rtol=0,
+            atol=_CONDITIONAL_CDF_ATOL,
+        )
+
+    @parameterized.named_parameters(*_BOUNDEDNESS_CASES)
+    def test_logpdf_matches_the_reference(self, boundedness):
+        """The conditional log density, -inf outside the conditioned support."""
+        case = self.cases[boundedness]
+        points = self._grid_points(case)
+        # Empirical beta conditional logpdf: an absolute 1e-8 on the log density
+        # Both are -inf at the same points.
+        np.testing.assert_allclose(
+            np.asarray(case.scenario.logpdf(points)),
+            case.expected.logpdf(points),
+            rtol=0,
+            atol=_CONDITIONAL_LOGPDF_ATOL,
+        )
+
+
+# Student-t family: scenarios 2, 4 and 5, the coverage matrix, and EQUAL
+# conditioning on each boundedness type
+
+
+def _dependence_matrix(dim, dependence):
+    """Return a correlation matrix with one pairwise strength and alternating signs.
+
+    For rho >= 0 every pair has correlation rho, the identity at 0. For rho < 0
+    neighbouring columns have correlation rho and columns two apart |rho|.
+
+    Args:
+        dim: The number of columns d.
+        dependence: The correlation rho of columns 0 and 1.
+
+    Returns:
+        np.ndarray: The (d, d) correlation matrix.
+    """
+    signs = np.where(np.arange(dim) % 2 == 0, 1.0, -1.0 if dependence < 0 else 1.0)
+    matrix = abs(dependence) * np.outer(signs, signs)
+    np.fill_diagonal(matrix, 1.0)
+    return matrix
+
+
+@functools.cache
+def _student_t_rows(dim, dependence):
+    """Draw the matrix's multivariate t rows of one dimension and dependence.
+
+    Args:
+        dim: The number of columns d.
+        dependence: The dependence passed to ``_dependence_matrix``.
+
+    Returns:
+        np.ndarray: A (1,000, d) sample on the real line, with
+            _DEGREES_OF_FREEDOM.
+    """
+    distribution = stats.multivariate_t(
+        loc=np.zeros(dim),
+        shape=_dependence_matrix(dim, dependence),
+        df=_DEGREES_OF_FREEDOM,
+        seed=np.random.default_rng(_STUDENT_T_DATA_SEED),
+    )
+    return distribution.rvs(size=_CROSS_PRODUCT_NUM_ROWS)
+
+
+@functools.cache
+def _student_t_case(boundedness, method, order, dim, dependence):
+    """Fit and sample one case of the Student-t matrix, once.
+
+    Every column shares the case's settings, broadcast as one entry, and is
+    mapped into its support from the same multivariate t rows.
+
+    Args:
+        boundedness: The marginals' boundedness type.
+        method: The marginals' fit method.
+        order: The marginals' term order.
+        dim: The number of columns d.
+        dependence: The dependence of the data.
+
+    Returns:
+        tuple: The (1,000, d) data, the Student-t model with nu by profile
+            likelihood, and its (2,000, d) samples.
+    """
+    data = _map_columns(_student_t_rows(dim, dependence), (boundedness,) * dim)
+    entry = _support_params(boundedness, method, order)
+    model = fit_copula(data, entry, list(_STUDENT_T_IDS[:dim]), family=_STUDENT_T)
+    samples = np.asarray(model.rvs(_rv_params(_CROSS_PRODUCT_NUM_DRAWS)))
+    return data, model, samples
+
+
+def _kendall_correlation(data):
+    """Return rho = sin(pi tau_b / 2) of every pair, from scipy's tau-b.
+
+    Args:
+        data: The (n, d) data.
+
+    Returns:
+        np.ndarray: The (d, d) matrix, with a unit diagonal.
+    """
+    dim = data.shape[1]
+    rho = np.eye(dim)
+    for j, k in itertools.combinations(range(dim), 2):
+        tau = stats.kendalltau(data[:, j], data[:, k], variant="b").statistic
+        rho[j, k] = rho[k, j] = np.sin(np.pi * tau / 2.0)
+    return rho
+
+
+def _t_copula_log_density(u, correlation, df):
+    """Return the t copula log density: the multivariate t over its t marginals.
+
+    Args:
+        u: The (m, d) copula points.
+        correlation: The (d, d) correlation matrix.
+        df: The degrees of freedom nu.
+
+    Returns:
+        np.ndarray: The (m,) log densities.
+    """
+    q = stats.t.ppf(u, df)
+    joint = stats.multivariate_t(shape=correlation, df=df).logpdf(q)
+    return np.atleast_1d(joint) - stats.t.logpdf(q, df).sum(axis=-1)
+
+
+def _marginal_uniforms(model, x):
+    """Return each column's marginal CDF at the points.
+
+    Args:
+        model: The fitted copula.
+        x: The (m, d) points on the variables' scales.
+
+    Returns:
+        np.ndarray: The (m, d) copula-scale points.
+    """
+    return np.column_stack(
+        [
+            np.asarray(marginal.cdf(jnp.asarray(x[:, j])))
+            for j, marginal in enumerate(model.marginals)
+        ]
+    )
+
+
+def _student_t_logpdf_reference(model, x):
+    """Return scipy's joint log density of a Student-t model.
+
+    The t copula at u_j = F_j(x_j), plus each marginal's log density, which a
+    metalog's ``logpdf`` takes at the probability u_j.
+
+    Args:
+        model: The Student-t model, for its marginals, correlation and nu.
+        x: The (m, d) points on the variables' scales.
+
+    Returns:
+        np.ndarray: The (m,) log densities.
+    """
+    u = _marginal_uniforms(model, x)
+    marginal_log_density = sum(
+        np.asarray(marginal.logpdf(jnp.asarray(u[:, j])))
+        for j, marginal in enumerate(model.marginals)
+    )
+    copula = _t_copula_log_density(u, np.asarray(model.correlation), float(model.df))
+    return copula + marginal_log_density
+
+
+def _marginal_logits(marginals, x):
+    """Return each column's copula-scale logit, logit(F_j(x_j)), from ``_cdf_logit``.
+
+    Args:
+        marginals: The fitted marginals.
+        x: The (m, d) values.
+
+    Returns:
+        np.ndarray: The (m, d) logits.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    return np.column_stack(
+        [
+            np.asarray(marginal._cdf_logit(jnp.asarray(x[:, j])))
+            for j, marginal in enumerate(marginals)
+        ]
+    )
+
+
+def _t_quantiles(logits, df):
+    """Return the t-scale points q = t_nu^-1(u) of copula-scale logits.
+
+    Each tail is taken from its own side, so neither rounds near 1.
+
+    Args:
+        logits: The (m, d) copula-scale logits.
+        df: The degrees of freedom nu.
+
+    Returns:
+        np.ndarray: The (m, d) t-scale points.
+    """
+    lower_side = stats.t.ppf(special.expit(logits), df)
+    upper_side = stats.t.isf(special.expit(-logits), df)
+    return np.where(logits < 0.0, lower_side, upper_side)
+
+
+class _StudentTValueReference:
+    """The Student-t EQUAL conditional reference on each variable's scale.
+
+    Values become t-scale points through each marginal's ``_cdf_logit`` and
+    t_nu^-1, and t-scale quantiles become values through t_nu and
+    ``_ppf_logit``. Between them is ``reference.StudentTConditionalReference``,
+    the index-sliced conditional of Kotz & Nadarajah (2004), on the model's own
+    correlation and nu.
+
+    Attributes:
+        marginals: The model's marginals.
+        lower: The EQUAL values on the variables' scales, shape (d,).
+        equal: The EQUAL mask, shape (d,).
+        t: The conditional on the t scale.
+    """
+
+    def __init__(self, model, modes, lower):
+        """Condition the reference on EQUAL values, the rest FREE.
+
+        Args:
+            model: The Student-t model.
+            modes: The ConditionMode values, EQUAL or FREE, shape (d,).
+            lower: The EQUAL values on the variables' scales, shape (d,).
+        """
+        self.marginals = model.marginals
+        self.lower = np.asarray(lower, dtype=np.float64)
+        self.equal = np.asarray(modes) == _EQUAL
+        parent_df = float(model.df)
+        inside = np.where(self.equal, self.lower, self._interior_values())
+        values = _t_quantiles(_marginal_logits(self.marginals, inside[None]), parent_df)
+        self.t = reference.StudentTConditionalReference(
+            np.asarray(model.correlation),
+            parent_df,
+            np.asarray(modes),
+            np.where(self.equal, values[0], 0.0),
+        )
+
+    def _interior_values(self):
+        """Return each marginal's median, a stand-in for the FREE entries.
+
+        Returns:
+            np.ndarray: The (d,) medians.
+        """
+        return np.array(
+            [float(marginal.ppf(jnp.asarray(0.5))) for marginal in self.marginals]
+        )
+
+    def cdf(self, x):
+        """Return each variable's conditional CDF; a step at an EQUAL value.
+
+        Args:
+            x: The (m, d) values.
+
+        Returns:
+            np.ndarray: The (m, d) CDFs.
+        """
+        x = np.asarray(x, dtype=np.float64)
+        q = _t_quantiles(_marginal_logits(self.marginals, x), self.t.parent_df)
+        step = (x >= self.lower).astype(np.float64)
+        return np.where(self.equal, step, self.t.cdf(q))
+
+    def ppf(self, p):
+        """Return each variable's conditional quantile; the value for EQUAL.
+
+        Args:
+            p: The (m, d) probabilities.
+
+        Returns:
+            np.ndarray: The (m, d) quantiles.
+        """
+        q = self.t.ppf(p)
+        df = self.t.parent_df
+        logits = stats.t.logcdf(q, df) - stats.t.logsf(q, df)
+        values = np.column_stack(
+            [
+                np.asarray(marginal._ppf_logit(jnp.asarray(logits[:, j])))
+                for j, marginal in enumerate(self.marginals)
+            ]
+        )
+        return np.where(self.equal, self.lower, values)
+
+    def logpdf(self, x):
+        """Return the free variables' conditional log density; EQUAL ignored.
+
+        The conditional copula log density plus each free marginal's log
+        density, from ``_logpdf_logit``.
+
+        Args:
+            x: The (m, d) values inside every free marginal's support.
+
+        Returns:
+            np.ndarray: The (m,) log densities.
+        """
+        x = np.where(self.equal, self._interior_values(), np.asarray(x, np.float64))
+        logits = _marginal_logits(self.marginals, x)
+        log_density = self.t.copula_logpdf(_t_quantiles(logits, self.t.parent_df))
+        for j in self.t.free_index:
+            log_density = log_density + np.asarray(
+                self.marginals[j]._logpdf_logit(jnp.asarray(logits[:, j]))
+            )
+        return log_density
+
+
+def _equal_condition(values):
+    """Return an EQUAL condition on the variables with a finite value.
+
+    Args:
+        values: One value per variable; NaN leaves the variable FREE.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: The modes, lower and upper
+            arrays ``condition`` takes, with ±inf in every unused entry.
+    """
+    values = np.asarray(values, dtype=np.float64)
+    equal = np.isfinite(values)
+    modes = np.where(equal, _EQUAL, _FREE)
+    lower = np.where(equal, values, -np.inf)
+    return modes, lower, np.full(len(values), np.inf)
+
+
+def _scenario_equal_condition():
+    """Return scenario 5's EQUAL part for the Student-t family.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: Column 0 EQUAL at 14, columns
+            1 and 2 FREE.
+    """
+    return _equal_condition([_SCENARIO_EQUAL_VALUE, np.nan, np.nan])
+
+
+class StudentTDensityScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 2, Student-t: densities at interior points.
+
+    The CDF expectations of the scenario wait for the multivariate t CDF.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit scenario 1's data with the t family and place 100 interior points."""
+        super().setUpClass()
+        _, cls.model = _student_t_scenario_fit()
+        rng = np.random.default_rng(_POINTS_SEED)
+        cls.uniforms = rng.uniform(
+            _INTERIOR_LOW, _INTERIOR_HIGH, size=(_NUM_POINTS, len(_IDS))
+        )
+        cls.points = _to_variable_scale(cls.model, cls.uniforms)
+
+    def test_fit_returns_a_student_t_model(self):
+        """The model is a StudentTMetalogCopula with nu from the profile likelihood."""
+        self.assertIsInstance(self.model, _student_t().StudentTMetalogCopula)
+        self.assertEqual(
+            self.model.df_method, DegreesOfFreedomMethod.PROFILE_LIKELIHOOD
+        )
+        self.assertIn(float(self.model.df), _DfGrid.VALUES.value)
+
+    def test_log_density_is_finite_and_density_positive(self):
+        """The log density is finite and the density positive at interior points."""
+        logpdf = np.asarray(self.model.logpdf(self.points))
+        pdf = np.asarray(self.model.pdf(self.points))
+        self.assertEqual(logpdf.shape, (_NUM_POINTS,))
+        self.assertTrue(np.all(np.isfinite(logpdf)))
+        self.assertTrue(np.all(pdf > 0.0))
+
+    def test_logpdf_matches_scipy(self):
+        """The log density is scipy's copula density plus the marginals'."""
+        np.testing.assert_allclose(
+            np.asarray(self.model.logpdf(self.points)),
+            _student_t_logpdf_reference(self.model, self.points),
+            rtol=0,
+            atol=_STUDENT_T_LOGPDF_ATOL,
+        )
+
+    def test_copula_logpdf_matches_scipy(self):
+        """copula_logpdf is scipy's multivariate t over its t marginals."""
+        np.testing.assert_allclose(
+            np.asarray(self.model.copula_logpdf(self.uniforms)),
+            _t_copula_log_density(
+                self.uniforms,
+                np.asarray(self.model.correlation),
+                float(self.model.df),
+            ),
+            rtol=0,
+            atol=_STUDENT_T_LOGPDF_ATOL,
+        )
+
+
+class StudentTSaveAndReloadScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 4, Student-t model: dumps then loads, save then load."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit scenario 1's data with the t family once and serialize the model."""
+        super().setUpClass()
+        cls.data, cls.model = _student_t_scenario_fit()
+        cls.saved = cls.model.dumps()
+        cls.points = cls.data[:_NUM_POINTS]
+
+    def _reloaded(self, route):
+        """Reload the model by one of the two routes.
+
+        Args:
+            route: "string" for dumps and loads, "file" for save and load.
+
+        Returns:
+            MetalogCopula: The reloaded model.
+        """
+        if route == "string":
+            return MetalogCopula.loads(self.saved)
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "model.json"
+            self.model.save(path)
+            return MetalogCopula.load(path)
+
+    @parameterized.named_parameters(("dumps_loads", "string"), ("save_load", "file"))
+    def test_reloaded_model_gives_identical_outputs(self, route):
+        """The logpdf and rvs (same seed) are bit-for-bit the original's.
+
+        The joint cdf isn't compared: the multivariate t CDF isn't built yet.
+        """
+        reloaded = self._reloaded(route)
+        self.assertIsInstance(reloaded, _student_t().StudentTMetalogCopula)
+        np.testing.assert_array_equal(
+            reloaded.logpdf(self.points), self.model.logpdf(self.points)
+        )
+        np.testing.assert_array_equal(
+            reloaded.rvs(_rv_params(_NUM_DRAWS)),
+            self.model.rvs(_rv_params(_NUM_DRAWS)),
+        )
+
+    def test_parameters_hold_exactly_the_t_fields_and_no_data_value(self):
+        """The parameters are correlation, df, df_method and projected; no datum."""
+        saved = json.loads(self.saved)
+        self.assertCountEqual(
+            saved["parameters"], ("correlation", "df", "df_method", "projected")
+        )
+        data_values = set(self.data.ravel().tolist())
+        self.assertEmpty(data_values.intersection(_json_numbers(saved)))
+
+    def test_each_marginal_is_in_the_metalog_json_format(self):
+        """Each marginal is its class name and json.loads(marginal.dumps())."""
+        saved = json.loads(self.saved)
+        self.assertLen(saved["marginals"], len(_IDS))
+        for column, (stored, marginal) in enumerate(
+            zip(saved["marginals"], self.model.marginals, strict=True)
+        ):
+            with self.subTest(column=column):
+                self.assertEqual(
+                    stored,
+                    {
+                        "type": type(marginal).__name__,
+                        "model": json.loads(marginal.dumps()),
+                    },
+                )
+
+
+class StudentTConditionedSaveAndReloadScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 4, Student-t scenario: an EQUAL scenario reloaded."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Condition the t model on column 0 = 14 and save the scenario."""
+        super().setUpClass()
+        cls.data, cls.model = _student_t_scenario_fit()
+        cls.condition = _scenario_equal_condition()
+        cls.scenario = cls.model.condition(*cls.condition)
+        cls.saved = cls.scenario.dumps()
+        cls.points = cls.data[:_NUM_POINTS]
+        cls.probabilities = _probability_rows(_PROBABILITIES, len(_IDS))
+
+    def _reloaded(self, route):
+        """Reload the scenario by one of the two routes.
+
+        Args:
+            route: "string" for dumps and loads, "file" for save and load.
+
+        Returns:
+            ConditionalMetalogCopula: The reloaded scenario.
+        """
+        scenario_class = copula_base.ConditionalMetalogCopula
+        if route == "string":
+            return scenario_class.loads(self.saved)
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "scenario.json"
+            self.scenario.save(path)
+            return scenario_class.load(path)
+
+    @parameterized.named_parameters(("dumps_loads", "string"), ("save_load", "file"))
+    def test_reloaded_scenario_gives_identical_outputs(self, route):
+        """logpdf, cdf, ppf and rvs (same seed) are bit-for-bit the original's."""
+        reloaded = self._reloaded(route)
+        self.assertIsInstance(reloaded, _student_t().StudentTConditionalMetalogCopula)
+        queries = {
+            "logpdf": self.points,
+            "cdf": self.points,
+            "ppf": self.probabilities,
+        }
+        for method, query in queries.items():
+            with self.subTest(method=method):
+                np.testing.assert_array_equal(
+                    getattr(reloaded, method)(query),
+                    getattr(self.scenario, method)(query),
+                )
+        np.testing.assert_array_equal(
+            reloaded.rvs(_rv_params(_NUM_DRAWS)),
+            self.scenario.rvs(_rv_params(_NUM_DRAWS)),
+        )
+
+    def test_json_holds_the_parent_and_the_conditions_as_given(self):
+        """The file holds the parent, the modes, and the bounds with null for ±inf."""
+        saved = json.loads(self.saved)
+        modes, _, _ = self.condition
+        self.assertEqual(saved["format"], "metalog_jax.copula.conditional")
+        self.assertEqual(saved["format_version"], 1)
+        self.assertEqual(saved["parent"], json.loads(self.model.dumps()))
+        self.assertEqual(saved["modes"], modes.tolist())
+        self.assertEqual(saved["lower"], [_SCENARIO_EQUAL_VALUE, None, None])
+        self.assertEqual(saved["upper"], [None, None, None])
+
+
+class StudentTConditioningScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 5, Student-t: INTERVAL rejected, EQUAL exact."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Condition the t model on column 0 = 14, columns 1 and 2 FREE."""
+        super().setUpClass()
+        cls.data, cls.model = _student_t_scenario_fit()
+        cls.condition = _scenario_equal_condition()
+        cls.scenario = cls.model.condition(*cls.condition)
+
+    def test_scenario_5_condition_fails_with_the_interval_error(self):
+        """The mixed EQUAL, INTERVAL and FREE call points to the empirical beta family."""
+        with self.assertRaisesRegex(ValueError, r"(?i)empirical[ _]beta"):
+            self.model.condition(
+                *_scenario_condition(self.model, _SCENARIO_EQUAL_VALUE)
+            )
+
+    def test_samples_satisfy_the_condition(self):
+        """Every row has column 0 equal to 14."""
+        samples = np.asarray(self.scenario.rvs(_rv_params(_NUM_DRAWS)))
+        self.assertEqual(samples.shape, (_NUM_DRAWS, len(_IDS)))
+        _assert_samples_satisfy(self, samples, *self.condition)
+
+    def test_cdf_inverts_ppf_of_the_free_variables(self):
+        """cdf(ppf(p)) is p for the free columns 1 and 2, at p = 0.9 among others."""
+        probabilities = _probability_rows(_PROBABILITIES, len(_IDS))
+        recovered = np.asarray(self.scenario.cdf(self.scenario.ppf(probabilities)))
+        # Student-t EQUAL conditional cdf: an absolute 1e-10
+        np.testing.assert_allclose(
+            recovered[:, 1:], probabilities[:, 1:], rtol=0, atol=_CONDITIONAL_CDF_ATOL
+        )
+
+    def test_a_second_pattern_compiles_nothing_new(self):
+        """A jitted condition-and-evaluate compiles once for two EQUAL patterns."""
+
+        def evaluate(model, modes, lower, upper, points, probabilities):
+            scenario = model.condition(modes, lower, upper)
+            return (
+                scenario.logpdf(points),
+                scenario.cdf(points),
+                scenario.ppf(probabilities),
+            )
+
+        jitted = jax.jit(checkify.checkify(evaluate))
+        points = jnp.asarray(self.data[:_NUM_POINTS])
+        probabilities = jnp.asarray(_probability_rows(_PROBABILITIES, len(_IDS)))
+        second = _level_condition(
+            self.model, ((_FREE, 0.0, 1.0), (_EQUAL, 0.5, 1.0), (_EQUAL, 0.3, 1.0))
+        )
+        for modes, lower, upper in (self.condition, second):
+            error, _ = jitted(
+                self.model,
+                jnp.asarray(modes),
+                jnp.asarray(lower),
+                jnp.asarray(upper),
+                points,
+                probabilities,
+            )
+            error.throw()
+        self.assertEqual(jitted._cache_size(), 1)
+
+
+class StudentTBoundednessMethodTermOrderTest(parameterized.TestCase):
+    """The coverage matrix for Student-t: every marginal kind, d and dependence."""
+
+    @parameterized.named_parameters(*_STUDENT_T_CASES)
+    def test_fit_takes_rho_from_tau_and_nu_from_the_grid(self, *case):
+        """The correlation is sin(pi tau_b / 2) of the data, and nu a grid value."""
+        data, model, _ = _student_t_case(*case)
+        self.assertFalse(bool(model.projected))
+        np.testing.assert_allclose(
+            np.asarray(model.correlation),
+            _kendall_correlation(data),
+            rtol=0,
+            atol=_RHO_ATOL,
+        )
+        self.assertEqual(model.df_method, DegreesOfFreedomMethod.PROFILE_LIKELIHOOD)
+        self.assertIn(float(model.df), _DfGrid.VALUES.value)
+
+    @parameterized.named_parameters(*_STUDENT_T_CASES)
+    def test_samples_lie_inside_the_support(self, *case):
+        """Every sampled value is finite and strictly inside its support."""
+        boundedness, method, order, dim, _ = case
+        _, _, samples = _student_t_case(*case)
+        entry = _support_params(boundedness, method, order)
+        self.assertEqual(samples.shape, (_CROSS_PRODUCT_NUM_DRAWS, dim))
+        self.assertTrue(np.all(np.isfinite(samples)))
+        if boundedness in {
+            MetalogBoundedness.STRICTLY_LOWER_BOUND,
+            MetalogBoundedness.BOUNDED,
+        }:
+            self.assertTrue(np.all(samples > entry.lower_bound))
+        if boundedness in {
+            MetalogBoundedness.STRICTLY_UPPER_BOUND,
+            MetalogBoundedness.BOUNDED,
+        }:
+            self.assertTrue(np.all(samples < entry.upper_bound))
+
+    @parameterized.named_parameters(*_STUDENT_T_CASES)
+    def test_each_sampled_column_follows_its_marginal(self, *case):
+        """A KS test doesn't reject any sampled column against its marginal."""
+        boundedness, method, order, _, _ = case
+        _, model, samples = _student_t_case(*case)
+        for column, marginal in enumerate(model.marginals):
+            with self.subTest(column=column):
+                _assert_settings_match(
+                    self, marginal, _support_params(boundedness, method, order)
+                )
+                pvalue = _ks_pvalue(samples[:, column], marginal)
+                self.assertGreater(pvalue, _KS_ALPHA)
+
+    @parameterized.named_parameters(*_STUDENT_T_CASES)
+    def test_samples_keep_the_closed_form_kendall_tau(self, *case):
+        """Each pair's sample tau is (2/pi) arcsin rho, which holds for any nu."""
+        _, model, samples = _student_t_case(*case)
+        correlation = np.asarray(model.correlation)
+        for j, k in itertools.combinations(range(samples.shape[1]), 2):
+            with self.subTest(pair=(j, k)):
+                sample_tau = stats.kendalltau(samples[:, j], samples[:, k])
+                np.testing.assert_allclose(
+                    sample_tau.statistic,
+                    2.0 / np.pi * np.arcsin(correlation[j, k]),
+                    rtol=0,
+                    atol=_STUDENT_T_TAU_TOLERANCE,
+                )
+
+    @parameterized.named_parameters(*_STUDENT_T_CASES)
+    def test_logpdf_matches_scipy(self, *case):
+        """The log density at interior points matches scipy's."""
+        _, model, _ = _student_t_case(*case)
+        rng = np.random.default_rng(_POINTS_SEED)
+        uniforms = rng.uniform(
+            _INTERIOR_LOW, _INTERIOR_HIGH, size=(_STUDENT_T_NUM_POINTS, case[3])
+        )
+        points = _to_variable_scale(model, uniforms)
+        np.testing.assert_allclose(
+            np.asarray(model.logpdf(points)),
+            _student_t_logpdf_reference(model, points),
+            rtol=0,
+            atol=_STUDENT_T_LOGPDF_ATOL,
+        )
+
+
+class _StudentTConditionedCase(NamedTuple):
+    """A boundedness type's Student-t model, condition, scenario and reference.
+
+    Attributes:
+        model: The fitted 3-variable Student-t copula.
+        condition: The modes, lower and upper arrays.
+        scenario: The conditioned scenario.
+        expected: The value-scale reference of the same condition.
+    """
+
+    model: MetalogCopula
+    condition: tuple
+    scenario: object
+    expected: _StudentTValueReference
+
+
+@functools.cache
+def _student_t_conditioned_case(boundedness):
+    """Fit and condition one boundedness type's Student-t model, once.
+
+    The columns are mapped into the type's support from the empirical beta
+    conditioning tests' multivariate t rows, and fitted with Feasible
+    METALOG_2 marginals and nu by profile likelihood. Column 0 is EQUAL at its
+    marginal's 0.75 quantile; columns 1 and 2 are FREE.
+
+    Args:
+        boundedness: The boundedness type of every column.
+
+    Returns:
+        _StudentTConditionedCase: The case.
+    """
+    rows = _multivariate_t_rows(
+        _CONDITIONING_DATA_SEED, _CONDITIONING_NUM_ROWS, len(_IDS)
+    )
+    data = _map_columns(rows, (boundedness,) * len(_IDS))
+    entry = _support_params(boundedness, MetalogFitMethod.Feasible, TermOrder.METALOG_2)
+    model = fit_copula(data, entry, list(_IDS), family=_STUDENT_T)
+    equal_value = float(model.marginals[0].ppf(jnp.asarray(_EQUAL_LEVEL)))
+    condition = _equal_condition([equal_value, np.nan, np.nan])
+    return _StudentTConditionedCase(
+        model=model,
+        condition=condition,
+        scenario=model.condition(*condition),
+        expected=_StudentTValueReference(model, condition[0], condition[1]),
+    )
+
+
+class StudentTConditioningBoundednessTest(parameterized.TestCase):
+    """An EQUAL condition on each boundedness type, against the reference.
+
+    Every column of a case shares its boundedness type, so the type is
+    conditioned (column 0 EQUAL) and queried (columns 1 and 2 FREE) at once.
+    The tolerances are those of the Student-t EQUAL conditionals: cdf an
+    absolute 1e-10, ppf a relative 1e-8 and logpdf an absolute 1e-8.
+    """
+
+    def _grid_points(self, case):
+        """Return quantile-grid points, then the reference's interior quantiles.
+
+        Args:
+            case: The boundedness type's conditioned case.
+
+        Returns:
+            np.ndarray: Points on each variable's scale.
+        """
+        dim = len(_IDS)
+        grid = _to_variable_scale(case.model, _probability_rows(_GRID_LEVELS, dim))
+        inside = case.expected.ppf(_probability_rows(_INTERIOR_PROBABILITIES, dim))
+        return np.concatenate([grid, inside])
+
+    @parameterized.named_parameters(*_BOUNDEDNESS_CASES)
+    def test_samples_satisfy_the_condition(self, boundedness):
+        """EQUAL repeats its value in every row, and every value is finite."""
+        case = _student_t_conditioned_case(boundedness)
+        samples = np.asarray(case.scenario.rvs(_rv_params(_CROSS_PRODUCT_NUM_DRAWS)))
+        self.assertEqual(samples.shape, (_CROSS_PRODUCT_NUM_DRAWS, len(_IDS)))
+        _assert_samples_satisfy(self, samples, *case.condition)
+
+    @parameterized.named_parameters(*_BOUNDEDNESS_CASES)
+    def test_ppf_matches_the_reference(self, boundedness):
+        """Each variable's conditional quantile, at p from 0.001 to 0.999."""
+        case = _student_t_conditioned_case(boundedness)
+        probabilities = _probability_rows(_PROBABILITIES, len(_IDS))
+        _assert_quantiles_match(
+            case.scenario.ppf(probabilities), case.expected.ppf(probabilities)
+        )
+
+    @parameterized.named_parameters(*_BOUNDEDNESS_CASES)
+    def test_cdf_matches_the_reference(self, boundedness):
+        """Each variable's conditional CDF; column 0 steps at its value."""
+        case = _student_t_conditioned_case(boundedness)
+        points = self._grid_points(case)
+        np.testing.assert_allclose(
+            np.asarray(case.scenario.cdf(points)),
+            case.expected.cdf(points),
+            rtol=0,
+            atol=_CONDITIONAL_CDF_ATOL,
+        )
+
+    @parameterized.named_parameters(*_BOUNDEDNESS_CASES)
+    def test_logpdf_matches_the_reference(self, boundedness):
+        """The free columns' joint conditional log density."""
+        case = _student_t_conditioned_case(boundedness)
+        points = self._grid_points(case)
+        np.testing.assert_allclose(
+            np.asarray(case.scenario.logpdf(points)),
+            case.expected.logpdf(points),
+            rtol=0,
+            atol=_CONDITIONAL_LOGPDF_ATOL,
+        )
+
+
+def _hdr_rv_params(size=_STREAM_NUM_DRAWS):
+    """Return scenario 7's HDR sampling parameters.
+
+    Args:
+        size: The number of draws.
+
+    Returns:
+        MetalogRandomVariableParameters: ``HDRPRNGParameters(trial=1)``, whose
+            ``variable`` coordinate the copula replaces by each variable's ID.
+    """
+    return MetalogRandomVariableParameters(
+        prng_params=HDRPRNGParameters(trial=_HDR_FIRST_TRIAL), size=size
+    )
+
+
+def _hdr_stream(variable_id):
+    """Return the HDR uniform stream of one variable ID, from its definition.
+
+    Draw i is the public ``hdrprng`` at trial 1 + i with the ID as the HDR
+    ``variable`` coordinate.
+
+    Args:
+        variable_id: The variable's stable ID.
+
+    Returns:
+        np.ndarray: The (1,000,) uniforms scenario 7's parameters give that ID.
+    """
+
+    def draw(trial):
+        return hdrprng(HDRPRNGParameters(trial=trial, variable=variable_id))
+
+    trials = _HDR_FIRST_TRIAL + jnp.arange(_STREAM_NUM_DRAWS)
+    return np.asarray(jax.vmap(draw)(trials))
+
+
+def _scenario_model(family):
+    """Return scenario 1's model of one family, fitted once.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        MetalogCopula: The 3-variable model with IDs 101, 205 and 330.
+    """
+    fit_once = _student_t_scenario_fit if family == _STUDENT_T else _scenario_fit
+    return fit_once()[1]
+
+
+@functools.cache
+def _reordered_fit(order, family):
+    """Refit scenario 1's data with its columns in another order.
+
+    Each column keeps its ID and its marginal entry, and nothing is added or
+    removed, so the default row stream ID is the one scenario 1's model has.
+
+    Args:
+        order: The refit's columns, as indices into scenario 1's columns.
+        family: The copula family.
+
+    Returns:
+        MetalogCopula: The refitted model; scenario 1's own for ``_AS_FITTED``.
+    """
+    if order == _AS_FITTED:
+        return _scenario_model(family)
+    columns = list(order)
+    return fit_copula(
+        _scenario_data()[:, columns],
+        [_SCENARIO_ENTRIES[j] for j in columns],
+        [_IDS[j] for j in columns],
+        family=family,
+    )
+
+
+@functools.cache
+def _extended_fit(family):
+    """Refit scenario 1's data with a 4th variable, ID 400, added after the others.
+
+    The empirical beta refit passes the row stream ID of scenario 1's model: the
+    default would move to 401, and the row choices with it.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        MetalogCopula: The 4-variable model with IDs 101, 205, 330 and 400.
+    """
+    data = _scenario_data()
+    noise = np.random.default_rng(_ADDED_COLUMN_SEED).standard_normal(len(data))
+    row_stream_id = (
+        None if family == _STUDENT_T else int(_scenario_model(family).row_stream_id)
+    )
+    return fit_copula(
+        np.column_stack([data, data[:, -1] + noise]),
+        [*_SCENARIO_ENTRIES, _ADDED_ENTRY],
+        [*_IDS, _ADDED_ID],
+        family=family,
+        row_stream_id=row_stream_id,
+    )
+
+
+def _assert_hdr_draws_repeat(sampler):
+    """Assert a sampler called twice with the HDR parameters gives one table.
+
+    Args:
+        sampler: ``rvs`` or ``copula_rvs`` of a model or a conditioned scenario.
+    """
+    first = np.asarray(sampler(_hdr_rv_params()))
+    np.testing.assert_array_equal(np.isfinite(first), True)
+    np.testing.assert_array_equal(np.asarray(sampler(_hdr_rv_params())), first)
+
+
+def _assert_seed_batch_matches_each_seed(model):
+    """Assert ``jax.vmap`` of ``rvs`` over 4 seeds is each seed sampled alone.
+
+    Args:
+        model: The fitted copula.
+    """
+    members = [
+        MetalogRandomVariableParameters(
+            prng_params=JaxUniformDistributionParameters(seed), size=_BATCH_NUM_DRAWS
+        )
+        for seed in _BATCH_SEEDS
+    ]
+    stacked = jax.tree.map(lambda *leaves: jnp.stack(leaves), *members)
+    batch = np.asarray(jax.vmap(model.rvs)(stacked))
+    assert batch.shape == (len(_BATCH_SEEDS), _BATCH_NUM_DRAWS, model.dim)
+    for seed, member, samples in zip(_BATCH_SEEDS, members, batch, strict=True):
+        np.testing.assert_array_equal(
+            samples, np.asarray(model.rvs(member)), err_msg=f"seed {seed}"
+        )
+
+
+def _assert_every_equal_scenario_ignores_the_source(model):
+    """Assert an every-EQUAL scenario samples identically from HDR and jax.random.
+
+    Such a scenario draws nothing from any stream, so both sources feed it the
+    same uniforms, none, and must give the same samples.
+
+    Args:
+        model: The fitted copula.
+    """
+    medians = _to_variable_scale(model, np.full((1, model.dim), 0.5))[0]
+    scenario = model.condition(
+        np.full(model.dim, _EQUAL), medians, np.full(model.dim, np.inf)
+    )
+    from_hdr = np.asarray(scenario.rvs(_hdr_rv_params()))
+    np.testing.assert_array_equal(from_hdr, np.tile(medians, (_STREAM_NUM_DRAWS, 1)))
+    np.testing.assert_array_equal(
+        from_hdr, np.asarray(scenario.rvs(_rv_params(_STREAM_NUM_DRAWS)))
+    )
+
+
+def _with_repeated_variable_id(saved):
+    """Return a saved model edited so its second variable ID repeats the first.
+
+    Args:
+        saved: The model's ``dumps`` string.
+
+    Returns:
+        str: The edited JSON.
+    """
+    document = json.loads(saved)
+    document["variable_ids"][1] = document["variable_ids"][0]
+    return json.dumps(document)
+
+
+def _with_negative_row_stream_id(saved):
+    """Return a saved empirical beta model edited to hold row stream ID -1.
+
+    Args:
+        saved: The model's ``dumps`` string.
+
+    Returns:
+        str: The edited JSON.
+    """
+    document = json.loads(saved)
+    document["parameters"]["row_stream_id"] = -1
+    return json.dumps(document)
+
+
+class StreamsScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 7, empirical beta: reproducible HDR streams."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit scenario 1's model once."""
+        super().setUpClass()
+        cls.data, cls.model = _scenario_fit()
+
+    @parameterized.named_parameters(*_SAMPLERS)
+    def test_sampling_twice_gives_identical_draws(self, method):
+        """The same HDR parameters give the same sample table."""
+        _assert_hdr_draws_repeat(getattr(self.model, method))
+
+    def test_conditioned_scenario_sampled_twice_gives_identical_draws(self):
+        """Scenario 5's condition under HDR: one table, satisfying the condition."""
+        condition = _scenario_condition(self.model, _SCENARIO_EQUAL_VALUE)
+        scenario = self.model.condition(*condition)
+        _assert_hdr_draws_repeat(scenario.rvs)
+        samples = np.asarray(scenario.rvs(_hdr_rv_params()))
+        _assert_samples_satisfy(self, samples, *condition)
+
+    @parameterized.named_parameters(*_SAMPLERS)
+    def test_added_variable_leaves_the_other_variables_samples_identical(self, method):
+        """With the row stream ID kept, IDs 101, 205 and 330 sample as before.
+
+        Each variable's sample depends on its own stream, the row choice and its
+        own ranks and marginal, so an unchanged stream shows as an unchanged
+        column.
+        """
+        extended = _extended_fit(CopulaFamily.EMPIRICAL_BETA)
+        self.assertEqual(extended.variable_ids.tolist(), [*_IDS, _ADDED_ID])
+        self.assertEqual(int(extended.row_stream_id), int(self.model.row_stream_id))
+        np.testing.assert_array_equal(
+            np.asarray(getattr(extended, method)(_hdr_rv_params()))[:, : len(_IDS)],
+            np.asarray(getattr(self.model, method)(_hdr_rv_params())),
+        )
+
+    @parameterized.named_parameters(*_REORDERED_SAMPLERS)
+    def test_reordered_refit_gives_the_samples_with_columns_reordered(
+        self, order, method
+    ):
+        """Same IDs and row stream ID, columns reordered: the same samples."""
+        reordered = _reordered_fit(order, CopulaFamily.EMPIRICAL_BETA)
+        self.assertEqual(reordered.variable_ids.tolist(), [_IDS[j] for j in order])
+        self.assertEqual(int(reordered.row_stream_id), int(self.model.row_stream_id))
+        np.testing.assert_array_equal(
+            np.asarray(getattr(reordered, method)(_hdr_rv_params())),
+            np.asarray(getattr(self.model, method)(_hdr_rv_params()))[:, list(order)],
+        )
+
+    def test_every_equal_scenario_samples_identically_from_both_sources(self):
+        """No stream is drawn, so HDR and jax.random give the same samples."""
+        _assert_every_equal_scenario_ignores_the_source(self.model)
+
+    def test_vmap_of_rvs_over_four_seeds_is_each_seed_alone(self):
+        """A batch over 4 jax.random seeds is bit-for-bit the 4 seeds one at a time."""
+        _assert_seed_batch_matches_each_seed(self.model)
+
+    def test_file_with_a_repeated_variable_id_fails_to_load(self):
+        """A saved file edited to repeat a variable ID is rejected."""
+        edited = _with_repeated_variable_id(self.model.dumps())
+        with self.assertRaisesRegex(ValueError, "variable_ids must be distinct"):
+            MetalogCopula.loads(edited)
+
+    def test_negative_row_stream_id_fails_the_load_and_the_fit_alike(self):
+        """Row stream ID -1 gives one ValueError, from a saved file or from the fit."""
+        with self.assertRaisesRegex(
+            ValueError, "row_stream_id must be non-negative"
+        ) as from_load:
+            MetalogCopula.loads(_with_negative_row_stream_id(self.model.dumps()))
+        with self.assertRaises(ValueError) as from_fit:
+            fit_copula(self.data, _SCENARIO_ENTRIES, list(_IDS), row_stream_id=-1)
+        self.assertEqual(str(from_fit.exception), str(from_load.exception))
+
+
+class StudentTStreamsScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 7, Student-t: reproducible HDR streams.
+
+    The t sampler's first variable is the t quantile of its uniform, mapped
+    back by the t CDF, so the first copula-scale column of a model is its first
+    variable's uniform stream. Fitting with each ID first in turn shows each
+    ID's stream, whatever the order. A scenario conditioned on ``EQUAL`` values
+    samples its free variables the same way from the conditional t, so its
+    conditional ``cdf`` at its samples gives back the stream of its first free
+    variable.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Fit scenario 1's data with the t family once."""
+        super().setUpClass()
+        cls.data, cls.model = _student_t_scenario_fit()
+
+    @parameterized.named_parameters(*_SAMPLERS)
+    def test_sampling_twice_gives_identical_draws(self, method):
+        """The same HDR parameters give the same sample table."""
+        _assert_hdr_draws_repeat(getattr(self.model, method))
+
+    @parameterized.named_parameters(*_ORDERS)
+    def test_first_variable_draws_the_stream_of_its_id(self, order):
+        """Whichever variable is fitted first draws its ID's stream, trial 1 + i.
+
+        The stream is the public ``hdrprng``'s, so a refit with the columns
+        reordered leaves every variable's stream unchanged.
+        """
+        model = _reordered_fit(order, _STUDENT_T)
+        self.assertEqual(model.variable_ids.tolist(), [_IDS[j] for j in order])
+        np.testing.assert_allclose(
+            np.asarray(model.copula_rvs(_hdr_rv_params()))[:, 0],
+            _hdr_stream(_IDS[order[0]]),
+            rtol=0,
+            atol=_STREAM_ATOL,
+        )
+
+    def test_added_variable_leaves_the_first_variables_stream_unchanged(self):
+        """With ID 400 added, ID 101 still draws the stream of 101."""
+        extended = _extended_fit(_STUDENT_T)
+        self.assertEqual(extended.variable_ids.tolist(), [*_IDS, _ADDED_ID])
+        np.testing.assert_allclose(
+            np.asarray(extended.copula_rvs(_hdr_rv_params()))[:, 0],
+            _hdr_stream(_IDS[0]),
+            rtol=0,
+            atol=_STREAM_ATOL,
+        )
+
+    @parameterized.named_parameters(*_ORDERS)
+    def test_conditioned_scenario_draws_the_stream_of_its_first_free_id(self, order):
+        """ID 101 EQUAL at 14: the first free variable draws its ID's stream.
+
+        Reordering moves which variable that is and where it sits; its stream
+        stays the public ``hdrprng``'s, so the scenario's streams are unchanged.
+        """
+        model = _reordered_fit(order, _STUDENT_T)
+        values = [_SCENARIO_EQUAL_VALUE if j == 0 else np.nan for j in order]
+        condition = _equal_condition(values)
+        scenario = model.condition(*condition)
+        samples = scenario.rvs(_hdr_rv_params())
+        _assert_samples_satisfy(self, np.asarray(samples), *condition)
+        first_free = int(np.argmax(np.isnan(values)))
+        np.testing.assert_allclose(
+            np.asarray(scenario.cdf(samples))[:, first_free],
+            _hdr_stream(_IDS[order[first_free]]),
+            rtol=0,
+            atol=_STREAM_ATOL,
+        )
+
+    def test_every_equal_scenario_samples_identically_from_both_sources(self):
+        """No stream is drawn, so HDR and jax.random give the same samples."""
+        _assert_every_equal_scenario_ignores_the_source(self.model)
+
+    def test_vmap_of_rvs_over_four_seeds_is_each_seed_alone(self):
+        """A batch over 4 jax.random seeds is bit-for-bit the 4 seeds one at a time."""
+        _assert_seed_batch_matches_each_seed(self.model)
+
+    def test_file_with_a_repeated_variable_id_fails_to_load(self):
+        """A saved file edited to repeat a variable ID is rejected."""
+        edited = _with_repeated_variable_id(self.model.dumps())
+        with self.assertRaisesRegex(ValueError, "variable_ids must be distinct"):
+            MetalogCopula.loads(edited)
+
+
+def _datasets(seed, num_rows):
+    """Draw 8 datasets of scenario 1's kind: multivariate t rows, mapped.
+
+    Args:
+        seed: The NumPy generator seed.
+        num_rows: The number of rows n of each dataset.
+
+    Returns:
+        np.ndarray: The (8, num_rows, 3) mapped data.
+    """
+    rows = _multivariate_t_rows(seed, _NUM_DATASETS * num_rows, len(_IDS))
+    mapped = _map_columns(rows, _SCENARIO_BOUNDEDNESS)
+    return mapped.reshape(_NUM_DATASETS, num_rows, len(_IDS))
+
+
+@functools.cache
+def _batch_data():
+    """Draw scenario 8's (8, 1000, 3) batch once.
+
+    Returns:
+        np.ndarray: The 8 datasets.
+    """
+    return _datasets(_DATASETS_SEED, _DATASET_NUM_ROWS)
+
+
+def _fit_scenario_entries(data, family):
+    """Fit one dataset, or a batch, with scenario 1's entries and IDs.
+
+    Args:
+        data: The (n, 3) or (B, n, 3) data.
+        family: The copula family.
+
+    Returns:
+        MetalogCopula: The model, batched when the data is.
+    """
+    return fit_copula(data, _SCENARIO_ENTRIES, list(_IDS), family=family)
+
+
+@functools.cache
+def _batched_fit(family):
+    """Fit scenario 8's batch in one call, once for each family.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        MetalogCopula: The batched model of 8 fits.
+    """
+    return _fit_scenario_entries(_batch_data(), family)
+
+
+@functools.cache
+def _individual_fits(family):
+    """Fit each dataset of scenario 8's batch alone, once for each family.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        tuple[MetalogCopula, ...]: The 8 models, in the batch's order.
+    """
+    return tuple(_fit_scenario_entries(data, family) for data in _batch_data())
+
+
+def _member(batched, index):
+    """Return one fit of a batched model: every leaf at one index of its batch axis.
+
+    Args:
+        batched: The batched model.
+        index: The fit's position in the batch.
+
+    Returns:
+        MetalogCopula: That fit, as a model of its own.
+    """
+    return jax.tree.map(lambda leaf: leaf[index], batched)
+
+
+@contextlib.contextmanager
+def _compilations():
+    """Record what JAX compiles inside the block, from ``jax.log_compiles``.
+
+    Yields:
+        list[str]: The log message of each compilation, which names the
+            compiled function and its argument shapes; complete when the block
+            ends.
+    """
+    messages = []
+    handler = logging.Handler()
+    handler.emit = lambda record: messages.append(record.getMessage())
+    logger = logging.getLogger("jax")
+    logger.addHandler(handler)
+    try:
+        with jax.log_compiles():
+            yield messages
+    finally:
+        logger.removeHandler(handler)
+        messages[:] = [m for m in messages if m.startswith(_COMPILE_MESSAGE)]
+
+
+def _takes_same_band_rows(message):
+    """Tell whether a compilation's argument shapes hold the 1,010 rows.
+
+    Args:
+        message: One compilation's log message.
+
+    Returns:
+        bool: Whether an argument has an axis of ``_SAME_BAND_NUM_ROWS``.
+    """
+    return re.search(rf"[\[,]{_SAME_BAND_NUM_ROWS}[,\]]", message) is not None
+
+
+@functools.cache
+def _same_band_compilations(family):
+    """Fit a batch of 1,000 rows, then record what a batch of 1,010 rows compiles.
+
+    JAX's caches are cleared first, so the record doesn't depend on which
+    tests ran before: the marginal quantile step is the same for both
+    families, and would otherwise compile for the first one recorded only.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        tuple[str, ...]: The compilation messages of the second fit.
+    """
+    jax.clear_caches()
+    _fit_scenario_entries(_batch_data(), family)
+    same_band = _datasets(_SAME_BAND_DATASETS_SEED, _SAME_BAND_NUM_ROWS)
+    with _compilations() as compiled:
+        _fit_scenario_entries(same_band, family)
+    return tuple(compiled)
+
+
+def _with_one_nan(data):
+    """Put one NaN in one dataset of a batch.
+
+    Args:
+        data: The (8, n, 3) batch, changed in place.
+    """
+    data[_FAILING_DATASET, _NAN_ROW, -1] = np.nan
+
+
+def _with_one_constant_column(data):
+    """Make column 1 of one dataset of a batch constant.
+
+    Args:
+        data: The (8, n, 3) batch, changed in place.
+    """
+    data[_FAILING_DATASET, :, _CONSTANT_COLUMN] = _CONSTANT_VALUE
+
+
+def _shared_condition(family, batched):
+    """Return one (3,) condition for every fit of the batch: scenario 5's.
+
+    Args:
+        family: The copula family.
+        batched: The batched model.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: Column 0 EQUAL at 14 and, for
+            the empirical beta family, column 1 an INTERVAL above the first
+            fit's 0.9 quantile; for the Student-t family, columns 1 and 2 FREE.
+    """
+    if family == _STUDENT_T:
+        return _scenario_equal_condition()
+    return _scenario_condition(_member(batched, 0), _SCENARIO_EQUAL_VALUE)
+
+
+def _per_fit_conditions(family, batched):
+    """Return an (8, 3) condition: one per fit, at that fit's marginal levels.
+
+    Args:
+        family: The copula family, which sets the patterns taken in turn.
+        batched: The batched model.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: The modes, lower and upper
+            arrays ``condition`` takes, each of shape (8, 3).
+    """
+    patterns = itertools.cycle(_PER_FIT_PATTERNS[family])
+    conditions = [
+        _level_condition(_member(batched, b), next(patterns))
+        for b in range(_NUM_DATASETS)
+    ]
+    modes, lower, upper = (np.stack(parts) for parts in zip(*conditions, strict=True))
+    return modes, lower, upper
+
+
+class BatchingScenarioTest(parameterized.TestCase):
+    """Quickstart.md scenario 8: 8 datasets fitted in one call, both families."""
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_each_slice_has_the_copula_parameters_of_its_own_fit(self, family):
+        """Each slice's ranks, or correlation and nu, are its dataset's, bit for bit."""
+        batched = _batched_fit(family)
+        for b, alone in enumerate(_individual_fits(family)):
+            for name in _COPULA_PARAMETERS[family]:
+                np.testing.assert_array_equal(
+                    getattr(batched, name)[b],
+                    getattr(alone, name),
+                    err_msg=f"{name} of dataset {b}",
+                )
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_each_slice_has_the_marginal_coefficients_of_its_own_fit(self, family):
+        """Each slice's coefficients are within 1e-7 of the largest coefficient."""
+        batched = _batched_fit(family)
+        for b, alone in enumerate(_individual_fits(family)):
+            for j, expected in enumerate(alone.marginals):
+                scale = float(jnp.max(jnp.abs(expected.a)))
+                np.testing.assert_allclose(
+                    batched.marginals[j].a[b],
+                    expected.a,
+                    rtol=0,
+                    atol=_COEFFICIENT_RELATIVE_TOLERANCE * scale,
+                    err_msg=f"column {j} of dataset {b}",
+                )
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_new_row_count_in_the_band_compiles_no_copula_kernel(self, family):
+        """A batch of 1,010 rows after one of 1,000 compiles no copula kernel.
+
+        The copula's kernels (ranks, tau-b, the profile likelihood) read the
+        rows padded to 1,024, so the fit at n = 1,000 compiled them. What may
+        compile takes an array of the unpadded 1,010 rows: the marginal
+        quantile step, and the steps on the data before it is padded.
+        """
+        compiled = _same_band_compilations(family)
+        reads_padded_rows = [m for m in compiled if not _takes_same_band_rows(m)]
+        self.assertEqual(reads_padded_rows, [])
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_new_row_count_compiles_the_marginal_quantile_step(self, family):
+        """Each column's quantile step does compile for the new n."""
+        compiled = _same_band_compilations(family)
+        quantile_steps = [
+            m for m in compiled if _QUANTILE_STEP.search(m) and _takes_same_band_rows(m)
+        ]
+        self.assertNotEmpty(quantile_steps)
+
+    @parameterized.named_parameters(
+        (f"{family_name}_{case_name}", family, spoil, message)
+        for family_name, family in _FAMILIES
+        for case_name, spoil, message in (
+            ("one_nan", _with_one_nan, "finite"),
+            (
+                "one_constant_column",
+                _with_one_constant_column,
+                rf"column {_CONSTANT_COLUMN}\b",
+            ),
+        )
+    )
+    def test_one_bad_dataset_fails_the_batch_with_its_own_error(
+        self, family, spoil, message
+    ):
+        """The batch raises what the bad dataset raises alone, and returns no model.
+
+        A constant column's error names the column, for both families.
+        """
+        data = _batch_data().copy()
+        spoil(data)
+        with self.assertRaisesRegex(ValueError, message) as alone:
+            _fit_scenario_entries(data[_FAILING_DATASET], family)
+        with self.assertRaisesRegex(ValueError, message) as in_batch:
+            _fit_scenario_entries(data, family)
+        # checkify.JaxRuntimeError is a ValueError too, so compare the exact
+        # types: the batch raises the plain ValueError the dataset raises alone
+        self.assertIs(type(in_batch.exception), type(alone.exception))
+
+    @parameterized.named_parameters(*_CONDITION_SHAPES)
+    def test_condition_on_the_batch_matches_each_fit_conditioned_alone(
+        self, family, per_fit
+    ):
+        """One (3,) condition, or an (8, 3) array of them, conditions all 8 fits.
+
+        Each slice of the batched scenario is held to that fit of the batch,
+        conditioned alone on its own condition: ``ppf`` and ``rvs`` within the
+        relative 1e-8 of a batch of conditions, and every sample satisfying the
+        condition. The batched scenario's leaves carry the batch axis, so it's
+        used through jax.vmap.
+        """
+        batched = _batched_fit(family)
+        make_condition = _per_fit_conditions if per_fit else _shared_condition
+        condition = make_condition(family, batched)
+        probabilities = jnp.asarray(
+            _probability_rows(_INTERIOR_PROBABILITIES, len(_IDS))
+        )
+        rv_params = _rv_params(_BATCH_NUM_DRAWS)
+
+        scenario = batched.condition(*condition)
+        quantiles = jax.vmap(lambda one: one.ppf(probabilities))(scenario)
+        samples = jax.vmap(lambda one: one.rvs(rv_params))(scenario)
+
+        each_fit = (
+            np.broadcast_to(part, (_NUM_DATASETS, len(_IDS))) for part in condition
+        )
+        for b, own in enumerate(zip(*each_fit, strict=True)):
+            alone = _member(batched, b).condition(*own)
+            message = f"dataset {b}"
+            _assert_quantiles_match(quantiles[b], alone.ppf(probabilities), message)
+            _assert_quantiles_match(samples[b], alone.rvs(rv_params), message)
+            _assert_samples_satisfy(self, np.asarray(samples[b]), *own)
+
+
+if __name__ == "__main__":
+    absltest.main()

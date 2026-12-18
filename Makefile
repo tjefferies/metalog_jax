@@ -1,190 +1,181 @@
 # ╔══════════════════════════════════════════════════════════════════════════════╗
 # ║                        metalog-jax Development Makefile                       ║
 # ╠══════════════════════════════════════════════════════════════════════════════╣
-# ║ Run CI/CD quality gates locally before pushing. All commands use `uv run`    ║
-# ║ to match the GitHub Actions pipeline exactly.                                ║
+# ║ One entry point for humans, agents and CI. Every target runs through         ║
+# ║ `uv run --locked`, so a local run uses the versions GitHub Actions uses.     ║
+# ║ Override any setting on the command line: `make test TESTS=tests/unit`,      ║
+# ║ `make test TEST_WORKERS=4`.                                                  ║
+# ║                                                                              ║
+# ║ The gate has three tiers, each including the one before it:                  ║
+# ║   check-fast    after every change                                           ║
+# ║   quality-gate  before pushing                                               ║
+# ║   check         before a pull request                                        ║
+# ║ `make monitor` holds the checks whose verdict depends on the outside world.  ║
 # ╚══════════════════════════════════════════════════════════════════════════════╝
 
-.PHONY: help install format format-check lint typecheck interrogate pydoclint zizmor radon radon-mi radon-cc xenon \
-        test test-quick doctest lowest-deps coverage-html license-check semgrep bandit sbom security \
-        build docs docs-html docs-clean docs-serve docs-live docs-rebuild notebooks \
-        quality-gate ci clean
+.DEFAULT_GOAL := help
+SHELL := bash
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Variables & Configuration
+# Settings (override on the command line)
 # ══════════════════════════════════════════════════════════════════════════════
+
+RUN := uv run --locked
 
 PACKAGE := metalog_jax
 TESTS := tests
+# The copula subpackage, held to its own floor below
+COPULA := $(PACKAGE)/copula
+# The oldest supported Python, from requires-python in pyproject.toml
+PYTHON_MIN := $(shell sed -n 's/^requires-python *= *">= *\([0-9.]*\).*/\1/p' pyproject.toml)
+# The dependency group that holds pytest and the test tools
+TEST_GROUP := test
+# Worker processes for the test suite (pytest-xdist). Each worker is its own
+# process with its own JAX compilations, and one test file can reach 1-2 GB, so
+# the default suits an 8 GB laptop; raise it where there is more memory
+# (`make test TEST_WORKERS=4`, or `auto` for one per core). 0 runs the suite in
+# a single process, without workers.
+TEST_WORKERS := 2
+# A file's tests stay on one worker: test files cache fitted models at module
+# level, and some patch settings and clear JAX's caches for their own tests.
+XDIST_FLAGS = -n $(TEST_WORKERS) --dist loadfile
+BUILD_DIR := build
+DIST_DIR := dist
+
 DOCS_DIR := docs
 DOCS_SOURCE := $(DOCS_DIR)/source
 DOCS_BUILD := $(DOCS_DIR)/build
 DOCS_PORT := 5337
 
-# License allow list (from CI)
-LICENSE_ALLOWED := MIT;BSD;Apache;PSF;Python Software Foundation;ISC;Unlicense;Public Domain;CC0;Zlib;Historical Permission Notice and Disclaimer;Mozilla Public License;Academic Free License;0BSD
-
 # Runtime dependencies to license-check: the base install from uv.lock, without
 # dependency groups (dev/docs/security tools) or the gpu extra (NVIDIA CUDA wheels)
 RUNTIME_PKGS = $(shell uv export --frozen --no-default-groups --no-emit-project --no-hashes --no-header --no-annotate --format requirements.txt | sed -E 's/[ =;].*//' | sort -u)
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Help Target
-# ══════════════════════════════════════════════════════════════════════════════
-
-help:
-	@echo ""
-	@echo "╔══════════════════════════════════════════════════════════════════════════════╗"
-	@echo "║                        metalog-jax Development Makefile                       ║"
-	@echo "╠══════════════════════════════════════════════════════════════════════════════╣"
-	@echo "║ Run CI/CD quality gates locally before pushing. All commands use 'uv run'    ║"
-	@echo "║ to match the GitHub Actions pipeline exactly.                                ║"
-	@echo "╚══════════════════════════════════════════════════════════════════════════════╝"
-	@echo ""
-	@echo "SETUP"
-	@echo "  make install          Install all dependencies (uv sync --all-groups)"
-	@echo ""
-	@echo "CODE QUALITY"
-	@echo "  make format           Auto-format code with Ruff"
-	@echo "  make format-check     Check formatting (CI: quality-gate.yml/ruff)"
-	@echo "  make lint             Run Ruff linter (CI: quality-gate.yml/ruff)"
-	@echo "  make typecheck        Run ty type checker (CI: quality-gate.yml/ty)"
-	@echo "  make interrogate      Docstring coverage (CI: quality-gate.yml/interrogate)"
-	@echo "  make pydoclint        Google docstring checks (CI: quality-gate.yml/pydoclint)"
-	@echo "  make zizmor           Audit GitHub Actions workflows (CI: quality-gate.yml/zizmor)"
-	@echo ""
-	@echo "CODE METRICS"
-	@echo "  make radon            Run both maintainability and complexity checks"
-	@echo "  make radon-mi         Maintainability Index (CI: quality-gate.yml/radon)"
-	@echo "  make radon-cc         Cyclomatic Complexity (CI: quality-gate.yml/radon)"
-	@echo "  make xenon            Fail on complexity thresholds (CI: quality-gate.yml/xenon)"
-	@echo ""
-	@echo "TESTING"
-	@echo "  make test             Run pytest with coverage (CI: quality-gate.yml/pytest)"
-	@echo "  make test-quick       Run pytest without coverage (faster iteration)"
-	@echo "  make doctest          Run docstring examples (CI: quality-gate.yml/doctest)"
-	@echo "  make lowest-deps      Test lowest allowed versions on Python 3.11 (CI: quality-gate.yml/lowest-deps)"
-	@echo "  make coverage-html    Open coverage report in browser"
-	@echo ""
-	@echo "SECURITY"
-	@echo "  make security         Run all security checks"
-	@echo "  make semgrep          SAST scanning (CI: quality-gate.yml/semgrep)"
-	@echo "  make bandit           Security linting (CI: quality-gate.yml/bandit)"
-	@echo "  make sbom             Generate SBOM (requires syft/grype)"
-	@echo ""
-	@echo "LICENSE"
-	@echo "  make license-check    Verify license compliance (CI: quality-gate.yml/license-check)"
-	@echo ""
-	@echo "BUILD"
-	@echo "  make build            Build wheel (CI: build.yml)"
-	@echo ""
-	@echo "DOCUMENTATION"
-	@echo "  make docs             Build HTML docs from scratch, failing on warnings (CI: quality-gate.yml/docs)"
-	@echo "  make docs-html        Build HTML documentation (alias)"
-	@echo "  make docs-serve       Serve docs at http://localhost:$(DOCS_PORT)"
-	@echo "  make docs-live        Live-reload docs during development"
-	@echo "  make docs-clean       Clean documentation build artifacts"
-	@echo "  make docs-rebuild     Clean and rebuild documentation"
-	@echo "  make notebooks        Execute the docs notebooks in a scratch copy (CI: quality-gate.yml/notebooks)"
-	@echo ""
-	@echo "CI/CD COMPOSITES"
-	@echo "  make quality-gate     Run the 12 fast quality checks (CI: quality-gate.yml)"
-	@echo "  make ci               Full pipeline: install, quality-gate, build, docs, notebooks, lowest-deps"
-	@echo ""
-	@echo "CLEANUP"
-	@echo "  make clean            Remove all build artifacts"
-	@echo ""
-	@echo "TYPICAL WORKFLOWS"
-	@echo "  Before committing:    make format lint typecheck test"
-	@echo "  Before pushing:       make quality-gate"
-	@echo "  Full CI simulation:   make ci"
-	@echo "  Documentation work:   make docs-live"
-	@echo ""
+# Local CI with act. Map runner labels to images with ACT_FLAGS, for example
+# ACT_FLAGS="-P ubuntu-latest=<runner-image>".
+CI_WORKFLOW := .github/workflows/quality-gate.yml
+ACT_FLAGS :=
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Setup & Installation
+# Policy (every exception carries a reason and a date)
 # ══════════════════════════════════════════════════════════════════════════════
 
-install:
-	@echo "Installing all dependencies..."
-	uv sync --all-groups
+# Complexity budget: no block worse than B, modules and average A
+XENON_FLAGS := --max-absolute B --max-modules A --max-average A
+BANDIT_FLAGS := --severity-level high --confidence-level high
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Code Quality (format, lint, type-check)
-# ══════════════════════════════════════════════════════════════════════════════
+# The copula's own floor for branch coverage and docstring coverage, on top of the
+# whole-package floors in pyproject.toml, so a well-covered rest of the package
+# can't hide an under-tested copula. CI runs the copula-* targets, so it uses
+# this number too.
+COPULA_COVERAGE_MIN := 95
 
-format:
-	@echo "Auto-formatting code with Ruff..."
-	uv run ruff format $(PACKAGE)/ $(TESTS)/
+# Licenses allowed for runtime dependencies (what ships to users)
+LICENSE_ALLOWED := MIT;BSD;Apache;PSF;Python Software Foundation;ISC;Unlicense;Public Domain;CC0;Zlib;Historical Permission Notice and Disclaimer;Mozilla Public License;Academic Free License;0BSD
 
-format-check:
-	@echo "Checking code formatting..."
-	uv run ruff format --check $(PACKAGE)/ $(TESTS)/
+# Registry rulesets for the monitoring scan. Their content changes daily, so they
+# stay out of the deterministic gate. Exclude a noisy rule by ID, with a reason,
+# rather than filtering by severity: Semgrep's --severity filter silently drops
+# rules that declare HIGH or CRITICAL.
+SEMGREP_REGISTRY_RULESETS := p/python p/security-audit p/owasp-top-ten p/cwe-top-25 p/secrets
+SEMGREP_EXCLUDED_RULES :=
 
-lint:
-	@echo "Running Ruff linter..."
-	uv run ruff check $(PACKAGE)/ $(TESTS)/
+# Vulnerabilities accepted after review, as advisory IDs. Above each entry, state
+# why it cannot be fixed or cannot be exploited here; remove it as soon as a fixed
+# version can be locked. `make audit-deps` fails once AUDIT_REVIEW_BY (YYYY-MM-DD)
+# has passed.
+AUDIT_IGNORES :=
+AUDIT_REVIEW_BY :=
 
-typecheck:
-	@echo "Running ty type checker..."
-	uv run ty check
+.PHONY: help install format format-check lint typecheck interrogate \
+        copula-interrogate pydoclint zizmor zizmor-online radon radon-mi radon-cc \
+        xenon test copula-coverage test-quick doctest coverage-html lowest-deps \
+        semgrep semgrep-registry bandit audit-deps sbom \
+        security license-check build docs docs-html docs-serve docs-live docs-clean \
+        docs-rebuild notebooks check-fast quality-gate check monitor ci ci-list \
+        ci-local clean
 
-interrogate:
-	@echo "Checking docstring coverage (threshold in pyproject.toml)..."
-	uv run interrogate $(PACKAGE)/
+##@ Help
 
-pydoclint:
-	@echo "Checking Google-style docstrings (config in pyproject.toml)..."
-	uv run pydoclint $(PACKAGE)/
+help: ## Show this help.
+	@awk 'BEGIN {FS = ":.*## "} \
+	  /^##@/ {printf "\n%s\n", substr($$0, 5)} \
+	  /^[a-zA-Z0-9_-]+:.*## / {printf "  %-17s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@printf '\nTypical workflows\n'
+	@printf '  %-17s %s\n' "After a change" "make check-fast" "Before pushing" "make quality-gate" \
+	  "Before a PR" "make check" "Full CI run" "make ci" "Daily, in CI" "make monitor" \
+	  "Docs work" "make docs-live"
 
-zizmor:
-	@echo "Auditing GitHub Actions workflows..."
-	uv run zizmor --offline .github/
+##@ Setup
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Code Metrics (radon, xenon)
-# ══════════════════════════════════════════════════════════════════════════════
+install: ## Install every dependency group exactly as locked in uv.lock.
+	uv sync --locked --all-groups
 
-radon-mi:
-	@echo "Checking Maintainability Index..."
-	uv run radon mi $(PACKAGE)/ -s
+##@ Code quality
 
-radon-cc:
-	@echo "Checking Cyclomatic Complexity..."
-	uv run radon cc $(PACKAGE)/ -s --average
+COPULA_INTERROGATE = $(RUN) interrogate --fail-under $(COPULA_COVERAGE_MIN) $(COPULA)/
 
-radon: radon-mi radon-cc
+format: ## Auto-format the package and tests with Ruff.
+	$(RUN) ruff format $(PACKAGE)/ $(TESTS)/
 
-xenon:
-	@echo "Checking complexity thresholds (block B, module A, average A)..."
-	uv run xenon --max-absolute B --max-modules A --max-average A $(PACKAGE)/
+format-check: ## Fail if any file needs formatting.
+	$(RUN) ruff format --check $(PACKAGE)/ $(TESTS)/
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Testing & Coverage
-# ══════════════════════════════════════════════════════════════════════════════
+lint: ## Ruff linter; changes nothing.
+	$(RUN) ruff check $(PACKAGE)/ $(TESTS)/
 
-test:
-	@echo "Running tests with coverage..."
-	uv run pytest $(TESTS)/ \
+typecheck: ## ty type checker.
+	$(RUN) ty check
+
+interrogate: ## Docstring coverage (threshold in pyproject.toml), and the copula's own.
+	$(RUN) interrogate $(PACKAGE)/
+	$(COPULA_INTERROGATE)
+
+copula-interrogate: ## Docstring coverage of the copula on its own (COPULA_COVERAGE_MIN).
+	$(COPULA_INTERROGATE)
+
+pydoclint: ## Docstrings agree with signatures (Google style).
+	$(RUN) pydoclint $(PACKAGE)/
+
+zizmor: ## Offline security audit of the GitHub Actions workflows.
+	$(RUN) zizmor --offline .github/
+
+##@ Code metrics
+
+radon: radon-mi radon-cc ## Maintainability index and cyclomatic complexity (report only).
+
+radon-mi: ## Maintainability index per module (report only).
+	$(RUN) radon mi $(PACKAGE)/ -s
+
+radon-cc: ## Cyclomatic complexity per block (report only).
+	$(RUN) radon cc $(PACKAGE)/ -s --average
+
+xenon: ## Fail when complexity exceeds the budget (block B, module A, average A).
+	$(RUN) xenon $(XENON_FLAGS) $(PACKAGE)/
+
+##@ Testing
+
+COPULA_COVERAGE = $(RUN) coverage report --include='$(COPULA)/*' \
+	--fail-under=$(COPULA_COVERAGE_MIN)
+
+test: ## Tests with branch coverage, on TEST_WORKERS processes; fails under the floor in pyproject.toml or the copula's.
+	$(RUN) pytest $(TESTS)/ $(XDIST_FLAGS) \
 		--cov=$(PACKAGE) \
 		--cov-report=term \
 		--cov-report=xml:coverage.xml \
 		--cov-report=html:coverage_html
+	$(COPULA_COVERAGE)
 
-test-quick:
-	@echo "Running tests without coverage..."
-	uv run pytest $(TESTS)/
+copula-coverage: ## The copula's own branch coverage, from the last coverage run's data.
+	$(COPULA_COVERAGE)
 
-doctest:
-	@echo "Running docstring examples..."
-	uv run pytest --doctest-modules $(PACKAGE)/
+test-quick: ## Tests without coverage (faster iteration), on TEST_WORKERS processes.
+	$(RUN) pytest $(TESTS)/ $(XDIST_FLAGS)
 
-lowest-deps:
-	@echo "Testing the lowest allowed dependency versions on Python 3.11..."
-	uv run --isolated --resolution lowest-direct --python 3.11 --group test pytest $(TESTS)/
+doctest: ## Run the examples in docstrings.
+	$(RUN) pytest --doctest-modules $(PACKAGE)/
 
-coverage-html: test
-	@echo "Opening coverage report in browser..."
+coverage-html: test ## Open the HTML coverage report.
 	@if command -v open > /dev/null 2>&1; then \
 		open coverage_html/index.html; \
 	elif command -v xdg-open > /dev/null 2>&1; then \
@@ -193,29 +184,16 @@ coverage-html: test
 		echo "Coverage report available at: coverage_html/index.html"; \
 	fi
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Security Scanning (semgrep, bandit, sbom)
-# ══════════════════════════════════════════════════════════════════════════════
+##@ Security
 
-semgrep:
-	@echo "Running Semgrep SAST scan..."
-	uv run semgrep scan \
-		--config=p/python \
-		--config=p/security-audit \
-		--config=p/owasp-top-ten \
-		--config=p/cwe-top-25 \
-		--config=p/secrets \
-		--config=.semgrep.yml \
-		--severity=ERROR --error \
-		--no-git-ignore $(PACKAGE)/
+semgrep: ## SAST with the project's own rules (.semgrep.yml).
+	$(RUN) semgrep scan --metrics=off --error --no-git-ignore \
+		--config=.semgrep.yml $(PACKAGE)/
 
-bandit:
-	@echo "Running Bandit security scan..."
-	uv run bandit -r $(PACKAGE)/ \
-		--severity-level high --confidence-level high
+bandit: ## Security linter.
+	$(RUN) bandit -r $(PACKAGE)/ $(BANDIT_FLAGS)
 
-sbom:
-	@echo "Generating SBOM..."
+sbom: ## CycloneDX and SPDX SBOMs plus a vulnerability scan (requires syft, grype).
 	@if command -v syft > /dev/null 2>&1; then \
 		echo "Generating CycloneDX SBOM..."; \
 		syft scan dir:.venv -o cyclonedx-json=sbom-cyclonedx.json; \
@@ -236,92 +214,111 @@ sbom:
 		echo "  curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin"; \
 	fi
 
-security: semgrep bandit
-	@echo "Security checks complete."
+security: semgrep bandit zizmor ## Every security check that belongs in the gate.
 
-# ══════════════════════════════════════════════════════════════════════════════
-# License Compliance
-# ══════════════════════════════════════════════════════════════════════════════
+##@ License compliance
 
-license-check:
-	@echo "Checking license compliance of runtime dependencies..."
-	@echo "=== License Compliance Check ==="
+license-check: ## Every runtime dependency in uv.lock must use an allowed license.
 	@test -n "$(RUNTIME_PKGS)" || { echo "ERROR: uv export listed no runtime packages"; exit 1; }
-	uv run pip-licenses --format=markdown --packages $(RUNTIME_PKGS)
-	uv run pip-licenses --packages $(RUNTIME_PKGS) --partial-match --allow-only="$(LICENSE_ALLOWED)"
+	$(RUN) pip-licenses --format=markdown --packages $(RUNTIME_PKGS)
+	$(RUN) pip-licenses --packages $(RUNTIME_PKGS) --partial-match --allow-only="$(LICENSE_ALLOWED)"
 	@echo "All runtime dependencies have approved licenses!"
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Build & Package
-# ══════════════════════════════════════════════════════════════════════════════
+##@ Build
 
-build:
-	@echo "Building wheel..."
-	uv build --wheel --out-dir dist
+build: ## Build the sdist and wheel into dist/.
+	uv build --out-dir $(DIST_DIR)
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Documentation
-# ══════════════════════════════════════════════════════════════════════════════
+##@ Documentation
 
-docs: docs-html
+docs: docs-html ## Strict Sphinx build (pandoc required).
 	@echo "Documentation build complete. Open $(DOCS_BUILD)/html/index.html to view."
 
-docs-html:
-	@echo "Building HTML documentation..."
-	cd $(DOCS_DIR) && uv run sphinx-build -E -W --keep-going -b html source build/html
+docs-html: ## Sphinx HTML from scratch; any warning fails.
+	cd $(DOCS_DIR) && $(RUN) sphinx-build -E -W --keep-going -b html source build/html
 
-docs-clean:
-	@echo "Cleaning documentation build..."
+docs-serve: docs-html ## Serve the HTML docs on localhost:DOCS_PORT.
+	$(RUN) python -m http.server $(DOCS_PORT) --bind 127.0.0.1 --directory $(DOCS_BUILD)/html
+
+docs-live: ## Rebuild and reload the docs in the browser while you edit.
+	cd $(DOCS_DIR) && $(RUN) sphinx-autobuild source build/html --port $(DOCS_PORT)
+
+docs-clean: ## Delete built documentation.
 	rm -rf $(DOCS_BUILD)
 
-docs-serve: docs-html
-	@echo "Serving documentation at http://localhost:$(DOCS_PORT)"
-	@echo "Press Ctrl+C to stop."
-	uv run python -m http.server $(DOCS_PORT) --directory $(DOCS_BUILD)/html
-
-docs-live:
-	@echo "Starting live-reload documentation server..."
-	cd $(DOCS_DIR) && uv run sphinx-autobuild source build/html --port $(DOCS_PORT)
-
-docs-rebuild: docs-clean docs-html
-	@echo "Clean rebuild complete."
+docs-rebuild: docs-clean docs ## Clean, then build the documentation.
 
 # Runs copies in a temp dir (basic_usage writes PNGs beside itself) with a throwaway
-# Jupyter kernel, so neither docs/source nor your Jupyter setup changes
-notebooks:
-	@echo "Executing docs notebooks in a scratch copy..."
+# Jupyter kernel, so neither docs/source nor your Jupyter setup changes. The docs
+# publish the notebooks' stored outputs, so there is no check that they are stripped.
+notebooks: ## Execute the docs notebooks top to bottom in a scratch copy.
 	@tmp=$$(mktemp -d) && \
 		export JUPYTER_DATA_DIR=$$tmp/jupyter JUPYTER_PATH=$$tmp/jupyter && \
-		uv run python -m ipykernel install --user --name metalog_jax > /dev/null && \
+		$(RUN) python -m ipykernel install --user --name metalog_jax > /dev/null && \
 		cp $(DOCS_SOURCE)/*.ipynb $$tmp/ && \
 		for nb in $$tmp/*.ipynb; do \
-			uv run jupyter nbconvert --to notebook --execute --output-dir $$tmp/executed $$nb || exit 1; \
+			$(RUN) jupyter nbconvert --to notebook --execute --output-dir $$tmp/executed $$nb || exit 1; \
 		done && \
 		rm -rf $$tmp && echo "All notebooks executed."
 
-# ══════════════════════════════════════════════════════════════════════════════
-# CI/CD Composite Targets
-# ══════════════════════════════════════════════════════════════════════════════
+##@ The gate (verdict depends only on the commit)
 
-quality-gate: format-check lint typecheck interrogate pydoclint zizmor xenon test doctest license-check semgrep bandit
-	@echo ""
-	@echo "╔══════════════════════════════════════════════════════════════════════════════╗"
-	@echo "║                       All quality checks passed!                              ║"
-	@echo "╚══════════════════════════════════════════════════════════════════════════════╝"
+check-fast: format-check lint typecheck test ## Inner loop: run after every change.
 
-ci: install quality-gate build docs notebooks lowest-deps
-	@echo ""
-	@echo "╔══════════════════════════════════════════════════════════════════════════════╗"
-	@echo "║                         Full CI pipeline complete!                            ║"
-	@echo "╚══════════════════════════════════════════════════════════════════════════════╝"
+QUALITY_GATE := check-fast interrogate pydoclint xenon doctest license-check \
+                semgrep bandit zizmor
+quality-gate: $(QUALITY_GATE) ## Every check that needs no build: run before pushing.
+	@echo "All quality checks passed."
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Cleanup
-# ══════════════════════════════════════════════════════════════════════════════
+check: quality-gate docs notebooks build ## The full gate: must pass before a PR.
+	@echo "The full quality gate passed."
 
-clean:
-	@echo "Cleaning build artifacts..."
-	rm -rf dist/
+ci: install check ## Clean install from the lockfile, then the full gate.
+
+##@ Monitoring (verdict changes with the outside world; needs the network)
+
+# pip-audit is not in a dependency group, so uv runs it as a tool. --disable-pip
+# with --require-hashes audits the exported pins without installing anything.
+audit-deps: ## Known vulnerabilities in every locked package, tools included.
+	@$(if $(strip $(AUDIT_IGNORES)),[[ "$$(date -u +%F)" < "$(AUDIT_REVIEW_BY)" ]] || { \
+		echo "audit-deps: the accepted vulnerabilities were due for review on $(AUDIT_REVIEW_BY)"; \
+		exit 1; },true)
+	@mkdir -p $(BUILD_DIR)
+	uv export --locked --quiet --all-groups --all-extras --no-emit-project \
+		--format requirements.txt --output-file $(BUILD_DIR)/audit-project.txt
+	uv tool run pip-audit --strict --disable-pip --require-hashes \
+		--requirement $(BUILD_DIR)/audit-project.txt \
+		$(addprefix --ignore-vuln ,$(AUDIT_IGNORES))
+
+semgrep-registry: ## SAST with the public registry rulesets.
+	$(RUN) semgrep scan --metrics=off --error --no-git-ignore \
+		$(addprefix --config=,$(SEMGREP_REGISTRY_RULESETS)) \
+		$(addprefix --exclude-rule=,$(SEMGREP_EXCLUDED_RULES)) $(PACKAGE)/
+
+lowest-deps: ## Tests against the lowest allowed versions on the oldest Python.
+	uv run --isolated --resolution lowest-direct --python $(PYTHON_MIN) \
+		--group $(TEST_GROUP) pytest $(TESTS)/ $(XDIST_FLAGS)
+
+zizmor-online: ## Workflow audit including online checks (needs GH_TOKEN).
+	$(RUN) zizmor .github/
+
+monitor: audit-deps semgrep-registry lowest-deps ## Run daily and when dependencies change.
+	@echo "Monitoring checks passed."
+
+##@ Local CI
+
+ci-list: ## List the CI jobs that act can run.
+	act --list --workflows $(CI_WORKFLOW)
+
+# Jobs run one at a time because concurrent jobs share act's tool cache and race
+# while setup-uv unpacks uv.
+ci-local: ## Run the pull-request workflow locally in Docker with act.
+	act pull_request --workflows $(CI_WORKFLOW) --concurrent-jobs 1 $(ACT_FLAGS)
+
+##@ Cleanup
+
+clean: ## Delete build artifacts and caches.
+	rm -rf $(DIST_DIR)/
 	rm -rf $(DOCS_BUILD)/
 	rm -rf coverage_html/
 	rm -rf .pytest_cache/
@@ -333,6 +330,7 @@ clean:
 	rm -rf grype-vulnerabilities.json
 	rm -rf semgrep-results.json
 	rm -rf bandit-results.json
-	find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
-	find . -type d -name "*.egg-info" -exec rm -rf {} + 2>/dev/null || true
+	rm -rf $(BUILD_DIR)/audit-project.txt
+	find . -type d -name "__pycache__" -not -path './.venv/*' -prune -exec rm -rf {} + 2>/dev/null || true
+	find . -type d -name "*.egg-info" -not -path './.venv/*' -prune -exec rm -rf {} + 2>/dev/null || true
 	@echo "Clean complete."

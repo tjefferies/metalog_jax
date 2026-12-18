@@ -147,6 +147,10 @@ jobs:
       - name: Check docstring coverage
         run: uv run interrogate metalog_jax/
 
+      - name: Check the copula's own docstring coverage
+        # Threshold: COPULA_COVERAGE_MIN in the Makefile's Policy block
+        run: make copula-interrogate
+
   pydoclint:
     # Google-style docstring checks; config in [tool.pydoclint] in pyproject.toml
     runs-on: ubuntu-latest
@@ -199,10 +203,12 @@ jobs:
   pytest:
     # Equivalent to: stages/test.yml → pytest job
     # Every supported Python. Coverage is measured on one version, the one that
-    # uploads to Codecov (settings in [tool.coverage] in pyproject.toml); on 3.11
-    # it traces with sys.settrace, which made that job the slowest.
+    # uploads to Codecov (settings in [tool.coverage] in pyproject.toml).
     needs: python-versions
     runs-on: ubuntu-latest
+    # A runner that runs out of memory stalls instead of failing; without a
+    # limit the job would wait out GitHub's six hours
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -213,6 +219,10 @@ jobs:
       # Cache every compilation, not only those over a second; the suite writes
       # about 50 MB. (Capping it with JAX_COMPILATION_CACHE_MAX_SIZE needs the
       # filelock package, which isn't installed; without it nothing is cached.)
+      # Each pytest-xdist worker keeps its own cache in .jax-cache/<worker id>
+      # (gw0, gw1, ...; set in tests/conftest.py), because JAX writes an entry
+      # in place and a worker sharing the directory could read one half written.
+      # actions/cache saves and restores the whole .jax-cache directory.
       JAX_COMPILATION_CACHE_DIR: .jax-cache
       JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: "0"
     steps:
@@ -239,15 +249,21 @@ jobs:
       - name: Run tests with coverage
         if: matrix.python-version == env.COVERAGE_PYTHON
         run: |
-          uv run pytest tests/ --durations=30 \
+          uv run pytest tests/ -n auto --dist loadfile --durations=30 \
             --cov=metalog_jax \
             --cov-report=term \
             --cov-report=xml:coverage.xml \
             --cov-report=html:coverage_html
 
+      - name: Check the copula's own branch coverage
+        # Reads the coverage data from the step above; threshold:
+        # COPULA_COVERAGE_MIN in the Makefile's Policy block
+        if: matrix.python-version == env.COVERAGE_PYTHON
+        run: make copula-coverage
+
       - name: Run tests
         if: matrix.python-version != env.COVERAGE_PYTHON
-        run: uv run pytest tests/ --durations=30
+        run: uv run pytest tests/ -n auto --dist loadfile --durations=30
 
       - name: Upload coverage to Codecov
         if: matrix.python-version == env.COVERAGE_PYTHON
@@ -283,6 +299,9 @@ jobs:
     # The oldest supported Python with the lowest versions pyproject.toml allows for
     # direct dependencies (jax, flax, chex, plotly, and the test tools)
     runs-on: ubuntu-latest
+    # One process runs the whole suite here, which takes close to two hours;
+    # the limit stops a stalled runner from waiting out GitHub's six
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -292,7 +311,7 @@ jobs:
           version-file: uv.lock
 
       - name: Test with the lowest allowed dependency versions
-        run: uv run --isolated --resolution lowest-direct --python 3.11 --group test pytest tests/ --durations=30
+        run: uv run --isolated --resolution lowest-direct --python 3.12 --group test pytest tests/ --durations=30
 
   # === DOCS STAGE ===
 

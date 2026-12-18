@@ -15,6 +15,9 @@ A run directory with sampling results also gives ``gpu_sampling_<gpu>_*.svg`` (o
 points per call. With more than one such directory, ``gpu_sampling_comparison_*.svg``
 compares each kind's best throughput across them.
 
+A run directory without single-batch fits, such as one of the copula phase alone,
+gives no scaling chart.
+
 A run directory's Feasible points include the term-count phase's fits at the plan's
 term count, and a line is projected only from MIN_PROJECTION_POINTS measured points:
 for time, the largest batches, from the throughput knee on where there are enough.
@@ -210,7 +213,7 @@ def load_run_dir(path: Path) -> Device:
     packages = manifest["software"]["packages"]
     if on_gpu:
         card = manifest["gpu"]["gpus"][0]
-        limit = max(r["bytes_limit"] for r in fe + ols) / GIB
+        limit = max(r["bytes_limit"] for r in records if r.get("bytes_limit")) / GIB
         cloud = manifest["environment"].get("RUNPOD_DC_ID")
         machine = (
             f"{card['name']}, driver {manifest['gpu']['driver']}, "
@@ -251,7 +254,7 @@ def load_run_dir(path: Path) -> Device:
         memory_name=name,
         memory_title=title,
         n_max=100_000_000 if on_gpu else 1_000_000,
-        fit_from={"feasible": _knee_n(fe), "ols": _knee_n(ols)},
+        fit_from={"feasible": _knee_n(fe), "ols": _knee_n(ols)} if fe and ols else {},
         oom={
             k: v
             for k, v in (("feasible", first_oom("feasible")), ("ols", first_oom("ols")))
@@ -794,7 +797,8 @@ def main(argv: list[str]) -> int:
     paths = [Path(a) for a in argv[1:] if a != "--png"]
     *inputs, out_dir = paths
     devices = [load(p) for p in inputs]
-    for d in devices:
+    scaled = [d for d in devices if d.feasible and d.ols]
+    for d in scaled:
         t_model, m_model = models(d)
         print(
             json.dumps(
@@ -804,9 +808,9 @@ def main(argv: list[str]) -> int:
         )
         for theme in THEMES:
             print(render(d, theme, out_dir, t_model, m_model))
-    if len(devices) > 1:
+    if len(scaled) > 1:
         for theme in THEMES:
-            print(render_comparison(devices, theme, out_dir))
+            print(render_comparison(scaled, theme, out_dir))
     sampled = [d for d in devices if d.sampling]
     for theme in THEMES:
         for d in sampled:

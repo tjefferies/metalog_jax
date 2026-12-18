@@ -36,3 +36,8 @@ coverage.xml
 
 # local release helper
 publish.sh
+
+# Spec Kit working files (local only)
+specs/
+.specify/
+.claude/skills/speckit-*/

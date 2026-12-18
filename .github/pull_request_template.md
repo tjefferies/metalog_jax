@@ -69,6 +69,21 @@ Environment: <!-- OS, Python, jax/jaxlib versions, CPU or GPU -->
 - [ ] Validation that must run inside transforms uses `checkify`, not Python `assert`
 - [ ] Inputs that worked before still work (Python lists and tuples, NumPy arrays, JAX arrays)
 
+## Copula (if applicable)
+
+<!-- For changes to metalog_jax/copula. CONTRIBUTING.md's "Copula numerics" section explains each item. -->
+
+- [ ] Additive: nothing outside `metalog_jax/copula` imports it, marginal changes go in the module that owns them, and no existing public name, default, input type, result or saved JSON format changes
+- [ ] Tests cover each supported family, both term orders, dimension 2 and one above 2, and independence, strong positive and negative dependence where the family admits it
+- [ ] Results are checked against `tests/unit/copula/reference.py`, scipy or a closed form (for example Kendall's tau = (2/pi) arcsin(rho) for the Student-t copula)
+- [ ] A fitted model carries its evidence: every marginal certified, every parameter in its family's domain, and correlation matrices that pass Cholesky against the eigenvalue floor (a projected estimate reports `projected`)
+- [ ] Joint densities stay in log space, and uniforms stay inside (0, 1) through `_UniformClamp.EPS`
+- [ ] A new row count inside the same power-of-two band compiles nothing new in the copula's kernels, functions passed to `lax.map`, `lax.cond` or `lax.scan` are module-level or built inside a jitted kernel, and docstrings say which arguments compile anew
+- [ ] Bit-for-bit promises are tested with `assert_array_equal`; every other comparison has a tolerance explained in a comment
+- [ ] Random streams are keyed by variable ID, not position
+- [ ] Models round-trip through `dumps()`/`loads()` and `save()`/`load()`, with marginals in the existing metalog JSON format
+- [ ] `metalog_jax/copula` meets its own branch and docstring coverage floor (`COPULA_COVERAGE_MIN`, checked by `make test` and `make interrogate`), and the copula notebook and its marimo app match the new behavior
+
 ## Compatibility and release note
 
 **Breaking change?** <!-- "No", or what breaks and how users migrate. Covers public names, accepted input types, defaults, and the dumps()/save() JSON format: files saved by earlier versions must still load(). -->

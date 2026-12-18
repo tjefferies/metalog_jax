@@ -20,13 +20,13 @@
     },
     {
       "name": "batches",
-      "share": 0.45,
+      "share": 0.35,
       "methods": {"feasible": 0.75, "ols": 0.25},
       "sizes": [5, 50, 500, 2000, 5000, 10000, 20000]
     },
     {
       "name": "chunked",
-      "share": 0.15,
+      "share": 0.11,
       "methods": {"ols": 0.2, "feasible": 0.8},
       "seconds": 120,
       "min_chunks": 2,
@@ -34,13 +34,13 @@
     },
     {
       "name": "terms",
-      "share": 0.23,
+      "share": 0.18,
       "num_terms": [4, 6, 8, 10, 12],
       "datasets": 5000
     },
     {
       "name": "sampling",
-      "share": 0.15,
+      "share": 0.12,
       "kinds": {
         "ppf_jit": [1000000, 10000000, 100000000],
         "rvs_jax": [1000000, 10000000],
@@ -48,6 +48,45 @@
         "cdf": [1000000, 10000000],
         "pdf_cdf": [1000000, 10000000]
       }
+    },
+    {
+      "name": "copula",
+      "share": 0.22,
+      "methods": {"empirical_beta": 0.5, "student_t": 0.5},
+      "operations": {
+        "empirical_beta": {
+          "fit": 0.3,
+          "rvs": 0.1,
+          "logpdf": 0.1,
+          "cdf": 0.1,
+          "condition": 0.05,
+          "conditional_rvs": 0.08,
+          "conditional_ppf": 0.12,
+          "fit_batched": 0.15
+        },
+        "student_t": {
+          "fit": 0.25,
+          "rvs": 0.07,
+          "logpdf": 0.07,
+          "cdf": 0.25,
+          "condition": 0.07,
+          "conditional_rvs": 0.07,
+          "conditional_ppf": 0.07,
+          "fit_batched": 0.15
+        }
+      },
+      "points": {
+        "rvs": 10000,
+        "logpdf": 10000,
+        "cdf": 1000,
+        "conditional_rvs": 10000,
+        "conditional_ppf": 1000
+      },
+      "batch_sizes": {"fit_batched": 8},
+      "rows": [1000, 10000, 100000],
+      "dims": [2, 5, 20],
+      "num_terms": 5,
+      "correlation": 0.5
     }
   ]
 }

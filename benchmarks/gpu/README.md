@@ -27,6 +27,30 @@ ends only that measurement:
    five in one grid.
 6. **Sampling:** a jitted `ppf(u)`, `rvs` with both PRNGs, `cdf` and `pdf(cdf(x))`,
    from 10⁶ to 10⁹ points.
+7. **Copula:** an empirical beta copula, then a Student-t copula, each with 5-term
+   Feasible marginals, fitted to one dataset of n rows and d variables, at n = 1,000,
+   10,000 and 100,000 and d = 2, 5 and 20: the jitted fit (the Student-t's chooses
+   its degrees of freedom by profile likelihood), `rvs` of 10,000 draws, `logpdf` at
+   10,000 points, `cdf` at 1,000 points, the jitted `condition`, and the conditioned
+   model's `rvs` of 10,000 draws and `ppf` on a (1,000, d) array of probabilities.
+   Last, `fit_batched` fits a batch of 8 such datasets (the phase's `batch_sizes`), each
+   from its own stream, in one direct `fit_copula` call: the vmapped path a batched fit
+   is built for. Under `jax.jit` a batch is fitted one dataset after another, so
+   jitting it would time 8 of the `fit` line's fits in turn. Its time is reported
+   with no limit: the copula's time limits are for one dataset (B = 1) on a CPU.
+   The Student-t `cdf` is a numerical integration, so after its line is timed one
+   untimed `cdf_with_error` call at the same 1,000 points gives the record the largest
+   error estimate, and whether it's within the accuracy target of 1e-4. `cdf` returns
+   the probabilities of `cdf_with_error`, so timing both would time one computation
+   twice. For the empirical beta copula the condition holds variable 0
+   equal to its median, variable 1 above its 90th percentile, and leaves the rest
+   free; at d = 2 none is free. The Student-t copula takes no interval, so its
+   condition holds variable 0 equal to its median and leaves the rest free. The
+   conditional lines condition the model before they're timed. Each family gets its
+   share of the phase, and each of its operations goes up the sizes until one
+   doesn't fit in its share of the family's. To run the copula phase alone, copy
+   `benchmarks/cpu/plan.json`, keep only the copula phase with `"share": 1.0`, and
+   pass the copy to `benchmarks/cpu/run.sh --plan`.
 
 The same program runs on a CPU, with [`benchmarks/cpu/plan.json`](../cpu/plan.json) and
 [`benchmarks/cpu/run.sh`](../cpu/run.sh).
@@ -38,13 +62,15 @@ run and the term counts share with the single batches compile once.
 Data are drawn on the device (`data.py`): the five families of
 `examples/feasible_fits.py`, 200 samples each, summarized at the 105 `DEFAULT_Y`
 quantiles. Dataset `j` is drawn from `fold_in(key(seed), j)`, so every GPU fits the same
-datasets. Timings exclude drawing the data and compiling.
+datasets. The copula's data are a Gaussian copula with correlation 0.5 between every
+pair of variables, half of them lognormal. Timings exclude drawing the data and
+compiling.
 
 Each pod's results:
 
 | File | Contents |
 |---|---|
-| `results.jsonl` | One record per measurement: `mode`, `N`, `K`, `first_s`, `steady_s`, `per_dataset_ms`, `chunk`, `peak_gpu_bytes` (on a CPU, `host_peak_bytes`), `bytes_limit`, `status`, compile time and solver iterations |
+| `results.jsonl` | One record per measurement: `mode`, `N`, `K`, the copula's `method` (family), `operation`, `D` (variables) and `B` (datasets in the fit), `first_s`, `steady_s`, `per_dataset_ms`, `chunk`, `peak_gpu_bytes` (on a CPU, `host_peak_bytes`), `bytes_limit`, `status`, compile time and solver iterations. The Student-t copula's `cdf` record also has `max_error_estimate` (the largest error estimate over its points), `error_tolerance` (the accuracy target, 1e-4), `error_within_tolerance` (whether the largest is at or below the target) and `confirm_s` (the seconds the untimed `cdf_with_error` call took) |
 | `manifest.json` | The image, the software (every package's version), the GPU, the host, the environment (without secrets), the plan and its SHA-256, and timestamps |
 | `nvidia-smi.xml` | `nvidia-smi -q -x` |
 | `telemetry.csv` | GPU utilization, memory, power and clocks every 0.5 s |
@@ -180,6 +206,7 @@ By hand:
 uv run --with matplotlib python benchmarks/report/charts.py \
     benchmarks/gpu/results/<run id>/*/ docs/source/_static
 
-# The README's tables, in Markdown
+# The README's tables, in Markdown, and for a run with the copula phase, each copula
+# operation's steady time by rows at the most variables
 uv run python benchmarks/report/tables.py benchmarks/gpu/results/<run id>/*/
 ```
