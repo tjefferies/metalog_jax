@@ -43,6 +43,18 @@ The accuracy of the numbers is tested with the kernels that compute them, so
 here they are compared with an independent reference only for the 3-variable
 models, to show that each panel holds its own pair's numbers.
 
+The scenario class checks what a scenario's views draw. The density,
+cumulative and survival views give one panel per plotted variable, wrapped a
+fixed number across: the marginal's own curve, and per scenario a curve at the
+scenario's conditional quantiles of 201 probabilities across the window, with
+a vertical mark at an EQUAL value and at each finite end of an INTERVAL. The
+curves are compared with ``scenario.ppf`` and ``scenario.cdf`` and the
+densities with an independent reference, and a batch of scenarios with each of
+its scenarios plotted alone. The samples view draws ``scenario.rvs`` on the
+variables that aren't EQUAL, with each one's conditional density on its
+diagonal and the EQUAL values in the title. A mark is a line trace all of
+whose points share one horizontal position; no curve drawn here has that.
+
 The models are small (200 rows, 5-term unbounded marginals) and cached, so the
 module compiles little. The samples class adds models with 7-term
 marginals, the fewest terms at which the two term orders differ, whose columns
@@ -50,7 +62,10 @@ take every boundedness type with either term order between them. Each figure
 is drawn once, with the model's own samples for its settings, and shared by
 the cases that read it. The exact-views class adds such models fitted to
 independent, strongly positively dependent and negatively dependent data, and
-draws each of their figures once too.
+draws each of their figures once too. The scenario class conditions each of
+those models once, the conditioned columns moving from model to model so they
+meet every boundedness type with either term order, and draws each scenario's
+four views once; its batches, limits and edge cases use the small models.
 """
 
 import contextlib
@@ -58,6 +73,7 @@ import functools
 import itertools
 import json
 import logging
+import re
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, NamedTuple
 from unittest import mock
@@ -82,8 +98,10 @@ from metalog_jax.copula.enums import (
     ConditionMode,
     CopulaFamily,
     _PlotCurve,
+    _PlotPairGrid,
     _PlotResolution,
     _PlotSampling,
+    _PlotScenarios,
 )
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import TermOrder
@@ -1473,6 +1491,670 @@ class _PanelTraces(NamedTuple):
     curves: list[Any]
 
 
+# The scenario views: a scenario's density, cumulative, survival and samples.
+_SAMPLES = "SAMPLES"
+_CURVE_VIEWS = (_DENSITY, _CUMULATIVE, _SURVIVAL)
+_SCENARIO_VIEWS = (*_CURVE_VIEWS, _SAMPLES)
+_SCENARIO_COLUMNS = _PlotScenarios.SCENARIO_COLUMNS.value
+_MAX_SCENARIOS = _PlotScenarios.MAX_SCENARIOS.value
+# The legend names of a scenario figure's curves: the marginal's, and a single
+# scenario's. A batch's scenarios are named by their labels.
+_MARGINAL_NAME = "marginal"
+_CONDITIONAL_NAME = "conditional"
+
+# Where each model's conditions sit, as probabilities of the conditioned
+# variable's own marginal: an EQUAL value at its 0.3 quantile, and an INTERVAL
+# from its 0.2 quantile to its 0.7 quantile.
+_INTERVAL_LOWER_PROBABILITY = 0.2
+_EQUAL_PROBABILITY = 0.3
+_INTERVAL_UPPER_PROBABILITY = 0.7
+
+# The modes of each model's scenario, by family and number of variables: one
+# per model of ``_exact_fits``, in its order. On 3 variables an empirical beta
+# scenario has one EQUAL, one INTERVAL and one FREE variable, and a Student-t
+# scenario EQUAL and FREE ones only, since the family has no INTERVAL mode; the
+# conditioned columns move from model to model, so between the three models
+# they meet every boundedness type with either term order, on independent,
+# strongly positively dependent and negatively dependent data. On 2 variables
+# one is EQUAL and one FREE, on the first model only (independent data), which
+# keeps the class's run time down: the 3-variable models already take every
+# setting and kind of dependence.
+_CASE_MODES = {
+    (_EMPIRICAL_BETA, _DIM): (
+        (_EQUAL, _INTERVAL, _FREE),
+        (_FREE, _EQUAL, _INTERVAL),
+        (_INTERVAL, _FREE, _EQUAL),
+    ),
+    (_EMPIRICAL_BETA, _PAIR_DIM): ((_EQUAL, _FREE),),
+    (_STUDENT_T, _DIM): (
+        (_EQUAL, _FREE, _FREE),
+        (_FREE, _EQUAL, _EQUAL),
+        (_FREE, _FREE, _EQUAL),
+    ),
+    (_STUDENT_T, _PAIR_DIM): ((_FREE, _EQUAL),),
+}
+
+# The patterns of the batches of scenarios of the 3-variable 5-term models,
+# by family: every scenario of a batch takes the first, or each its own. In
+# the second kind every variable is EQUAL in one scenario and not in another.
+_BATCH_PATTERNS = {
+    _EMPIRICAL_BETA: (
+        (_EQUAL, _INTERVAL, _FREE),
+        (_FREE, _EQUAL, _INTERVAL),
+        (_INTERVAL, _FREE, _EQUAL),
+    ),
+    _STUDENT_T: (
+        (_EQUAL, _FREE, _FREE),
+        (_FREE, _EQUAL, _FREE),
+        (_FREE, _FREE, _EQUAL),
+    ),
+}
+# Scenario k of a batch is EQUAL to 0.3 + 0.1 k, and its INTERVAL is
+# (-0.5, 1.0]; the values sit well inside the standard normal columns' ranges.
+# New condition values move all of them by 0.25.
+_BATCH_EQUAL_VALUE = 0.3
+_BATCH_EQUAL_STEP = 0.1
+_BATCH_INTERVAL = (-0.5, 1.0)
+_NEW_VALUES_SHIFT = 0.25
+_SCENARIO_LABELS = ("low", "middle", "high")
+
+# An EQUAL value one window's width below the window, and an INTERVAL between
+# the 1e-6 and 1e-4 quantiles, far below the window's 0.001.
+_DEEP_TAIL_PROBABILITIES = (1e-6, 1e-4)
+
+# The model with more variables than a figure of curves shows in a row and a
+# pair grid shows: 20 variables. Its scenario has columns 0 and 5 EQUAL, so a
+# selection of the first 10 leaves 8 to draw, as many as a pair grid shows.
+_CURVES_DIM = 20
+_WIDE_EQUAL_COLUMNS = (0, 5)
+_SAMPLES_LIMIT_SELECTION = tuple(range(10))
+
+# The scenario whose samples title is read: of the 3-variable model whose
+# column 0 is bounded below by 0 and column 2 above by 0, column 0 EQUAL to 14
+# and column 2 to -0.123456789, values a whole number and one with more than
+# six significant digits, written as ``14`` and ``-0.123457``.
+_TITLE_FIT_POSITION = 1
+_TITLE_MODES = (_EQUAL, _FREE, _EQUAL)
+_TITLE_LOWER = (14.0, 0.0, -0.123456789)
+_TITLE_TEXTS = ("14", "-0.123457")
+# Selections, each with its labels: both EQUAL variables in reverse order, and
+# column 0 without column 2, which keeps its default label.
+_TITLE_SELECTIONS = (
+    ("reversed_selection", (2, 1, 0), ("cost", "volume", "price")),
+    ("partial_selection", (1, 0), ("volume", "price")),
+)
+
+# A conditional cumulative value at a plotted quantile against the curve's
+# probability: absolute 1e-10, what the copula promises for ``cdf`` of its
+# own ``ppf`` inside the window, while a curve one point off is 0.005 away.
+_ROUND_TRIP_ATOL = 1e-10
+
+# A plotted conditional density against the reference: relative 1e-6. It is
+# the conditional density on the copula scale, which its kernel's own tests
+# hold within a relative 1e-6 of this reference at the logits of
+# ``scenario.ppf``, times the marginal's density at the same value, the same
+# number on both sides up to rounding. The marginal's density alone is off by
+# the conditioning, by more than 1e-3.
+_DENSITY_RTOL = 1e-6
+# How far a conditional density must be from the marginal's at some point.
+_CONDITIONING_EFFECT = 1e-3
+
+
+class _Conditioned(NamedTuple):
+    """One model and the modes of its scenario.
+
+    Attributes:
+        fit: The model's description.
+        modes: One ``ConditionMode`` value per column.
+    """
+
+    fit: _Fit
+    modes: tuple[int, ...]
+
+
+_SCENARIO_CASES = tuple(
+    (name, _Conditioned(fit, modes))
+    for family in _FAMILIES
+    for dim in _SAMPLES_DIMS
+    for (name, fit), modes in zip(
+        _exact_fits(family, dim), _CASE_MODES[(family, dim)], strict=False
+    )
+)
+_SCENARIO_3D_CASES = tuple(case for case in _SCENARIO_CASES if case[1].fit.dim == _DIM)
+# The scenarios of 2 variables with one EQUAL: one variable is drawn.
+_ONE_FREE_CASES = tuple(
+    case
+    for case in _SCENARIO_CASES
+    if case[1].fit.dim == _PAIR_DIM and _EQUAL in case[1].modes
+)
+
+
+def _scenario_view_cases(
+    cases: Sequence[tuple[str, _Conditioned]], views: Sequence[str]
+) -> tuple[tuple[str, _Conditioned, str], ...]:
+    """Name one test case per scenario and view.
+
+    Args:
+        cases: The scenarios' names and descriptions.
+        views: The names of the plot types.
+
+    Returns:
+        tuple[tuple[str, _Conditioned, str], ...]: Each case's name, scenario
+        and view.
+    """
+    return tuple(
+        (f"{name}_{view}".lower(), case, view) for name, case in cases for view in views
+    )
+
+
+def _condition_entry(mode: int, quantiles: dict[float, float]) -> tuple[float, float]:
+    """The ``lower`` and ``upper`` entries of one variable's condition.
+
+    Args:
+        mode: The variable's ``ConditionMode`` value.
+        quantiles: Its marginal's quantiles, by probability.
+
+    Returns:
+        tuple[float, float]: The EQUAL value and 0, the INTERVAL's ends, or 0
+        and 0 for a FREE variable.
+    """
+    if mode == _EQUAL:
+        return quantiles[_EQUAL_PROBABILITY], 0.0
+    if mode == _INTERVAL:
+        return (
+            quantiles[_INTERVAL_LOWER_PROBABILITY],
+            quantiles[_INTERVAL_UPPER_PROBABILITY],
+        )
+    return 0.0, 0.0
+
+
+@functools.cache
+def _conditioned(case: _Conditioned) -> ConditionalMetalogCopula:
+    """A described model's scenario, conditioned once.
+
+    Args:
+        case: The model and the modes of its scenario.
+
+    Returns:
+        ConditionalMetalogCopula: The scenario, its conditions at the
+        quantiles ``_EQUAL_PROBABILITY`` and ``_INTERVAL_*_PROBABILITY`` of
+        each conditioned variable's marginal.
+    """
+    model = _samples_model(case.fit)
+    probabilities = (
+        _INTERVAL_LOWER_PROBABILITY,
+        _EQUAL_PROBABILITY,
+        _INTERVAL_UPPER_PROBABILITY,
+    )
+    entries = []
+    for marginal, mode in zip(model.marginals, case.modes, strict=True):
+        values = np.asarray(marginal.ppf(np.asarray(probabilities)))
+        entries.append(
+            _condition_entry(
+                mode, dict(zip(probabilities, values.tolist(), strict=True))
+            )
+        )
+    lower, upper = (np.asarray(column) for column in zip(*entries, strict=True))
+    return model.condition(np.asarray(case.modes), lower, upper)
+
+
+def _scenario_quantiles(scenario: ConditionalMetalogCopula) -> np.ndarray:
+    """A scenario's conditional quantiles at the curve's probabilities.
+
+    Args:
+        scenario: One scenario.
+
+    Returns:
+        np.ndarray: The (P, d) values of ``scenario.ppf`` at the
+        ``_PlotCurve.CURVE_POINTS`` probabilities across ``_PlotCurve.WINDOW``,
+        given to it in one (P, d) call, the same probability in every column.
+    """
+    probabilities = _curve_probabilities()[:, None]
+    return np.asarray(scenario.ppf(np.tile(probabilities, (1, scenario.parent.dim))))
+
+
+class _Densities(NamedTuple):
+    """Reference densities of each variable of a scenario, on its own scale.
+
+    Attributes:
+        conditional: The (P, d) conditional densities: the reference's
+            conditional density on the copula scale times the marginal's
+            density. NaN in an EQUAL variable's column.
+        marginal: The (P, d) marginal densities at the same values.
+    """
+
+    conditional: np.ndarray
+    marginal: np.ndarray
+
+
+def _reference_densities(
+    scenario: ConditionalMetalogCopula, values: np.ndarray
+) -> _Densities:
+    """Evaluate each variable's conditional density independently.
+
+    A value's copula-scale logit is its marginal's CDF logit. The density on
+    the copula scale comes from ``reference``: for the empirical beta family
+    from the model's stored ranks without their padded rows and the
+    scenario's stored logits of its conditions, and for the Student-t family
+    from the stored correlation and degrees of freedom and the logits of the
+    EQUAL values. The marginal's density at the value is its ``pdf`` at the
+    value's probability.
+
+    Args:
+        scenario: One scenario.
+        values: The (P, d) values, column j on variable j's scale.
+
+    Returns:
+        _Densities: The conditional and marginal densities at the values.
+    """
+    parent: Any = scenario.parent
+    logits = np.asarray(parent._marginal_logits(jnp.asarray(values)))
+    modes = np.asarray(scenario.modes)
+    if parent.family == CopulaFamily.EMPIRICAL_BETA:
+        copula = reference.empirical_beta_conditional_marginal_pdf(
+            np.asarray(parent.ranks)[: int(parent.num_rows)],
+            modes,
+            np.asarray(scenario.lower_logit),
+            np.asarray(scenario.upper_logit),
+            logits,
+        )
+    else:
+        value_logits = parent._marginal_logits(jnp.asarray(scenario.lower)[None, :])
+        copula = reference.student_t_conditional_marginal_pdf(
+            np.asarray(parent.correlation),
+            float(parent.df),
+            modes,
+            np.asarray(value_logits)[0],
+            logits,
+        )
+    marginal = np.stack(
+        [
+            np.asarray(m.pdf(special.expit(logits[:, column])))
+            for column, m in enumerate(parent.marginals)
+        ],
+        axis=1,
+    )
+    return _Densities(copula * marginal, marginal)
+
+
+class _ScenarioDrawing(NamedTuple):
+    """A scenario's four views, and what the scenario itself gives for them.
+
+    Attributes:
+        figures: The figure of each view, by the plot type's name.
+        quantiles: The (P, d) conditional quantiles at the curve's
+            probabilities, from ``_scenario_quantiles``.
+        cumulative: The (P, d) ``scenario.cdf`` at those quantiles.
+        densities: The reference densities at those quantiles.
+        samples: The (size, d) ``scenario.rvs`` with the default settings.
+    """
+
+    figures: dict[str, go.Figure]
+    quantiles: np.ndarray
+    cumulative: np.ndarray
+    densities: _Densities
+    samples: np.ndarray
+
+
+@functools.cache
+def _scenario_drawing(case: _Conditioned) -> _ScenarioDrawing:
+    """Draw a described scenario's four views once, and evaluate the scenario.
+
+    The figures and the evaluations are made together, so what they share is
+    compiled once: the test session clears JAX's compiled functions every few
+    tests.
+
+    Args:
+        case: The model and the modes of its scenario.
+
+    Returns:
+        _ScenarioDrawing: The figures, with every argument left to its
+        default, and the scenario's own values.
+    """
+    scenario = _conditioned(case)
+    figures = {view: scenario.plot(_plot_option(view)) for view in _SCENARIO_VIEWS}
+    quantiles = _scenario_quantiles(scenario)
+    return _ScenarioDrawing(
+        figures=figures,
+        quantiles=quantiles,
+        cumulative=np.asarray(scenario.cdf(quantiles)),
+        densities=_reference_densities(scenario, quantiles),
+        samples=np.asarray(scenario.rvs(_sampling_settings(_DEFAULT_SETTINGS))),
+    )
+
+
+@functools.cache
+def _selection_figure(
+    case: _Conditioned, view: str, variables: tuple[int, ...]
+) -> go.Figure:
+    """One view of a described scenario for a selection, drawn once.
+
+    Args:
+        case: The model and the modes of its scenario.
+        view: The name of the plot type.
+        variables: The selection.
+
+    Returns:
+        go.Figure: The figure ``plot`` returned.
+    """
+    return _conditioned(case).plot(_plot_option(view), variables=list(variables))
+
+
+def _pattern_conditions(
+    patterns: Sequence[Sequence[int]], shift: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The (K, 3) conditions of scenarios of the 3-variable 5-term models.
+
+    Args:
+        patterns: Each scenario's modes.
+        shift: Added to every EQUAL value and INTERVAL end.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: ``modes``, ``lower`` and
+        ``upper``: scenario k's EQUAL value is 0.3 + 0.1 k and its INTERVAL
+        (-0.5, 1.0], each moved by ``shift``, and every other entry 0.
+    """
+    modes = np.asarray(patterns)
+    equal_values = (
+        _BATCH_EQUAL_VALUE + shift + _BATCH_EQUAL_STEP * np.arange(len(patterns))
+    )
+    interval_lower, interval_upper = _BATCH_INTERVAL
+    lower = np.where(modes == _EQUAL, equal_values[:, None], 0.0)
+    lower = np.where(modes == _INTERVAL, interval_lower + shift, lower)
+    upper = np.where(modes == _INTERVAL, interval_upper + shift, 0.0)
+    return modes, lower, upper
+
+
+@functools.cache
+def _pattern_batch(
+    family: str, patterns: tuple[tuple[int, ...], ...], shift: float = 0.0
+) -> ConditionalMetalogCopula:
+    """A batch of scenarios of a family's 3-variable 5-term model.
+
+    Args:
+        family: The name of the ``CopulaFamily`` member.
+        patterns: Each scenario's modes.
+        shift: Added to every EQUAL value and INTERVAL end.
+
+    Returns:
+        ConditionalMetalogCopula: The scenarios, from (K, 3) conditions.
+    """
+    return _model(family).condition(*_pattern_conditions(patterns, shift))
+
+
+@functools.cache
+def _pattern_scenario(
+    family: str, pattern: tuple[int, ...], shift: float = 0.0
+) -> ConditionalMetalogCopula:
+    """One scenario of a family's 3-variable 5-term model.
+
+    Args:
+        family: The name of the ``CopulaFamily`` member.
+        pattern: The scenario's modes.
+        shift: Added to every EQUAL value and INTERVAL end.
+
+    Returns:
+        ConditionalMetalogCopula: The scenario, from (3,) conditions: the
+        first scenario of ``_pattern_conditions``.
+    """
+    conditions = _pattern_conditions([pattern], shift)
+    return _model(family).condition(*(array[0] for array in conditions))
+
+
+def _batch_member(
+    scenarios: ConditionalMetalogCopula, position: int
+) -> ConditionalMetalogCopula:
+    """Cut one scenario out of a batch: every leaf at one index.
+
+    Args:
+        scenarios: A batch of scenarios of one model.
+        position: The scenario's position in the batch.
+
+    Returns:
+        ConditionalMetalogCopula: The scenario alone.
+    """
+    return jax.tree.map(lambda leaf: leaf[position], scenarios)
+
+
+@functools.cache
+def _deep_tail_scenario() -> ConditionalMetalogCopula:
+    """A scenario of the 3-variable empirical beta model with a deep tail interval.
+
+    Returns:
+        ConditionalMetalogCopula: Column 0 EQUAL to 0.3, column 1 in the
+        INTERVAL between its marginal's 1e-6 and 1e-4 quantiles, column 2
+        FREE.
+    """
+    model = _model(_EMPIRICAL_BETA)
+    ends = np.asarray(model.marginals[1].ppf(np.asarray(_DEEP_TAIL_PROBABILITIES)))
+    lower = (_SCENARIO_LOWER[_EQUAL_COLUMN], float(ends[0]), 0.0)
+    upper = (0.0, float(ends[1]), 0.0)
+    return model.condition(_SCENARIO_MODES, lower, upper)
+
+
+def _far_value(family: str) -> float:
+    """A value of column 0 of a family's 3-variable model far outside its window.
+
+    Args:
+        family: The name of the ``CopulaFamily`` member.
+
+    Returns:
+        float: The 0.001 quantile less the window's width, the 0.999 quantile
+        less the 0.001 quantile.
+    """
+    window = np.asarray(_PlotCurve.WINDOW.value)
+    low, high = np.asarray(_model(family).marginals[0].ppf(window)).tolist()
+    return low - (high - low)
+
+
+@functools.cache
+def _far_value_scenario(family: str) -> ConditionalMetalogCopula:
+    """A scenario of a family's 3-variable model EQUAL far outside the window.
+
+    Args:
+        family: The name of the ``CopulaFamily`` member.
+
+    Returns:
+        ConditionalMetalogCopula: Column 0 EQUAL to ``_far_value``, the
+        others FREE.
+    """
+    modes = (_EQUAL, _FREE, _FREE)
+    lower = (_far_value(family), 0.0, 0.0)
+    return _model(family).condition(modes, lower, (0.0,) * _DIM)
+
+
+@functools.cache
+def _all_equal_scenario(family: str) -> ConditionalMetalogCopula:
+    """A scenario of a family's 3-variable model in which every variable is EQUAL.
+
+    Args:
+        family: The name of the ``CopulaFamily`` member.
+
+    Returns:
+        ConditionalMetalogCopula: Each column EQUAL to its entry of
+        ``_SCENARIO_LOWER``.
+    """
+    return _model(family).condition((_EQUAL,) * _DIM, _SCENARIO_LOWER, (0.0,) * _DIM)
+
+
+@functools.cache
+def _wide_scenario(family: str) -> ConditionalMetalogCopula:
+    """A scenario of a family's 20-variable model.
+
+    Args:
+        family: The name of the ``CopulaFamily`` member.
+
+    Returns:
+        ConditionalMetalogCopula: Columns 0 and 5 EQUAL to 0.3; column 1 in
+        the INTERVAL (-inf, 1.0] for the empirical beta family, which has one
+        finite end; every other column FREE.
+    """
+    modes = np.full(_CURVES_DIM, _FREE)
+    modes[list(_WIDE_EQUAL_COLUMNS)] = _EQUAL
+    lower = np.where(modes == _EQUAL, _SCENARIO_LOWER[_EQUAL_COLUMN], 0.0)
+    upper = np.zeros(_CURVES_DIM)
+    if family == _EMPIRICAL_BETA:
+        modes[1] = _INTERVAL
+        lower[1], upper[1] = -np.inf, _BATCH_INTERVAL[1]
+    return _normal_model(family, _CURVES_DIM).condition(modes, lower, upper)
+
+
+def _title_fit(family: str) -> _Fit:
+    """The 3-variable model of a family whose scenario's samples title is read.
+
+    Args:
+        family: The name of the ``CopulaFamily`` member.
+
+    Returns:
+        _Fit: The model of ``_exact_fits`` whose column 0 is bounded below by
+        0 and whose column 2 is bounded above by 0.
+    """
+    return _exact_fits(family, _DIM)[_TITLE_FIT_POSITION][1]
+
+
+@functools.cache
+def _title_scenario(family: str) -> ConditionalMetalogCopula:
+    """The scenario whose samples title is read.
+
+    Args:
+        family: The name of the ``CopulaFamily`` member.
+
+    Returns:
+        ConditionalMetalogCopula: Column 0 EQUAL to 14, column 1 FREE and
+        column 2 EQUAL to -0.123456789.
+    """
+    model = _samples_model(_title_fit(family))
+    return model.condition(_TITLE_MODES, _TITLE_LOWER, (0.0,) * _DIM)
+
+
+def _is_mark(trace: Any) -> bool:
+    """Say whether a line trace is a mark: a line at one horizontal position.
+
+    Args:
+        trace: A line trace of a figure of scenarios' curves.
+
+    Returns:
+        bool: True when all its points have one horizontal position. No curve
+        drawn here has all its points at one value.
+    """
+    return np.unique(_numbers(trace.x)).size == 1
+
+
+def _scenario_traces(traces: Sequence[Any], name: str) -> tuple[list[Any], list[Any]]:
+    """Split one scenario's traces in a panel into its curves and its marks.
+
+    Args:
+        traces: A panel's traces.
+        name: The scenario's legend name.
+
+    Returns:
+        tuple[list[Any], list[Any]]: The traces with that name that are
+        curves, and those that are marks, each in the panel's order.
+    """
+    own = [trace for trace in traces if trace.name == name]
+    return (
+        [trace for trace in own if not _is_mark(trace)],
+        [trace for trace in own if _is_mark(trace)],
+    )
+
+
+def _expected_marks(mode: int, lower: float, upper: float) -> list[float]:
+    """Where a variable's marks belong, from its stored condition.
+
+    Args:
+        mode: The variable's ``ConditionMode`` value.
+        lower: Its stored ``lower`` entry.
+        upper: Its stored ``upper`` entry.
+
+    Returns:
+        list[float]: The EQUAL value, the INTERVAL's finite ends in
+        increasing order, or nothing for a FREE variable.
+    """
+    if mode == _EQUAL:
+        return [lower]
+    if mode == _INTERVAL:
+        return [end for end in (lower, upper) if np.isfinite(end)]
+    return []
+
+
+def _stored_conditions(
+    scenario: ConditionalMetalogCopula, variables: Sequence[int]
+) -> list[tuple[int, float, float]]:
+    """Each plotted variable's stored mode, ``lower`` and ``upper``.
+
+    Args:
+        scenario: One scenario.
+        variables: The plotted columns, in plotted order.
+
+    Returns:
+        list[tuple[int, float, float]]: One condition per plotted variable.
+    """
+    modes, lower, upper = (
+        np.asarray(values)
+        for values in (scenario.modes, scenario.lower, scenario.upper)
+    )
+    return [(int(modes[v]), float(lower[v]), float(upper[v])) for v in variables]
+
+
+def _own_curve(marginal: Any, view: str) -> tuple[np.ndarray, np.ndarray]:
+    """What a single metalog's plot draws for a marginal, at the curve's points.
+
+    Args:
+        marginal: A fitted marginal.
+        view: The name of the plot type.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: The marginal's ``ppf(p)``, and its
+        ``pdf(p)``, p or 1 - p, at ``_curve_probabilities``, given to it as a
+        NumPy array.
+    """
+    probabilities = _curve_probabilities()
+    heights = {
+        _DENSITY: lambda: np.asarray(marginal.pdf(probabilities)),
+        _CUMULATIVE: lambda: probabilities,
+        _SURVIVAL: lambda: 1.0 - probabilities,
+    }
+    return np.asarray(marginal.ppf(probabilities)), heights[view]()
+
+
+def _drawn(traces: Sequence[Any]) -> list[dict[str, np.ndarray]]:
+    """The points of line traces, for comparing two figures' traces.
+
+    Args:
+        traces: The traces.
+
+    Returns:
+        list[dict[str, np.ndarray]]: Each trace's ``x`` and ``y``, in order.
+    """
+    return [{"x": _numbers(trace.x), "y": _numbers(trace.y)} for trace in traces]
+
+
+def _legend_names(figure: go.Figure) -> list[str]:
+    """The names of a figure's legend entries, in order.
+
+    Args:
+        figure: The figure.
+
+    Returns:
+        list[str]: The name of each trace that has a legend entry.
+    """
+    return [trace.name for trace in figure.data if trace.showlegend is not False]
+
+
+def _fixed_statement(label: str, text: str) -> str:
+    """A pattern for a fixed variable's statement in a samples title.
+
+    Args:
+        label: The variable's label.
+        text: Its value as the title must write it.
+
+    Returns:
+        str: A regular expression matching ``label = text`` followed by no
+        further digit, point or exponent.
+    """
+    return re.escape(f"{label} = {text}") + r"(?![\d.eE])"
+
+
 class PlotValidationTest(parameterized.TestCase):
     """Every rejected plot request, and what a valid request gives."""
 
@@ -1961,24 +2643,6 @@ class PlotValidationTest(parameterized.TestCase):
 
     # Valid requests: views that aren't built yet. Each view's own tests
     # replace its case here when the view is built.
-
-    @parameterized.named_parameters(
-        (f"{subject}_{option.lower()}", subject, option)
-        for subject in (_SCENARIO, _SCENARIO_BATCH, _ALL_EQUAL_SCENARIO)
-        for option in _SINGLE_VARIABLE_VIEWS
-    )
-    def test_scenario_curve_view_is_not_built_yet(self, name: str, option: str) -> None:
-        """A valid request for a scenario's curves names the view.
-
-        Args:
-            name: The name of the scenario or of the batch of scenarios.
-            option: The name of the plot type.
-        """
-        self._assert_view_not_built(_subject(name), option)
-
-    def test_scenario_samples_view_is_not_built_yet(self) -> None:
-        """A valid request for one scenario's samples names the view."""
-        self._assert_view_not_built(_subject(_SCENARIO), "SAMPLES")
 
     def test_data_overlay_is_not_built_yet(self) -> None:
         """Valid data given with a joint model's samples names the overlay."""
@@ -2975,6 +3639,883 @@ class JointExactViewsTest(parameterized.TestCase):
             compiled[change] = messages
 
         self.assertEqual(compiled, {change: [] for change in seconds})
+
+
+class ScenarioViewsTest(parameterized.TestCase):
+    """The density, cumulative, survival and samples views of a scenario."""
+
+    # Reading figures.
+
+    def _curve_panels(self, figure: go.Figure, count: int) -> list[list[Any]]:
+        """List each variable's panel of a figure of curves, which must hold k.
+
+        Args:
+            figure: A density, cumulative or survival figure of a scenario.
+            count: The number of plotted variables k.
+
+        Returns:
+            list[list[Any]]: Entry i holds the traces of plotted variable i's
+            panel, in the figure's order: the panels fill each row from the
+            left, ``_PlotScenarios.SCENARIO_COLUMNS`` across, and the rows
+            from the top.
+        """
+        panels = _panels(figure)
+        places = [divmod(variable, _SCENARIO_COLUMNS) for variable in range(count)]
+        self.assertCountEqual(panels, places)
+        return [panels[place] for place in places]
+
+    def _assert_condition_drawn(
+        self,
+        traces: Sequence[Any],
+        name: str,
+        condition: tuple[int, float, float],
+        label: str,
+    ) -> Any | None:
+        """Assert a panel draws a scenario's condition on its variable.
+
+        An EQUAL variable has a mark at its value and no curve, an INTERVAL
+        variable a curve and a mark at each finite end, and a FREE variable a
+        curve and no mark. A mark sits exactly at the stored value.
+
+        Args:
+            traces: The panel's traces.
+            name: The scenario's legend name.
+            condition: The variable's stored mode, ``lower`` and ``upper``.
+            label: What the panel is, for a failure's message.
+
+        Returns:
+            Any | None: The scenario's curve in the panel, or None for an
+            EQUAL variable.
+        """
+        curves, marks = _scenario_traces(traces, name)
+        drawn = sorted(float(_numbers(mark.x)[0]) for mark in marks)
+        self.assertEqual(drawn, sorted(_expected_marks(*condition)), label)
+        if condition[0] == _EQUAL:
+            self.assertEmpty(curves, label)
+            return None
+        self.assertLen(curves, 1, label)
+        return curves[0]
+
+    def _read_curves(
+        self,
+        figure: go.Figure,
+        scenario: ConditionalMetalogCopula,
+        variables: Sequence[int],
+        name: str = _CONDITIONAL_NAME,
+    ) -> list[Any | None]:
+        """Read a scenario's curves, asserting each panel draws its condition.
+
+        Every panel must hold one curve of the marginal's.
+
+        Args:
+            figure: A density, cumulative or survival figure.
+            scenario: The scenario, alone.
+            variables: The plotted columns, in plotted order.
+            name: The scenario's legend name.
+
+        Returns:
+            list[Any | None]: Each panel's curve of the scenario, None for an
+            EQUAL variable.
+        """
+        panels = self._curve_panels(figure, len(variables))
+        conditions = _stored_conditions(scenario, variables)
+        curves = []
+        for position, (traces, condition) in enumerate(
+            zip(panels, conditions, strict=True)
+        ):
+            label = f"panel {position}"
+            marginals = [trace for trace in traces if trace.name == _MARGINAL_NAME]
+            self.assertLen(marginals, 1, label)
+            curves.append(self._assert_condition_drawn(traces, name, condition, label))
+        return curves
+
+    def _assert_valid_curve(self, curve: Any, view: str, label: str) -> None:
+        """Assert a curve's values are finite and valid for its view.
+
+        The values rise along the curve; a density isn't negative, and a
+        probability lies in [0, 1], rising for ``CDF`` and falling for ``SF``.
+
+        Args:
+            curve: A conditional curve.
+            view: The name of the plot type.
+            label: What the curve is, for a failure's message.
+        """
+        x, y = _numbers(curve.x), _numbers(curve.y)
+        self.assertTrue(np.all(np.isfinite(x)) and np.all(np.isfinite(y)), label)
+        np.testing.assert_array_equal(np.diff(x) >= 0.0, True, label)
+        if view == _DENSITY:
+            np.testing.assert_array_equal(y >= 0.0, True, label)
+            return
+        np.testing.assert_array_equal((y >= 0.0) & (y <= 1.0), True, label)
+        direction = -1.0 if view == _SURVIVAL else 1.0
+        np.testing.assert_array_equal(direction * np.diff(y) >= 0.0, True, label)
+
+    def _samples_curves(
+        self, figure: go.Figure, samples: np.ndarray, labels: Sequence[str]
+    ) -> list[Any]:
+        """Assert a samples figure plots every sample of the given columns.
+
+        Pair panel (r, c) must hold one series of points, with column c on
+        its horizontal axis and column r on its vertical axis, and diagonal
+        panel i a histogram of column i under one curve, on an axis that
+        bears the column's label. No panel may be above the diagonal.
+
+        Args:
+            figure: A samples figure of a scenario.
+            samples: The (size, k) plotted columns, in plotted order.
+            labels: The plotted columns' labels.
+
+        Returns:
+            list[Any]: The curve of each diagonal panel, by position.
+        """
+        count = samples.shape[1]
+        panels = _panels(figure)
+        self.assertCountEqual(
+            panels, [(row, column) for row in range(count) for column in range(row + 1)]
+        )
+        curves = []
+        for position in range(count):
+            label = f"diagonal panel {position}"
+            traces = panels[(position, position)]
+            self.assertEqual(
+                [type(trace) is go.Histogram for trace in traces], [True, False], label
+            )
+            histogram, curve = traces
+            self.assertEqual(curve.mode, "lines", label)
+            np.testing.assert_array_equal(histogram.x, samples[:, position], label)
+            title = _layout_axis(figure, _axis_id(curve, "x")).title.text
+            self.assertEqual(title, labels[position], label)
+            curves.append(curve)
+        for (row, column), traces in panels.items():
+            if row == column:
+                continue
+            panel = f"panel ({row}, {column})"
+            self.assertLen(traces, 1, panel)
+            np.testing.assert_array_equal(traces[0].x, samples[:, column], panel)
+            np.testing.assert_array_equal(traces[0].y, samples[:, row], panel)
+        return curves
+
+    # One scenario's density, cumulative and survival curves.
+
+    @parameterized.named_parameters(
+        *_scenario_view_cases(_SCENARIO_CASES, _CURVE_VIEWS)
+    )
+    def test_curve_view_has_a_panel_per_variable_under_its_label(
+        self, case: _Conditioned, view: str
+    ) -> None:
+        """Each variable has a panel in column order, with one legend entry each.
+
+        The legend names the marginal's curve and the scenario's.
+
+        Args:
+            case: The model and the modes of its scenario.
+            view: The name of the plot type.
+        """
+        figure = _scenario_drawing(case).figures[view]
+
+        panels = self._curve_panels(figure, case.fit.dim)
+        titles = [_layout_axis(figure, _axis_id(t[0], "x")).title.text for t in panels]
+        labels = _default_labels(_samples_model(case.fit), range(case.fit.dim))
+        self.assertEqual(titles, labels)
+        self.assertEqual(_legend_names(figure), [_MARGINAL_NAME, _CONDITIONAL_NAME])
+
+    @parameterized.named_parameters(
+        *_scenario_view_cases(_SCENARIO_CASES, _CURVE_VIEWS)
+    )
+    def test_each_condition_is_drawn_as_its_mode_says(
+        self, case: _Conditioned, view: str
+    ) -> None:
+        """An EQUAL variable has a mark at its value and no conditional curve.
+
+        An INTERVAL variable has its curve and a mark at each end, and a FREE
+        variable its curve alone.
+
+        Args:
+            case: The model and the modes of its scenario.
+            view: The name of the plot type.
+        """
+        figure = _scenario_drawing(case).figures[view]
+
+        self._read_curves(figure, _conditioned(case), range(case.fit.dim))
+
+    @parameterized.named_parameters(
+        *_scenario_view_cases(_SCENARIO_CASES, _CURVE_VIEWS)
+    )
+    def test_marginal_curve_is_the_marginals_own(
+        self, case: _Conditioned, view: str
+    ) -> None:
+        """Each panel's marginal curve is what the marginal's own plot draws.
+
+        It is the marginal's ``ppf(p)`` against its ``pdf(p)``, p or 1 - p, at
+        201 probabilities p from 0.001 to 0.999, bit for bit.
+
+        Args:
+            case: The model and the modes of its scenario.
+            view: The name of the plot type.
+        """
+        figure = _scenario_drawing(case).figures[view]
+
+        marginals = _samples_model(case.fit).marginals
+        panels = self._curve_panels(figure, case.fit.dim)
+        for variable, (traces, marginal) in enumerate(
+            zip(panels, marginals, strict=True)
+        ):
+            label = f"panel {variable}"
+            (curve,) = [trace for trace in traces if trace.name == _MARGINAL_NAME]
+            x, y = _own_curve(marginal, view)
+            np.testing.assert_array_equal(curve.x, x, label)
+            np.testing.assert_array_equal(curve.y, y, label)
+
+    @parameterized.named_parameters(
+        *_scenario_view_cases(_SCENARIO_CASES, _CURVE_VIEWS)
+    )
+    def test_conditional_curve_is_at_the_scenarios_quantiles(
+        self, case: _Conditioned, view: str
+    ) -> None:
+        """A conditional curve's values are ``scenario.ppf`` at the curve's points.
+
+        The points are 201 probabilities from 0.001 to 0.999, given to
+        ``ppf`` in one (201, d) call, and the curve is identical, bit for bit.
+
+        Args:
+            case: The model and the modes of its scenario.
+            view: The name of the plot type.
+        """
+        drawing = _scenario_drawing(case)
+
+        curves = self._read_curves(
+            drawing.figures[view], _conditioned(case), range(case.fit.dim)
+        )
+        for variable, curve in enumerate(curves):
+            if curve is not None:
+                np.testing.assert_array_equal(
+                    curve.x, drawing.quantiles[:, variable], f"panel {variable}"
+                )
+
+    @parameterized.named_parameters(
+        *_scenario_view_cases(_SCENARIO_CASES, (_CUMULATIVE, _SURVIVAL))
+    )
+    def test_cumulative_curve_is_the_scenarios_cdf(
+        self, case: _Conditioned, view: str
+    ) -> None:
+        """A curve draws p, or 1 - p, at the quantile whose ``cdf`` is p.
+
+        Args:
+            case: The model and the modes of its scenario.
+            view: The name of the plot type.
+        """
+        drawing = _scenario_drawing(case)
+
+        curves = self._read_curves(
+            drawing.figures[view], _conditioned(case), range(case.fit.dim)
+        )
+        probabilities = _curve_probabilities()
+        heights = probabilities if view == _CUMULATIVE else 1.0 - probabilities
+        for variable, curve in enumerate(curves):
+            if curve is None:
+                continue
+            label = f"panel {variable}"
+            np.testing.assert_array_equal(
+                curve.x, drawing.quantiles[:, variable], label
+            )
+            np.testing.assert_array_equal(curve.y, heights, label)
+            # 1e-10: see _ROUND_TRIP_ATOL.
+            np.testing.assert_allclose(
+                drawing.cumulative[:, variable],
+                probabilities,
+                rtol=0.0,
+                atol=_ROUND_TRIP_ATOL,
+                err_msg=label,
+            )
+
+    @parameterized.named_parameters(*_SCENARIO_CASES)
+    def test_density_curve_is_the_conditional_density(self, case: _Conditioned) -> None:
+        """A density curve matches the reference's conditional density.
+
+        Args:
+            case: The model and the modes of its scenario.
+        """
+        drawing = _scenario_drawing(case)
+
+        curves = self._read_curves(
+            drawing.figures[_DENSITY], _conditioned(case), range(case.fit.dim)
+        )
+        for variable, curve in enumerate(curves):
+            if curve is None:
+                continue
+            label = f"panel {variable}"
+            np.testing.assert_array_equal(
+                curve.x, drawing.quantiles[:, variable], label
+            )
+            self._assert_valid_curve(curve, _DENSITY, label)
+            # Relative 1e-6: see _DENSITY_RTOL.
+            np.testing.assert_allclose(
+                curve.y,
+                drawing.densities.conditional[:, variable],
+                rtol=_DENSITY_RTOL,
+                atol=0.0,
+                err_msg=label,
+            )
+
+    @parameterized.named_parameters(
+        (f"{name}_{'_'.join(map(str, chosen))}", case, view, chosen)
+        for name, case, view in _scenario_view_cases(_SCENARIO_3D_CASES, _CURVE_VIEWS)
+        for chosen in (_REORDERED, (1,))
+    )
+    def test_selection_draws_the_chosen_variables_in_order(
+        self, case: _Conditioned, view: str, variables: tuple[int, ...]
+    ) -> None:
+        """Variables 2 and 0, or 1 alone, get their own panels in that order.
+
+        Each panel is the panel of the same variable in the figure of every
+        variable, bit for bit, under the variable's label.
+
+        Args:
+            case: The model and the modes of a 3-variable scenario.
+            view: The name of the plot type.
+            variables: The selection.
+        """
+        whole = self._curve_panels(_scenario_drawing(case).figures[view], _DIM)
+
+        figure = _selection_figure(case, view, variables)
+
+        panels = self._curve_panels(figure, len(variables))
+        labels = _default_labels(_samples_model(case.fit), variables)
+        for position, (traces, variable) in enumerate(
+            zip(panels, variables, strict=True)
+        ):
+            label = f"panel {position}"
+            title = _layout_axis(figure, _axis_id(traces[0], "x")).title.text
+            self.assertEqual(title, labels[position], label)
+            self.assertEqual(
+                [trace.name for trace in traces],
+                [trace.name for trace in whole[variable]],
+                label,
+            )
+            np.testing.assert_equal(_drawn(traces), _drawn(whole[variable]), label)
+
+    @parameterized.named_parameters(
+        (f"{family}_{view}".lower(), family, view)
+        for family in _FAMILIES
+        for view in _CURVE_VIEWS
+    )
+    def test_twenty_variables_give_twenty_panels(self, family: str, view: str) -> None:
+        """A scenario of 20 variables is drawn in 5 rows of 4 panels.
+
+        Args:
+            family: The name of the copula family.
+            view: The name of the plot type.
+        """
+        scenario = _wide_scenario(family)
+
+        figure = scenario.plot(_plot_option(view))
+
+        quantiles = _scenario_quantiles(scenario)
+        curves = self._read_curves(figure, scenario, range(_CURVES_DIM))
+        panels = self._curve_panels(figure, _CURVES_DIM)
+        titles = [_layout_axis(figure, _axis_id(t[0], "x")).title.text for t in panels]
+        self.assertEqual(titles, _default_labels(scenario.parent, range(_CURVES_DIM)))
+        for variable, curve in enumerate(curves):
+            if curve is not None:
+                np.testing.assert_array_equal(
+                    curve.x, quantiles[:, variable], f"panel {variable}"
+                )
+
+    @parameterized.named_parameters(
+        (f"{family}_{view}".lower(), family, view)
+        for family in _FAMILIES
+        for view in _CURVE_VIEWS
+    )
+    def test_value_far_outside_the_window_widens_its_panel(
+        self, family: str, view: str
+    ) -> None:
+        """An EQUAL value a window's width below the window is marked in view.
+
+        The panel's horizontal axis reaches the mark, and the other
+        variables' curves stay valid.
+
+        Args:
+            family: The name of the copula family.
+            view: The name of the plot type.
+        """
+        scenario = _far_value_scenario(family)
+        value = _far_value(family)
+
+        figure = scenario.plot(_plot_option(view))
+
+        curves = self._read_curves(figure, scenario, range(_DIM))
+        panel = self._curve_panels(figure, _DIM)[0]
+        (marginal,) = [trace for trace in panel if trace.name == _MARGINAL_NAME]
+        self.assertLess(value, np.min(_numbers(marginal.x)))
+        axis = _layout_axis(figure, _axis_id(marginal, "x"))
+        if axis.range is None:
+            self.assertIsNot(axis.autorange, False)
+        else:
+            self.assertLessEqual(min(axis.range), value)
+            self.assertGreaterEqual(max(axis.range), value)
+        for variable, curve in enumerate(curves[1:], start=1):
+            self._assert_valid_curve(curve, view, f"panel {variable}")
+
+    @parameterized.named_parameters((view.lower(), view) for view in _CURVE_VIEWS)
+    def test_interval_deep_in_a_tail_draws_valid_curves(self, view: str) -> None:
+        """An INTERVAL between the 1e-6 and 1e-4 quantiles still draws.
+
+        Its curve stays inside the interval, both ends are marked, and every
+        curve's values are valid.
+
+        Args:
+            view: The name of the plot type.
+        """
+        scenario = _deep_tail_scenario()
+
+        figure = scenario.plot(_plot_option(view))
+
+        curves = self._read_curves(figure, scenario, range(_DIM))
+        for variable, curve in enumerate(curves[1:], start=1):
+            self._assert_valid_curve(curve, view, f"panel {variable}")
+        values = _numbers(curves[1].x)
+        lower, upper = (
+            float(np.asarray(end)[1]) for end in (scenario.lower, scenario.upper)
+        )
+        np.testing.assert_array_equal((values >= lower) & (values <= upper), True)
+
+    @parameterized.named_parameters(
+        (f"{family}_{view}".lower(), family, view)
+        for family in _FAMILIES
+        for view in _CURVE_VIEWS
+    )
+    def test_scenario_with_every_variable_equal_draws_marks_only(
+        self, family: str, view: str
+    ) -> None:
+        """Every panel has the marginal's own curve and a mark at the value.
+
+        Args:
+            family: The name of the copula family.
+            view: The name of the plot type.
+        """
+        scenario = _all_equal_scenario(family)
+
+        figure = scenario.plot(_plot_option(view))
+
+        curves = self._read_curves(figure, scenario, range(_DIM))
+        self.assertEqual(curves, [None] * _DIM)
+        panels = self._curve_panels(figure, _DIM)
+        for variable, (traces, marginal) in enumerate(
+            zip(panels, scenario.parent.marginals, strict=True)
+        ):
+            (curve,) = [trace for trace in traces if trace.name == _MARGINAL_NAME]
+            np.testing.assert_equal(
+                _drawn([curve]),
+                [dict(zip(("x", "y"), _own_curve(marginal, view), strict=True))],
+                f"panel {variable}",
+            )
+
+    # Batches of scenarios.
+
+    @parameterized.named_parameters(
+        (f"{family}_{kind}_{view}".lower(), family, view, patterns)
+        for family in _FAMILIES
+        for kind, patterns in (
+            ("one_pattern", (_BATCH_PATTERNS[family][0],) * _BATCH_SIZE),
+            ("a_pattern_each", _BATCH_PATTERNS[family]),
+        )
+        for view in _CURVE_VIEWS
+    )
+    def test_batch_draws_each_scenario_as_it_is_drawn_alone(
+        self, family: str, view: str, patterns: tuple[tuple[int, ...], ...]
+    ) -> None:
+        """Three scenarios share one marginal curve per panel, each drawn as alone.
+
+        Scenario s is named ``scenario s``, and its curves and marks are those
+        of the scenario cut out of the batch and plotted alone, bit for bit.
+        When the patterns differ, a variable is EQUAL in one scenario and not
+        in another.
+
+        Args:
+            family: The name of the copula family.
+            view: The name of the plot type.
+            patterns: Each scenario's modes.
+        """
+        scenarios = _pattern_batch(family, patterns)
+        members = [_batch_member(scenarios, s) for s in range(_BATCH_SIZE)]
+
+        figure = scenarios.plot(_plot_option(view))
+
+        names = [f"scenario {s}" for s in range(_BATCH_SIZE)]
+        self.assertEqual(_legend_names(figure), [_MARGINAL_NAME, *names])
+        panels = self._curve_panels(figure, _DIM)
+        for member, name in zip(members, names, strict=True):
+            self._read_curves(figure, member, range(_DIM), name)
+            alone = self._curve_panels(member.plot(_plot_option(view)), _DIM)
+            for variable, (traces, own) in enumerate(zip(panels, alone, strict=True)):
+                label = f"{name}, panel {variable}"
+                drawn = [trace for trace in traces if trace.name == name]
+                expected = [trace for trace in own if trace.name == _CONDITIONAL_NAME]
+                np.testing.assert_equal(_drawn(drawn), _drawn(expected), label)
+                for scenario_traces in (traces, own):
+                    marginal = [t for t in scenario_traces if t.name == _MARGINAL_NAME]
+                    self.assertLen(marginal, 1, label)
+                np.testing.assert_equal(
+                    _drawn([t for t in traces if t.name == _MARGINAL_NAME]),
+                    _drawn([t for t in own if t.name == _MARGINAL_NAME]),
+                    label,
+                )
+
+    @parameterized.named_parameters((family.lower(), family) for family in _FAMILIES)
+    def test_scenario_labels_name_the_scenarios_of_a_batch(self, family: str) -> None:
+        """Given labels replace ``scenario 0`` onwards, in the batch's order.
+
+        Args:
+            family: The name of the copula family.
+        """
+        scenarios = _pattern_batch(family, _BATCH_PATTERNS[family])
+        default = scenarios.plot(_plot_option(_CUMULATIVE))
+
+        figure = scenarios.plot(
+            _plot_option(_CUMULATIVE), scenario_labels=list(_SCENARIO_LABELS)
+        )
+
+        self.assertEqual(_legend_names(figure), [_MARGINAL_NAME, *_SCENARIO_LABELS])
+        panels = self._curve_panels(figure, _DIM)
+        default_panels = self._curve_panels(default, _DIM)
+        for position, label in enumerate(_SCENARIO_LABELS):
+            for traces, unnamed in zip(panels, default_panels, strict=True):
+                np.testing.assert_equal(
+                    _drawn([t for t in traces if t.name == label]),
+                    _drawn([t for t in unnamed if t.name == f"scenario {position}"]),
+                    label,
+                )
+
+    @parameterized.named_parameters(
+        ("repeated", ("low", "low", "high")),
+        ("named_marginal", (_MARGINAL_NAME, "middle", "high")),
+    )
+    def test_repeated_scenario_labels_keep_a_legend_entry_per_scenario(
+        self, labels: tuple[str, ...]
+    ) -> None:
+        """Labels aren't checked for repeats: each scenario keeps its own entry.
+
+        A scenario's traces, told apart by their color, form one legend group
+        of their own with one legend entry.
+
+        Args:
+            labels: Scenario labels that repeat a name.
+        """
+        scenarios = _pattern_batch(_EMPIRICAL_BETA, _BATCH_PATTERNS[_EMPIRICAL_BETA])
+
+        figure = scenarios.plot(_plot_option(_CUMULATIVE), scenario_labels=list(labels))
+
+        self.assertEqual(_legend_names(figure), [_MARGINAL_NAME, *labels])
+        groups: dict[str, set[str]] = {}
+        entries: dict[str, int] = {}
+        for trace in figure.data:
+            groups.setdefault(trace.line.color, set()).add(trace.legendgroup)
+            entries[trace.line.color] = entries.get(trace.line.color, 0) + (
+                trace.showlegend is not False
+            )
+        self.assertLen(groups, _BATCH_SIZE + 1)
+        self.assertEqual([len(group) for group in groups.values()], [1] * len(groups))
+        self.assertLen(set().union(*groups.values()), _BATCH_SIZE + 1)
+        self.assertEqual(list(entries.values()), [1] * len(entries))
+
+    @parameterized.named_parameters(
+        (f"{family}_{view}".lower(), family, view)
+        for family in _FAMILIES
+        for view in _CURVE_VIEWS
+    )
+    def test_eight_scenarios_are_drawn(self, family: str, view: str) -> None:
+        """A batch of 8, the most a figure shows, draws every scenario.
+
+        Args:
+            family: The name of the copula family.
+            view: The name of the plot type.
+        """
+        pattern = _BATCH_PATTERNS[family][0]
+        scenarios = _pattern_batch(family, (pattern,) * _MAX_SCENARIOS)
+
+        figure = scenarios.plot(_plot_option(view))
+
+        names = [f"scenario {s}" for s in range(_MAX_SCENARIOS)]
+        self.assertEqual(_legend_names(figure), [_MARGINAL_NAME, *names])
+        for position, name in enumerate(names):
+            member = _batch_member(scenarios, position)
+            self._read_curves(figure, member, range(_DIM), name)
+
+    # Compilation and determinism.
+
+    @parameterized.named_parameters(
+        (f"{family}_{view}".lower(), family, view)
+        for family in _FAMILIES
+        for view in _CURVE_VIEWS
+    )
+    def test_new_scenarios_of_a_curve_view_compile_nothing(
+        self, family: str, view: str
+    ) -> None:
+        """A new number of scenarios, new values or new modes reuse what is compiled.
+
+        The first figure, of a batch of 3 scenarios with one pattern, is drawn
+        inside the test, because the test session clears JAX's compiled
+        functions every few tests. Every scenario is built before the first
+        figure.
+
+        Args:
+            family: The name of the copula family.
+            view: The name of the plot type.
+        """
+        patterns = _BATCH_PATTERNS[family]
+        three = (patterns[0],) * _BATCH_SIZE
+        seconds = {
+            "a batch of 2": _pattern_batch(family, three[:2]),
+            "a batch of 5": _pattern_batch(family, (patterns[0],) * 5),
+            "new condition values": _pattern_batch(family, three, _NEW_VALUES_SHIFT),
+            "a new pattern of modes": _pattern_batch(family, patterns),
+        }
+        _pattern_batch(family, three).plot(_plot_option(view))
+
+        compiled = {}
+        for change, scenarios in seconds.items():
+            with _compilations() as messages:
+                scenarios.plot(_plot_option(view))
+            compiled[change] = messages
+
+        self.assertEqual(compiled, {change: [] for change in seconds})
+
+    @parameterized.named_parameters((family.lower(), family) for family in _FAMILIES)
+    def test_new_scenario_of_the_samples_view_compiles_nothing(
+        self, family: str
+    ) -> None:
+        """New values, or new modes with as many non-EQUAL variables, reuse it.
+
+        Args:
+            family: The name of the copula family.
+        """
+        first, other = _BATCH_PATTERNS[family][:2]
+        self.assertEqual(first.count(_EQUAL), other.count(_EQUAL))
+        seconds = {
+            "new condition values": _pattern_scenario(family, first, _NEW_VALUES_SHIFT),
+            "a new pattern of modes": _pattern_scenario(family, other),
+        }
+        _pattern_scenario(family, first).plot(_plot_option(_SAMPLES))
+
+        compiled = {}
+        for change, scenario in seconds.items():
+            with _compilations() as messages:
+                scenario.plot(_plot_option(_SAMPLES))
+            compiled[change] = messages
+
+        self.assertEqual(compiled, {change: [] for change in seconds})
+
+    @parameterized.named_parameters(
+        *(
+            (f"{family}_{view}".lower(), family, view, False)
+            for family in _FAMILIES
+            for view in _SCENARIO_VIEWS
+        ),
+        *(
+            (f"{family}_batch_{view}".lower(), family, view, True)
+            for family in _FAMILIES
+            for view in _CURVE_VIEWS
+        ),
+    )
+    def test_second_call_gives_an_equal_figure(
+        self, family: str, view: str, batch: bool
+    ) -> None:
+        """Two calls with the same arguments give two figures with one ``to_dict()``.
+
+        Args:
+            family: The name of the copula family.
+            view: The name of the plot type.
+            batch: Whether the subject is a batch of 3 scenarios.
+        """
+        patterns = _BATCH_PATTERNS[family]
+        subject = (
+            _pattern_batch(family, patterns)
+            if batch
+            else _pattern_scenario(family, patterns[0])
+        )
+        first = subject.plot(_plot_option(view))
+
+        second = subject.plot(_plot_option(view))
+
+        self.assertIsNot(second, first)
+        np.testing.assert_equal(second.to_dict(), first.to_dict())
+
+    # A scenario's samples.
+
+    @parameterized.named_parameters(*_SCENARIO_CASES)
+    def test_samples_are_the_scenarios_own_without_equal_variables(
+        self, case: _Conditioned
+    ) -> None:
+        """The points are ``scenario.rvs`` for the default settings, bit for bit.
+
+        Only the variables that aren't EQUAL are drawn, in column order, under
+        their labels.
+
+        Args:
+            case: The model and the modes of its scenario.
+        """
+        drawing = _scenario_drawing(case)
+
+        drawn = [v for v, mode in enumerate(case.modes) if mode != _EQUAL]
+        self.assertEqual(
+            drawing.samples.shape, (_PlotSampling.SAMPLE_SIZE.value, case.fit.dim)
+        )
+        labels = _default_labels(_samples_model(case.fit), drawn)
+        self._samples_curves(
+            drawing.figures[_SAMPLES], drawing.samples[:, drawn], labels
+        )
+
+    @parameterized.named_parameters(*_SCENARIO_CASES)
+    def test_samples_curve_is_the_conditional_density(self, case: _Conditioned) -> None:
+        """A diagonal panel's curve is the variable's conditional density.
+
+        Its values are ``scenario.ppf`` at the curve's points, bit for bit, and
+        its densities match the reference's conditional density, which isn't
+        the marginal's density.
+
+        Args:
+            case: The model and the modes of its scenario.
+        """
+        drawing = _scenario_drawing(case)
+
+        drawn = [v for v, mode in enumerate(case.modes) if mode != _EQUAL]
+        labels = _default_labels(_samples_model(case.fit), drawn)
+        curves = self._samples_curves(
+            drawing.figures[_SAMPLES], drawing.samples[:, drawn], labels
+        )
+        for curve, variable in zip(curves, drawn, strict=True):
+            label = f"variable {variable}"
+            np.testing.assert_array_equal(
+                curve.x, drawing.quantiles[:, variable], label
+            )
+            expected = drawing.densities.conditional[:, variable]
+            # Relative 1e-6: see _DENSITY_RTOL.
+            np.testing.assert_allclose(
+                curve.y, expected, rtol=_DENSITY_RTOL, atol=0.0, err_msg=label
+            )
+            effect = np.abs(expected / drawing.densities.marginal[:, variable] - 1.0)
+            self.assertGreater(np.max(effect), _CONDITIONING_EFFECT, label)
+
+    @parameterized.named_parameters(*_ONE_FREE_CASES)
+    def test_samples_of_one_variable_that_is_not_equal_are_one_panel(
+        self, case: _Conditioned
+    ) -> None:
+        """One variable left to draw is one panel: its histogram, then its curve.
+
+        Args:
+            case: The model and the modes of a 2-variable scenario with one
+                EQUAL variable.
+        """
+        figure = _scenario_drawing(case).figures[_SAMPLES]
+
+        self.assertEqual(
+            [type(trace) is go.Histogram for trace in figure.data], [True, False]
+        )
+        self.assertLen(_panels(figure), 1)
+
+    @parameterized.named_parameters(
+        (f"{family}_{settings}".lower(), family, settings)
+        for family, settings in zip(
+            _FAMILIES, (_HDR_SETTINGS, _OTHER_JAX_SETTINGS), strict=True
+        )
+    )
+    def test_given_settings_plot_the_scenarios_samples_for_them(
+        self, family: str, settings: str
+    ) -> None:
+        """Either random source, with its own seed and size, gives its samples.
+
+        The HDR source is drawn on the empirical beta family and the JAX
+        source with another seed on the Student-t family.
+
+        Args:
+            family: The name of the copula family.
+            settings: The name of the sampling settings.
+        """
+        pattern = _BATCH_PATTERNS[family][0]
+        scenario = _pattern_scenario(family, pattern)
+        rv_params = _sampling_settings(settings)
+
+        figure = scenario.plot(_plot_option(_SAMPLES), rv_params=rv_params)
+
+        samples = np.asarray(scenario.rvs(rv_params))
+        self.assertEqual(samples.shape, (_OTHER_SIZE, _DIM))
+        drawn = [v for v, mode in enumerate(pattern) if mode != _EQUAL]
+        labels = _default_labels(scenario.parent, drawn)
+        self._samples_curves(figure, samples[:, drawn], labels)
+
+    @parameterized.named_parameters((family.lower(), family) for family in _FAMILIES)
+    def test_selection_beyond_the_limit_with_eight_not_equal_is_drawn(
+        self, family: str
+    ) -> None:
+        """Ten variables, two of them EQUAL, leave 8 to draw: a full pair grid.
+
+        Args:
+            family: The name of the copula family.
+        """
+        scenario = _wide_scenario(family)
+
+        figure = scenario.plot(
+            _plot_option(_SAMPLES), variables=list(_SAMPLES_LIMIT_SELECTION)
+        )
+
+        drawn = [v for v in _SAMPLES_LIMIT_SELECTION if v not in _WIDE_EQUAL_COLUMNS]
+        self.assertLen(drawn, _PlotPairGrid.MAX_PAIR_VARIABLES.value)
+        samples = np.asarray(scenario.rvs(_sampling_settings(_DEFAULT_SETTINGS)))
+        labels = _default_labels(scenario.parent, drawn)
+        self._samples_curves(figure, samples[:, drawn], labels)
+
+    @parameterized.named_parameters(
+        *(
+            (f"{family}_every_variable".lower(), family, None, None)
+            for family in _FAMILIES
+        ),
+        *(
+            (f"{family}_{name}".lower(), family, variables, labels)
+            for family in _FAMILIES
+            for name, variables, labels in _TITLE_SELECTIONS
+        ),
+    )
+    def test_samples_title_states_every_equal_variable_in_column_order(
+        self,
+        family: str,
+        variables: tuple[int, ...] | None,
+        labels: tuple[str, ...] | None,
+    ) -> None:
+        """The title says ``column 0 (ID 101) = 14``, to 6 significant digits.
+
+        Every EQUAL variable of the scenario is stated in column order, with
+        the label given for it when the selection names it and its default
+        label when it doesn't, whether or not it is selected. The value has no
+        trailing zeros. The EQUAL variables aren't drawn.
+
+        Args:
+            family: The name of the copula family.
+            variables: The selection, or None for every variable.
+            labels: The selection's labels, or None for the default labels.
+        """
+        scenario = _title_scenario(family)
+        selection = range(_DIM) if variables is None else variables
+
+        figure = scenario.plot(
+            _plot_option(_SAMPLES),
+            variables=None if variables is None else list(variables),
+            labels=None if labels is None else list(labels),
+        )
+
+        named = _default_labels(scenario.parent, range(_DIM))
+        for variable, label in zip(selection, labels or (), strict=False):
+            named[variable] = label
+        title = figure.layout.title.text
+        fixed = [v for v, mode in enumerate(_TITLE_MODES) if mode == _EQUAL]
+        places = []
+        for variable, text in zip(fixed, _TITLE_TEXTS, strict=True):
+            found = re.search(_fixed_statement(named[variable], text), title)
+            self.assertIsNotNone(found, title)
+            places.append(found.start() if found else -1)
+        self.assertEqual(places, sorted(places), title)
+        drawn = [v for v in selection if _TITLE_MODES[v] != _EQUAL]
+        samples = np.asarray(scenario.rvs(_sampling_settings(_DEFAULT_SETTINGS)))
+        self._samples_curves(figure, samples[:, drawn], [named[v] for v in drawn])
 
 
 if __name__ == "__main__":
