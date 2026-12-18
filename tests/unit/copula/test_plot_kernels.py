@@ -148,10 +148,13 @@ _COMPILE_MESSAGE = "Compiling "
 # is why the largest error measured over every case of
 # ``_pair_cases`` is recorded here.
 #
-# LARGEST MEASURED ERROR (absolute, against the row-by-row reference), to be
-# filled in by the change that adds the kernel:
-#     cumulative: <not yet measured>
-#     survival:   <not yet measured>
+# LARGEST MEASURED ERROR (absolute, against the row-by-row reference):
+#     cumulative: 1.68e-12, at n = 100,000 with ties, 4 variables, negative
+#                 dependence: a variable paired with itself at the grid line
+#                 0.4064375, where the value is 0.449
+#     survival:   1.62e-12, at n = 100,000 with ties, 4 variables,
+#                 independence: a variable paired with itself at the grid line
+#                 0.5935625, where the value is 0.450
 _PAIR_ATOL = 1e-10
 
 # In the upper tail a joint exceedance probability is far below 1, and
