@@ -37,7 +37,8 @@ scenario and the request and returns the finished figure. A plot type with no
 builder raises ``NotImplementedError`` naming the view, after the request has
 passed every check.
 
-A builder computes with the model's own operations and hands NumPy arrays to
+A builder computes with the model's own operations and the kernels of
+``metalog_jax.copula._plot_kernels``, and hands NumPy arrays to
 ``metalog_jax.copula._figures``, which draws them. The curve of a variable's
 diagonal panel depends on the scale. On the variables' own scales it is the
 marginal's quantile and density at ``_PlotCurve.CURVE_POINTS`` probabilities
@@ -45,6 +46,18 @@ across ``_PlotCurve.WINDOW``. On the copula scale it is the copula's
 one-variable margin, which ``_COPULA_MARGIN_CURVES`` holds by family: the
 Student-t copula's is uniform, and the empirical beta copula's follows its
 ranks, so it is drawn as the average density over each step between grid lines.
+
+The density, cumulative and survival views share one builder. Every pair's
+probabilities are computed once, on the copula scale, at grid lines equally
+spaced in probability across ``_PlotCurve.WINDOW``: ``_PAIR_GRIDS`` holds the
+computation by family. On the variables' own scales the same numbers are drawn
+at each marginal's quantiles of those lines, because a pair's cumulative
+probability at two quantiles is the copula's at their probabilities. A density
+cell is its probability divided by its area on the scale drawn.
+``_GRID_VIEW_PARTS`` holds, by plot type, which numbers a pair panel and a
+diagonal panel show. The dependence view reads ``_DEPENDENCE_VALUES`` by
+family. The plotted columns are always chosen on the host or passed as traced
+values, so a new selection compiles nothing.
 
 Classes:
     PlotRequest: The validated arguments of one plot.
@@ -86,6 +99,20 @@ Functions:
     _empirical_beta_margin_curves: The rank margin's step curve (private).
     _diagonal_curves: The diagonal panels' curves on a scale (private).
     _samples_view: The samples view of a joint model (private).
+    _scaled_lines: Each variable's grid lines on the scale drawn (private).
+    _empirical_beta_pair_grid: Every pair's grid from the ranks (private).
+    _comonotone_surfaces: The grid of a variable with itself (private).
+    _student_t_pair_grid: Every pair's grid from the correlation (private).
+    _cell_densities: Each cell's probability over its area (private).
+    _cumulative_values: The cumulative value at each grid point (private).
+    _survival_values: The survival value at each grid point (private).
+    _density_diagonal: Each variable's density curve (private).
+    _cumulative_diagonal: Each variable's cumulative curve (private).
+    _survival_diagonal: Each variable's survival curve (private).
+    _grid_view: The density, cumulative or survival view (private).
+    _empirical_beta_tau: Kendall's tau-b of the plotted rank columns (private).
+    _student_t_tau: Kendall's tau the stored correlation implies (private).
+    _dependence_view: The dependence view of a joint model (private).
     _show_view: Build the requested view, show it and return it (private).
 
 Example:
@@ -97,14 +124,14 @@ Example:
 
 See Also:
     metalog_jax.copula._figures: Draws the arrays the builders compute.
-    metalog_jax.copula._plot_kernels: The empirical beta copula's margin.
+    metalog_jax.copula._plot_kernels: The pair grids, margins and dependence values.
     metalog_jax.copula.base: The models whose ``plot`` methods call this module.
     metalog_jax.copula.enums: The plot enums, with every limit and default used.
     metalog_jax.utils: assert_condition, which the value checks go through.
 """
 
 from collections.abc import Callable, Sequence
-from typing import Any, NamedTuple
+from typing import Any, Final, NamedTuple
 
 import jax
 import numpy as np
@@ -115,7 +142,13 @@ from jax.typing import ArrayLike
 from metalog_jax.base.enums import MetalogPlotOptions
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula import _figures
-from metalog_jax.copula._plot_kernels import empirical_beta_margin
+from metalog_jax.copula._plot_kernels import (
+    bivariate_t_grid,
+    empirical_beta_dependence,
+    empirical_beta_margin,
+    empirical_beta_pair_grid,
+    student_t_dependence,
+)
 from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
@@ -133,6 +166,7 @@ from metalog_jax.copula.enums import (
     _PlotSampling,
     _PlotScenarios,
 )
+from metalog_jax.copula.student_t import StudentTMetalogCopula
 from metalog_jax.utils import JaxUniformDistributionParameters, assert_condition
 
 # A pair panel shows two variables, so a pair grid and the dependence view each
@@ -1160,6 +1194,427 @@ def _samples_view(model: MetalogCopula, request: PlotRequest) -> go.Figure:
     )
 
 
+class _PairGrid(NamedTuple):
+    """Every pair's probabilities on the grid, on the host.
+
+    For k plotted variables and G + 1 grid lines, on the copula scale. Entry
+    [i, j] of the first three belongs to plotted variables i and j, with
+    variable i along the first grid axis; it is the transpose of entry [j, i].
+    Entry [i, i] is variable i paired with itself, which no panel shows.
+
+    Attributes:
+        cumulative: (k, k, G + 1, G + 1). The probability that both variables
+            are at or below their grid lines.
+        survival: (k, k, G + 1, G + 1). The probability that both variables
+            exceed their grid lines.
+        cell_probability: (k, k, G, G). Each cell's probability: the second
+            difference of ``cumulative``, floored at 0.
+        margin: (k, G + 1). Each variable's cumulative margin at the grid
+            lines.
+    """
+
+    cumulative: np.ndarray
+    survival: np.ndarray
+    cell_probability: np.ndarray
+    margin: np.ndarray
+
+
+class _Diagonal(NamedTuple):
+    """The curve of each diagonal panel of a grid view.
+
+    Attributes:
+        x: The (k, P) values on the scale drawn: row i is plotted variable
+            i's.
+        y: The (k, P) heights at ``x``: a density, a cumulative probability
+            or a survival probability.
+    """
+
+    x: np.ndarray
+    y: np.ndarray
+
+
+class _GridViewParts(NamedTuple):
+    """What one of the grid views shows in its two kinds of panel.
+
+    Attributes:
+        values: Gives the (k, k, ., .) numbers of the pair panels from the
+            pair grid and the (k, G + 1) grid lines on the scale drawn.
+        diagonal: Gives the diagonal panels' curves from the model, the
+            request and the pair grid.
+    """
+
+    values: Callable[[_PairGrid, np.ndarray], np.ndarray]
+    diagonal: Callable[[MetalogCopula, PlotRequest, _PairGrid], _Diagonal]
+
+
+def _scaled_lines(model: MetalogCopula, request: PlotRequest) -> np.ndarray:
+    """Return each plotted variable's grid lines on the request's scale.
+
+    Args:
+        model: One concrete, fitted model.
+        request: The validated request.
+
+    Returns:
+        np.ndarray: The (k, G + 1) lines: the probabilities of
+        ``_grid_lines`` on the copula scale, and each marginal's quantiles of
+        them on the variables' own scales.
+    """
+    probabilities = _grid_lines(request.resolution)
+    if request.scale is CopulaPlotScale.COPULA:
+        return np.tile(probabilities, (len(request.variables), 1))
+    marginals = [model.marginals[position] for position in request.variables]
+    return np.stack([np.asarray(marginal.ppf(probabilities)) for marginal in marginals])
+
+
+def _empirical_beta_pair_grid(
+    model: EmpiricalBetaMetalogCopula, request: PlotRequest
+) -> _PairGrid:
+    """Return every pair's grid of an empirical beta model, from its ranks.
+
+    The plotted rank columns are taken on the host and every pair is summed in
+    one pass over the rows.
+
+    Args:
+        model: One concrete empirical beta model.
+        request: The validated request.
+
+    Returns:
+        _PairGrid: The kernel's arrays, as NumPy.
+    """
+    grid = empirical_beta_pair_grid(
+        _columns(model.ranks, request.variables),
+        model.num_rows,
+        _grid_lines(request.resolution),
+    )
+    return _PairGrid(*(np.asarray(values) for values in grid))
+
+
+def _comonotone_surfaces(
+    probabilities: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the grid of a variable with a uniform margin paired with itself.
+
+    Both coordinates are the same uniform variable, so the probability that
+    both are at or below their lines is the smaller line, the probability
+    that both exceed them is one minus the larger, and a cell holds
+    probability only on the diagonal: the step between its two lines.
+
+    Args:
+        probabilities: The (G + 1,) grid lines.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: The (G + 1, G + 1)
+        cumulative probabilities, the (G + 1, G + 1) survival probabilities
+        and the (G, G) cell probabilities.
+
+    Example:
+        >>> lines = np.asarray([0.25, 0.5, 0.75])
+        >>> cumulative, survival, cells = _comonotone_surfaces(lines)
+        >>> print(cumulative)
+        [[0.25 0.25 0.25]
+         [0.25 0.5  0.5 ]
+         [0.25 0.5  0.75]]
+        >>> print(cells)
+        [[0.25 0.  ]
+         [0.   0.25]]
+    """
+    return (
+        np.minimum.outer(probabilities, probabilities),
+        1 - np.maximum.outer(probabilities, probabilities),
+        np.diag(np.diff(probabilities)),
+    )
+
+
+def _student_t_pair_grid(
+    model: StudentTMetalogCopula, request: PlotRequest
+) -> _PairGrid:
+    """Return every pair's grid of a Student-t model, from its correlation.
+
+    Each pair below the diagonal is one call of the bivariate t kernel with
+    the pair's stored correlation and the model's degrees of freedom, both
+    traced, and the mirrored pair is its transpose. Every margin is uniform,
+    and a variable's entry with itself is that of ``_comonotone_surfaces``.
+
+    Args:
+        model: One concrete Student-t model.
+        request: The validated request.
+
+    Returns:
+        _PairGrid: Every pair's probabilities, with the grid lines as each
+        variable's margin.
+    """
+    probabilities = _grid_lines(request.resolution)
+    correlation = np.asarray(model.correlation)
+    count = len(request.variables)
+    cumulative, survival, cells = (
+        np.tile(values, (count, count, 1, 1))
+        for values in _comonotone_surfaces(probabilities)
+    )
+    for row, column in zip(*np.tril_indices(count, -1), strict=True):
+        rho = correlation[request.variables[row], request.variables[column]]
+        pair = bivariate_t_grid(rho, model.df, probabilities)
+        for filled, values in (
+            (cumulative, pair.cumulative),
+            (survival, pair.survival),
+            (cells, pair.cell_probability),
+        ):
+            filled[row, column] = np.asarray(values)
+            filled[column, row] = filled[row, column].T
+    return _PairGrid(
+        cumulative=cumulative,
+        survival=survival,
+        cell_probability=cells,
+        margin=np.tile(probabilities, (count, 1)),
+    )
+
+
+# Every pair's probabilities on the grid, by family.
+_PAIR_GRIDS: Final[dict[CopulaFamily, Callable[[Any, PlotRequest], _PairGrid]]] = {
+    CopulaFamily.EMPIRICAL_BETA: _empirical_beta_pair_grid,
+    CopulaFamily.STUDENT_T: _student_t_pair_grid,
+}
+
+
+def _cell_densities(grid: _PairGrid, lines: np.ndarray) -> np.ndarray:
+    """Return each cell's average density: its probability over its area.
+
+    Args:
+        grid: Every pair's probabilities.
+        lines: The (k, G + 1) grid lines on the scale drawn.
+
+    Returns:
+        np.ndarray: The (k, k, G, G) densities. Entry [i, j, a, b] divides the
+        cell's probability by variable i's step a times variable j's step b.
+
+    Example:
+        >>> cells = np.asarray([[[[0.25, 0.0], [0.0, 0.25]]]])
+        >>> grid = _PairGrid(None, None, cell_probability=cells, margin=None)
+        >>> print(_cell_densities(grid, np.asarray([[0.0, 1.0, 3.0]]))[0, 0])
+        [[0.25   0.    ]
+         [0.     0.0625]]
+    """
+    steps = np.diff(lines, axis=1)
+    areas = steps[:, None, :, None] * steps[None, :, None, :]
+    return grid.cell_probability / areas
+
+
+def _cumulative_values(grid: _PairGrid, lines: np.ndarray) -> np.ndarray:
+    """Return every pair's cumulative probability at the grid points.
+
+    Args:
+        grid: Every pair's probabilities.
+        lines: The grid lines on the scale drawn. Not read: a probability is
+            the same on either scale.
+
+    Returns:
+        np.ndarray: The (k, k, G + 1, G + 1) cumulative probabilities.
+    """
+    return grid.cumulative
+
+
+def _survival_values(grid: _PairGrid, lines: np.ndarray) -> np.ndarray:
+    """Return every pair's survival probability at the grid points.
+
+    Args:
+        grid: Every pair's probabilities.
+        lines: The grid lines on the scale drawn. Not read: a probability is
+            the same on either scale.
+
+    Returns:
+        np.ndarray: The (k, k, G + 1, G + 1) probabilities that both
+        variables exceed their lines.
+    """
+    return grid.survival
+
+
+def _density_diagonal(
+    model: MetalogCopula, request: PlotRequest, grid: _PairGrid
+) -> _Diagonal:
+    """Return each variable's density curve, as the samples view draws it.
+
+    Args:
+        model: One concrete, fitted model.
+        request: The validated request.
+        grid: Every pair's probabilities. Not read: ``_diagonal_curves``
+            builds the curve.
+
+    Returns:
+        _Diagonal: The curves of ``_diagonal_curves`` and their densities.
+    """
+    curves = _diagonal_curves(model, request)
+    return _Diagonal(x=curves.x, y=curves.density)
+
+
+def _cumulative_diagonal(
+    model: MetalogCopula, request: PlotRequest, grid: _PairGrid
+) -> _Diagonal:
+    """Return each variable's cumulative curve on the request's scale.
+
+    Args:
+        model: One concrete, fitted model.
+        request: The validated request.
+        grid: Every pair's probabilities, for the copula's margin.
+
+    Returns:
+        _Diagonal: On the variables' own scales, each marginal's quantiles
+        and their probabilities. On the copula scale, the grid lines and the
+        copula's one-variable margin at them.
+    """
+    num_variables = len(request.variables)
+    if request.scale is CopulaPlotScale.DATA:
+        curves = _marginal_curves(model, request.variables)
+        return _Diagonal(x=curves.x, y=np.tile(curves.p, (num_variables, 1)))
+    lines = _grid_lines(request.resolution)
+    return _Diagonal(x=np.tile(lines, (num_variables, 1)), y=grid.margin)
+
+
+def _survival_diagonal(
+    model: MetalogCopula, request: PlotRequest, grid: _PairGrid
+) -> _Diagonal:
+    """Return each variable's survival curve: one minus its cumulative curve.
+
+    Args:
+        model: One concrete, fitted model.
+        request: The validated request.
+        grid: Every pair's probabilities, for the copula's margin.
+
+    Returns:
+        _Diagonal: The cumulative curve's values, and one minus its heights.
+    """
+    cumulative = _cumulative_diagonal(model, request, grid)
+    return _Diagonal(x=cumulative.x, y=1 - cumulative.y)
+
+
+# What the pair panels and the diagonal panels of each grid view show.
+_GRID_VIEW_PARTS: Final[dict[CopulaPlotOptions, _GridViewParts]] = {
+    CopulaPlotOptions.PDF: _GridViewParts(_cell_densities, _density_diagonal),
+    CopulaPlotOptions.CDF: _GridViewParts(_cumulative_values, _cumulative_diagonal),
+    CopulaPlotOptions.SF: _GridViewParts(_survival_values, _survival_diagonal),
+}
+
+
+def _grid_view(model: MetalogCopula, request: PlotRequest) -> go.Figure:
+    """Build the density, cumulative or survival view of a joint model.
+
+    Every pair's probabilities are computed once on the copula scale, at the
+    request's resolution, and drawn at the grid lines of the request's scale.
+    The three views read the same grid, so a density cell is the floored
+    second difference of the cumulative view's values, divided by the cell's
+    area.
+
+    Args:
+        model: One concrete, fitted model.
+        request: The validated request, for ``PDF``, ``CDF`` or ``SF``.
+
+    Returns:
+        go.Figure: The finished figure, not displayed.
+
+    Example:
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.copula.fit import fit_copula
+        >>> rng = np.random.default_rng(0)
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.Feasible,
+        ...     lower_bound=0.0, upper_bound=0.0, num_terms=5
+        ... )
+        >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
+        >>> request = PlotRequest(
+        ...     option=CopulaPlotOptions.PDF,
+        ...     scale=CopulaPlotScale.COPULA,
+        ...     variables=(0, 1),
+        ...     labels=("cost", "weeks"),
+        ...     resolution=8,
+        ...     rv_params=MetalogRandomVariableParameters(
+        ...         prng_params=JaxUniformDistributionParameters(seed=0), size=50
+        ...     ),
+        ...     data=None,
+        ...     scenario_labels=(),
+        ... )
+        >>> figure = _grid_view(model, request)
+        >>> [type(trace).__name__ for trace in figure.data]
+        ['Scatter', 'Heatmap', 'Scatter']
+        >>> figure.data[1].z.shape, figure.data[1].x.shape
+        ((8, 8), (9,))
+    """
+    parts = _GRID_VIEW_PARTS[request.option]
+    lines = _scaled_lines(model, request)
+    grid = _PAIR_GRIDS[model.family](model, request)
+    diagonal = parts.diagonal(model, request, grid)
+    return _figures.exact_pair_grid(
+        view=request.option,
+        lines=lines,
+        values=parts.values(grid, lines),
+        curve_x=diagonal.x,
+        curve_y=diagonal.y,
+        labels=request.labels,
+        family=model.family,
+        scale=request.scale,
+    )
+
+
+def _empirical_beta_tau(
+    model: EmpiricalBetaMetalogCopula, variables: tuple[int, ...]
+) -> np.ndarray:
+    """Return Kendall's tau-b of the plotted columns of the stored ranks.
+
+    Args:
+        model: One concrete empirical beta model.
+        variables: The plotted column positions.
+
+    Returns:
+        np.ndarray: The (k, k) tau-b of the fitted data, in the order of
+        ``variables``.
+    """
+    return np.asarray(empirical_beta_dependence(model.ranks, model.num_rows, variables))
+
+
+def _student_t_tau(
+    model: StudentTMetalogCopula, variables: tuple[int, ...]
+) -> np.ndarray:
+    """Return the Kendall's tau that the stored correlation implies.
+
+    Args:
+        model: One concrete Student-t model.
+        variables: The plotted column positions.
+
+    Returns:
+        np.ndarray: The (k, k) values (2 / pi) arcsin of each pair's
+        correlation, in the order of ``variables``.
+    """
+    return np.asarray(student_t_dependence(model.correlation, variables))
+
+
+# Kendall's tau of every pair of plotted variables, by family.
+_DEPENDENCE_VALUES: Final[
+    dict[CopulaFamily, Callable[[Any, tuple[int, ...]], np.ndarray]]
+] = {
+    CopulaFamily.EMPIRICAL_BETA: _empirical_beta_tau,
+    CopulaFamily.STUDENT_T: _student_t_tau,
+}
+
+
+def _dependence_view(model: MetalogCopula, request: PlotRequest) -> go.Figure:
+    """Build the dependence view of a joint model: one matrix of Kendall's tau.
+
+    Kendall's tau doesn't change under an increasing change of scale, so the
+    request's scale isn't read and the figure is the same for either.
+
+    Args:
+        model: One concrete, fitted model.
+        request: The validated request.
+
+    Returns:
+        go.Figure: The finished figure, not displayed.
+    """
+    return _figures.dependence_matrix(
+        tau=_DEPENDENCE_VALUES[model.family](model, request.variables),
+        labels=request.labels,
+        family=model.family,
+    )
+
+
 # The builders of the views that exist, by plot type. A builder takes the model
 # (or the scenario) and its validated request, and returns the finished figure.
 # A plot type that isn't a key raises NotImplementedError in ``_show_view``.
@@ -1167,6 +1622,10 @@ _ModelView = Callable[[MetalogCopula, PlotRequest], go.Figure]
 _ScenarioView = Callable[[ConditionalMetalogCopula, PlotRequest], go.Figure]
 _MODEL_VIEWS: dict[CopulaPlotOptions, _ModelView] = {
     CopulaPlotOptions.SAMPLES: _samples_view,
+    CopulaPlotOptions.PDF: _grid_view,
+    CopulaPlotOptions.CDF: _grid_view,
+    CopulaPlotOptions.SF: _grid_view,
+    CopulaPlotOptions.DEPENDENCE: _dependence_view,
 }
 _SCENARIO_VIEWS: dict[CopulaPlotOptions, _ScenarioView] = {}
 
@@ -1229,13 +1688,61 @@ def plot_model(
     holds them all, so a large sample makes a heavy figure that is slow to
     display.
 
+    ``PDF``, ``CDF`` and ``SF`` draw each pair's own joint distribution, with
+    every other variable unrestricted, on a grid. Each plotted variable runs
+    from its 0.001 quantile to its 0.999 quantile (``_PlotCurve.WINDOW``), with
+    ``resolution`` cells along each axis: 32 by default
+    (``_PlotResolution.RESOLUTION``), and any integer from 8 to 128
+    (``MIN_RESOLUTION`` and ``MAX_RESOLUTION``) when given. The grid lines are
+    equally spaced in probability: on the ``COPULA`` scale they are the
+    probabilities 0.001 + g * 0.998 / resolution, and on the ``DATA`` scale
+    each marginal's quantiles of those. ``CDF`` shows, as contours, the
+    probability that both variables are at or below the grid lines, and ``SF``
+    the probability that both exceed them. ``PDF`` shows each cell's average
+    density: the cell's probability divided by its area on the scale drawn. The
+    panel in row r and column c has plotted variable c on its horizontal axis
+    and plotted variable r on its vertical axis. A diagonal panel holds the
+    variable's own density, cumulative or survival curve: its marginal's on the
+    ``DATA`` scale, and the copula's one-variable margin on the ``COPULA``
+    scale.
+
+    One color bar serves every pair panel of a figure. On the ``COPULA`` scale
+    equal colors are equal values in every panel. In a ``PDF`` figure on the
+    ``DATA`` scale a density is per unit of one variable times per unit of the
+    other, so equal colors in two panels compare numbers whose units differ by
+    pair. A cell's probability is a difference of cumulative values and is set
+    to 0 when that difference comes out below 0, so a density cell shown as 0
+    has a probability below the view's accuracy, not no probability.
+
+    For the empirical beta family the plotted probabilities are within an
+    absolute 1e-10 of the pair's exact values. Its panels are built from the
+    fitted data's ranks, so its density panels follow the sample, clusters and
+    gaps included, and look grainier at small row counts. For the Student-t
+    family the plotted probabilities are within an absolute 1e-9 for degrees of
+    freedom from 1 to 50 and pair correlations from -0.999 to 0.999. Outside
+    that range they are best-effort: every plotted value stays valid (a density
+    is finite and not negative, and a probability lies in [0, 1] and doesn't
+    fall, or for ``SF`` rise, along either axis), with no stated accuracy. An
+    error of about 1e-8 was measured at 0.5 degrees of freedom.
+
+    ``DEPENDENCE`` shows Kendall's tau of every pair of plotted variables, at
+    least 2 and with no upper limit, with 1 on the diagonal. For the Student-t
+    family a value is the Kendall's tau the model implies: (2 / pi) arcsin of
+    the pair's stored correlation. For the empirical beta family it is the
+    tau-b of the two columns of the fitted data's ranks: a statistic of the
+    sample, which the model's own Kendall's tau approaches as the row count
+    grows. Kendall's tau doesn't depend on the scale, so the figure is the same
+    for either ``scale`` and its title names none.
+
     The first figure of a kind compiles its computations, and a later one
-    reuses them. A new seed, new variable IDs, new values, or a model whose
-    row count falls in the same power-of-two band as one already drawn
-    compiles nothing anew. A new plot type, scale, number of plotted
-    variables, sample size or type of ``prng_params`` may, and so may a model
-    with another number of variables, another family, marginals with other
-    settings, or a row count in another band.
+    reuses them. A new seed, new variable IDs, new labels, another model's
+    values (its ranks, correlations or degrees of freedom), another selection
+    of as many variables, or a model whose row count falls in the same
+    power-of-two band as one already drawn compiles nothing anew. A new plot
+    type, scale, number of plotted variables, resolution, sample size or type
+    of ``prng_params`` may, and so may a model with another number of
+    variables, another family, marginals with other settings (also when a new
+    selection brings them in), or a row count in another band.
 
     Args:
         model: One concrete, fitted model.
@@ -1250,7 +1757,8 @@ def plot_model(
             seed ``_PlotSampling.SEED`` (0) of the JAX random source and
             ``_PlotSampling.SAMPLE_SIZE`` (2,000) samples.
         resolution: The cells along each axis of a pair panel, for ``PDF``,
-            ``CDF`` and ``SF`` only; None for ``_PlotResolution.RESOLUTION``.
+            ``CDF`` and ``SF`` only: an integer from 8 to 128; None for
+            ``_PlotResolution.RESOLUTION`` (32).
         data: (n, d) finite data on the variables' own scales to overlay, for
             ``SAMPLES`` only.
 
@@ -1280,8 +1788,8 @@ def plot_model(
             is chained from its error); ``data`` isn't (n, d) with at least
             one row, holds a NaN or an infinity, or is given with a plot type
             other than ``SAMPLES``.
-        NotImplementedError: If the request is valid and its view, or the
-            data overlay, isn't built yet, naming it.
+        NotImplementedError: If the request is valid and gives ``data``: the
+            data overlay isn't built yet.
         checkify.JaxRuntimeError: If a marginal's fit is infeasible.
 
     Example:
@@ -1299,6 +1807,14 @@ def plot_model(
         >>> figure = plot_model(model, CopulaPlotOptions.SAMPLES)
         >>> type(figure).__name__, len(figure.data)
         ('Figure', 5)
+        >>> figure = plot_model(model, CopulaPlotOptions.CDF, resolution=8)
+        >>> [type(trace).__name__ for trace in figure.data]
+        ['Scatter', 'Contour', 'Scatter']
+        >>> figure.data[1].z.shape
+        (9, 9)
+        >>> figure = plot_model(model, CopulaPlotOptions.DEPENDENCE)
+        >>> figure.data[0].z.shape
+        (2, 2)
         >>> plot_model(model, CopulaPlotOptions.PDF, resolution=4)
         Traceback (most recent call last):
             ...

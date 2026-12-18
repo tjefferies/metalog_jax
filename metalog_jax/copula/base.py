@@ -2577,13 +2577,64 @@ class MetalogCopula:
         and none is thinned: the figure holds them all, so a large sample
         makes a heavy figure that is slow to display.
 
+        ``PDF``, ``CDF`` and ``SF`` draw each pair's own joint distribution,
+        with every other variable unrestricted, on a grid. Each plotted
+        variable runs from its 0.001 quantile to its 0.999 quantile
+        (``_PlotCurve.WINDOW``), with ``resolution`` cells along each axis: 32
+        by default (``_PlotResolution.RESOLUTION``), and any integer from 8 to
+        128 (``MIN_RESOLUTION`` and ``MAX_RESOLUTION``) when given. The grid
+        lines are equally spaced in probability: on the ``COPULA`` scale they
+        are the probabilities 0.001 + g * 0.998 / resolution, and on the
+        ``DATA`` scale each marginal's quantiles of those. ``CDF`` shows, as
+        contours, the probability that both variables are at or below the grid
+        lines, and ``SF`` the probability that both exceed them. ``PDF`` shows
+        each cell's average density: the cell's probability divided by its area
+        on the scale drawn. The panel in row r and column c has plotted
+        variable c on its horizontal axis and plotted variable r on its
+        vertical axis. A diagonal panel holds the variable's own density,
+        cumulative or survival curve: its marginal's on the ``DATA`` scale, and
+        the copula's one-variable margin on the ``COPULA`` scale.
+
+        One color bar serves every pair panel of a figure. On the ``COPULA``
+        scale equal colors are equal values in every panel. In a ``PDF`` figure
+        on the ``DATA`` scale a density is per unit of one variable times per
+        unit of the other, so equal colors in two panels compare numbers whose
+        units differ by pair. A cell's probability is a difference of
+        cumulative values and is set to 0 when that difference comes out below
+        0, so a density cell shown as 0 has a probability below the view's
+        accuracy, not no probability.
+
+        For the empirical beta family the plotted probabilities are within an
+        absolute 1e-10 of the pair's exact values. Its panels are built from
+        the fitted data's ranks, so its density panels follow the sample,
+        clusters and gaps included, and look grainier at small row counts. For
+        the Student-t family the plotted probabilities are within an absolute
+        1e-9 for degrees of freedom from 1 to 50 and pair correlations from
+        -0.999 to 0.999. Outside that range they are best-effort: every plotted
+        value stays valid (a density is finite and not negative, and a
+        probability lies in [0, 1] and doesn't fall, or for ``SF`` rise, along
+        either axis), with no stated accuracy. An error of about 1e-8 was
+        measured at 0.5 degrees of freedom.
+
+        ``DEPENDENCE`` shows Kendall's tau of every pair of plotted variables,
+        at least 2 and with no upper limit, with 1 on the diagonal. For the
+        Student-t family a value is the Kendall's tau the model implies: (2 /
+        pi) arcsin of the pair's stored correlation. For the empirical beta
+        family it is the tau-b of the two columns of the fitted data's ranks: a
+        statistic of the sample, which the model's own Kendall's tau approaches
+        as the row count grows. Kendall's tau doesn't depend on the scale, so
+        the figure is the same for either ``scale`` and its title names none.
+
         The first figure of a kind compiles its computations, and a later one
-        reuses them. A new seed, new variable IDs, new values, or a model
-        whose row count falls in the same power-of-two band as one already
-        drawn compiles nothing anew. A new plot type, scale, number of
-        plotted variables, sample size or type of ``prng_params`` may, and so
-        may a model with another number of variables, another family,
-        marginals with other settings, or a row count in another band.
+        reuses them. A new seed, new variable IDs, new labels, another model's
+        values (its ranks, correlations or degrees of freedom), another
+        selection of as many variables, or a model whose row count falls in the
+        same power-of-two band as one already drawn compiles nothing anew. A
+        new plot type, scale, number of plotted variables, resolution, sample
+        size or type of ``prng_params`` may, and so may a model with another
+        number of variables, another family, marginals with other settings
+        (also when a new selection brings them in), or a row count in another
+        band.
 
         Plotting is a host-side operation on one concrete model: it can't run
         inside ``jax.jit``, ``jax.vmap`` or ``jax.grad``, and it takes one
@@ -2608,8 +2659,8 @@ class MetalogCopula:
                 the seed ``_PlotSampling.SEED`` (0) of the JAX random source
                 and ``_PlotSampling.SAMPLE_SIZE`` (2,000) samples.
             resolution: The cells along each axis of a pair panel, for
-                ``PDF``, ``CDF`` and ``SF`` only; None for
-                ``_PlotResolution.RESOLUTION``.
+                ``PDF``, ``CDF`` and ``SF`` only: an integer from 8 to 128;
+                None for ``_PlotResolution.RESOLUTION`` (32).
             data: (n, d) finite data on the variables' own scales to overlay,
                 for ``SAMPLES`` only.
 
@@ -2638,8 +2689,8 @@ class MetalogCopula:
                 that operation's message); ``data`` isn't (n, d) with at
                 least one row, holds a NaN or an infinity, or is given with a
                 plot type other than ``SAMPLES``.
-            NotImplementedError: If the request is valid and its view isn't
-                built yet, naming it.
+            NotImplementedError: If the request is valid and gives ``data``:
+                the data overlay isn't built yet.
             checkify.JaxRuntimeError: If a marginal's fit is infeasible.
 
         Example:
@@ -2660,6 +2711,12 @@ class MetalogCopula:
             ('Figure', 5)
             >>> fig.data[2].x.shape
             (2000,)
+            >>> fig = model.plot(CopulaPlotOptions.PDF)
+            >>> type(fig.data[1]).__name__, fig.data[1].z.shape
+            ('Heatmap', (32, 32))
+            >>> fig = model.plot(CopulaPlotOptions.DEPENDENCE)
+            >>> fig.data[0].z.shape
+            (2, 2)
             >>> model.plot(CopulaPlotOptions.CDF.value)
             Traceback (most recent call last):
                 ...
