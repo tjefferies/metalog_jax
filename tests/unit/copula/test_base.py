@@ -1905,6 +1905,12 @@ class ConditionalEvaluatorTest(parameterized.TestCase):
         with self.assertRaises(NotImplementedError):
             getattr(scenario, method)(argument)
 
+    def test_missing_marginal_density_kernel_raises_not_implemented_error(self):
+        """Plotting's per-variable density kernel is a family's to supply."""
+        scenario = _scenario(scenario_class=_BareScenario)
+        with self.assertRaises(NotImplementedError):
+            scenario._conditional_marginal_logpdf_logits(jnp.asarray(_uniforms()))
+
 
 class ConditionalClampTest(absltest.TestCase):
     """The safe-range clamp, widened to reach an INTERVAL in a far tail."""

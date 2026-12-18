@@ -2933,6 +2933,9 @@ class ConditionalMetalogCopula:
     - ``_conditional_sample_logits``: the sampling parameters to (size, d)
       copula-scale logits.
 
+    A fifth, ``_conditional_marginal_logpdf_logits``, gives each variable's own
+    conditional log density for plotting; no evaluator calls it.
+
     Around them the base class converts values to logits and back, masks the
     conditioned support, sets the ``EQUAL`` columns (a step at the value in
     ``cdf``, the value itself in ``ppf`` and ``rvs``, ignored in ``logpdf``),
@@ -3094,6 +3097,35 @@ class ConditionalMetalogCopula:
             NotImplementedError: Always, in the base class.
         """
         raise NotImplementedError(f"{type(self).__name__} has no sampling kernel")
+
+    def _conditional_marginal_logpdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return each variable's own conditional log density, on the copula scale.
+
+        Every family overrides this kernel. It is private and used by plotting,
+        which draws each variable's density given the conditions; it is not one
+        of the evaluators, and no query tiling or masking surrounds it. Column
+        k is the log density of the uniform U_k given every condition, with
+        respect to u, at sigmoid(t[:, k]); it reads no other column of ``t``.
+        An ``INTERVAL`` variable's density is 0 outside its interval, so its log
+        density is -inf there, as it is at an infinite logit. An ``EQUAL``
+        variable has no conditional density, since its value is known exactly,
+        so its column is exactly 0, whatever its logits: a finite placeholder
+        the caller ignores, as the other kernels' ``EQUAL`` columns are. The
+        marginal log density is added by the caller for the variables' own
+        scales.
+
+        Args:
+            t: The (T, d) copula-scale logits; any may be infinite.
+
+        Returns:
+            jax.Array: The (T, d) conditional log densities.
+
+        Raises:
+            NotImplementedError: Always, in the base class.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} has no conditional marginal density kernel"
+        )
 
     def _interval_logits(self) -> tuple[jax.Array, jax.Array]:
         """Return the ends of the conditions as copula-scale logits.
