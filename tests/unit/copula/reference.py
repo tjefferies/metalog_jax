@@ -10,6 +10,9 @@ written directly from the paper's formulas with ``scipy.stats.beta``, one
 evaluation per data row and query point:
 
 - ``empirical_beta_cdf(ranks, u)``: the copula CDF, eq. (2.2).
+- ``empirical_beta_margin_cdf(ranks, u)``: each variable's one-variable
+  margin of that CDF, C_j(u) = C(1, ..., u, ..., 1), with
+  ``scipy.special.betainc``.
 - ``empirical_beta_logpdf(ranks, u)`` and ``empirical_beta_pdf(ranks, u)``:
   the copula density, eq. (2.4), and its logarithm.
 - ``empirical_beta_rvs(ranks, rng, size)``: samples from the mixture
@@ -98,6 +101,27 @@ def empirical_beta_cdf(ranks: np.ndarray, u: np.ndarray) -> np.ndarray:
     return np.array(
         [np.mean(np.prod(stats.beta.cdf(point, a, b), axis=1)) for point in points]
     )
+
+
+def empirical_beta_margin_cdf(ranks: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """Evaluate each variable's one-variable margin of the empirical beta copula.
+
+    C_j(u) = C(1, ..., u, ..., 1) = (1/n) sum_i I_u(R_ij, n + 1 - R_ij), the
+    mean over the rows of the regularized incomplete beta function. Without
+    ties, column j's ranks are a permutation of 1 to n and C_j(u) = u; with
+    ties, the average ranks give a margin that isn't uniform.
+
+    Args:
+        ranks: Average ranks, shape (n, d).
+        u: Points in [0, 1], shape (m,), the same for every variable.
+
+    Returns:
+        The margins' cumulative values, shape (m, d): column j is C_j at the
+        points.
+    """
+    a, b = _beta_parameters(ranks)
+    points = np.asarray(u, dtype=np.float64)
+    return np.mean(special.betainc(a, b, points[:, None, None]), axis=1)
 
 
 def empirical_beta_logpdf(ranks: np.ndarray, u: np.ndarray) -> np.ndarray:

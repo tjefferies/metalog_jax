@@ -15,6 +15,10 @@ identities that hold whatever the implementation:
   quantiles invert its CDF;
 - every mode ``EQUAL`` gives a log density of 0 and step CDFs.
 
+``empirical_beta_margin_cdf`` is checked the same way: it is uniform on data
+without ties, 0 and 1 at the ends, nondecreasing, and equal to the copula CDF
+with every other coordinate at 1 on data with ties.
+
 The Student-t tests use ``higham_nearest_correlation``, ``floor_eigenvalues``,
 ``dunnett_sobel_cdf`` and ``StudentTConditionalReference``, checked here
 against Higham's (2002) worked example, ``scipy.stats.multivariate_t``, known
@@ -313,6 +317,69 @@ class AllEqualTest(absltest.TestCase):
         )
         p = np.full((2, _DIM), 0.3)
         np.testing.assert_array_equal(copula.copula_ppf_logit(p), [points, points])
+
+
+def _tied_ranks():
+    """Average ranks of data with ties in every column.
+
+    Returns:
+        np.ndarray: The (40, 3) ranks of the dependent normal data rounded to
+            one decimal, with half-integer ranks where values repeat.
+    """
+    rng = np.random.default_rng(_DATA_SEED)
+    shared = rng.standard_normal((_NUM_ROWS, 1))
+    own = rng.standard_normal((_NUM_ROWS, _DIM))
+    data = np.sqrt(_DEPENDENCE) * shared + np.sqrt(1.0 - _DEPENDENCE) * own
+    return np.column_stack([stats.rankdata(column) for column in data.round(1).T])
+
+
+class MarginTest(absltest.TestCase):
+    """The empirical beta copula's one-variable margins."""
+
+    def setUp(self):
+        """Points across [0, 1], both ends included."""
+        super().setUp()
+        self.points = np.linspace(0.0, 1.0, 21)
+
+    def test_is_uniform_without_ties(self):
+        """Ranks that are a permutation of 1 to n give C_j(u) = u."""
+        margin = reference.empirical_beta_margin_cdf(_ranks(), self.points)
+        self.assertEqual(margin.shape, (self.points.size, _DIM))
+        expected = np.tile(self.points[:, None], (1, _DIM))
+        np.testing.assert_allclose(margin, expected, rtol=0.0, atol=_MARGIN_ATOL)
+
+    def test_is_zero_and_one_at_the_ends(self):
+        """With or without ties, C_j(0) = 0 and C_j(1) = 1 exactly."""
+        for ranks in (_ranks(), _tied_ranks()):
+            margin = reference.empirical_beta_margin_cdf(ranks, np.array([0.0, 1.0]))
+            np.testing.assert_array_equal(margin[0], np.zeros(_DIM))
+            np.testing.assert_array_equal(margin[1], np.ones(_DIM))
+
+    def test_is_nondecreasing_with_ties(self):
+        """A mean of beta CDFs never decreases in u."""
+        margin = reference.empirical_beta_margin_cdf(_tied_ranks(), self.points)
+        self.assertTrue(np.all(np.diff(margin, axis=0) >= 0.0))
+
+    def test_matches_the_copula_cdf_with_ties(self):
+        """C_j(u) is the copula CDF with every other coordinate at 1."""
+        ranks = _tied_ranks()
+        self.assertTrue(np.any(ranks != np.floor(ranks)))
+        margin = reference.empirical_beta_margin_cdf(ranks, self.points)
+        for column in range(_DIM):
+            query = np.ones((self.points.size, _DIM))
+            query[:, column] = self.points
+            np.testing.assert_allclose(
+                margin[:, column],
+                reference.empirical_beta_cdf(ranks, query),
+                rtol=0.0,
+                atol=_IDENTITY_ATOL,
+            )
+
+    def test_is_not_uniform_with_ties(self):
+        """Tied ranks move the margin away from u by more than the tolerance."""
+        margin = reference.empirical_beta_margin_cdf(_tied_ranks(), self.points)
+        gap = np.max(np.abs(margin - self.points[:, None]), axis=0)
+        self.assertTrue(np.all(gap > _MARGIN_ATOL))
 
 
 def _marginals():
