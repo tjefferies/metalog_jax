@@ -2567,6 +2567,24 @@ class MetalogCopula:
         variable on it. ``DEPENDENCE`` gives one matrix of Kendall's tau for
         every pair.
 
+        ``SAMPLES`` draws the model's own samples, restricted to the plotted
+        variables: ``rvs(rv_params)`` on the ``DATA`` scale and
+        ``copula_rvs(rv_params)`` on the ``COPULA`` scale. Without
+        ``rv_params`` it draws 2,000 samples (``_PlotSampling.SAMPLE_SIZE``)
+        from the JAX random source with seed 0 (``_PlotSampling.SEED``). Both
+        are fixed, so two calls give the same figure; pass ``rv_params`` for
+        another seed, sample size or random source. Every sample is plotted
+        and none is thinned: the figure holds them all, so a large sample
+        makes a heavy figure that is slow to display.
+
+        The first figure of a kind compiles its computations, and a later one
+        reuses them. A new seed, new variable IDs, new values, or a model
+        whose row count falls in the same power-of-two band as one already
+        drawn compiles nothing anew. A new plot type, scale, number of
+        plotted variables, sample size or type of ``prng_params`` may, and so
+        may a model with another number of variables, another family,
+        marginals with other settings, or a row count in another band.
+
         Plotting is a host-side operation on one concrete model: it can't run
         inside ``jax.jit``, ``jax.vmap`` or ``jax.grad``, and it takes one
         model of a batch of fits, not the batch. Every argument is checked
@@ -2587,8 +2605,8 @@ class MetalogCopula:
             labels: One label per plotted variable; None for
                 ``column {position} (ID {variable_id})``.
             rv_params: The sampling settings, for ``SAMPLES`` only; None for
-                the seed ``_PlotSampling.SEED`` and
-                ``_PlotSampling.SAMPLE_SIZE`` samples.
+                the seed ``_PlotSampling.SEED`` (0) of the JAX random source
+                and ``_PlotSampling.SAMPLE_SIZE`` (2,000) samples.
             resolution: The cells along each axis of a pair panel, for
                 ``PDF``, ``CDF`` and ``SF`` only; None for
                 ``_PlotResolution.RESOLUTION``.
@@ -2628,6 +2646,7 @@ class MetalogCopula:
             >>> import numpy as np
             >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
             >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.copula.enums import CopulaPlotOptions
             >>> from metalog_jax.copula.fit import fit_copula
             >>> rng = np.random.default_rng(0)
             >>> params = MetalogParameters(
@@ -2636,6 +2655,11 @@ class MetalogCopula:
             ...     lower_bound=0.0, upper_bound=0.0, num_terms=5
             ... )
             >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
+            >>> fig = model.plot(CopulaPlotOptions.SAMPLES)
+            >>> type(fig).__name__, len(fig.data)
+            ('Figure', 5)
+            >>> fig.data[2].x.shape
+            (2000,)
             >>> model.plot(CopulaPlotOptions.CDF.value)
             Traceback (most recent call last):
                 ...

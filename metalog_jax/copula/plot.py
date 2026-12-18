@@ -231,15 +231,6 @@ class PlotRequest:
     scenario_labels: tuple[str, ...] = struct.field(pytree_node=False)
 
 
-# The builders of the views that exist, by plot type. A builder takes the model
-# (or the scenario) and its validated request, and returns the finished figure.
-# A plot type that isn't a key raises NotImplementedError in ``_show_view``.
-_ModelView = Callable[[MetalogCopula, PlotRequest], go.Figure]
-_ScenarioView = Callable[[ConditionalMetalogCopula, PlotRequest], go.Figure]
-_MODEL_VIEWS: dict[CopulaPlotOptions, _ModelView] = {}
-_SCENARIO_VIEWS: dict[CopulaPlotOptions, _ScenarioView] = {}
-
-
 def _check_concrete(*trees: object) -> None:
     """Reject a call made inside a JAX transform.
 
@@ -1171,6 +1162,17 @@ def _samples_view(model: MetalogCopula, request: PlotRequest) -> go.Figure:
     )
 
 
+# The builders of the views that exist, by plot type. A builder takes the model
+# (or the scenario) and its validated request, and returns the finished figure.
+# A plot type that isn't a key raises NotImplementedError in ``_show_view``.
+_ModelView = Callable[[MetalogCopula, PlotRequest], go.Figure]
+_ScenarioView = Callable[[ConditionalMetalogCopula, PlotRequest], go.Figure]
+_MODEL_VIEWS: dict[CopulaPlotOptions, _ModelView] = {
+    CopulaPlotOptions.SAMPLES: _samples_view,
+}
+_SCENARIO_VIEWS: dict[CopulaPlotOptions, _ScenarioView] = {}
+
+
 def _show_view(
     views: dict[CopulaPlotOptions, Callable[[Any, PlotRequest], go.Figure]],
     kind: str,
@@ -1219,6 +1221,24 @@ def plot_model(
     returned, unless the whole figure was built. When a call breaks several
     rules, which one the error names isn't promised.
 
+    ``SAMPLES`` draws the model's own samples, restricted to the plotted
+    variables: ``model.rvs(rv_params)`` on the variables' own scales, and
+    ``model.copula_rvs(rv_params)`` on the copula scale. Without ``rv_params``
+    it draws 2,000 samples (``_PlotSampling.SAMPLE_SIZE``) from the JAX random
+    source with seed 0 (``_PlotSampling.SEED``). Both are fixed, so two calls
+    give the same figure; pass ``rv_params`` for another seed, sample size or
+    random source. Every sample is plotted and none is thinned: the figure
+    holds them all, so a large sample makes a heavy figure that is slow to
+    display.
+
+    The first figure of a kind compiles its computations, and a later one
+    reuses them. A new seed, new variable IDs, new values, or a model whose
+    row count falls in the same power-of-two band as one already drawn
+    compiles nothing anew. A new plot type, scale, number of plotted
+    variables, sample size or type of ``prng_params`` may, and so may a model
+    with another number of variables, another family, marginals with other
+    settings, or a row count in another band.
+
     Args:
         model: One concrete, fitted model.
         option: The plot type, a member of ``CopulaPlotOptions`` or of
@@ -1229,8 +1249,8 @@ def plot_model(
         labels: One label per plotted variable; None for
             ``column {position} (ID {variable_id})``.
         rv_params: The sampling settings, for ``SAMPLES`` only; None for the
-            seed ``_PlotSampling.SEED`` and ``_PlotSampling.SAMPLE_SIZE``
-            samples.
+            seed ``_PlotSampling.SEED`` (0) of the JAX random source and
+            ``_PlotSampling.SAMPLE_SIZE`` (2,000) samples.
         resolution: The cells along each axis of a pair panel, for ``PDF``,
             ``CDF`` and ``SF`` only; None for ``_PlotResolution.RESOLUTION``.
         data: (n, d) finite data on the variables' own scales to overlay, for
@@ -1278,6 +1298,9 @@ def plot_model(
         ...     lower_bound=0.0, upper_bound=0.0, num_terms=5
         ... )
         >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
+        >>> figure = plot_model(model, CopulaPlotOptions.SAMPLES)
+        >>> type(figure).__name__, len(figure.data)
+        ('Figure', 5)
         >>> plot_model(model, CopulaPlotOptions.PDF, resolution=4)
         Traceback (most recent call last):
             ...
