@@ -207,6 +207,9 @@ jobs:
     # it traces with sys.settrace, which made that job the slowest.
     needs: python-versions
     runs-on: ubuntu-latest
+    # A runner that runs out of memory stalls instead of failing; without a
+    # limit the job would wait out GitHub's six hours
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -297,6 +300,9 @@ jobs:
     # The oldest supported Python with the lowest versions pyproject.toml allows for
     # direct dependencies (jax, flax, chex, plotly, and the test tools)
     runs-on: ubuntu-latest
+    # One process runs the whole suite here, which takes close to two hours;
+    # the limit stops a stalled runner from waiting out GitHub's six
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
