@@ -47,6 +47,13 @@ fastest. The number of sub-intervals is fixed and their ends are traced
 values, so one compiled function serves every rho, nu and set of grid lines
 of one count.
 
+The dependence view shows Kendall's tau of every pair of plotted variables. A
+Student-t copula's is the population value its correlation implies,
+(2/pi) arcsin(rho), which doesn't depend on the degrees of freedom (Lindskog,
+McNeil & Schmock 2003). An empirical beta copula's is the sample's tau-b
+(Kendall 1945) of the average ranks it stores, which is that of the data it
+was fitted to, because ranking is increasing.
+
 Classes:
     EmpiricalBetaPairGrid: Every pair margin's values on the product grid.
     BivariateTGrid: One Student-t pair margin's values on the product grid.
@@ -56,6 +63,8 @@ Functions:
     empirical_beta_margin: Each variable's cumulative margin at the grid lines.
     empirical_beta_pair_grid: Every pair's cumulative, survival and cell values.
     bivariate_t_grid: A Student-t pair's cumulative, survival and cell values.
+    student_t_dependence: Kendall's tau a Student-t correlation implies.
+    empirical_beta_dependence: Kendall's tau-b of the chosen rank columns.
     _logits: The logits of probabilities inside (0, 1) (private).
     _lattice_windows: One rank-lattice window per grid line (private).
     _tile_tails: One tile's beta CDFs and complements, 0 on dead rows (private).
@@ -74,7 +83,7 @@ Functions:
 
 See Also:
     metalog_jax.copula._lattice: The rank lattice the beta CDFs are read from.
-    metalog_jax.copula._ranks: Pads the ranks into the layout read here.
+    metalog_jax.copula._ranks: Pads the ranks; ``kendall_tau_b`` is its tau-b.
     metalog_jax.copula._special: ``t_ppf`` and ``t_cdf``, which the t grid uses.
     metalog_jax.copula.enums: ``_PlotKernel``, the tile size and quadrature sizes.
     metalog_jax.copula.empirical_beta: The model whose margins these are.
@@ -94,6 +103,12 @@ References:
     Dunnett, C. W., & Sobel, M. (1954). A bivariate generalization of
     Student's t-distribution, with tables for certain special cases.
     Biometrika, 41(1-2), 153-169. https://doi.org/10.1093/biomet/41.1-2.153
+    Lindskog, F., McNeil, A., & Schmock, U. (2003). Kendall's tau for
+    elliptical distributions. In Credit Risk: Measurement, Evaluation and
+    Management (pp. 149-156). Physica-Verlag.
+    https://doi.org/10.1007/978-3-642-59365-9_8
+    Kendall, M. G. (1945). The treatment of ties in ranking problems.
+    Biometrika, 33(3), 239-251. https://doi.org/10.1093/biomet/33.3.239
 """
 
 import functools
@@ -107,6 +122,7 @@ import numpy as np
 from jax import lax
 from jax.typing import ArrayLike
 
+from metalog_jax.copula import _ranks
 from metalog_jax.copula._lattice import (
     LatticeWindow,
     beta_cdf_window,
@@ -795,3 +811,125 @@ def bivariate_t_grid(
     cumulative = _bivariate_t_cumulative(rho, df, quantiles, nodes)
     mirrored = _bivariate_t_cumulative(rho, df, -quantiles[::-1], nodes)
     return BivariateTGrid(cumulative, mirrored[::-1, ::-1], _floored_cells(cumulative))
+
+
+@jax.jit
+def student_t_dependence(
+    correlation: ArrayLike, variables: tuple[int, ...]
+) -> jax.Array:
+    """Return Kendall's tau of every pair of chosen Student-t copula variables.
+
+    Two variables of a Student-t copula with correlation rho have the
+    population Kendall's tau (2/pi) arcsin(rho), at any degrees of freedom
+    (Lindskog, McNeil & Schmock 2003). It is the value the model implies, not
+    a statistic of the data it was fitted to, and it has the sign of rho: a
+    correlation of exactly 0 gives exactly 0.
+
+    The pairs above the diagonal are computed and mirrored and the diagonal
+    is set to 1, so the matrix equals its transpose exactly whatever rounding
+    the stored correlation carries.
+
+    The numbers of variables d and of chosen variables k are static, through
+    the shape and the tuple's length. The correlation's values and the chosen
+    indexes are traced, so one compilation serves every correlation and every
+    selection of one size.
+
+    Args:
+        correlation: The model's whole (d, d) float64 correlation matrix,
+            entries between -1 and 1.
+        variables: The k chosen variables' column indexes, each from 0 to
+            d - 1, in the order of the result's rows and columns. They aren't
+            checked here: an index outside the range reads the nearest column.
+
+    Returns:
+        jax.Array: The (k, k) float64 matrix: entry [a, b] is Kendall's tau of
+        ``variables[a]`` and ``variables[b]``, between -1 and 1, with 1 on
+        the diagonal.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.copula._plot_kernels import student_t_dependence
+        >>> correlation = jnp.array(
+        ...     [[1.0, 0.5, 0.0], [0.5, 1.0, -1.0], [0.0, -1.0, 1.0]]
+        ... )
+        >>> # arcsin(0.5) is pi / 6, so the first pair's tau is 1/3
+        >>> student_t_dependence(correlation, (0, 1)).round(6).tolist()
+        [[1.0, 0.333333], [0.333333, 1.0]]
+        >>> # The selection's order is the matrix's: variable 2 comes first
+        >>> student_t_dependence(correlation, (2, 0, 1)).round(6).tolist()
+        [[1.0, 0.0, -1.0], [0.0, 1.0, 0.333333], [-1.0, 0.333333, 1.0]]
+
+    References:
+        Lindskog, F., McNeil, A., & Schmock, U. (2003). Kendall's tau for
+        elliptical distributions. In Credit Risk: Measurement, Evaluation and
+        Management (pp. 149-156). Physica-Verlag.
+        https://doi.org/10.1007/978-3-642-59365-9_8
+    """
+    correlation = jnp.asarray(correlation, dtype=jnp.float64)
+    chosen = jnp.asarray(variables)
+    pairs = correlation[chosen[:, None], chosen[None, :]]
+    tau = jnp.clip(2.0 / math.pi * jnp.arcsin(pairs), -1.0, 1.0)
+    upper = jnp.triu(tau, k=1)
+    return upper + upper.T + jnp.eye(chosen.shape[0], dtype=jnp.float64)
+
+
+@jax.jit
+def empirical_beta_dependence(
+    ranks: ArrayLike, num_rows: ArrayLike, variables: tuple[int, ...]
+) -> jax.Array:
+    """Return Kendall's tau-b of every pair of chosen rank columns.
+
+    An empirical beta copula stores the average ranks of the data it was
+    fitted to, so its dependence value is the sample's Kendall's tau-b
+    (Kendall 1945) of two rank columns, from ``_ranks.kendall_tau_b``: exact
+    integer counts of the concordant, discordant and tied pairs of rows.
+    Ranking is increasing, so it is the tau-b of the data's own columns. It
+    is a statistic of the fitted data, not the Kendall's tau of the smooth
+    copula built on the ranks.
+
+    Only the chosen columns are counted, each pair once, so the cost is that
+    of k (k - 1) / 2 pairs whatever d is.
+
+    The padded row count n_pad, the number of columns d and the number of
+    chosen columns k are static, through the shape and the tuple's length.
+    The true row count and the chosen indexes are traced, so one compilation
+    serves every selection of one size and every row count in one
+    power-of-two band.
+
+    Args:
+        ranks: The model's whole (n_pad, d) float64 padded average ranks,
+            real rows first, as a fitted model stores them. The padded rows
+            are ignored whatever they hold.
+        num_rows: The true row count n, an integer of at least 2 and at most
+            n_pad.
+        variables: The k chosen columns' indexes, each from 0 to d - 1, in
+            the order of the result's rows and columns. They aren't checked
+            here: an index outside the range reads the nearest column.
+
+    Returns:
+        jax.Array: The (k, k) float64 matrix: entry [a, b] is the tau-b of
+        columns ``variables[a]`` and ``variables[b]``, between -1 and 1,
+        exactly symmetric with 1 on the diagonal. A column whose ranks are
+        all equal gives NaN in its row and column, off the diagonal.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.copula._plot_kernels import empirical_beta_dependence
+        >>> from metalog_jax.copula._ranks import pad_rows, padded_row_count
+        >>> # Columns 0 and 2 disagree on one pair of rows in six; 1 reverses 0
+        >>> ranks = jnp.array(
+        ...     [[1.0, 4.0, 1.0], [2.0, 3.0, 3.0], [3.0, 2.0, 2.0], [4.0, 1.0, 4.0]]
+        ... )
+        >>> padded, _ = pad_rows(ranks, padded_row_count(4))
+        >>> empirical_beta_dependence(padded, 4, (0, 2)).round(6).tolist()
+        [[1.0, 0.666667], [0.666667, 1.0]]
+        >>> empirical_beta_dependence(padded, 4, (1, 0)).round(6).tolist()
+        [[1.0, -1.0], [-1.0, 1.0]]
+
+    References:
+        Kendall, M. G. (1945). The treatment of ties in ranking problems.
+        Biometrika, 33(3), 239-251. https://doi.org/10.1093/biomet/33.3.239
+    """
+    ranks = jnp.asarray(ranks, dtype=jnp.float64)
+    chosen = ranks[:, jnp.asarray(variables)]
+    return jnp.clip(_ranks.kendall_tau_b(chosen, num_rows), -1.0, 1.0)
