@@ -19,6 +19,37 @@ The samples pair grid is built by::
 Every argument is keyword-only. Variable ``i`` is column ``i`` of ``samples``,
 row ``i`` of the two curve arrays and ``labels[i]``.
 
+The density, cumulative and survival pair grids are built by::
+
+    _figures.exact_pair_grid(
+        view=...,     # CopulaPlotOptions.PDF, .CDF or .SF
+        lines=...,    # (k, G + 1) float64: each variable's grid lines
+        values=...,   # (k, k, G, G) for PDF, (k, k, G + 1, G + 1) otherwise
+        curve_x=...,  # (k, P) float64: each variable's curve, horizontal
+        curve_y=...,  # (k, P) float64: each variable's curve, vertical
+        labels=...,   # k strings, one per variable
+        family=...,   # a CopulaFamily member, for the title
+        scale=...,    # a CopulaPlotScale member, for the title
+    )
+
+``lines[i]`` holds variable ``i``'s G + 1 grid lines on the scale drawn, and
+``values[i, j, a, b]`` is the plotted number of the pair (i, j) at variable
+``i``'s position ``a`` and variable ``j``'s position ``b``: a cell between two
+neighboring lines for ``PDF`` (already divided by the cell's area), a grid
+line for ``CDF`` and ``SF``. ``values[j, i]`` is the transpose of
+``values[i, j]``. Plotly reads ``z[vertical][horizontal]``, so panel (r, c)
+draws ``values[r, c]`` as it is.
+
+The dependence matrix is built by::
+
+    _figures.dependence_matrix(
+        tau=...,     # (k, k) float64: symmetric, with a unit diagonal
+        labels=...,  # k strings, one per variable
+        family=...,  # a CopulaFamily member, for the title
+    )
+
+It takes no scale, because Kendall's tau is the same on either.
+
 Panels are found by where their axes sit, never by axis number: a trace's
 panel is the pair (row, column) of its vertical axis' domain counted from the
 top and its horizontal axis' domain counted from the left. Panel (i, i) is
@@ -44,7 +75,12 @@ import numpy as np
 import plotly.graph_objects as go
 from absl.testing import absltest, parameterized
 
-from metalog_jax.copula.enums import CopulaFamily, CopulaPlotScale, _PlotPairGrid
+from metalog_jax.copula.enums import (
+    CopulaFamily,
+    CopulaPlotOptions,
+    CopulaPlotScale,
+    _PlotPairGrid,
+)
 
 _SEED = 20261218
 # Few enough samples that every scatter is far below the WebGL limit, even in
@@ -83,6 +119,55 @@ _GRID_SIZES = (
     ("two_variables", 2),
     ("three_variables", 3),
     ("eight_variables", 8),
+)
+
+# Cells along each axis of a pair panel. It differs from the number of
+# variables and of curve points in every case here, so an array read along the
+# wrong axis has the wrong length.
+_RESOLUTION = 6
+# How much wider each variable's grid is than the one before it, so no two
+# variables have the same spacing between their grid lines.
+_LINE_STRETCH = 0.25
+# The fixed phrase by which a title and a color bar name each exact view.
+_VIEW_PHRASES = {
+    CopulaPlotOptions.PDF: "Density",
+    CopulaPlotOptions.CDF: "Cumulative probability",
+    CopulaPlotOptions.SF: "Survival probability",
+}
+_EXACT_VIEWS = (
+    ("density", CopulaPlotOptions.PDF),
+    ("cumulative", CopulaPlotOptions.CDF),
+    ("survival", CopulaPlotOptions.SF),
+)
+# The two views whose pair panels are contours on the grid lines.
+_CONTOUR_VIEWS = _EXACT_VIEWS[1:]
+# Every exact view at every grid size checked.
+_EXACT_VIEWS_AND_SIZES = tuple(
+    (f"{view_name}_{size_name}", view, num_variables)
+    for view_name, view in _EXACT_VIEWS
+    for size_name, num_variables in _GRID_SIZES
+)
+_FAMILIES = (
+    ("empirical_beta", CopulaFamily.EMPIRICAL_BETA),
+    ("student_t", CopulaFamily.STUDENT_T),
+)
+
+_DEPENDENCE_PHRASE = "Kendall's tau"
+# What a dependence title adds for the empirical beta family, whose values
+# are the rank correlation of the fitted data and not the copula's own tau.
+_RANKS_PHRASE = "tau-b of the fitted data's ranks"
+# Plotly's number format for two decimals, applied to a cell's value.
+_TWO_DECIMALS = "%{z:.2f}"
+# Matrix sizes whose cells hold their value as text: the smallest, and the
+# most variables one pair grid shows.
+_WRITTEN_SIZES = (
+    ("two_variables", 2),
+    ("at_the_limit", _PlotPairGrid.MAX_PAIR_VARIABLES.value),
+)
+# Matrix sizes too large for text: one variable above the limit, and 20.
+_UNWRITTEN_SIZES = (
+    ("one_above_the_limit", _PlotPairGrid.MAX_PAIR_VARIABLES.value + 1),
+    ("twenty_variables", 20),
 )
 
 
@@ -263,6 +348,114 @@ def _variable_axes(
         if row == variable and column < row:
             axes.append(_axis_id(traces[0], "y"))
     return axes
+
+
+def _exact_arrays(view: CopulaPlotOptions, num_variables: int) -> dict[str, Any]:
+    """Make the arrays and labels of a density, cumulative or survival grid.
+
+    The values are arbitrary numbers, not a distribution's: the figure draws
+    what it is given. Each pair's two orders are transposes of one another,
+    and no pair's values are symmetric, so a panel drawn with its axes swapped
+    is told apart.
+
+    Args:
+        view: The plot type: its values sit in cells or at grid lines.
+        num_variables: The number of variables k.
+
+    Returns:
+        dict[str, Any]: ``lines`` (k, G + 1), unequally spaced and different
+        for each variable; ``values`` (k, k, G, G) for the density view and
+        (k, k, G + 1, G + 1) otherwise; ``curve_x`` and ``curve_y`` (k, P);
+        and ``labels`` (k strings): the same values on every call.
+    """
+    samples_arrays = _arrays(num_variables, _NUM_SAMPLES)
+    positions = np.arange(num_variables, dtype=np.float64)
+    steps = np.linspace(0.0, 1.0, _RESOLUTION + 1) ** 2
+    widths = 1.0 + _LINE_STRETCH * positions
+    lines = _VARIABLE_SPACING * positions[:, None] + widths[:, None] * steps
+    size = _RESOLUTION if view is CopulaPlotOptions.PDF else _RESOLUTION + 1
+    rng = np.random.default_rng(_SEED)
+    values = rng.random((num_variables, num_variables, size, size))
+    for row, column in _pair_positions(num_variables):
+        values[row, column] = values[column, row].T
+    return {
+        "lines": lines,
+        "values": values,
+        "curve_x": samples_arrays["curve_x"],
+        "curve_y": samples_arrays["curve_density"],
+        "labels": samples_arrays["labels"],
+    }
+
+
+def _exact_figure(
+    view: CopulaPlotOptions,
+    num_variables: int,
+    *,
+    family: CopulaFamily = CopulaFamily.EMPIRICAL_BETA,
+    scale: CopulaPlotScale = CopulaPlotScale.DATA,
+) -> tuple[go.Figure, dict[str, Any]]:
+    """Build a density, cumulative or survival pair grid from arrays made here.
+
+    Args:
+        view: The plot type.
+        num_variables: The number of variables k.
+        family: The copula family the title names.
+        scale: The scale the title names.
+
+    Returns:
+        tuple[go.Figure, dict[str, Any]]: The figure, and the arrays and
+        labels it was built from.
+    """
+    arrays = _exact_arrays(view, num_variables)
+    figure = _figures().exact_pair_grid(view=view, **arrays, family=family, scale=scale)
+    return figure, arrays
+
+
+def _dependence_arrays(num_variables: int) -> dict[str, Any]:
+    """Make the matrix and labels of a dependence figure.
+
+    Args:
+        num_variables: The number of variables k.
+
+    Returns:
+        dict[str, Any]: ``tau`` (k, k), symmetric with a unit diagonal and
+        every other entry strictly between -1 and 1 and of either sign; and
+        ``labels`` (k distinct strings): the same values on every call.
+    """
+    rng = np.random.default_rng(_SEED)
+    upper = np.triu(rng.uniform(-1.0, 1.0, (num_variables, num_variables)), 1)
+    tau = upper + upper.T + np.eye(num_variables)
+    return {"tau": tau, "labels": [f"variable {i}" for i in range(num_variables)]}
+
+
+def _dependence_figure(
+    num_variables: int, family: CopulaFamily = CopulaFamily.STUDENT_T
+) -> tuple[go.Figure, dict[str, Any]]:
+    """Build a dependence matrix from arrays made here.
+
+    Args:
+        num_variables: The number of variables k.
+        family: The copula family the title names.
+
+    Returns:
+        tuple[go.Figure, dict[str, Any]]: The figure, and the matrix and
+        labels it was built from.
+    """
+    arrays = _dependence_arrays(num_variables)
+    return _figures().dependence_matrix(**arrays, family=family), arrays
+
+
+def _named_colorscale(name: str) -> tuple[Any, ...]:
+    """Spell out one of Plotly's named color scales.
+
+    Args:
+        name: The color scale's name, for example ``"Viridis"``.
+
+    Returns:
+        tuple[Any, ...]: The scale as a figure stores it once it is set by
+        name: (position, color) pairs from 0 to 1.
+    """
+    return go.layout.Coloraxis(colorscale=name).colorscale
 
 
 class SamplesPairGridTest(parameterized.TestCase):
@@ -458,6 +651,311 @@ class SamplesPairGridTest(parameterized.TestCase):
         """Two calls with equal arrays give two figures with one ``to_dict()``."""
         first, _ = _samples_figure(3, num_samples)
         second, _ = _samples_figure(3, num_samples)
+
+        self.assertIsNot(first, second)
+        np.testing.assert_equal(second.to_dict(), first.to_dict())
+        for trace in first.data:
+            self.assertIsNone(trace.uid, msg="a generated ID differs by call")
+
+
+class ExactPairGridTest(parameterized.TestCase):
+    """``exact_pair_grid`` draws cells or contours, and a curve per variable."""
+
+    @parameterized.named_parameters(*_EXACT_VIEWS_AND_SIZES)
+    def test_panels_are_the_diagonal_and_the_pairs_below_it(self, view, num_variables):
+        """K variables give k diagonal panels and k(k - 1)/2 pair panels below."""
+        figure, _ = _exact_figure(view, num_variables)
+
+        panels = _panels(figure)
+
+        expected = _pair_positions(num_variables)
+        expected += [(i, i) for i in range(num_variables)]
+        self.assertCountEqual(panels, expected)
+
+    @parameterized.named_parameters(*_GRID_SIZES)
+    def test_density_pair_panel_is_a_heat_map_between_the_grid_lines(
+        self, num_variables
+    ):
+        """Panel (r, c) has G by G cells whose edges are the two variables' lines."""
+        figure, arrays = _exact_figure(CopulaPlotOptions.PDF, num_variables)
+
+        panels = _panels(figure)
+
+        for row, column in _pair_positions(num_variables):
+            (heat_map,) = panels[row, column]
+            self.assertIs(type(heat_map), go.Heatmap)
+            self.assertEqual(np.shape(heat_map.z), (_RESOLUTION, _RESOLUTION))
+            # One more edge than cells along each axis: Plotly then draws each
+            # cell between two neighboring edges, whatever their spacing.
+            np.testing.assert_array_equal(heat_map.x, arrays["lines"][column])
+            np.testing.assert_array_equal(heat_map.y, arrays["lines"][row])
+            # Plotly's z is indexed [vertical][horizontal]: variable r first.
+            np.testing.assert_array_equal(heat_map.z, arrays["values"][row, column])
+
+    @parameterized.named_parameters(
+        (f"{view_name}_{size_name}", view, num_variables)
+        for view_name, view in _CONTOUR_VIEWS
+        for size_name, num_variables in _GRID_SIZES
+    )
+    def test_probability_pair_panel_is_a_contour_on_the_grid_lines(
+        self, view, num_variables
+    ):
+        """Panel (r, c) has a value at each crossing of the two variables' lines."""
+        figure, arrays = _exact_figure(view, num_variables)
+
+        panels = _panels(figure)
+
+        for row, column in _pair_positions(num_variables):
+            (contour,) = panels[row, column]
+            self.assertIs(type(contour), go.Contour)
+            self.assertEqual(np.shape(contour.z), (_RESOLUTION + 1, _RESOLUTION + 1))
+            np.testing.assert_array_equal(contour.x, arrays["lines"][column])
+            np.testing.assert_array_equal(contour.y, arrays["lines"][row])
+            # Plotly's z is indexed [vertical][horizontal]: variable r first.
+            np.testing.assert_array_equal(contour.z, arrays["values"][row, column])
+
+    @parameterized.named_parameters(*_EXACT_VIEWS_AND_SIZES)
+    def test_diagonal_panel_is_the_variables_curve_alone(self, view, num_variables):
+        """Each diagonal holds one curve as given, and no histogram."""
+        figure, arrays = _exact_figure(view, num_variables)
+
+        panels = _panels(figure)
+
+        for variable in range(num_variables):
+            (curve,) = panels[variable, variable]
+            self.assertIsInstance(curve, (go.Scatter, go.Scattergl))
+            self.assertEqual(curve.mode, "lines")
+            np.testing.assert_array_equal(curve.x, arrays["curve_x"][variable])
+            np.testing.assert_array_equal(curve.y, arrays["curve_y"][variable])
+
+    @parameterized.named_parameters(*_EXACT_VIEWS_AND_SIZES)
+    def test_variable_has_one_range_on_every_axis_that_shows_it(
+        self, view, num_variables
+    ):
+        """A variable's axes all take their range from one place."""
+        figure, _ = _exact_figure(view, num_variables)
+
+        panels = _panels(figure)
+
+        for variable in range(num_variables):
+            axes = _variable_axes(panels, variable)
+            self.assertLen(axes, num_variables)
+            sources = {_range_source(figure, axis_id) for axis_id in axes}
+            self.assertLen(sources, 1, msg=f"variable {variable}: {sources}")
+
+    @parameterized.named_parameters(*_EXACT_VIEWS_AND_SIZES)
+    def test_every_axis_that_shows_a_variable_has_its_label(self, view, num_variables):
+        """Inner axes are titled too, not only the grid's outer edge."""
+        figure, arrays = _exact_figure(view, num_variables)
+        labels = arrays["labels"]
+
+        panels = _panels(figure)
+
+        for (row, column), traces in panels.items():
+            x_axis = _layout_axis(figure, _axis_id(traces[0], "x"))
+            self.assertEqual(x_axis.title.text, labels[column])
+            if column < row:
+                y_axis = _layout_axis(figure, _axis_id(traces[0], "y"))
+                self.assertEqual(y_axis.title.text, labels[row])
+
+    @parameterized.named_parameters(
+        (f"{view_name}_{family_name}_{scale.name.lower()}", view, family, scale)
+        for view_name, view in _EXACT_VIEWS
+        for family_name, family in _FAMILIES
+        for scale in CopulaPlotScale
+    )
+    def test_title_names_the_view_the_family_and_the_scale(self, view, family, scale):
+        """The title holds the fixed phrase of each, and of no other."""
+        figure, _ = _exact_figure(view, 3, family=family, scale=scale)
+
+        title = figure.layout.title.text
+
+        self.assertNotIn(_SAMPLES_PHRASE, title)
+        for member, phrase in _VIEW_PHRASES.items():
+            self.assertEqual(phrase in title, member is view, msg=title)
+        for member, phrase in _FAMILY_PHRASES.items():
+            self.assertEqual(phrase in title, member is family, msg=title)
+        for member, phrase in _SCALE_PHRASES.items():
+            self.assertEqual(phrase in title, member is scale, msg=title)
+
+    @parameterized.named_parameters(*_EXACT_VIEWS_AND_SIZES)
+    def test_pair_panels_share_one_viridis_color_axis(self, view, num_variables):
+        """Every pair panel is colored by the layout's one color axis."""
+        figure, _ = _exact_figure(view, num_variables)
+
+        panels = _panels(figure)
+
+        layout = figure.to_dict()["layout"]
+        color_axes = [key for key in layout if key.startswith("coloraxis")]
+        self.assertEqual(color_axes, ["coloraxis"])
+        self.assertEqual(
+            figure.layout.coloraxis.colorscale, _named_colorscale("Viridis")
+        )
+        for position in _pair_positions(num_variables):
+            (trace,) = panels[position]
+            self.assertEqual(trace.coloraxis, "coloraxis")
+            self.assertIsNone(trace.colorscale, msg="a scale of the trace's own")
+        for variable in range(num_variables):
+            (curve,) = panels[variable, variable]
+            self.assertIsNone(curve.marker.coloraxis)
+            self.assertIsNone(curve.marker.showscale)
+
+    @parameterized.named_parameters(*_EXACT_VIEWS)
+    def test_color_bar_is_shown_once_and_names_the_plotted_number(self, view):
+        """The shared color axis draws the figure's color bar, titled by view."""
+        figure, _ = _exact_figure(view, 3)
+
+        color_axis = figure.layout.coloraxis
+
+        self.assertIsNot(color_axis.showscale, False)
+        bar_title = color_axis.colorbar.title.text
+        self.assertTrue(bar_title)
+        for member, phrase in _VIEW_PHRASES.items():
+            named = phrase.lower() in bar_title.lower()
+            self.assertEqual(named, member is view, msg=bar_title)
+
+    @parameterized.named_parameters(*_EXACT_VIEWS)
+    def test_pair_panel_hover_gives_both_labels_the_position_and_the_value(self, view):
+        """A cell's or contour's hover names its variables, where and how much."""
+        figure, arrays = _exact_figure(view, 3)
+        labels = arrays["labels"]
+
+        panels = _panels(figure)
+
+        for row, column in _pair_positions(3):
+            (trace,) = panels[row, column]
+            hover = trace.hovertemplate
+            self.assertIn(labels[column], hover)
+            self.assertIn(labels[row], hover)
+            self.assertRegex(hover, r"%\{x[:}]")
+            self.assertRegex(hover, r"%\{y[:}]")
+            self.assertRegex(hover, r"%\{z[:}]")
+
+    @parameterized.named_parameters(*_EXACT_VIEWS)
+    def test_curve_hover_gives_the_label_both_numbers_and_the_curve_name(self, view):
+        """A curve's hover names its variable, the value, the number and itself."""
+        figure, arrays = _exact_figure(view, 3)
+
+        panels = _panels(figure)
+
+        for variable, label in enumerate(arrays["labels"]):
+            (curve,) = panels[variable, variable]
+            hover = curve.hovertemplate
+            self.assertIn(label, hover)
+            self.assertRegex(hover, r"%\{x[:}]")
+            self.assertRegex(hover, r"%\{y[:}]")
+            self.assertTrue(curve.name)
+            self.assertIn(curve.name, hover)
+
+    @parameterized.named_parameters(*_EXACT_VIEWS)
+    def test_equal_inputs_give_equal_figures(self, view):
+        """Two calls with equal arrays give two figures with one ``to_dict()``."""
+        first, _ = _exact_figure(view, 3)
+        second, _ = _exact_figure(view, 3)
+
+        self.assertIsNot(first, second)
+        np.testing.assert_equal(second.to_dict(), first.to_dict())
+        for trace in first.data:
+            self.assertIsNone(trace.uid, msg="a generated ID differs by call")
+
+
+class DependenceMatrixTest(parameterized.TestCase):
+    """``dependence_matrix`` draws every pair's Kendall's tau as one heat map."""
+
+    @parameterized.named_parameters(*_WRITTEN_SIZES, *_UNWRITTEN_SIZES)
+    def test_figure_is_one_heat_map_of_the_matrix_by_label(self, num_variables):
+        """The matrix is one trace, with the labels along both axes."""
+        figure, arrays = _dependence_figure(num_variables)
+
+        (heat_map,) = figure.data
+
+        self.assertIs(type(heat_map), go.Heatmap)
+        np.testing.assert_array_equal(heat_map.z, arrays["tau"])
+        self.assertSequenceEqual(list(heat_map.x), arrays["labels"])
+        self.assertSequenceEqual(list(heat_map.y), arrays["labels"])
+
+    @parameterized.named_parameters(*_WRITTEN_SIZES, *_UNWRITTEN_SIZES)
+    def test_colors_diverge_on_a_scale_fixed_from_minus_one_to_one(self, num_variables):
+        """The red-to-blue scale spans [-1, 1] whatever values the matrix holds."""
+        figure, _ = _dependence_figure(num_variables)
+
+        (heat_map,) = figure.data
+
+        self.assertEqual(heat_map.colorscale, _named_colorscale("RdBu"))
+        self.assertEqual(heat_map.zmin, -1)
+        self.assertEqual(heat_map.zmax, 1)
+
+    def test_color_bar_names_kendalls_tau(self):
+        """The matrix' color bar is shown and labelled with what it measures."""
+        figure, _ = _dependence_figure(3)
+
+        (heat_map,) = figure.data
+
+        self.assertIsNot(heat_map.showscale, False)
+        self.assertIn(_DEPENDENCE_PHRASE, heat_map.colorbar.title.text)
+
+    @parameterized.named_parameters(*_WRITTEN_SIZES)
+    def test_each_value_is_written_to_two_decimals_up_to_the_limit(self, num_variables):
+        """With at most 8 variables every cell shows its value, like 0.47."""
+        figure, _ = _dependence_figure(num_variables)
+
+        (heat_map,) = figure.data
+
+        self.assertEqual(heat_map.texttemplate, _TWO_DECIMALS)
+
+    @parameterized.named_parameters(*_UNWRITTEN_SIZES)
+    def test_no_value_is_written_above_the_limit(self, num_variables):
+        """With more than 8 variables the cells are too small to hold text."""
+        figure, _ = _dependence_figure(num_variables)
+
+        (heat_map,) = figure.data
+
+        self.assertIsNone(heat_map.texttemplate)
+        self.assertIsNone(heat_map.text)
+
+    @parameterized.named_parameters(*_WRITTEN_SIZES, *_UNWRITTEN_SIZES)
+    def test_every_cell_has_hover_text_with_its_pair_and_its_value(self, num_variables):
+        """One hover template serves all cells: both labels and the value."""
+        figure, _ = _dependence_figure(num_variables)
+
+        (heat_map,) = figure.data
+
+        self.assertNotIn(heat_map.hoverinfo, ("skip", "none"))
+        hover = heat_map.hovertemplate
+        self.assertRegex(hover, r"%\{x[:}]")
+        self.assertRegex(hover, r"%\{y[:}]")
+        self.assertRegex(hover, r"%\{z[:}]")
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_title_names_the_view_and_the_family_and_no_scale(self, family):
+        """The title holds Kendall's tau and the family's phrase, and no scale's."""
+        figure, _ = _dependence_figure(3, family)
+
+        title = figure.layout.title.text
+
+        self.assertIn(_DEPENDENCE_PHRASE, title)
+        for member, phrase in _FAMILY_PHRASES.items():
+            self.assertEqual(phrase in title, member is family, msg=title)
+        for phrase in _SCALE_PHRASES.values():
+            self.assertNotIn(phrase, title)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_only_the_empirical_beta_title_says_the_values_are_of_the_ranks(
+        self, family
+    ):
+        """Empirical beta values are the data's rank correlation, and say so."""
+        figure, _ = _dependence_figure(3, family)
+
+        title = figure.layout.title.text
+
+        said = _RANKS_PHRASE in title
+        self.assertEqual(said, family is CopulaFamily.EMPIRICAL_BETA, msg=title)
+
+    @parameterized.named_parameters(*_WRITTEN_SIZES, *_UNWRITTEN_SIZES)
+    def test_equal_inputs_give_equal_figures(self, num_variables):
+        """Two calls with an equal matrix give two figures with one ``to_dict()``."""
+        first, _ = _dependence_figure(num_variables)
+        second, _ = _dependence_figure(num_variables)
 
         self.assertIsNot(first, second)
         np.testing.assert_equal(second.to_dict(), first.to_dict())
