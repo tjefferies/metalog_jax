@@ -53,6 +53,47 @@ sits on the positions 0 to k - 1 along both axes, so the labels are read from
 the axes' tick text and, for hover text, from the trace's ``customdata``:
 ``customdata[r][c]`` holds the labels of row ``r`` and of column ``c``.
 
+A scenario's density, cumulative or survival curves, for one scenario or a
+batch of S scenarios of one model, are built by::
+
+    _figures.scenario_curves(
+        view=...,             # CopulaPlotOptions.PDF, .CDF or .SF
+        marginal_x=...,       # (k, P) float64: each variable's own curve
+        marginal_y=...,       # (k, P) float64
+        conditional_x=...,    # (S, k, P) float64: each scenario's curves
+        conditional_y=...,    # (S, k, P) float64
+        modes=...,            # (S, k) integers: ConditionMode values
+        lower=...,            # (S, k) float64: EQUAL values, INTERVAL lower ends
+        upper=...,            # (S, k) float64: INTERVAL upper ends
+        labels=...,           # k strings, one per variable
+        family=...,           # a CopulaFamily member, for the title
+        scenario_labels=...,  # S strings, or left out for one scenario
+    )
+
+One scenario is a batch of one: its arrays have a leading axis of length 1.
+Without ``scenario_labels`` there must be one scenario, and its legend entry
+is "conditional". Variable ``i`` has one panel, in row ``i // C`` and column
+``i % C`` of a grid ``C = _PlotScenarios.SCENARIO_COLUMNS`` across. The panel
+holds the variable's marginal curve, named "marginal", and then for each
+scenario ``s`` what ``modes[s, i]`` says: for ``FREE`` the conditional curve;
+for ``INTERVAL`` the conditional curve and a mark at each finite one of
+``lower[s, i]`` and ``upper[s, i]``; for ``EQUAL`` a mark at ``lower[s, i]``
+and no curve, whatever ``conditional_x[s, i]`` holds. Every entry a mode does
+not name is ignored. A mark is a line trace with one horizontal position,
+which reaches at least from the lowest to the highest point of the panel's
+marginal curve and of its own scenario's curve, and of no other scenario's:
+a scenario's traces hold the same numbers in a batch as when it is drawn
+alone. The function takes no scale: a scenario is drawn on the variables' own
+scales.
+
+A scenario's samples are drawn by ``samples_pair_grid`` on the variables that
+are not fixed, with one more keyword argument::
+
+    fixed=...,  # (label, value) pairs: every variable the scenario fixes
+
+Each pair is written into the title as ``label = value``, in the order given,
+the value to 6 significant digits with trailing zeros dropped.
+
 Panels are found by where their axes sit, never by axis number: a trace's
 panel is the pair (row, column) of its vertical axis' domain counted from the
 top and its horizontal axis' domain counted from the left. Panel (i, i) is
@@ -71,6 +112,7 @@ and not the collection of this file.
 """
 
 import importlib
+import re
 from types import ModuleType
 from typing import Any
 
@@ -79,10 +121,12 @@ import plotly.graph_objects as go
 from absl.testing import absltest, parameterized
 
 from metalog_jax.copula.enums import (
+    ConditionMode,
     CopulaFamily,
     CopulaPlotOptions,
     CopulaPlotScale,
     _PlotPairGrid,
+    _PlotScenarios,
 )
 
 _SEED = 20261218
@@ -177,6 +221,97 @@ _REPEATED_LABELS = ("cost", "cost", "weeks")
 # The hover template's directives for a cell's row label and column label.
 _ROW_LABEL_DIRECTIVE = "%{customdata[0]}"
 _COLUMN_LABEL_DIRECTIVE = "%{customdata[1]}"
+
+# One label per variable of a scenario's curves, which may be more variables
+# than a pair grid shows. No label is part of another, of a scenario's name
+# or of a curve's name ("marginal", "conditional").
+_CURVE_LABELS = (
+    "cost",
+    "weeks",
+    "share",
+    "yield",
+    "price",
+    "demand",
+    "rate",
+    "stock",
+    "volume",
+)
+# One name per scenario of the largest batch. No name is part of another.
+_SCENARIO_NAMES = (
+    "base",
+    "boom",
+    "bust",
+    "drought",
+    "flood",
+    "strike",
+    "merger",
+    "tariff",
+)
+# The legend entries of a variable's own curve and of a lone, unnamed scenario.
+_MARGINAL_NAME = "marginal"
+_CONDITIONAL_NAME = "conditional"
+# The color and dash style of the marginal's curve, and of each scenario by
+# its position in the batch: the Okabe-Ito palette and a neutral gray, Plotly's
+# six named dash styles and three lists of dash lengths.
+_MARGINAL_LINE = ("#7F7F7F", "solid")
+_SCENARIO_LINES = (
+    ("#0072B2", "dash"),
+    ("#D55E00", "dot"),
+    ("#009E73", "dashdot"),
+    ("#CC79A7", "longdash"),
+    ("#E69F00", "longdashdot"),
+    ("#56B4E9", "12px,3px,3px,3px,3px,3px"),
+    ("#000000", "2px,6px"),
+    ("#F0E442", "16px,4px,2px,4px,2px,4px"),
+)
+# Numbers of variables around the wrap: one panel, a short row, a full row,
+# one panel into a second row, two full rows and one panel into a third.
+_CURVE_GRID_SIZES = (
+    ("one_variable", 1),
+    ("three_variables", 3),
+    ("four_variables", 4),
+    ("five_variables", 5),
+    ("eight_variables", 8),
+    ("nine_variables", 9),
+)
+# A lone scenario with no name of its own (None), a batch, and the largest
+# batch one figure shows.
+_BATCH_SIZES = (
+    ("one_scenario", None),
+    ("three_scenarios", 3),
+    ("eight_scenarios", _PlotScenarios.MAX_SCENARIOS.value),
+)
+_VIEWS_AND_BATCH_SIZES = tuple(
+    (f"{view_name}_{batch_name}", view, num_scenarios)
+    for view_name, view in _EXACT_VIEWS
+    for batch_name, num_scenarios in _BATCH_SIZES
+)
+_VIEWS_AND_CURVE_GRID_SIZES = tuple(
+    (f"{view_name}_{size_name}", view, num_variables)
+    for view_name, view in _EXACT_VIEWS
+    for size_name, num_variables in _CURVE_GRID_SIZES
+)
+_VIEWS_FAMILIES_AND_BATCH_SIZES = tuple(
+    (f"{view_name}_{family_name}_{batch_name}", view, family, num_scenarios)
+    for view_name, view in _EXACT_VIEWS
+    for family_name, family in _FAMILIES
+    for batch_name, num_scenarios in _BATCH_SIZES
+)
+# Enough variables that the panels wrap and each mode meets each scenario.
+_CURVE_VARIABLES = 5
+# How far each scenario's curves sit to the right of the one before it, and
+# of the marginal's, so no two curves of a panel hold the same positions.
+_SCENARIO_SHIFT = 0.25
+# How far from a variable's center its stored lower and upper values sit, and
+# how much further for each later scenario. Both lie outside every curve of
+# the panel (the marginal's reaches 3 from the center and the last scenario's
+# 3 + 8 * 0.25 = 5), so a panel's range must widen to take a mark in.
+_MARK_DISTANCE = 6.0
+_MARK_STEP = 0.1
+# The arguments of a scenario's curves that have one entry per scenario.
+_PER_SCENARIO = ("conditional_x", "conditional_y", "modes", "lower", "upper")
+# What a trace's ``visible`` is when Plotly does not draw it.
+_NOT_DRAWN = (False, "legendonly")
 
 
 def _figures() -> ModuleType:
@@ -497,6 +632,232 @@ def _named_colorscale(name: str) -> tuple[Any, ...]:
         name: (position, color) pairs from 0 to 1.
     """
     return go.layout.Coloraxis(colorscale=name).colorscale
+
+
+def _conditions(num_scenarios: int, centers: np.ndarray) -> dict[str, np.ndarray]:
+    """Make the modes and stored values of a batch of scenarios.
+
+    Variable ``i`` of scenario ``s`` takes the modes in turn by ``s + i``, so
+    a variable is fixed in one scenario and not in the next. Every entry of
+    ``lower`` and ``upper`` starts as a finite number that differs by scenario
+    and by variable, also where the mode ignores it, so a mark drawn from an
+    ignored entry is seen. The intervals then take turns at having both ends
+    finite, no lower end, no upper end and no end at all.
+
+    Args:
+        num_scenarios: The number of scenarios S.
+        centers: Each variable's center, shape (k,).
+
+    Returns:
+        dict[str, np.ndarray]: ``modes`` (S, k) integers, and ``lower`` and
+        ``upper`` (S, k) float64.
+    """
+    scenarios = np.arange(num_scenarios)[:, None]
+    variables = np.arange(centers.size)[None, :]
+    cycle = np.array([mode.value for mode in ConditionMode])
+    modes = cycle[(scenarios + variables) % cycle.size]
+    reach = _MARK_DISTANCE + _MARK_STEP * scenarios
+    lower = centers - reach
+    upper = centers + reach
+    interval = modes == ConditionMode.INTERVAL.value
+    ends = (scenarios + variables // cycle.size) % 4
+    lower[interval & np.isin(ends, (1, 3))] = -np.inf
+    upper[interval & np.isin(ends, (2, 3))] = np.inf
+    return {"modes": modes, "lower": lower, "upper": upper}
+
+
+def _scenario_arrays(num_variables: int, num_scenarios: int) -> dict[str, Any]:
+    """Make the arrays and labels of a figure of scenarios' curves.
+
+    The numbers are arbitrary, not a distribution's: the figure draws what it
+    is given. No two curves of a panel hold the same positions or heights.
+
+    Args:
+        num_variables: The number of variables k.
+        num_scenarios: The number of scenarios S.
+
+    Returns:
+        dict[str, Any]: ``marginal_x`` and ``marginal_y`` (k, P),
+        ``conditional_x`` and ``conditional_y`` (S, k, P), ``modes``,
+        ``lower`` and ``upper`` (S, k), and ``labels`` (k strings): the same
+        values on every call.
+    """
+    centers = _VARIABLE_SPACING * np.arange(num_variables, dtype=np.float64)
+    offsets = np.linspace(-_CURVE_HALF_WIDTH, _CURVE_HALF_WIDTH, _CURVE_POINTS)
+    marginal_x = centers[:, None] + offsets
+    density = np.exp(-0.5 * offsets**2) / np.sqrt(2.0 * np.pi)
+    marginal_y = np.tile(density, (num_variables, 1))
+    positions = np.arange(1.0, num_scenarios + 1.0)[:, None, None]
+    return {
+        "marginal_x": marginal_x,
+        "marginal_y": marginal_y,
+        "conditional_x": marginal_x + _SCENARIO_SHIFT * positions,
+        "conditional_y": marginal_y * (1.0 + positions),
+        **_conditions(num_scenarios, centers),
+        "labels": _CURVE_LABELS[:num_variables],
+    }
+
+
+def _scenario_figure(
+    view: CopulaPlotOptions,
+    num_variables: int,
+    num_scenarios: int | None = None,
+    *,
+    family: CopulaFamily = CopulaFamily.EMPIRICAL_BETA,
+) -> tuple[go.Figure, dict[str, Any], list[str]]:
+    """Build a figure of scenarios' curves from arrays made here.
+
+    Args:
+        view: The plot type.
+        num_variables: The number of variables k.
+        num_scenarios: The number of scenarios of a batch, each given a name,
+            or None for a lone scenario that is given none.
+        family: The copula family the title names.
+
+    Returns:
+        tuple[go.Figure, dict[str, Any], list[str]]: The figure, the arrays
+        and labels it was built from, and the name each scenario's legend
+        entry must have, in the batch's order.
+    """
+    if num_scenarios is None:
+        arrays = _scenario_arrays(num_variables, 1)
+        names = [_CONDITIONAL_NAME]
+        given = {}
+    else:
+        arrays = _scenario_arrays(num_variables, num_scenarios)
+        names = list(_SCENARIO_NAMES[:num_scenarios])
+        given = {"scenario_labels": names}
+    figure = _figures().scenario_curves(view=view, **arrays, family=family, **given)
+    return figure, arrays, names
+
+
+def _one_scenario(arrays: dict[str, Any], position: int) -> dict[str, Any]:
+    """Cut one scenario out of a batch's arrays.
+
+    Args:
+        arrays: The arrays and labels of a batch.
+        position: The scenario's position in the batch.
+
+    Returns:
+        dict[str, Any]: The same arrays and labels with that scenario alone
+        along the scenarios' axis, which keeps its length of 1.
+    """
+    alone = slice(position, position + 1)
+    return {
+        name: value[alone] if name in _PER_SCENARIO else value
+        for name, value in arrays.items()
+    }
+
+
+def _curve_panels(figure: go.Figure, num_variables: int) -> list[list[Any]]:
+    """List the traces of each variable's panel in a figure of curves.
+
+    Args:
+        figure: A figure of scenarios' curves.
+        num_variables: The number of variables k.
+
+    Returns:
+        list[list[Any]]: Entry ``i`` holds the traces, in the figure's order,
+        of the panel variable ``i`` must have: the panels fill each row from
+        the left, the documented number across, and the rows from the top.
+    """
+    panels = _panels(figure)
+    across = _PlotScenarios.SCENARIO_COLUMNS.value
+    return [panels[divmod(variable, across)] for variable in range(num_variables)]
+
+
+def _is_mark(trace: Any) -> bool:
+    """Say whether a line trace is a mark: a line at one horizontal position.
+
+    Args:
+        trace: A line trace of a figure of scenarios' curves.
+
+    Returns:
+        bool: True when all its points have one horizontal position. Every
+        curve made here has distinct positions.
+    """
+    return np.unique(np.asarray(trace.x, dtype=np.float64)).size == 1
+
+
+def _scenario_traces(traces: list[Any], name: str) -> tuple[list[Any], list[Any]]:
+    """Split one scenario's traces in a panel into its curves and its marks.
+
+    Args:
+        traces: A panel's traces.
+        name: The scenario's name.
+
+    Returns:
+        tuple[list[Any], list[Any]]: The traces with that name that are
+        curves, and those that are marks, each in the panel's order.
+    """
+    own = [trace for trace in traces if trace.name == name]
+    curves = [trace for trace in own if not _is_mark(trace)]
+    marks = [trace for trace in own if _is_mark(trace)]
+    return curves, marks
+
+
+def _stored_marks(arrays: dict[str, Any], scenario: int, variable: int) -> list[float]:
+    """List where a scenario's marks belong in a variable's panel.
+
+    Args:
+        arrays: The arrays a figure of scenarios' curves was built from.
+        scenario: The scenario's position in the batch.
+        variable: The variable's position.
+
+    Returns:
+        list[float]: The fixed value of an ``EQUAL`` variable, the finite ends
+        of an ``INTERVAL`` variable in increasing order, and nothing for a
+        ``FREE`` variable.
+    """
+    mode = arrays["modes"][scenario, variable]
+    lower = float(arrays["lower"][scenario, variable])
+    upper = float(arrays["upper"][scenario, variable])
+    if mode == ConditionMode.EQUAL.value:
+        return [lower]
+    if mode == ConditionMode.INTERVAL.value:
+        return [end for end in (lower, upper) if np.isfinite(end)]
+    return []
+
+
+def _line(trace: Any) -> tuple[str, str]:
+    """Read the color and dash style of a line trace.
+
+    Args:
+        trace: A line trace.
+
+    Returns:
+        tuple[str, str]: The line's color and its dash style, as stored.
+    """
+    return trace.line.color, trace.line.dash
+
+
+def _legend_names(figure: go.Figure) -> list[str]:
+    """List a figure's legend entries.
+
+    Args:
+        figure: The figure.
+
+    Returns:
+        list[str]: The name of every trace that has a legend entry, in the
+        figure's trace order, which is the legend's.
+    """
+    return [trace.name for trace in figure.data if trace.showlegend is not False]
+
+
+def _extent(traces: list[Any], letter: str) -> tuple[float, float]:
+    """Find the span of some traces along one direction.
+
+    Args:
+        traces: One trace or more.
+        letter: ``"x"`` for the horizontal direction, ``"y"`` for the vertical.
+
+    Returns:
+        tuple[float, float]: The lowest and the highest coordinate.
+    """
+    values = np.concatenate(
+        [np.asarray(trace[letter], dtype=np.float64) for trace in traces]
+    )
+    return float(values.min()), float(values.max())
 
 
 class SamplesPairGridTest(parameterized.TestCase):
@@ -1047,6 +1408,439 @@ class DependenceMatrixTest(parameterized.TestCase):
         np.testing.assert_equal(second.to_dict(), first.to_dict())
         for trace in first.data:
             self.assertIsNone(trace.uid, msg="a generated ID differs by call")
+
+
+class ScenarioCurvesTest(parameterized.TestCase):
+    """``scenario_curves`` draws a panel of curves and marks per variable."""
+
+    @parameterized.named_parameters(*_VIEWS_AND_CURVE_GRID_SIZES)
+    def test_panels_fill_rows_of_the_documented_width(self, view, num_variables):
+        """Variable i's panel is in row i // 4 and column i % 4, and no other is."""
+        figure, arrays, _ = _scenario_figure(view, num_variables, 3)
+        across = _PlotScenarios.SCENARIO_COLUMNS.value
+
+        panels = _panels(figure)
+
+        expected = [divmod(variable, across) for variable in range(num_variables)]
+        self.assertCountEqual(panels, expected)
+        for variable, panel in enumerate(expected):
+            marginal = panels[panel][0]
+            np.testing.assert_array_equal(marginal.x, arrays["marginal_x"][variable])
+        layout = figure.to_dict()["layout"]
+        drawn = [key for key in layout if key.startswith("xaxis")]
+        self.assertLen(drawn, num_variables, msg="an empty panel is drawn")
+
+    @parameterized.named_parameters(*_CURVE_GRID_SIZES)
+    def test_every_panel_axis_has_its_variables_label(self, num_variables):
+        """Each panel's horizontal axis is titled with its variable's label."""
+        figure, arrays, _ = _scenario_figure(CopulaPlotOptions.PDF, num_variables, 3)
+
+        panels = _curve_panels(figure, num_variables)
+
+        for traces, label in zip(panels, arrays["labels"], strict=True):
+            axis = _layout_axis(figure, _axis_id(traces[0], "x"))
+            self.assertEqual(axis.title.text, label)
+
+    @parameterized.named_parameters(*_VIEWS_FAMILIES_AND_BATCH_SIZES)
+    def test_title_names_the_view_the_family_and_the_variables_own_scales(
+        self, view, family, num_scenarios
+    ):
+        """The title holds the fixed phrase of each, and of no other."""
+        figure, _, _ = _scenario_figure(
+            view, _CURVE_VARIABLES, num_scenarios, family=family
+        )
+
+        title = figure.layout.title.text
+
+        for member, phrase in _VIEW_PHRASES.items():
+            self.assertEqual(phrase in title, member is view, msg=title)
+        for member, phrase in _FAMILY_PHRASES.items():
+            self.assertEqual(phrase in title, member is family, msg=title)
+        self.assertIn(_SCALE_PHRASES[CopulaPlotScale.DATA], title)
+        self.assertNotIn(_SCALE_PHRASES[CopulaPlotScale.COPULA], title)
+
+    @parameterized.named_parameters(*_VIEWS_AND_BATCH_SIZES)
+    def test_panel_starts_with_the_marginal_curve_drawn_once(self, view, num_scenarios):
+        """A panel's first trace is the variable's own curve, and no other is."""
+        figure, arrays, _ = _scenario_figure(view, _CURVE_VARIABLES, num_scenarios)
+
+        panels = _curve_panels(figure, _CURVE_VARIABLES)
+
+        for variable, traces in enumerate(panels):
+            named = [trace for trace in traces if trace.name == _MARGINAL_NAME]
+            self.assertLen(named, 1)
+            marginal = traces[0]
+            self.assertIs(marginal, named[0])
+            self.assertIsInstance(marginal, (go.Scatter, go.Scattergl))
+            self.assertEqual(marginal.mode, "lines")
+            np.testing.assert_array_equal(marginal.x, arrays["marginal_x"][variable])
+            np.testing.assert_array_equal(marginal.y, arrays["marginal_y"][variable])
+
+    @parameterized.named_parameters(*_VIEWS_AND_BATCH_SIZES)
+    def test_scenario_has_a_conditional_curve_unless_the_variable_is_fixed(
+        self, view, num_scenarios
+    ):
+        """A free or interval variable gets the scenario's curve, a fixed one none."""
+        figure, arrays, names = _scenario_figure(view, _CURVE_VARIABLES, num_scenarios)
+
+        panels = _curve_panels(figure, _CURVE_VARIABLES)
+
+        for variable, traces in enumerate(panels):
+            for scenario, name in enumerate(names):
+                curves, _ = _scenario_traces(traces, name)
+                where = f"variable {variable}, scenario {scenario}"
+                if arrays["modes"][scenario, variable] == ConditionMode.EQUAL.value:
+                    self.assertEmpty(curves, msg=where)
+                    continue
+                self.assertLen(curves, 1, msg=where)
+                (curve,) = curves
+                self.assertIsInstance(curve, (go.Scatter, go.Scattergl))
+                self.assertEqual(curve.mode, "lines")
+                np.testing.assert_array_equal(
+                    curve.x, arrays["conditional_x"][scenario, variable]
+                )
+                np.testing.assert_array_equal(
+                    curve.y, arrays["conditional_y"][scenario, variable]
+                )
+
+    @parameterized.named_parameters(*_VIEWS_AND_BATCH_SIZES)
+    def test_marks_are_vertical_lines_at_the_stored_values(self, view, num_scenarios):
+        """A fixed value and each finite interval end is a line trace at it."""
+        figure, arrays, names = _scenario_figure(view, _CURVE_VARIABLES, num_scenarios)
+
+        panels = _curve_panels(figure, _CURVE_VARIABLES)
+
+        for variable, traces in enumerate(panels):
+            for scenario, name in enumerate(names):
+                curves, marks = _scenario_traces(traces, name)
+                where = f"variable {variable}, scenario {scenario}"
+                drawn_at = sorted(float(mark.x[0]) for mark in marks)
+                self.assertEqual(
+                    drawn_at, _stored_marks(arrays, scenario, variable), msg=where
+                )
+                lowest, highest = _extent([traces[0], *curves], "y")
+                for mark in marks:
+                    self.assertIsInstance(mark, go.Scatter)
+                    self.assertEqual(mark.mode, "lines")
+                    bottom, top = _extent([mark], "y")
+                    self.assertLessEqual(bottom, lowest, msg=where)
+                    self.assertGreaterEqual(top, highest, msg=where)
+
+    def test_only_a_fixed_value_and_finite_interval_ends_are_marked(self):
+        """Infinite ends and the entries a mode ignores give no mark."""
+        arrays = _scenario_arrays(_CURVE_VARIABLES, 1)
+        arrays["modes"] = np.array(
+            [
+                [
+                    ConditionMode.EQUAL.value,
+                    ConditionMode.INTERVAL.value,
+                    ConditionMode.INTERVAL.value,
+                    ConditionMode.INTERVAL.value,
+                    ConditionMode.FREE.value,
+                ]
+            ]
+        )
+        arrays["lower"] = np.array([[1.5, -np.inf, 17.0, -np.inf, 38.0]])
+        arrays["upper"] = np.array([[2.5, 12.0, np.inf, np.inf, 42.0]])
+        # Per variable: the fixed value and not the unused upper entry; the
+        # one finite end of each half-open interval; nothing for an interval
+        # with no finite end; nothing for a free variable, whatever is stored.
+        expected = [[1.5], [12.0], [17.0], [], []]
+
+        figure = _figures().scenario_curves(
+            view=CopulaPlotOptions.CDF, **arrays, family=CopulaFamily.STUDENT_T
+        )
+
+        panels = _curve_panels(figure, _CURVE_VARIABLES)
+        for traces, values in zip(panels, expected, strict=True):
+            _, marks = _scenario_traces(traces, _CONDITIONAL_NAME)
+            self.assertEqual([float(mark.x[0]) for mark in marks], values)
+
+    @parameterized.named_parameters(*_EXACT_VIEWS)
+    def test_scenario_is_drawn_in_a_batch_as_it_is_drawn_alone(self, view):
+        """A scenario's curves and marks hold the same numbers either way."""
+        batch, arrays, names = _scenario_figure(view, _CURVE_VARIABLES, 3)
+        batch_panels = _curve_panels(batch, _CURVE_VARIABLES)
+
+        for scenario, name in enumerate(names):
+            alone = _figures().scenario_curves(
+                view=view,
+                **_one_scenario(arrays, scenario),
+                family=CopulaFamily.EMPIRICAL_BETA,
+            )
+            alone_panels = _curve_panels(alone, _CURVE_VARIABLES)
+            for in_batch, by_itself in zip(batch_panels, alone_panels, strict=True):
+                curves, marks = _scenario_traces(in_batch, name)
+                expected = _scenario_traces(by_itself, _CONDITIONAL_NAME)
+                expected_curves, expected_marks = expected
+                self.assertLen(curves, len(expected_curves))
+                self.assertLen(marks, len(expected_marks))
+                pairs = zip(
+                    curves + marks, expected_curves + expected_marks, strict=True
+                )
+                for drawn, reference in pairs:
+                    np.testing.assert_array_equal(drawn.x, reference.x)
+                    np.testing.assert_array_equal(drawn.y, reference.y)
+
+    @parameterized.named_parameters(*_VIEWS_AND_BATCH_SIZES)
+    def test_every_line_has_the_color_and_dash_of_its_position(
+        self, view, num_scenarios
+    ):
+        """The marginal is solid gray; a scenario's curves and marks its own."""
+        figure, _, names = _scenario_figure(view, _CURVE_VARIABLES, num_scenarios)
+        styles = {_MARGINAL_NAME: _MARGINAL_LINE}
+        styles.update(zip(names, _SCENARIO_LINES, strict=False))
+
+        seen = set()
+        for trace in figure.data:
+            self.assertEqual(_line(trace), styles[trace.name], msg=trace.name)
+            seen.add((trace.name, _is_mark(trace)))
+
+        for name in names:
+            self.assertIn((name, False), seen, msg="no curve was checked")
+            self.assertIn((name, True), seen, msg="no mark was checked")
+
+    def test_one_scenarios_curve_and_the_marginals_differ_in_dash_and_legend(self):
+        """A lone scenario's curve is told from the marginal's without color."""
+        figure, _, _ = _scenario_figure(CopulaPlotOptions.PDF, _CURVE_VARIABLES)
+
+        marginal, conditional = _curve_panels(figure, _CURVE_VARIABLES)[0]
+
+        self.assertFalse(_is_mark(conditional), msg="variable 0 is free")
+        self.assertEqual(_legend_names(figure), [_MARGINAL_NAME, _CONDITIONAL_NAME])
+        self.assertNotEqual(marginal.line.dash, conditional.line.dash)
+        self.assertNotEqual(marginal.line.color, conditional.line.color)
+
+    @parameterized.named_parameters(*_EXACT_VIEWS)
+    def test_nine_lines_of_a_full_batch_differ_in_color_and_in_dash(self, view):
+        """Eight scenarios and the marginal: no two share a color or a dash."""
+        num_scenarios = _PlotScenarios.MAX_SCENARIOS.value
+        figure, _, names = _scenario_figure(view, _CURVE_VARIABLES, num_scenarios)
+
+        lines = {trace.name: _line(trace) for trace in figure.data}
+
+        self.assertCountEqual(lines, [_MARGINAL_NAME, *names])
+        self.assertLen({color for color, _ in lines.values()}, num_scenarios + 1)
+        self.assertLen({dash for _, dash in lines.values()}, num_scenarios + 1)
+
+    @parameterized.named_parameters(*_VIEWS_AND_BATCH_SIZES)
+    def test_legend_names_the_marginal_and_then_each_scenario_once(
+        self, view, num_scenarios
+    ):
+        """One entry per line to tell apart, which shows and hides its traces."""
+        figure, _, names = _scenario_figure(view, _CURVE_VARIABLES, num_scenarios)
+
+        self.assertEqual(_legend_names(figure), [_MARGINAL_NAME, *names])
+        groups = {}
+        for trace in figure.data:
+            self.assertIsNotNone(trace.legendgroup, msg=trace.name)
+            groups.setdefault(trace.name, set()).add(trace.legendgroup)
+        for name, of_name in groups.items():
+            self.assertLen(of_name, 1, msg=f"{name} is shown and hidden in parts")
+        distinct = {group for of_name in groups.values() for group in of_name}
+        self.assertLen(distinct, len(names) + 1)
+
+    def test_scenario_fixed_on_every_variable_keeps_its_legend_entry(self):
+        """A scenario with marks and no curve is still named in the legend."""
+        arrays = _scenario_arrays(2, 2)
+        arrays["modes"] = np.array(
+            [
+                [ConditionMode.EQUAL.value, ConditionMode.EQUAL.value],
+                [ConditionMode.FREE.value, ConditionMode.FREE.value],
+            ]
+        )
+        names = list(_SCENARIO_NAMES[:2])
+
+        figure = _figures().scenario_curves(
+            view=CopulaPlotOptions.SF,
+            **arrays,
+            family=CopulaFamily.EMPIRICAL_BETA,
+            scenario_labels=names,
+        )
+
+        self.assertEqual(_legend_names(figure), [_MARGINAL_NAME, *names])
+        for variable, traces in enumerate(_curve_panels(figure, 2)):
+            marginal, mark, curve = traces
+            self.assertEqual(marginal.name, _MARGINAL_NAME)
+            self.assertEqual((mark.name, _is_mark(mark)), (names[0], True))
+            self.assertEqual(float(mark.x[0]), arrays["lower"][0, variable])
+            self.assertEqual((curve.name, _is_mark(curve)), (names[1], False))
+            self.assertEqual(_line(mark), _SCENARIO_LINES[0])
+
+    @parameterized.named_parameters(*_VIEWS_AND_BATCH_SIZES)
+    def test_curve_hover_gives_the_label_both_numbers_and_the_curve_name(
+        self, view, num_scenarios
+    ):
+        """A curve's hover names its variable, the plotted number and itself."""
+        figure, arrays, _ = _scenario_figure(view, _CURVE_VARIABLES, num_scenarios)
+        number = _VIEW_PHRASES[view].lower()
+
+        panels = _curve_panels(figure, _CURVE_VARIABLES)
+
+        for traces, label in zip(panels, arrays["labels"], strict=True):
+            for curve in traces:
+                if _is_mark(curve):
+                    continue
+                hover = curve.hovertemplate
+                self.assertIn(label, hover)
+                self.assertRegex(hover, r"%\{x[:}]")
+                self.assertRegex(hover, r"%\{y[:}]")
+                self.assertIn(number, hover.lower())
+                self.assertTrue(curve.name)
+                self.assertIn(curve.name, hover)
+
+    @parameterized.named_parameters(*_VIEWS_AND_BATCH_SIZES)
+    def test_mark_hover_gives_the_label_the_value_and_the_scenario(
+        self, view, num_scenarios
+    ):
+        """A mark's hover names its variable, its position and its scenario."""
+        figure, arrays, names = _scenario_figure(view, _CURVE_VARIABLES, num_scenarios)
+
+        panels = _curve_panels(figure, _CURVE_VARIABLES)
+
+        checked = 0
+        for traces, label in zip(panels, arrays["labels"], strict=True):
+            for mark in filter(_is_mark, traces):
+                hover = mark.hovertemplate
+                self.assertIn(label, hover)
+                self.assertRegex(hover, r"%\{x[:}]")
+                self.assertIn(mark.name, names)
+                self.assertIn(mark.name, hover)
+                checked += 1
+        self.assertGreater(checked, 0, msg="no mark was checked")
+
+    @parameterized.named_parameters(*_VIEWS_AND_BATCH_SIZES)
+    def test_panel_range_takes_in_every_curve_and_mark(self, view, num_scenarios):
+        """Every trace is drawn, and no axis has a range that cuts one off."""
+        figure, _, _ = _scenario_figure(view, _CURVE_VARIABLES, num_scenarios)
+
+        panels = _curve_panels(figure, _CURVE_VARIABLES)
+
+        for traces in panels:
+            for trace in traces:
+                self.assertNotIn(trace.visible, _NOT_DRAWN, msg=trace.name)
+            for letter in ("x", "y"):
+                axis_id = _axis_id(traces[0], letter)
+                source = _range_source(figure, axis_id)
+                if isinstance(source, str):
+                    # Plotly chooses the range, from every trace on the axis.
+                    autorange = _layout_axis(figure, source).autorange
+                    self.assertIn(autorange, (None, True), msg=axis_id)
+                    continue
+                lowest, highest = _extent(traces, letter)
+                self.assertLessEqual(min(source), lowest, msg=axis_id)
+                self.assertGreaterEqual(max(source), highest, msg=axis_id)
+
+    def test_figure_has_no_color_bar(self):
+        """Nothing in a figure of curves is color-mapped, so it has no color bar."""
+        figure, _, _ = _scenario_figure(CopulaPlotOptions.PDF, _CURVE_VARIABLES, 3)
+
+        self.assertNotIn("coloraxis", figure.to_dict()["layout"])
+        for trace in figure.data:
+            self.assertIsNone(trace.marker.showscale)
+            self.assertIsNone(trace.marker.coloraxis)
+
+    @parameterized.named_parameters(*_VIEWS_AND_BATCH_SIZES)
+    def test_equal_inputs_give_equal_figures(self, view, num_scenarios):
+        """Two calls with equal arrays give two figures with one ``to_dict()``."""
+        first, _, _ = _scenario_figure(view, _CURVE_VARIABLES, num_scenarios)
+        second, _, _ = _scenario_figure(view, _CURVE_VARIABLES, num_scenarios)
+
+        self.assertIsNot(first, second)
+        np.testing.assert_equal(second.to_dict(), first.to_dict())
+        for trace in first.data:
+            self.assertIsNone(trace.uid, msg="a generated ID differs by call")
+
+
+class FixedVariablesTitleTest(parameterized.TestCase):
+    """``samples_pair_grid`` states a scenario's fixed variables in its title."""
+
+    @parameterized.named_parameters(
+        ("whole_number", 14.0, "14"),
+        ("negative_whole_number", -3.0, "-3"),
+        ("one_decimal", 2.5, "2.5"),
+        ("six_digits_kept", 1234.56, "1234.56"),
+        ("rounded_to_six_digits", 0.123456789, "0.123457"),
+        ("rounded_before_the_point", 123456.7, "123457"),
+    )
+    def test_title_writes_a_fixed_value_to_six_significant_digits(self, value, text):
+        """The value follows its label and an equals sign, with no spare zero."""
+        arrays = _arrays(2, _NUM_SAMPLES)
+
+        figure = _figures().samples_pair_grid(
+            **arrays,
+            family=CopulaFamily.STUDENT_T,
+            scale=CopulaPlotScale.DATA,
+            fixed=[("column 0 (ID 101)", value)],
+        )
+
+        # The value ends where its digits end: no further digit, point or
+        # exponent follows it.
+        statement = re.escape(f"column 0 (ID 101) = {text}") + r"(?![\d.e])"
+        self.assertRegex(figure.layout.title.text, statement)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_title_lists_the_fixed_variables_in_the_order_given(self, family):
+        """Each fixed variable is stated, after the view's own phrases."""
+        arrays = _arrays(3, _NUM_SAMPLES)
+        fixed = [("column 0 (ID 101)", 14.0), ("stock", -0.5), ("volume", 3.25)]
+
+        figure = _figures().samples_pair_grid(
+            **arrays, family=family, scale=CopulaPlotScale.DATA, fixed=fixed
+        )
+
+        title = figure.layout.title.text
+        statements = ["column 0 (ID 101) = 14", "stock = -0.5", "volume = 3.25"]
+        places = [title.find(statement) for statement in statements]
+        self.assertNotIn(-1, places, msg=title)
+        self.assertEqual(places, sorted(places), msg=title)
+        self.assertIn(_SAMPLES_PHRASE, title)
+        self.assertIn(_FAMILY_PHRASES[family], title)
+        self.assertIn(_SCALE_PHRASES[CopulaPlotScale.DATA], title)
+
+    def test_fixed_variables_change_the_title_and_nothing_else(self):
+        """The grid shows the variables given, fixed ones or not."""
+        arrays = _arrays(3, _NUM_SAMPLES)
+        settings = {"family": CopulaFamily.STUDENT_T, "scale": CopulaPlotScale.DATA}
+        plain = _figures().samples_pair_grid(**arrays, **settings)
+
+        figure = _figures().samples_pair_grid(
+            **arrays, **settings, fixed=[("stock", 14.0)]
+        )
+
+        self.assertNotEqual(figure.layout.title.text, plain.layout.title.text)
+        figure.update_layout(title_text=plain.layout.title.text)
+        np.testing.assert_equal(figure.to_dict(), plain.to_dict())
+
+    def test_no_fixed_variable_leaves_the_title_as_it_was(self):
+        """An empty list of fixed variables gives the figure of a joint model."""
+        arrays = _arrays(3, _NUM_SAMPLES)
+        settings = {"family": CopulaFamily.STUDENT_T, "scale": CopulaPlotScale.DATA}
+        plain = _figures().samples_pair_grid(**arrays, **settings)
+
+        figure = _figures().samples_pair_grid(**arrays, **settings, fixed=[])
+
+        np.testing.assert_equal(figure.to_dict(), plain.to_dict())
+
+    def test_one_variable_that_is_not_fixed_gives_its_panel_alone(self):
+        """One variable is one panel: its histogram under its curve."""
+        arrays = _arrays(1, _NUM_SAMPLES)
+
+        figure = _figures().samples_pair_grid(
+            **arrays,
+            family=CopulaFamily.EMPIRICAL_BETA,
+            scale=CopulaPlotScale.DATA,
+            fixed=[("weeks", 14.0)],
+        )
+
+        panels = _panels(figure)
+        self.assertCountEqual(panels, [(0, 0)])
+        histogram, curve = panels[0, 0]
+        self.assertIsInstance(histogram, go.Histogram)
+        np.testing.assert_array_equal(histogram.x, arrays["samples"][:, 0])
+        np.testing.assert_array_equal(curve.x, arrays["curve_x"][0])
+        np.testing.assert_array_equal(curve.y, arrays["curve_density"][0])
+        self.assertIn("weeks = 14", figure.layout.title.text)
 
 
 if __name__ == "__main__":
