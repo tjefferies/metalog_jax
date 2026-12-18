@@ -35,12 +35,35 @@ The kernels under test:
   ``_PlotKernel.ROW_TILE`` unless given; at or above n_pad it makes the kernel
   sum every row in one tile.
 
-n_pad, the number of plotted variables and the number of grid lines are static
-and the true row count n is traced, so two row counts in one power-of-two band
-run through one compiled function. The references are the row-by-row means of
-``scipy.special.betainc`` and ``betaincc``, from
-``tests/unit/copula/reference.py``. The grid lines are those of a pair panel at
-the default resolution: the probabilities that split ``_PlotCurve.WINDOW`` into
+- ``bivariate_t_grid(rho, df, probabilities, *, nodes=...)`` is one pair
+  margin of a Student-t copula on the product of the grid lines: the bivariate
+  t copula C with the pair's correlation ``rho`` and the model's degrees of
+  freedom ``df``, both float64 scalars. ``probabilities`` is the (m,) vector of
+  grid lines. The result is an object with three float64 array attributes:
+
+  - ``cumulative``, (m, m): entry [a, b] is C(u_a, u_b), the probability that
+    the first variable is at or below grid line a and the second at or below
+    grid line b.
+  - ``survival``, (m, m): entry [a, b] is C(1 - u_a, 1 - u_b), the probability
+    that both exceed their grid lines.
+  - ``cell_probability``, (m - 1, m - 1): the second difference of
+    ``cumulative``, floored at 0.
+
+  The keyword ``nodes`` is the static number of quadrature nodes on each
+  segment between neighboring grid lines, ``_PlotKernel.BVT_NODES`` unless
+  given. The number of grid lines and ``nodes`` are static; ``rho``, ``df`` and
+  the grid lines' values are traced, so every pair of every model shares one
+  compiled function per resolution.
+
+For the empirical beta kernels n_pad, the number of plotted variables and the
+number of grid lines are static and the true row count n is traced, so two row
+counts in one power-of-two band run through one compiled function. Their
+references are the row-by-row means of ``scipy.special.betainc`` and
+``betaincc``. The bivariate t grid's references are the Dunnett-Sobel closed
+form at an integer ``df`` and ``scipy.integrate.dblquad`` of the pair's density
+at any ``df`` of at least 1. All are in ``tests/unit/copula/reference.py``. The
+grid lines are those of a pair panel at the default resolution, unless a test
+says otherwise: the probabilities that split ``_PlotCurve.WINDOW`` into
 ``_PlotResolution.RESOLUTION`` equal steps, ends included.
 
 The kernel module is imported inside a helper, so this module still collects
@@ -63,8 +86,14 @@ from scipy import stats
 from metalog_jax.base import MetalogBoundedness, MetalogFitMethod, MetalogParameters
 from metalog_jax.copula._ranks import pad_rows, padded_row_count
 from metalog_jax.copula.base import MetalogCopula
-from metalog_jax.copula.enums import _PlotCurve, _PlotKernel, _PlotResolution
+from metalog_jax.copula.enums import (
+    DegreesOfFreedomMethod,
+    _PlotCurve,
+    _PlotKernel,
+    _PlotResolution,
+)
 from metalog_jax.copula.fit import fit_copula
+from metalog_jax.copula.student_t import StudentTMetalogCopula
 from tests.unit.copula import reference
 
 # The margin is a mean over the rows of I_u(R, n + 1 - R). The copula's rank
@@ -526,6 +555,336 @@ def _record_jax_log(test: absltest.TestCase) -> list[str]:
     return messages
 
 
+# The degrees of freedom at which the bivariate t grid is compared with the
+# Dunnett-Sobel closed form, which needs an integer, and those at which it is
+# compared with dblquad of the pair's density. Together they span 1 to 50, the
+# range in which a Student-t panel holds its tolerance.
+_T_CLOSED_FORM_DFS = (1, 2, 5, 10, 30, 50)
+_T_QUADRATURE_DFS = (1.5, 3.7, 25.2)
+
+# The pair correlations, out to the +-0.999 the tolerance holds to.
+_T_CORRELATIONS = (-0.999, -0.95, -0.6, 0.0, 0.3, 0.8, 0.99, 0.999)
+
+# A Student-t panel's cumulative and survival values are within an absolute
+# 1e-9 of the pair margin's, for df from 1 to 50 and correlations within
+# +-0.999. The closed form is good to 3e-15 and dblquad to 4e-14 over that
+# range, so the tolerance measures the kernel alone. The kernel's error is its
+# quadrature rule's, which is set by the node count on each segment between
+# grid lines, ``_PlotKernel.BVT_NODES``, which the change that adds the kernel
+# sets from the sweep below.
+#
+# NODE COUNT SWEEP: the largest absolute error against these references, over
+# every case of ``_t_cases`` (the closed form on all 33 x 33 grid points, the
+# quadrature on its 121 sampled points), with the kernel's static ``nodes``
+# argument at each count tried. To be filled in by the change that adds the
+# kernel:
+#     nodes   cumulative           survival
+#         4   <not yet measured>   <not yet measured>
+#         8   <not yet measured>   <not yet measured>
+#        16   <not yet measured>   <not yet measured>
+#        32   <not yet measured>   <not yet measured>
+#        64   <not yet measured>   <not yet measured>
+_T_ATOL = 1e-9
+
+# Two kernel values that the same true value stands behind, each within 1e-9
+# of it, are within 2e-9 of each other.
+_T_PAIR_ATOL = 2e-9
+
+# A cell's probability is within an absolute 1e-8 of the pair margin's. It
+# combines four cumulative values, each within 1e-9, so it is within 4e-9
+# before the floor at 0, and the floor moves it towards the true value, which
+# is not negative.
+_T_CELL_ATOL = 1e-8
+
+# A panel's cells sum to the pair margin's probability of the window within an
+# absolute 1e-6. Before the floor the cells telescope to inclusion-exclusion at
+# the window's four corners, so the two differ by rounding and by the sum of
+# what the floor removed. A strongly correlated pair has thousands of cells
+# whose true probability is far below the cumulative values' error, and each
+# can be computed below 0, so this tolerance bounds the cumulative values'
+# error in those cells far below 1e-9: at resolution 128 there are 16,384 cells.
+#
+# LARGEST FLOOR APPLIED: the most negative second difference set to 0, and the
+# largest total a panel's floor removed, over every case of ``_t_cases``. To be
+# filled in by the change that adds the kernel:
+#     resolution   largest floor        largest total in a panel
+#             32   <not yet measured>   <not yet measured>
+#            128   <not yet measured>   <not yet measured>
+_T_CELL_SUM_ATOL = 1e-6
+
+# Neighboring values along a grid axis may step the wrong way by the absolute
+# tolerance of the values themselves, 1e-9, and no more.
+_T_MONOTONE_ATOL = 1e-9
+
+# The finest resolution a panel can have, 128 cells along each axis.
+_T_FINE_RESOLUTION = _PlotResolution.MAX_RESOLUTION.value
+
+# dblquad takes 1 to 20 ms a point, so it is asked for the 11 x 11 = 121 points
+# on these grid lines of the default resolution, not all 33 x 33. The lines are
+# the window's ends, its middle and a line a quarter of the way in from each
+# end, each with a neighbor, so the points include 6 x 6 = 36 whole cells: on
+# the diagonal, where a positively correlated pair's probability lies, on the
+# other diagonal, where a negatively correlated pair's lies, and off both. The
+# set is its own mirror image about the window's middle.
+_T_SAMPLE_LINES = (0, 1, 8, 9, 15, 16, 17, 23, 24, 31, 32)
+
+# The window's grid lines mirror each other about 1/2 up to rounding: 1 - u_a
+# and u_(G - a) differ by a few units of 1e-16, and a copula's value moves by
+# no more than its arguments do.
+_T_MIRROR_ATOL = 1e-15
+
+# scipy.stats.multivariate_t's CDF is randomized quasi-Monte Carlo, a coarse
+# check that the kernel and the references aren't wrong in the same way. With
+# 100,000 points and this seed its largest error against dblquad, over these
+# degrees of freedom and correlations at the 25 points checked, was measured
+# at 6.7e-6 (at df = 2, rho = -0.95). 2e-5 is three times that. At 1,000,000
+# points it was 6.9e-7, at eight times the time; at rho = -0.999 it was 6.6e-5
+# and 5.8e-6, which is why the check stops at -0.95.
+_T_SCIPY_ATOL = 2e-5
+_T_SCIPY_MAXPTS = 100_000
+_T_SCIPY_SEED = 1
+_T_SCIPY_DFS = (2, 3.7, 30)
+_T_SCIPY_CORRELATIONS = (-0.95, 0.3, 0.99)
+_T_SCIPY_LINES = (1, 8, 16, 24, 31)
+
+# The model's joint CDF is a lattice rule good to an absolute 1e-4 for 2 to 20
+# variables, far coarser than the grid, so this tolerance is the reference's.
+# A pair read from the wrong entry of the correlation matrix moves a value by
+# 1e-2 or more.
+_T_MODEL_ATOL = 1e-4
+_T_MODEL_DF = 3.7
+# The model's CDF takes about 5 ms a point, so the pairs are compared on every
+# fourth grid line: 9 x 9 points for each of the 6 ordered pairs.
+_T_MODEL_LINE_STEP = 4
+_T_MODEL_CORRELATION = ((1.0, 0.8, -0.6), (0.8, 1.0, -0.3), (-0.6, -0.3, 1.0))
+
+# Outside df from 1 to 50 and correlations within +-0.999 a panel is
+# best-effort, with no reference below df = 1, but must stay valid.
+_T_OUTSIDE_CASES = (
+    ("heavy_tails_near_comonotone", 0.5, 0.9999),
+    ("heavy_tails_near_countermonotone", 0.5, -0.9999),
+    ("heavy_tails_moderate_correlation", 0.5, 0.3),
+    ("light_tails_near_comonotone", 80.0, 0.9999),
+)
+
+# The case the node count matters most to among the closed form's: the
+# integrand steps over a width of about sqrt(1 - rho^2) of the t scale.
+_T_HARD_DF = 2
+_T_HARD_CORRELATION = -0.999
+
+
+class _TCase(NamedTuple):
+    """One bivariate t copula the grid is checked on.
+
+    Attributes:
+        df: The degrees of freedom nu.
+        rho: The pair's correlation.
+    """
+
+    df: float
+    rho: float
+
+
+class _TGrid(NamedTuple):
+    """The bivariate t grid kernel's result as NumPy arrays.
+
+    Attributes:
+        cumulative: (m, m) cumulative probabilities.
+        survival: (m, m) joint exceedance probabilities.
+        cell_probability: (m - 1, m - 1) cell probabilities.
+    """
+
+    cumulative: np.ndarray
+    survival: np.ndarray
+    cell_probability: np.ndarray
+
+
+class _TQuadrature(NamedTuple):
+    """dblquad's cumulative values on the sampled grid lines.
+
+    Attributes:
+        cumulative: (s, s) values: entry [i, j] is at sampled lines i and j.
+        error: (s, s) dblquad's absolute error estimates of them.
+    """
+
+    cumulative: np.ndarray
+    error: np.ndarray
+
+
+def _t_kernel() -> Callable[..., Any]:
+    """Return the bivariate t grid kernel, importing its module on first use.
+
+    Returns:
+        Callable[..., Any]: ``_plot_kernels.bivariate_t_grid``.
+    """
+    module = importlib.import_module("metalog_jax.copula._plot_kernels")
+    return module.bivariate_t_grid
+
+
+def _window_lines(resolution: int) -> np.ndarray:
+    """The grid lines of a pair panel at a resolution.
+
+    Args:
+        resolution: The number of cells G along each axis.
+
+    Returns:
+        np.ndarray: The (G + 1,) float64 probabilities that split the plotted
+        window into G equal steps, both ends included. At the default
+        resolution they are ``_grid_lines``'s.
+    """
+    low, high = _PlotCurve.WINDOW.value
+    return low + np.arange(resolution + 1) * (high - low) / resolution
+
+
+def _t_grid_as_numpy(result: Any) -> _TGrid:
+    """Read the three arrays of a kernel result by their attribute names.
+
+    Args:
+        result: What the bivariate t grid kernel returned.
+
+    Returns:
+        _TGrid: The arrays as NumPy arrays.
+    """
+    return _TGrid(
+        np.asarray(result.cumulative),
+        np.asarray(result.survival),
+        np.asarray(result.cell_probability),
+    )
+
+
+@functools.cache
+def _t_grid(case: _TCase, resolution: int = _PlotResolution.RESOLUTION.value) -> _TGrid:
+    """The kernel's grid of a case, with the default node count.
+
+    Args:
+        case: The degrees of freedom and the correlation.
+        resolution: The number of cells along each axis.
+
+    Returns:
+        _TGrid: The kernel's three arrays.
+    """
+    lines = _window_lines(resolution)
+    return _t_grid_as_numpy(_t_kernel()(case.rho, case.df, lines))
+
+
+def _product_points(lines: np.ndarray) -> np.ndarray:
+    """Every pair of grid lines as copula-scale points.
+
+    Args:
+        lines: The (m,) grid lines.
+
+    Returns:
+        np.ndarray: (m * m, 2) points: row a * m + b is (lines[a], lines[b]).
+    """
+    return np.stack(np.meshgrid(lines, lines, indexing="ij"), axis=-1).reshape(-1, 2)
+
+
+@functools.cache
+def _t_closed_form(case: _TCase) -> tuple[np.ndarray, np.ndarray]:
+    """The closed form's cumulative and survival values of an integer-df case.
+
+    The survival value at (u, v) is the copula at (1 - u, 1 - v), because a t
+    distribution is symmetric about 0.
+
+    Args:
+        case: The degrees of freedom, an integer, and the correlation.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: ``cumulative`` and ``survival`` at the
+        default resolution's grid lines, each (G + 1, G + 1) and indexed as
+        the kernel's.
+    """
+    lines = _grid_lines()
+    shape = (lines.shape[0], lines.shape[0])
+    cumulative, survival = (
+        reference.bivariate_t_copula_cdf(
+            _product_points(points), case.rho, int(case.df)
+        ).reshape(shape)
+        for points in (lines, 1.0 - lines)
+    )
+    return cumulative, survival
+
+
+@functools.cache
+def _t_quadrature(case: _TCase) -> _TQuadrature:
+    """The cumulative values of a case from dblquad, on the sampled grid lines.
+
+    Args:
+        case: The degrees of freedom, at least 1, and the correlation.
+
+    Returns:
+        _TQuadrature: The values and their error estimates.
+    """
+    lines = _grid_lines()[list(_T_SAMPLE_LINES)]
+    shape = (lines.shape[0], lines.shape[0])
+    cumulative, error = reference.bivariate_t_copula_cdf_quad(
+        _product_points(lines), case.rho, case.df
+    )
+    return _TQuadrature(cumulative.reshape(shape), error.reshape(shape))
+
+
+def _t_label(value: float) -> str:
+    """A number spelled so that it can be part of a test's name.
+
+    Args:
+        value: A degrees of freedom or a correlation.
+
+    Returns:
+        str: The number with "minus" for its sign and "p" for its point.
+    """
+    return str(value).replace("-", "minus").replace(".", "p")
+
+
+def _t_cases(*dfs: float) -> list[tuple[str, _TCase]]:
+    """Every correlation at each of the degrees of freedom given.
+
+    Args:
+        *dfs: The degrees of freedom.
+
+    Returns:
+        list[tuple[str, _TCase]]: (name, case) named parameters.
+    """
+    return [
+        (f"df_{_t_label(df)}_rho_{_t_label(rho)}", _TCase(df, rho))
+        for df in dfs
+        for rho in _T_CORRELATIONS
+    ]
+
+
+def _t_scipy_cases() -> list[tuple[str, _TCase]]:
+    """The cases compared with scipy's multivariate t CDF.
+
+    Returns:
+        list[tuple[str, _TCase]]: (name, case) named parameters.
+    """
+    return [
+        (f"df_{_t_label(df)}_rho_{_t_label(rho)}", _TCase(df, rho))
+        for df in _T_SCIPY_DFS
+        for rho in _T_SCIPY_CORRELATIONS
+    ]
+
+
+@functools.cache
+def _t_model() -> StudentTMetalogCopula:
+    """A 3-variable Student-t model with bounded marginals.
+
+    The marginals are the first three of the fitted empirical beta model, so
+    a value above their upper bound is above their support.
+
+    Returns:
+        StudentTMetalogCopula: The model.
+    """
+    dim = len(_T_MODEL_CORRELATION)
+    return StudentTMetalogCopula.from_correlation(
+        correlation=np.array(_T_MODEL_CORRELATION),
+        df=_T_MODEL_DF,
+        df_method=DegreesOfFreedomMethod.FIXED,
+        projected=False,
+        marginals=_fitted_model().marginals[:dim],
+        variable_ids=_MODEL_IDS[:dim],
+    )
+
+
 class EmpiricalBetaMarginTest(parameterized.TestCase):
     """The empirical beta copula's one-variable margin at the grid lines."""
 
@@ -725,6 +1084,253 @@ class EmpiricalBetaPairGridTest(parameterized.TestCase):
             (_pad(ranks[:, (3, 1)]), first, lines),
             (_pad(ranks[:, (0, 1)]), first, other_lines),
             (_pad(more[:, (0, 1)]), same_band, lines),
+        )
+        messages = _record_jax_log(self)
+
+        kernel(*inputs[0])
+        with jax.log_compiles():
+            for arguments in inputs[1:]:
+                kernel(*arguments)
+
+        compiled = [m for m in messages if m.startswith(_COMPILE_MESSAGE)]
+        self.assertEqual(compiled, [])
+
+
+class BivariateTGridTest(parameterized.TestCase):
+    """One pair margin of a Student-t copula on the grid lines."""
+
+    def _assert_valid(self, grid: _TGrid) -> None:
+        """Assert that a grid's values are valid probabilities.
+
+        Args:
+            grid: The kernel's three arrays.
+        """
+        for values in grid:
+            self.assertTrue(np.all(np.isfinite(values)))
+            self.assertGreaterEqual(values.min(), 0.0)
+            self.assertLessEqual(values.max(), 1.0)
+        for axis in (0, 1):
+            rise = np.diff(grid.cumulative, axis=axis)
+            fall = np.diff(grid.survival, axis=axis)
+            self.assertGreaterEqual(rise.min(), -_T_MONOTONE_ATOL)
+            self.assertLessEqual(fall.max(), _T_MONOTONE_ATOL)
+
+    @parameterized.named_parameters(*_t_cases(*_T_CLOSED_FORM_DFS))
+    def test_values_match_closed_form(self, case: _TCase) -> None:
+        """Cumulative and survival values match Dunnett and Sobel's series."""
+        actual = _t_grid(case)
+        expected_cumulative, expected_survival = _t_closed_form(case)
+        for values, expected in (
+            (actual.cumulative, expected_cumulative),
+            (actual.survival, expected_survival),
+        ):
+            self.assertEqual(values.dtype, np.float64)
+            self.assertEqual(values.shape, expected.shape)
+            np.testing.assert_allclose(values, expected, rtol=0.0, atol=_T_ATOL)
+
+    @parameterized.named_parameters(*_t_cases(*_T_QUADRATURE_DFS))
+    def test_values_match_quadrature(self, case: _TCase) -> None:
+        """At a df that isn't an integer, the values match dblquad's."""
+        actual = _t_grid(case)
+        expected = _t_quadrature(case)
+        lines = _grid_lines()
+        sample = np.array(_T_SAMPLE_LINES)
+        points = np.ix_(sample, sample)
+        # The survival value at (u_a, u_b) is the copula at their mirror
+        # images, which are sampled lines too: the reference read backwards.
+        np.testing.assert_array_equal(sample, sample[-1] - sample[::-1])
+        np.testing.assert_allclose(
+            1.0 - lines, lines[::-1], rtol=0.0, atol=_T_MIRROR_ATOL
+        )
+        self.assertLess(expected.error.max(), _T_ATOL)
+        self.assertEqual(actual.cumulative.shape, (lines.shape[0], lines.shape[0]))
+        self.assertEqual(actual.survival.shape, actual.cumulative.shape)
+        np.testing.assert_allclose(
+            actual.cumulative[points], expected.cumulative, rtol=0.0, atol=_T_ATOL
+        )
+        np.testing.assert_allclose(
+            actual.survival[points],
+            expected.cumulative[::-1, ::-1],
+            rtol=0.0,
+            atol=_T_ATOL,
+        )
+
+    @parameterized.named_parameters(*_t_cases(*_T_CLOSED_FORM_DFS))
+    def test_cells_match_closed_form_differences(self, case: _TCase) -> None:
+        """Every cell's probability matches the closed form's difference."""
+        actual = _t_grid(case).cell_probability
+        expected = _second_differences(_t_closed_form(case)[0])
+        self.assertEqual(actual.dtype, np.float64)
+        self.assertEqual(actual.shape, expected.shape)
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=_T_CELL_ATOL)
+
+    @parameterized.named_parameters(*_t_cases(*_T_CLOSED_FORM_DFS, *_T_QUADRATURE_DFS))
+    def test_cells_match_quadrature(self, case: _TCase) -> None:
+        """A sample of cells matches dblquad's values differenced at their corners."""
+        actual = _t_grid(case).cell_probability
+        quadrature = _t_quadrature(case)
+        sample = np.array(_T_SAMPLE_LINES)
+        # A sampled line whose next grid line is sampled too starts a cell.
+        starts_cell = np.diff(sample) == 1
+        cells = sample[:-1][starts_cell]
+        expected = _second_differences(quadrature.cumulative)[
+            np.ix_(starts_cell, starts_cell)
+        ]
+        self.assertGreater(cells.shape[0], 1)
+        # A cell's reference combines dblquad's values at its four corners.
+        self.assertLess(4 * quadrature.error.max(), _T_CELL_ATOL)
+        np.testing.assert_allclose(
+            actual[np.ix_(cells, cells)], expected, rtol=0.0, atol=_T_CELL_ATOL
+        )
+
+    @parameterized.named_parameters(*_t_cases(*_T_CLOSED_FORM_DFS, *_T_QUADRATURE_DFS))
+    def test_cells_sum_to_window_probability(self, case: _TCase) -> None:
+        """A panel's cells sum to inclusion-exclusion at the window's corners."""
+        for resolution in (_PlotResolution.RESOLUTION.value, _T_FINE_RESOLUTION):
+            grid = _t_grid(case, resolution)
+            self.assertEqual(grid.cell_probability.shape, (resolution, resolution))
+            np.testing.assert_allclose(
+                grid.cell_probability.sum(),
+                _window_probability(grid.cumulative),
+                rtol=0.0,
+                atol=_T_CELL_SUM_ATOL,
+                err_msg=f"resolution {resolution}",
+            )
+
+    @parameterized.named_parameters(*_t_cases(*_T_CLOSED_FORM_DFS, *_T_QUADRATURE_DFS))
+    def test_cells_are_floored_second_differences(self, case: _TCase) -> None:
+        """A cell is the second difference of the cumulative values, or 0."""
+        for resolution in (_PlotResolution.RESOLUTION.value, _T_FINE_RESOLUTION):
+            grid = _t_grid(case, resolution)
+            differences = _second_differences(grid.cumulative)
+            self.assertGreaterEqual(grid.cell_probability.min(), 0.0)
+            np.testing.assert_allclose(
+                grid.cell_probability,
+                np.maximum(differences, 0.0),
+                rtol=0.0,
+                atol=_ROUNDING_ATOL,
+            )
+            # The floor removes no more than a cell's tolerance.
+            self.assertGreaterEqual(differences.min(), -_T_CELL_ATOL)
+
+    @parameterized.named_parameters(*_t_cases(*_T_CLOSED_FORM_DFS, *_T_QUADRATURE_DFS))
+    def test_survival_is_the_mirrored_cumulative(self, case: _TCase) -> None:
+        """The survival value at (u, v) is the copula at (1 - u, 1 - v)."""
+        grid = _t_grid(case)
+        lines = _grid_lines()
+        np.testing.assert_allclose(
+            1.0 - lines, lines[::-1], rtol=0.0, atol=_T_MIRROR_ATOL
+        )
+        np.testing.assert_allclose(
+            grid.survival, grid.cumulative[::-1, ::-1], rtol=0.0, atol=_T_PAIR_ATOL
+        )
+        # Both exceed their lines with probability 1 - u - v + C(u, v).
+        exceedance = 1.0 - lines[:, None] - lines[None, :] + grid.cumulative
+        np.testing.assert_allclose(
+            grid.survival, exceedance, rtol=0.0, atol=_T_PAIR_ATOL
+        )
+
+    @parameterized.named_parameters(*_t_cases(*_T_CLOSED_FORM_DFS, *_T_QUADRATURE_DFS))
+    def test_exchanged_variables_give_the_transpose(self, case: _TCase) -> None:
+        """C(u, v) = C(v, u): the two variables of a pair are exchangeable."""
+        grid = _t_grid(case)
+        for values in (grid.cumulative, grid.survival):
+            np.testing.assert_allclose(values, values.T, rtol=0.0, atol=_T_PAIR_ATOL)
+        # A cell combines four values, so two cells differ by twice as much
+        # as a cell's own tolerance at most.
+        np.testing.assert_allclose(
+            grid.cell_probability,
+            grid.cell_probability.T,
+            rtol=0.0,
+            atol=2 * _T_CELL_ATOL,
+        )
+
+    @parameterized.named_parameters(*_t_cases(*_T_CLOSED_FORM_DFS, *_T_QUADRATURE_DFS))
+    def test_values_are_monotone_probabilities(self, case: _TCase) -> None:
+        """Cumulative values rise and survival values fall along both axes."""
+        for resolution in (_PlotResolution.RESOLUTION.value, _T_FINE_RESOLUTION):
+            self._assert_valid(_t_grid(case, resolution))
+
+    @parameterized.named_parameters(*_T_OUTSIDE_CASES)
+    def test_values_stay_valid_outside_the_accurate_range(
+        self, df: float, rho: float
+    ) -> None:
+        """Beyond df 1 to 50 or correlations of +-0.999 a grid is still valid."""
+        for resolution in (_PlotResolution.RESOLUTION.value, _T_FINE_RESOLUTION):
+            grid = _t_grid(_TCase(df, rho), resolution)
+            self.assertEqual(grid.cumulative.shape[0], resolution + 1)
+            self._assert_valid(grid)
+
+    @parameterized.named_parameters(*_t_scipy_cases())
+    def test_values_match_scipy_multivariate_t(self, case: _TCase) -> None:
+        """The cumulative values agree with scipy's CDF, a coarse check."""
+        actual = _t_grid(case).cumulative
+        chosen = np.array(_T_SCIPY_LINES)
+        quantiles = stats.t.ppf(_grid_lines()[chosen], case.df)
+        distribution = stats.multivariate_t(
+            shape=[[1.0, case.rho], [case.rho, 1.0]], df=case.df
+        )
+        expected = np.array(
+            [
+                [
+                    distribution.cdf(
+                        [first, second],
+                        maxpts=_T_SCIPY_MAXPTS,
+                        random_state=_T_SCIPY_SEED,
+                    )
+                    for second in quantiles
+                ]
+                for first in quantiles
+            ]
+        )
+        np.testing.assert_allclose(
+            actual[np.ix_(chosen, chosen)], expected, rtol=0.0, atol=_T_SCIPY_ATOL
+        )
+
+    def test_pair_values_match_three_variable_model_cdf(self) -> None:
+        """A pair's values equal the 3-variable model's CDF with the third above."""
+        kernel = _t_kernel()
+        model = _t_model()
+        lines = _grid_lines()
+        chosen = np.arange(0, lines.shape[0], _T_MODEL_LINE_STEP)
+        expected = _model_pair_cdf(model, lines[chosen])
+        self.assertGreater(model.dim, _NUM_COLUMNS)
+        for first, second in itertools.permutations(range(model.dim), 2):
+            grid = kernel(model.correlation[first, second], model.df, lines)
+            np.testing.assert_allclose(
+                np.asarray(grid.cumulative)[np.ix_(chosen, chosen)],
+                expected[first, second],
+                rtol=0.0,
+                atol=_T_MODEL_ATOL,
+            )
+
+    def test_node_count_sets_the_accuracy(self) -> None:
+        """More nodes hold the tolerance, and one node a segment doesn't."""
+        kernel = _t_kernel()
+        case = _TCase(_T_HARD_DF, _T_HARD_CORRELATION)
+        lines = _grid_lines()
+        default = _PlotKernel.BVT_NODES.value
+        expected = _t_closed_form(case)[0]
+        doubled = np.asarray(
+            kernel(case.rho, case.df, lines, nodes=2 * default).cumulative
+        )
+        single = np.asarray(kernel(case.rho, case.df, lines, nodes=1).cumulative)
+        np.testing.assert_allclose(doubled, expected, rtol=0.0, atol=_T_ATOL)
+        # A one-point rule can't follow the integrand's step, so its error
+        # shows that the argument reaches the rule.
+        self.assertGreater(np.abs(single - expected).max(), _T_ATOL)
+
+    def test_new_parameters_compile_nothing(self) -> None:
+        """A new correlation, df or set of grid lines reuses the compilation."""
+        kernel = _t_kernel()
+        lines = _grid_lines()
+        low, high = _OTHER_WINDOW
+        other_lines = np.linspace(low, high, lines.shape[0])
+        inputs = (
+            (0.3, 5.0, lines),
+            (-0.95, 5.0, lines),
+            (0.3, 25.2, lines),
+            (0.3, 5.0, other_lines),
         )
         messages = _record_jax_log(self)
 
