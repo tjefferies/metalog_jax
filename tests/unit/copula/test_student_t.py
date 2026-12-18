@@ -132,6 +132,12 @@ _TOLERANCES = {
 # argument below pi / 2 adds an ulp: 1e-14 allows that and nothing more.
 _RHO_ATOL = 1e-14
 
+# Samples mapped over seeds against each seed sampled alone, in units in the
+# last place. On x86-64 Linux the two compilations round differently: some rvs
+# samples differ by one ulp, while copula_rvs stays equal. Four allows that; a
+# wrong seed or stream moves a sample by far more.
+_VMAP_NULP = 4
+
 # The Higham projection runs the same fixed 100 iterations as the NumPy
 # reference. Each step is a projection, so it doesn't amplify the differences
 # of eigh rounding (about 1e-15 a step); 1e-10 leaves room for them and for the
@@ -1687,8 +1693,8 @@ class TransformTest(parameterized.TestCase):
         np.testing.assert_array_equal(jitted, getattr(self.model, method)(params))
 
     @parameterized.named_parameters(*((method, method) for method in _SAMPLERS))
-    def test_vmap_over_seeds_is_identical_to_each_seed(self, method):
-        """Sampling mapped over seeds gives each seed's own samples."""
+    def test_vmap_over_seeds_matches_each_seed(self, method):
+        """Sampling mapped over seeds gives each seed's own samples, to rounding."""
         seeds = jnp.arange(3)
 
         def sample(seed):
@@ -1697,7 +1703,9 @@ class TransformTest(parameterized.TestCase):
         mapped = jax.vmap(sample)(seeds)
         self.assertEqual(mapped.shape, (3, _NUM_POINTS, 2))
         for index, seed in enumerate(seeds):
-            np.testing.assert_array_equal(mapped[index], sample(seed))
+            np.testing.assert_array_almost_equal_nulp(
+                np.asarray(mapped[index]), np.asarray(sample(seed)), nulp=_VMAP_NULP
+            )
 
     @parameterized.named_parameters(("fixed", _FIXED_DF), ("profiled", None))
     def test_checkified_jit_fit_matches_the_eager_fit(self, df):
