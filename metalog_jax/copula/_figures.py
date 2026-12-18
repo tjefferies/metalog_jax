@@ -12,8 +12,12 @@ diagonal, with c before r, has variable c on its horizontal axis and variable
 r on its vertical axis. No panel is drawn above the diagonal. Every axis that
 shows a variable follows the horizontal axis of that variable's diagonal
 panel, so a variable has one range in the whole figure, and zooming one panel
-moves the others with it. A diagonal panel's vertical axis is a density and
-follows nothing.
+moves the others with it. A diagonal panel's vertical axis shows the number its
+curve plots and follows nothing.
+
+The density, cumulative and survival views color their pair panels on one
+color axis with one color bar, so equal colors mean equal numbers in every
+panel of a figure. The dependence view is one matrix, not a pair grid.
 
 Equal inputs give figures with an equal ``to_dict()``: the traces are added in
 a fixed order (the panels row by row from the top, each row from the left, so
@@ -29,18 +33,23 @@ Plotly hover directive such as ``%{x}`` is filled in by Plotly.
 Classes:
     _MarkerStyle: The name and marker of a series of points (private).
     _LineStyle: The name and line of a curve (private).
+    _SurfaceStyle: How a view draws a pair panel and a curve (private).
 
 Functions:
     samples_pair_grid: The samples view: scatters, histograms and curves.
+    exact_pair_grid: The density, cumulative or survival view.
+    dependence_matrix: The dependence view: Kendall's tau of every pair.
     _title: The title of a view of a family on a scale (private).
+    _dependence_title: The title of a family's dependence view (private).
     _panels: The panels of a pair grid, in drawing order (private).
     _horizontal_axis_id: The ID of a panel's horizontal axis (private).
     _pair_grid: An empty pair grid with matched, labelled axes (private).
-    _label_density_axes: Title the diagonal panels' vertical axes (private).
+    _title_diagonal_axes: Title the diagonal panels' vertical axes (private).
     _scatter_type: The scatter trace type for a number of points (private).
     _points: The scatter of one series in a pair panel (private).
     _histogram: The histogram of one series in a diagonal panel (private).
     _curve: A curve in a variable's panel (private).
+    _surface: The cells or contours of one pair panel (private).
     _name_each_series_once: Give each trace name one legend entry (private).
 
 See Also:
@@ -96,11 +105,30 @@ class _LineStyle(NamedTuple):
     dash: str
 
 
+class _SurfaceStyle(NamedTuple):
+    """How a view draws a pair panel's surface and a variable's curve.
+
+    Attributes:
+        trace_type: The trace of a pair panel: a heat map of cells, or
+            contours through the values at the grid lines.
+        curve: The name and line of a diagonal panel's curve. The name is
+            also what hover text and the diagonal panels' vertical axes call
+            the plotted number.
+    """
+
+    trace_type: type[go.Heatmap] | type[go.Contour]
+    curve: _LineStyle
+
+
 # The fixed phrase by which a title names each view, family and scale. The
 # phrases are documented, and no phrase is part of another, so a phrase found
 # in a title names exactly one of them.
 _VIEW_PHRASES: Final = {
+    CopulaPlotOptions.PDF: "Density",
+    CopulaPlotOptions.CDF: "Cumulative probability",
+    CopulaPlotOptions.SF: "Survival probability",
     CopulaPlotOptions.SAMPLES: "Samples",
+    CopulaPlotOptions.DEPENDENCE: "Kendall's tau",
 }
 _FAMILY_PHRASES: Final = {
     CopulaFamily.EMPIRICAL_BETA: "empirical beta copula",
@@ -110,13 +138,59 @@ _SCALE_PHRASES: Final = {
     CopulaPlotScale.DATA: "variables' own scales",
     CopulaPlotScale.COPULA: "copula scale",
 }
+# What a dependence view's title adds for a family whose values aren't the
+# model's own Kendall's tau: the empirical beta family's are the tau-b of the
+# ranks of the data it was fitted to.
+_DEPENDENCE_VALUES_PHRASES: Final = {
+    CopulaFamily.EMPIRICAL_BETA: "tau-b of the fitted data's ranks",
+}
 
 # Presentation values, not numerical tuning. The colors are from the
 # Okabe-Ito palette, chosen for color-vision deficiency, and its neutral gray.
 # The model's samples: blue circles.
 _MODEL_SERIES: Final = _MarkerStyle(name="model", color="#0072B2", symbol="circle")
-# A variable's own density over its histogram: a solid gray line.
-_DENSITY_CURVE: Final = _LineStyle(name="density", color="#7F7F7F", dash="solid")
+# A variable's own curve, over its histogram or alone in its diagonal panel:
+# a solid gray line, named by the number it plots.
+_CURVE_COLOR: Final = "#7F7F7F"
+_DENSITY_CURVE: Final = _LineStyle(name="density", color=_CURVE_COLOR, dash="solid")
+_CUMULATIVE_CURVE: Final = _LineStyle(
+    name="cumulative probability", color=_CURVE_COLOR, dash="solid"
+)
+_SURVIVAL_CURVE: Final = _LineStyle(
+    name="survival probability", color=_CURVE_COLOR, dash="solid"
+)
+# How each exact view draws: the density as a heat map of cells, a probability
+# as contours through its values at the grid lines.
+_SURFACE_STYLES: Final = {
+    CopulaPlotOptions.PDF: _SurfaceStyle(go.Heatmap, _DENSITY_CURVE),
+    CopulaPlotOptions.CDF: _SurfaceStyle(go.Contour, _CUMULATIVE_CURVE),
+    CopulaPlotOptions.SF: _SurfaceStyle(go.Contour, _SURVIVAL_CURVE),
+}
+# The layout's one color axis, which every pair panel of an exact view names,
+# and its sequential scale: perceptually uniform and readable in grayscale.
+_COLOR_AXIS: Final = "coloraxis"
+_SEQUENTIAL_COLORSCALE: Final = "Viridis"
+# An exact view's legend sits inside the top right corner of the grid, where
+# a pair grid has no panel, so it doesn't lie over the color bar on the right.
+_LEGEND_IN_EMPTY_CORNER: Final = {
+    "x": 1,
+    "xanchor": "right",
+    "y": 1,
+    "yanchor": "top",
+}
+# The dependence view. Its diverging scale tells the signs apart for the
+# common color-vision deficiencies, and is fixed to all the values Kendall's
+# tau can take, so it is centered at 0 and a color means one value in every
+# figure.
+_DIVERGING_COLORSCALE: Final = "RdBu"
+_TAU_RANGE: Final = (-1, 1)
+# A cell's value as written in the cell: two decimals.
+_TAU_CELL_TEXT: Final = "%{z:.2f}"
+# Both axes hold labels, never numbers or dates, whatever a label looks like.
+_LABEL_AXIS_TYPE: Final = "category"
+# The matrix's rows run from the top, as a pair grid's do, so its diagonal
+# runs from the top left.
+_ROWS_FROM_THE_TOP: Final = "reversed"
 # Marker diameter in pixels: small enough that thousands of points in a panel
 # of an 8 by 8 grid still show the shape of the cloud.
 _MARKER_SIZE: Final = 4
@@ -154,6 +228,29 @@ def _title(
     """
     phrases = (_VIEW_PHRASES[view], _FAMILY_PHRASES[family], _SCALE_PHRASES[scale])
     return "{}: {}, {}".format(*phrases)
+
+
+def _dependence_title(family: CopulaFamily) -> str:
+    """Return the title of a family's dependence view, which names no scale.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        The fixed phrases of the view and the family, and for the empirical
+        beta family the phrase that says what its values are.
+
+    Example:
+        >>> _dependence_title(CopulaFamily.STUDENT_T)
+        "Kendall's tau: Student-t copula"
+        >>> _dependence_title(CopulaFamily.EMPIRICAL_BETA)
+        "Kendall's tau: empirical beta copula, tau-b of the fitted data's ranks"
+    """
+    phrases = [_FAMILY_PHRASES[family]]
+    if family in _DEPENDENCE_VALUES_PHRASES:
+        phrases.append(_DEPENDENCE_VALUES_PHRASES[family])
+    view = _VIEW_PHRASES[CopulaPlotOptions.DEPENDENCE]
+    return f"{view}: {', '.join(phrases)}"
 
 
 def _panels(num_variables: int) -> list[tuple[int, int]]:
@@ -226,15 +323,16 @@ def _pair_grid(labels: Sequence[str], title: str) -> go.Figure:
     return figure
 
 
-def _label_density_axes(figure: go.Figure, num_variables: int) -> None:
-    """Title the vertical axis of every diagonal panel as a density.
+def _title_diagonal_axes(figure: go.Figure, num_variables: int, title: str) -> None:
+    """Title the vertical axis of every diagonal panel.
 
     Args:
-        figure: A pair grid whose diagonal panels show densities.
+        figure: A pair grid.
         num_variables: The number of variables k.
+        title: The name of the number the diagonal panels plot.
     """
     for i in range(num_variables):
-        figure.update_yaxes(title_text=_DENSITY_AXIS_TITLE, row=i + 1, col=i + 1)
+        figure.update_yaxes(title_text=title, row=i + 1, col=i + 1)
 
 
 def _scatter_type(num_points: int) -> type[go.Scatter] | type[go.Scattergl]:
@@ -363,6 +461,46 @@ def _curve(
     )
 
 
+def _surface(
+    style: _SurfaceStyle,
+    x: np.ndarray,
+    y: np.ndarray,
+    z: np.ndarray,
+    *,
+    labels: tuple[str, str],
+) -> go.Heatmap | go.Contour:
+    """Build the cells or the contours of one pair panel.
+
+    The trace is colored by the layout's shared color axis and has no legend
+    entry. Hover text gives both variables' labels, the position and the
+    plotted number under its name.
+
+    Args:
+        style: The view's trace type and the name of the plotted number.
+        x: The horizontal variable's grid lines, shape (G + 1,).
+        y: The vertical variable's grid lines, shape (G + 1,).
+        z: The plotted number, indexed by the vertical variable first: shape
+            (G, G) for cells, whose edges are the grid lines, and
+            (G + 1, G + 1) for contours, whose values sit on them.
+        labels: The horizontal and the vertical variable's labels.
+
+    Returns:
+        The trace, with every number as given.
+    """
+    x_label, y_label = labels
+    return style.trace_type(
+        x=x,
+        y=y,
+        z=z,
+        coloraxis=_COLOR_AXIS,
+        showlegend=False,
+        hovertemplate=(
+            f"{x_label}: %{{x}}<br>{y_label}: %{{y}}"
+            f"<br>{style.curve.name}: %{{z}}<extra></extra>"
+        ),
+    )
+
+
 def _name_each_series_once(figure: go.Figure) -> None:
     """Give each trace name one legend entry, on the first trace with it.
 
@@ -437,7 +575,7 @@ def samples_pair_grid(
     num_pairs = num_variables * (num_variables - 1) // 2
     scatter_type = _scatter_type(num_samples * num_pairs)
     figure = _pair_grid(labels, _title(CopulaPlotOptions.SAMPLES, family, scale))
-    _label_density_axes(figure, num_variables)
+    _title_diagonal_axes(figure, num_variables, _DENSITY_AXIS_TITLE)
     for row, column in _panels(num_variables):
         x = samples[:, column]
         if column < row:
@@ -463,4 +601,167 @@ def samples_pair_grid(
             ]
         figure.add_traces(traces, rows=row + 1, cols=column + 1)
     _name_each_series_once(figure)
+    return figure
+
+
+def exact_pair_grid(
+    *,
+    view: CopulaPlotOptions,
+    lines: np.ndarray,
+    values: np.ndarray,
+    curve_x: np.ndarray,
+    curve_y: np.ndarray,
+    labels: Sequence[str],
+    family: CopulaFamily,
+    scale: CopulaPlotScale,
+) -> go.Figure:
+    """Build the density, cumulative or survival view of k variables.
+
+    Each pair panel is one trace on the two variables' grid lines: in the
+    density view a ``go.Heatmap`` of G by G cells between the lines, and in
+    the cumulative and survival views a ``go.Contour`` through the values at
+    the lines. Each diagonal panel is the variable's own curve of that kind,
+    alone. Every pair panel is colored by one Viridis color axis, whose color
+    bar is titled with the view's phrase, so equal colors mean equal numbers
+    in every panel. The figure isn't displayed.
+
+    Args:
+        view: The plot type: ``PDF``, ``CDF`` or ``SF``.
+        lines: Each variable's grid lines on the scale drawn, shape
+            (k, G + 1) and float64: row i is variable i's.
+        values: The plotted number of every pair, with ``values[i, j, a, b]``
+            at variable i's position a and variable j's position b. For
+            ``PDF``, each cell's density, shape (k, k, G, G). For ``CDF`` and
+            ``SF``, the probability at the grid lines, shape
+            (k, k, G + 1, G + 1).
+        curve_x: Each variable's values along its curve, shape (k, P).
+        curve_y: Each variable's own density, cumulative probability or
+            survival probability at ``curve_x``, shape (k, P).
+        labels: The variables' labels, k strings.
+        family: The copula family the title names.
+        scale: The scale the title names.
+
+    Returns:
+        A new figure whose title holds the fixed phrases of the view, the
+        family and the scale.
+
+    Example:
+        >>> import numpy as np
+        >>> from metalog_jax.copula import _figures
+        >>> from metalog_jax.copula.enums import (
+        ...     CopulaFamily,
+        ...     CopulaPlotOptions,
+        ...     CopulaPlotScale,
+        ... )
+        >>> figure = _figures.exact_pair_grid(
+        ...     view=CopulaPlotOptions.PDF,
+        ...     lines=np.array([[0.0, 0.5, 1.0], [0.0, 0.5, 1.0]]),
+        ...     values=np.ones((2, 2, 2, 2)),
+        ...     curve_x=np.array([[0.0, 1.0], [0.0, 1.0]]),
+        ...     curve_y=np.ones((2, 2)),
+        ...     labels=["cost", "weeks"],
+        ...     family=CopulaFamily.STUDENT_T,
+        ...     scale=CopulaPlotScale.COPULA,
+        ... )
+        >>> figure.layout.title.text
+        'Density: Student-t copula, copula scale'
+        >>> [type(trace).__name__ for trace in figure.data]
+        ['Scatter', 'Heatmap', 'Scatter']
+        >>> figure.layout.coloraxis.colorbar.title.text
+        'Density'
+    """
+    num_variables = len(labels)
+    style = _SURFACE_STYLES[view]
+    figure = _pair_grid(labels, _title(view, family, scale))
+    _title_diagonal_axes(figure, num_variables, style.curve.name)
+    for row, column in _panels(num_variables):
+        if column < row:
+            trace = _surface(
+                style,
+                lines[column],
+                lines[row],
+                values[row, column],
+                labels=(labels[column], labels[row]),
+            )
+        else:
+            trace = _curve(
+                go.Scatter,
+                curve_x[row],
+                curve_y[row],
+                label=labels[row],
+                line=style.curve,
+            )
+        figure.add_trace(trace, row=row + 1, col=column + 1)
+    color_axis = {
+        "colorscale": _SEQUENTIAL_COLORSCALE,
+        "colorbar": {"title": {"text": _VIEW_PHRASES[view]}},
+    }
+    figure.update_layout({_COLOR_AXIS: color_axis}, legend=_LEGEND_IN_EMPTY_CORNER)
+    _name_each_series_once(figure)
+    return figure
+
+
+def dependence_matrix(
+    *, tau: np.ndarray, labels: Sequence[str], family: CopulaFamily
+) -> go.Figure:
+    """Build the dependence view: Kendall's tau of every pair, as one matrix.
+
+    The figure is one ``go.Heatmap`` with a row and a column per variable, in
+    the order given, the first row at the top. Its diverging RdBu color scale
+    is fixed to [-1, 1] and its color bar is titled "Kendall's tau". Hover
+    text gives a cell's two labels and its value, and the value is also
+    written in the cell, to two decimals, when there are at most
+    ``_PlotPairGrid.MAX_PAIR_VARIABLES`` variables. The figure isn't
+    displayed.
+
+    Args:
+        tau: Kendall's tau of every pair of variables, shape (k, k) and
+            float64: symmetric, with a diagonal of 1.
+        labels: The variables' labels, k strings. Two equal labels would
+            share a row and a column.
+        family: The copula family the title names.
+
+    Returns:
+        A new figure whose title holds the fixed phrases of the dependence
+        view and the family and names no scale. For the empirical beta
+        family it also says that the values are the tau-b of the fitted
+        data's ranks.
+
+    Example:
+        >>> import numpy as np
+        >>> from metalog_jax.copula import _figures
+        >>> from metalog_jax.copula.enums import CopulaFamily
+        >>> figure = _figures.dependence_matrix(
+        ...     tau=np.array([[1.0, 0.4], [0.4, 1.0]]),
+        ...     labels=["cost", "weeks"],
+        ...     family=CopulaFamily.STUDENT_T,
+        ... )
+        >>> figure.layout.title.text
+        "Kendall's tau: Student-t copula"
+        >>> [type(trace).__name__ for trace in figure.data]
+        ['Heatmap']
+        >>> figure.data[0].texttemplate
+        '%{z:.2f}'
+    """
+    names = list(labels)
+    view = _VIEW_PHRASES[CopulaPlotOptions.DEPENDENCE]
+    written = len(names) <= _PlotPairGrid.MAX_PAIR_VARIABLES.value
+    lowest, highest = _TAU_RANGE
+    heat_map = go.Heatmap(
+        x=names,
+        y=names,
+        z=tau,
+        zmin=lowest,
+        zmax=highest,
+        colorscale=_DIVERGING_COLORSCALE,
+        colorbar={"title": {"text": view}},
+        texttemplate=_TAU_CELL_TEXT if written else None,
+        hovertemplate=f"%{{y}}, %{{x}}<br>{view}: %{{z}}<extra></extra>",
+    )
+    figure = go.Figure(heat_map)
+    figure.update_layout(
+        title_text=_dependence_title(family),
+        xaxis={"type": _LABEL_AXIS_TYPE},
+        yaxis={"type": _LABEL_AXIS_TYPE, "autorange": _ROWS_FROM_THE_TOP},
+    )
     return figure
