@@ -204,6 +204,30 @@ Fitting
    :no-undoc-members:
    :show-inheritance:
 
+Plotting
+~~~~~~~~
+
+.. automodule:: metalog_jax.copula.plot
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Plot Kernels
+~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._plot_kernels
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Figure Assembly
+~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._figures
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 Utilities
 ---------
 
