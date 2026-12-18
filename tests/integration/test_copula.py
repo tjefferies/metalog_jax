@@ -4068,8 +4068,10 @@ class DependenceViewScenarioTest(parameterized.TestCase):
         self.assertEqual(tau.shape, (_WIDE_DIM, _WIDE_DIM))
         np.testing.assert_array_equal(tau, tau.T)
         np.testing.assert_array_equal(np.diag(tau), np.ones(_WIDE_DIM))
-        self.assertSequenceEqual(list(heat_map.x), labels)
-        self.assertSequenceEqual(list(heat_map.y), labels)
+        np.testing.assert_array_equal(heat_map.x, np.arange(_WIDE_DIM))
+        np.testing.assert_array_equal(heat_map.y, np.arange(_WIDE_DIM))
+        self.assertSequenceEqual(list(figure.layout.xaxis.ticktext), labels)
+        self.assertSequenceEqual(list(figure.layout.yaxis.ticktext), labels)
 
     def test_student_t_cells_are_the_stored_correlations_kendall_tau(self):
         """Each cell is (2 / pi) arcsin of its pair's correlation."""

@@ -48,7 +48,10 @@ The dependence matrix is built by::
         family=...,  # a CopulaFamily member, for the title
     )
 
-It takes no scale, because Kendall's tau is the same on either.
+It takes no scale, because Kendall's tau is the same on either. Its heat map
+sits on the positions 0 to k - 1 along both axes, so the labels are read from
+the axes' tick text and, for hover text, from the trace's ``customdata``:
+``customdata[r][c]`` holds the labels of row ``r`` and of column ``c``.
 
 Panels are found by where their axes sit, never by axis number: a trace's
 panel is the pair (row, column) of its vertical axis' domain counted from the
@@ -169,6 +172,11 @@ _UNWRITTEN_SIZES = (
     ("one_above_the_limit", _PlotPairGrid.MAX_PAIR_VARIABLES.value + 1),
     ("twenty_variables", 20),
 )
+# Three variables of which the first two have one label.
+_REPEATED_LABELS = ("cost", "cost", "weeks")
+# The hover template's directives for a cell's row label and column label.
+_ROW_LABEL_DIRECTIVE = "%{customdata[0]}"
+_COLUMN_LABEL_DIRECTIVE = "%{customdata[1]}"
 
 
 def _figures() -> ModuleType:
@@ -443,6 +451,39 @@ def _dependence_figure(
     """
     arrays = _dependence_arrays(num_variables)
     return _figures().dependence_matrix(**arrays, family=family), arrays
+
+
+def _axis_labels(figure: go.Figure) -> tuple[list[str], list[str]]:
+    """Read the labels a dependence matrix shows along its two axes.
+
+    Args:
+        figure: A dependence figure.
+
+    Returns:
+        tuple[list[str], list[str]]: The horizontal axis' labels and the
+        vertical axis' labels, each ordered by the position its tick marks:
+        entry ``i`` labels column ``i`` or row ``i`` of the matrix.
+    """
+    labels = []
+    for axis in (figure.layout.xaxis, figure.layout.yaxis):
+        by_position = dict(zip(axis.tickvals, axis.ticktext, strict=True))
+        labels.append([by_position[position] for position in sorted(by_position)])
+    return labels[0], labels[1]
+
+
+def _hover_labels(heat_map: Any, row: int, column: int) -> list[str]:
+    """Read the two labels a cell's hover text shows.
+
+    Args:
+        heat_map: A dependence figure's heat map.
+        row: The cell's row in the matrix.
+        column: The cell's column in the matrix.
+
+    Returns:
+        list[str]: What the hover template's row label directive and column
+        label directive are filled with at that cell, in that order.
+    """
+    return list(heat_map.customdata[row][column])
 
 
 def _named_colorscale(name: str) -> tuple[Any, ...]:
@@ -868,11 +909,43 @@ class DependenceMatrixTest(parameterized.TestCase):
         figure, arrays = _dependence_figure(num_variables)
 
         (heat_map,) = figure.data
+        across, down = _axis_labels(figure)
 
         self.assertIs(type(heat_map), go.Heatmap)
         np.testing.assert_array_equal(heat_map.z, arrays["tau"])
-        self.assertSequenceEqual(list(heat_map.x), arrays["labels"])
-        self.assertSequenceEqual(list(heat_map.y), arrays["labels"])
+        np.testing.assert_array_equal(heat_map.x, np.arange(num_variables))
+        np.testing.assert_array_equal(heat_map.y, np.arange(num_variables))
+        self.assertSequenceEqual(across, arrays["labels"])
+        self.assertSequenceEqual(down, arrays["labels"])
+
+    def test_variables_with_one_label_keep_their_own_rows_and_columns(self):
+        """Two of three variables share a label: the matrix is still 3 by 3."""
+        arrays = _dependence_arrays(len(_REPEATED_LABELS))
+        arrays["labels"] = list(_REPEATED_LABELS)
+
+        figure = _figures().dependence_matrix(**arrays, family=CopulaFamily.STUDENT_T)
+
+        (heat_map,) = figure.data
+        across, down = _axis_labels(figure)
+        self.assertLen(set(heat_map.x), len(_REPEATED_LABELS))
+        self.assertLen(set(heat_map.y), len(_REPEATED_LABELS))
+        np.testing.assert_array_equal(heat_map.z, arrays["tau"])
+        self.assertSequenceEqual(across, _REPEATED_LABELS)
+        self.assertSequenceEqual(down, _REPEATED_LABELS)
+        for row, row_label in enumerate(_REPEATED_LABELS):
+            for column, column_label in enumerate(_REPEATED_LABELS):
+                self.assertSequenceEqual(
+                    _hover_labels(heat_map, row, column),
+                    [row_label, column_label],
+                    msg=f"row {row}, column {column}",
+                )
+
+    def test_rows_run_from_the_top(self):
+        """The first variable's row is the top one, so the diagonal starts top left."""
+        figure, _ = _dependence_figure(3)
+
+        self.assertEqual(figure.layout.yaxis.autorange, "reversed")
+        self.assertIsNone(figure.layout.xaxis.autorange)
 
     @parameterized.named_parameters(*_WRITTEN_SIZES, *_UNWRITTEN_SIZES)
     def test_colors_diverge_on_a_scale_fixed_from_minus_one_to_one(self, num_variables):
@@ -915,16 +988,29 @@ class DependenceMatrixTest(parameterized.TestCase):
 
     @parameterized.named_parameters(*_WRITTEN_SIZES, *_UNWRITTEN_SIZES)
     def test_every_cell_has_hover_text_with_its_pair_and_its_value(self, num_variables):
-        """One hover template serves all cells: both labels and the value."""
-        figure, _ = _dependence_figure(num_variables)
+        """One hover template serves all cells: both labels and the value.
+
+        The labels come from each cell's ``customdata`` and never from the
+        axes, whose values are positions.
+        """
+        figure, arrays = _dependence_figure(num_variables)
 
         (heat_map,) = figure.data
 
         self.assertNotIn(heat_map.hoverinfo, ("skip", "none"))
         hover = heat_map.hovertemplate
-        self.assertRegex(hover, r"%\{x[:}]")
-        self.assertRegex(hover, r"%\{y[:}]")
+        self.assertIn(_ROW_LABEL_DIRECTIVE, hover)
+        self.assertIn(_COLUMN_LABEL_DIRECTIVE, hover)
         self.assertRegex(hover, r"%\{z[:}]")
+        self.assertNotRegex(hover, r"%\{[xy][:}]")
+        labels = arrays["labels"]
+        for row in range(num_variables):
+            for column in range(num_variables):
+                self.assertSequenceEqual(
+                    _hover_labels(heat_map, row, column),
+                    [labels[row], labels[column]],
+                    msg=f"row {row}, column {column}",
+                )
 
     @parameterized.named_parameters(*_FAMILIES)
     def test_title_names_the_view_and_the_family_and_no_scale(self, family):

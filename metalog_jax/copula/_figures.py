@@ -17,7 +17,10 @@ curve plots and follows nothing.
 
 The density, cumulative and survival views color their pair panels on one
 color axis with one color bar, so equal colors mean equal numbers in every
-panel of a figure. The dependence view is one matrix, not a pair grid.
+panel of a figure. The dependence view is one matrix, not a pair grid. Its
+rows and columns sit on the variables' positions, 0 to k - 1, and the labels
+are the axes' tick text, so two variables with one label keep a row and a
+column each.
 
 Equal inputs give figures with an equal ``to_dict()``: the traces are added in
 a fixed order (the panels row by row from the top, each row from the left, so
@@ -27,8 +30,10 @@ The layout (the grid, the matched axes, the axis labels, the title and the
 legend) is kept apart from the traces of any one view, so that a further view
 on the same grid adds its own traces and reuses the layout.
 
-A label is written into hover text as it is given, so a label that holds a
-Plotly hover directive such as ``%{x}`` is filled in by Plotly.
+A pair grid writes a label into hover text as it is given, so a label that
+holds a Plotly hover directive such as ``%{x}`` is filled in by Plotly. The
+dependence view keeps its labels in the trace's ``customdata``, which Plotly
+shows as they are.
 
 Classes:
     _MarkerStyle: The name and marker of a series of points (private).
@@ -51,6 +56,8 @@ Functions:
     _curve: A curve in a variable's panel (private).
     _surface: The cells or contours of one pair panel (private).
     _name_each_series_once: Give each trace name one legend entry (private).
+    _label_axis: A matrix axis that shows labels at positions (private).
+    _cell_labels: The row and column labels of a matrix's cells (private).
 
 See Also:
     metalog_jax.copula.plot: Validates a plot's arguments and shows the figure.
@@ -186,8 +193,14 @@ _DIVERGING_COLORSCALE: Final = "RdBu"
 _TAU_RANGE: Final = (-1, 1)
 # A cell's value as written in the cell: two decimals.
 _TAU_CELL_TEXT: Final = "%{z:.2f}"
-# Both axes hold labels, never numbers or dates, whatever a label looks like.
-_LABEL_AXIS_TYPE: Final = "category"
+# Both axes hold the variables' positions and show a label at each one, so
+# variables with equal labels stay apart. Plotly's name for such ticks:
+_TICKS_AT_GIVEN_POSITIONS: Final = "array"
+# A cell's hover text: its row's label, its column's label, which a cell's
+# ``customdata`` holds in that order, and its value under the view's name.
+_TAU_HOVER: Final = (
+    "%{{customdata[0]}}, %{{customdata[1]}}<br>{view}: %{{z}}<extra></extra>"
+)
 # The matrix's rows run from the top, as a pair grid's do, so its diagonal
 # runs from the top left.
 _ROWS_FROM_THE_TOP: Final = "reversed"
@@ -701,24 +714,68 @@ def exact_pair_grid(
     return figure
 
 
+def _label_axis(labels: Sequence[str]) -> dict[str, object]:
+    """Return the layout of a matrix axis that shows labels at positions.
+
+    Args:
+        labels: The variables' labels, in the order of their positions.
+
+    Returns:
+        The properties of an axis with one tick per variable, at the
+        variable's position, 0 for the first, with its label as the tick's
+        text. Equal labels are two ticks.
+
+    Example:
+        >>> _label_axis(["cost", "cost"])["tickvals"]
+        [0, 1]
+        >>> _label_axis(["cost", "cost"])["ticktext"]
+        ['cost', 'cost']
+    """
+    return {
+        "tickmode": _TICKS_AT_GIVEN_POSITIONS,
+        "tickvals": list(range(len(labels))),
+        "ticktext": list(labels),
+    }
+
+
+def _cell_labels(labels: Sequence[str]) -> list[list[list[str]]]:
+    """Return the row label and the column label of every cell of a matrix.
+
+    Args:
+        labels: The variables' labels, in the order of their positions.
+
+    Returns:
+        A k by k nested list whose entry ``[row][column]`` is the two labels
+        ``[labels[row], labels[column]]``: what a cell's hover text names.
+
+    Example:
+        >>> _cell_labels(["cost", "weeks"])[1][0]
+        ['weeks', 'cost']
+    """
+    return [[[row, column] for column in labels] for row in labels]
+
+
 def dependence_matrix(
     *, tau: np.ndarray, labels: Sequence[str], family: CopulaFamily
 ) -> go.Figure:
     """Build the dependence view: Kendall's tau of every pair, as one matrix.
 
     The figure is one ``go.Heatmap`` with a row and a column per variable, in
-    the order given, the first row at the top. Its diverging RdBu color scale
+    the order given, the first row at the top. Both axes hold the variables'
+    positions, 0 to k - 1, as the trace's ``x`` and ``y``, and show each
+    variable's label as the tick text at its position, so variables with
+    equal labels keep a row and a column each. Its diverging RdBu color scale
     is fixed to [-1, 1] and its color bar is titled "Kendall's tau". Hover
-    text gives a cell's two labels and its value, and the value is also
-    written in the cell, to two decimals, when there are at most
-    ``_PlotPairGrid.MAX_PAIR_VARIABLES`` variables. The figure isn't
-    displayed.
+    text gives a cell's two labels, read from the trace's ``customdata``
+    (``customdata[row][column]`` is the row's label and then the column's),
+    and its value, and the value is also written in the cell, to two
+    decimals, when there are at most ``_PlotPairGrid.MAX_PAIR_VARIABLES``
+    variables. The figure isn't displayed.
 
     Args:
         tau: Kendall's tau of every pair of variables, shape (k, k) and
             float64: symmetric, with a diagonal of 1.
-        labels: The variables' labels, k strings. Two equal labels would
-            share a row and a column.
+        labels: The variables' labels, k strings, which need not differ.
         family: The copula family the title names.
 
     Returns:
@@ -742,26 +799,32 @@ def dependence_matrix(
         ['Heatmap']
         >>> figure.data[0].texttemplate
         '%{z:.2f}'
+        >>> figure.layout.xaxis.ticktext
+        ('cost', 'weeks')
+        >>> figure.data[0].x
+        (0, 1)
     """
     names = list(labels)
+    axis = _label_axis(names)
     view = _VIEW_PHRASES[CopulaPlotOptions.DEPENDENCE]
     written = len(names) <= _PlotPairGrid.MAX_PAIR_VARIABLES.value
     lowest, highest = _TAU_RANGE
     heat_map = go.Heatmap(
-        x=names,
-        y=names,
+        x=axis["tickvals"],
+        y=axis["tickvals"],
         z=tau,
+        customdata=_cell_labels(names),
         zmin=lowest,
         zmax=highest,
         colorscale=_DIVERGING_COLORSCALE,
         colorbar={"title": {"text": view}},
         texttemplate=_TAU_CELL_TEXT if written else None,
-        hovertemplate=f"%{{y}}, %{{x}}<br>{view}: %{{z}}<extra></extra>",
+        hovertemplate=_TAU_HOVER.format(view=view),
     )
     figure = go.Figure(heat_map)
     figure.update_layout(
         title_text=_dependence_title(family),
-        xaxis={"type": _LABEL_AXIS_TYPE},
-        yaxis={"type": _LABEL_AXIS_TYPE, "autorange": _ROWS_FROM_THE_TOP},
+        xaxis=axis,
+        yaxis={**axis, "autorange": _ROWS_FROM_THE_TOP},
     )
     return figure
