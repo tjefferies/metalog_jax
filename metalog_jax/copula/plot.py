@@ -1,0 +1,1184 @@
+# Copyright: Travis Jefferies 2026
+"""Validated plot requests and the entry points of the copula's plots.
+
+``MetalogCopula.plot`` and ``ConditionalMetalogCopula.plot`` import this
+module when they are called, so importing ``metalog_jax.copula`` doesn't load
+it, and delegate to ``plot_model`` and ``plot_scenario``.
+
+A plot is a host-side operation on one concrete model or scenario. Each entry
+point turns its arguments into one immutable ``PlotRequest`` before anything is
+computed for the figure, hands the request to the builder of the requested
+view, and only when the whole figure exists calls ``fig.show()`` and returns
+it. A rejected request displays nothing and returns no figure.
+
+The arguments are checked in this order: concreteness (no leaf is a JAX
+tracer), the plot type, the scale, the batch shape, the marginals' fits, the
+variables, the labels, the resolution, the sampling settings, the data, and
+last the arguments that don't apply to the requested view. The first failure
+raises. The order is this module's own and may change: when a call breaks
+several rules, which one the error names isn't promised.
+
+Each rule has its own small function. Checks of types, lengths and shapes
+raise ``ValueError`` directly. Checks of array values (that the data are
+finite, and that a batch of scenarios has one parent model) go through
+``assert_condition`` with ``ValueError``. The sampling settings are checked by
+the model's or the scenario's own sampling operation, which is called with
+them once, so its rules aren't copied here; its error is raised as a
+``ValueError`` carrying its message. That call is made only for settings the
+caller gave with the samples view, and its samples aren't kept.
+
+An argument that applies only to some views (``resolution``, ``rv_params``,
+``data``, ``scenario_labels``) defaults to None, so that giving it where it
+doesn't apply is told from leaving it out, and is rejected.
+
+A view is plugged in by adding its builder to ``_MODEL_VIEWS`` or
+``_SCENARIO_VIEWS`` under its plot type. A builder takes the model or the
+scenario and the request and returns the finished figure. A plot type with no
+builder raises ``NotImplementedError`` naming the view, after the request has
+passed every check.
+
+Classes:
+    PlotRequest: The validated arguments of one plot.
+
+Functions:
+    plot_model: Validate, build, show and return a joint model's figure.
+    plot_scenario: Validate, build, show and return a scenario's figure.
+    _check_concrete: Reject a call inside a JAX transform (private).
+    _plot_type: The copula plot type of a member of either enum (private).
+    _check_scale: Reject a scale that isn't a member (private).
+    _check_single_fit: Reject a batch of fits (private).
+    _is_constant_along_leading_axis: Whether a leaf repeats one value (private).
+    _scenario_count: The number of scenarios of a batch, None for one (private).
+    _check_scenario_batch: Check a batch's size and its plot type (private).
+    _first_member: The first member of a batch (private).
+    _check_fitted: Check each marginal's fit by its own check (private).
+    _as_tuple: A sequence argument as a tuple (private).
+    _is_position: Whether a value is a column position (private).
+    _variables: The plotted column positions (private).
+    _check_pair_grid_size: Check the number of variables of a pair grid (private).
+    _check_variable_count: Check a joint view's number of variables (private).
+    _check_free_variables: Check a scenario's samples view has variables (private).
+    _strings: A sequence of strings of a given length (private).
+    _labels: The plotted variables' labels (private).
+    _scenario_labels: The scenarios' names (private).
+    _resolution: The resolution of a pair panel (private).
+    _check_sampler_accepts: Run the sampling operation's own checks (private).
+    _sampling_settings: The sampling settings of the samples view (private).
+    _data: The data to overlay, as a finite float64 array (private).
+    _check_applies: Reject an argument its view doesn't take (private).
+    _check_not_taken: Reject an argument a scenario's plot doesn't take (private).
+    _check_scenario_view: Reject the views a scenario doesn't have (private).
+    _check_overlay_built: Reject the data overlay while it isn't built (private).
+    _show_view: Build the requested view, show it and return it (private).
+
+Example:
+    >>> from metalog_jax.base.enums import MetalogPlotOptions
+    >>> _plot_type(MetalogPlotOptions.CDF)
+    <CopulaPlotOptions.CDF: 2>
+    >>> _variables(3, None), _variables(3, [2, 0])
+    ((0, 1, 2), (2, 0))
+
+See Also:
+    metalog_jax.copula.base: MetalogCopula and ConditionalMetalogCopula, whose
+        ``plot`` methods call this module.
+    metalog_jax.copula.enums: CopulaPlotOptions, CopulaPlotScale and the plot
+        tuning enums that hold every limit and default used here.
+    metalog_jax.utils: assert_condition, which the value checks go through.
+"""
+
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import jax
+import numpy as np
+import plotly.graph_objects as go
+from flax import struct
+from jax.typing import ArrayLike
+
+from metalog_jax.base.enums import MetalogPlotOptions
+from metalog_jax.base.parameters import MetalogRandomVariableParameters
+from metalog_jax.copula.base import (
+    ConditionalMetalogCopula,
+    MetalogCopula,
+    _is_traced,
+)
+from metalog_jax.copula.enums import (
+    ConditionMode,
+    CopulaPlotOptions,
+    CopulaPlotScale,
+    _PlotPairGrid,
+    _PlotResolution,
+    _PlotSampling,
+    _PlotScenarios,
+)
+from metalog_jax.utils import JaxUniformDistributionParameters, assert_condition
+
+# A pair panel shows two variables, so a pair grid and the dependence view each
+# need at least this many.
+_MIN_PAIR_VARIABLES = 2
+# A scenario's samples view draws a single panel for one variable that isn't
+# EQUAL, so it needs at least this many.
+_MIN_FREE_VARIABLES = 1
+# The axes of a scenario's ``modes``: (d,) for one scenario, (K, d) for a batch.
+_SCENARIO_NDIM = 1
+_SCENARIO_BATCH_NDIM = 2
+# The axes of the data to overlay: (n, d).
+_DATA_NDIM = 2
+
+# The views whose pair panels are drawn on a grid, which ``resolution`` sets.
+_GRID_VIEWS = (CopulaPlotOptions.PDF, CopulaPlotOptions.CDF, CopulaPlotOptions.SF)
+# The views that draw samples, which ``rv_params`` and ``data`` apply to.
+_SAMPLE_VIEWS = (CopulaPlotOptions.SAMPLES,)
+
+_NOT_CONCRETE = (
+    "plot needs concrete values: it can't be called inside jax.jit, jax.vmap, "
+    "jax.grad or another JAX transform"
+)
+_BATCH_OF_FITS = (
+    "plot takes one model, not a batch of fits: plot one model of the batch, "
+    "for example jax.tree.map(lambda leaf: leaf[0], model)"
+)
+_PAIR_GRID_SIZE = (
+    "A pair grid shows from {fewest} to {most} variables, got {count}: choose "
+    "them with variables, or plot CopulaPlotOptions.DEPENDENCE, which shows "
+    "every variable"
+)
+
+# What the two kinds of subject are called in the error of a view not built.
+_MODEL_KIND = "a joint model"
+_SCENARIO_KIND = "a scenario"
+
+
+@struct.dataclass
+class PlotRequest:
+    """The validated arguments of one plot of a model or a scenario.
+
+    Built on the host from concrete values by ``plot_model`` and
+    ``plot_scenario``, after every check has passed, and read by the view
+    builders. No field is a pytree leaf: the request never enters a JAX
+    transform.
+
+    Attributes:
+        option: The plot type. A ``MetalogPlotOptions`` member has been
+            converted to the member of the same name. Static.
+        scale: The scale the figure is drawn on; ``DATA`` for a scenario.
+            Static.
+        variables: The plotted column positions, distinct, each from 0 to
+            d - 1, in the order given; every column by default. Static.
+        labels: One label per plotted variable, in the order of ``variables``;
+            ``column {position} (ID {variable_id})`` by default. Static.
+        resolution: The cells along each axis of a pair panel, from
+            ``_PlotResolution.MIN_RESOLUTION`` to ``MAX_RESOLUTION``;
+            ``_PlotResolution.RESOLUTION`` when none was given. Static.
+        rv_params: The sampling settings of the samples view; the seed
+            ``_PlotSampling.SEED`` of the JAX random source and
+            ``_PlotSampling.SAMPLE_SIZE`` samples when none were given. Static.
+        data: The (n, d) finite float64 data to overlay on a joint model's
+            samples, a copy of what was given, or None. Static.
+        scenario_labels: One name per scenario, ``scenario {position}``
+            counted from 0 by default: one name for a single scenario, K for a
+            batch of K, and empty for a joint model. Static.
+
+    Example:
+        >>> from metalog_jax.utils import JaxUniformDistributionParameters
+        >>> request = PlotRequest(
+        ...     option=CopulaPlotOptions.DEPENDENCE,
+        ...     scale=CopulaPlotScale.DATA,
+        ...     variables=(0, 2),
+        ...     labels=("column 0 (ID 101)", "column 2 (ID 330)"),
+        ...     resolution=32,
+        ...     rv_params=MetalogRandomVariableParameters(
+        ...         prng_params=JaxUniformDistributionParameters(seed=0), size=2000
+        ...     ),
+        ...     data=None,
+        ...     scenario_labels=(),
+        ... )
+        >>> request.option.name, request.variables
+        ('DEPENDENCE', (0, 2))
+    """
+
+    option: CopulaPlotOptions = struct.field(pytree_node=False)
+    scale: CopulaPlotScale = struct.field(pytree_node=False)
+    variables: tuple[int, ...] = struct.field(pytree_node=False)
+    labels: tuple[str, ...] = struct.field(pytree_node=False)
+    resolution: int = struct.field(pytree_node=False)
+    rv_params: MetalogRandomVariableParameters = struct.field(pytree_node=False)
+    data: np.ndarray | None = struct.field(pytree_node=False)
+    scenario_labels: tuple[str, ...] = struct.field(pytree_node=False)
+
+
+# The builders of the views that exist, by plot type. A builder takes the model
+# (or the scenario) and its validated request, and returns the finished figure.
+# A plot type that isn't a key raises NotImplementedError in ``_show_view``.
+_ModelView = Callable[[MetalogCopula, PlotRequest], go.Figure]
+_ScenarioView = Callable[[ConditionalMetalogCopula, PlotRequest], go.Figure]
+_MODEL_VIEWS: dict[CopulaPlotOptions, _ModelView] = {}
+_SCENARIO_VIEWS: dict[CopulaPlotOptions, _ScenarioView] = {}
+
+
+def _check_concrete(*trees: object) -> None:
+    """Reject a call made inside a JAX transform.
+
+    Args:
+        *trees: The pytrees the plot reads: the model or scenario, and the data.
+
+    Raises:
+        ValueError: If any leaf is a JAX tracer.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> _check_concrete(jnp.zeros(2))  # No error
+    """
+    if _is_traced(*trees):
+        raise ValueError(_NOT_CONCRETE)
+
+
+def _plot_type(plot_option: object) -> CopulaPlotOptions:
+    """Return the copula plot type of a member of either plot-type enum.
+
+    Args:
+        plot_option: A ``CopulaPlotOptions`` or ``MetalogPlotOptions`` member.
+
+    Returns:
+        CopulaPlotOptions: The member itself, or the member with the integer
+        value of the single metalog's plot type.
+
+    Raises:
+        ValueError: If ``plot_option`` is a member of neither enum, even when
+            it equals a member's value.
+
+    Example:
+        >>> _plot_type(MetalogPlotOptions.SF)
+        <CopulaPlotOptions.SF: 3>
+        >>> _plot_type(3)
+        Traceback (most recent call last):
+            ...
+        ValueError: plot_option must be a member of CopulaPlotOptions or \
+MetalogPlotOptions, got 3
+    """
+    if isinstance(plot_option, CopulaPlotOptions):
+        return plot_option
+    if isinstance(plot_option, MetalogPlotOptions):
+        return CopulaPlotOptions.from_value(int(plot_option))
+    raise ValueError(
+        "plot_option must be a member of CopulaPlotOptions or "
+        f"MetalogPlotOptions, got {plot_option!r}"
+    )
+
+
+def _check_scale(scale: object) -> None:
+    """Reject a scale that isn't a ``CopulaPlotScale`` member.
+
+    Args:
+        scale: The ``scale`` argument.
+
+    Raises:
+        ValueError: If ``scale`` isn't a member, even when it equals a
+            member's value.
+
+    Example:
+        >>> _check_scale(CopulaPlotScale.COPULA)  # No error
+    """
+    if not isinstance(scale, CopulaPlotScale):
+        raise ValueError(f"scale must be a member of CopulaPlotScale, got {scale!r}")
+
+
+def _check_single_fit(model: MetalogCopula) -> None:
+    """Reject a batched model, which holds several fits.
+
+    Args:
+        model: The model, or a scenario's parent.
+
+    Raises:
+        ValueError: If the model has a batch axis, saying to plot one model of
+            the batch.
+    """
+    if model._fit_batch_shape():
+        raise ValueError(_BATCH_OF_FITS)
+
+
+def _is_constant_along_leading_axis(leaf: object) -> bool:
+    """Return whether an array holds one value repeated along its leading axis.
+
+    NaNs in the same place count as equal.
+
+    Args:
+        leaf: A concrete array.
+
+    Returns:
+        bool: True when every slice along the leading axis equals the first;
+        False for a scalar, which has no leading axis.
+
+    Example:
+        >>> _is_constant_along_leading_axis(np.asarray([[1.0, 2.0], [1.0, 2.0]]))
+        True
+        >>> _is_constant_along_leading_axis(np.asarray([[1.0, 2.0], [1.0, 3.0]]))
+        False
+    """
+    values = np.asarray(leaf)
+    if values.ndim == 0:
+        return False
+    first = np.broadcast_to(values[:1], values.shape)
+    return bool(np.array_equal(values, first, equal_nan=True))
+
+
+def _scenario_count(scenario: ConditionalMetalogCopula) -> int | None:
+    """Return the number of scenarios of a batch, or None for a single scenario.
+
+    A batch of K scenarios of one model and a scenario of a batched model both
+    have a leading axis on every leaf. They are told apart by the parent: in a
+    batch of scenarios every leaf of the parent repeats one model along that
+    axis.
+
+    Args:
+        scenario: The concrete scenario or batch.
+
+    Returns:
+        int | None: K for (K, d) conditions of one model, None for one (d,)
+        condition.
+
+    Raises:
+        ValueError: If the parent models differ along the leading axis, or the
+            parent is itself a batch of fits, saying to plot one model of the
+            batch.
+    """  # noqa: DOC502 -- assert_condition and _check_single_fit raise it
+    shape = np.shape(scenario.modes)
+    if len(shape) == _SCENARIO_NDIM:
+        _check_single_fit(scenario.parent)
+        return None
+    one_parent = len(shape) == _SCENARIO_BATCH_NDIM and all(
+        _is_constant_along_leading_axis(leaf)
+        for leaf in jax.tree.leaves(scenario.parent)
+    )
+    assert_condition(one_parent, _BATCH_OF_FITS, error=ValueError)
+    return shape[0]
+
+
+def _check_scenario_batch(count: int | None, plot_type: CopulaPlotOptions) -> None:
+    """Check a batch of scenarios' size, and that its view takes a batch.
+
+    Args:
+        count: The number of scenarios of the batch, or None for one scenario.
+        plot_type: The plot type.
+
+    Raises:
+        ValueError: If the batch is empty or has more than
+            ``_PlotScenarios.MAX_SCENARIOS`` scenarios, or the plot type is
+            ``SAMPLES``.
+
+    Example:
+        >>> _check_scenario_batch(3, CopulaPlotOptions.CDF)  # No error
+        >>> _check_scenario_batch(9, CopulaPlotOptions.CDF)
+        Traceback (most recent call last):
+            ...
+        ValueError: A figure shows from 1 to 8 scenarios, got a batch of 9
+    """
+    if count is None:
+        return
+    most = _PlotScenarios.MAX_SCENARIOS.value
+    if not 1 <= count <= most:
+        raise ValueError(
+            f"A figure shows from 1 to {most} scenarios, got a batch of {count}"
+        )
+    if plot_type is CopulaPlotOptions.SAMPLES:
+        raise ValueError(
+            "CopulaPlotOptions.SAMPLES shows one scenario, got a batch of "
+            f"{count} scenarios: plot the samples of one scenario of the batch"
+        )
+
+
+def _first_member(tree: Any) -> Any:
+    """Return the first member of a batch: every leaf at index 0.
+
+    Args:
+        tree: A pytree whose leaves share a leading batch axis.
+
+    Returns:
+        Any: The pytree without the batch axis.
+
+    Example:
+        >>> _first_member({"a": np.asarray([[1, 2], [3, 4]])})
+        {'a': array([1, 2])}
+    """
+    return jax.tree.map(lambda leaf: leaf[0], tree)
+
+
+def _check_fitted(model: MetalogCopula) -> None:
+    """Check each marginal's fit, by the marginal's own check.
+
+    Args:
+        model: One concrete model.
+
+    Raises:
+        NotFittedError: If a marginal has no coefficients.
+        checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+    """  # noqa: DOC502 -- assert_fitted raises these on the caller's behalf
+    for marginal in model.marginals:
+        marginal.assert_fitted()
+
+
+def _as_tuple(name: str, values: object) -> tuple:
+    """Return a sequence argument as a tuple.
+
+    Args:
+        name: The argument's name, for the error.
+        values: The argument's value.
+
+    Returns:
+        tuple: The items, in order.
+
+    Raises:
+        ValueError: If ``values`` is a string or can't be iterated.
+
+    Example:
+        >>> _as_tuple("variables", [2, 0])
+        (2, 0)
+    """
+    if isinstance(values, str):
+        raise ValueError(f"{name} must be a sequence, got the string {values!r}")
+    try:
+        return tuple(values)
+    except TypeError as error:
+        raise ValueError(f"{name} must be a sequence, got {values!r}") from error
+
+
+def _is_position(value: object, dim: int) -> bool:
+    """Return whether a value is a column position of a d-variable model.
+
+    Args:
+        value: The value.
+        dim: The number of variables d.
+
+    Returns:
+        bool: True for an integer from 0 to d - 1 that isn't a bool.
+
+    Example:
+        >>> _is_position(2, 3), _is_position(3, 3), _is_position(1.0, 3)
+        (True, False, False)
+    """
+    is_integer = isinstance(value, (int, np.integer)) and not isinstance(value, bool)
+    return is_integer and 0 <= value < dim
+
+
+def _variables(dim: int, variables: Sequence[int] | None) -> tuple[int, ...]:
+    """Return the plotted column positions.
+
+    Args:
+        dim: The number of variables d.
+        variables: The ``variables`` argument, or None for every column.
+
+    Returns:
+        tuple[int, ...]: The positions, in the order given; 0 to d - 1 by
+        default.
+
+    Raises:
+        ValueError: If ``variables`` is empty, repeats a position, or holds
+            anything but integers from 0 to d - 1.
+
+    Example:
+        >>> _variables(3, [2, 0])
+        (2, 0)
+        >>> _variables(3, [0, 3])
+        Traceback (most recent call last):
+            ...
+        ValueError: variables must be distinct column positions, integers \
+from 0 to 2, and at least one, got [0, 3]
+    """
+    if variables is None:
+        return tuple(range(dim))
+    chosen = _as_tuple("variables", variables)
+    are_positions = bool(chosen) and all(_is_position(value, dim) for value in chosen)
+    if not are_positions or len(set(chosen)) != len(chosen):
+        raise ValueError(
+            "variables must be distinct column positions, integers from 0 to "
+            f"{dim - 1}, and at least one, got {variables!r}"
+        )
+    return tuple(int(value) for value in chosen)
+
+
+def _check_pair_grid_size(count: int, fewest: int) -> None:
+    """Check the number of variables of a pair grid.
+
+    Args:
+        count: The number of variables the grid would show.
+        fewest: The fewest it may show.
+
+    Raises:
+        ValueError: If ``count`` is below ``fewest`` or above
+            ``_PlotPairGrid.MAX_PAIR_VARIABLES``, stating the limit, how to
+            choose variables and that ``DEPENDENCE`` shows every variable.
+
+    Example:
+        >>> _check_pair_grid_size(8, 2)  # No error
+        >>> _check_pair_grid_size(9, 2)
+        Traceback (most recent call last):
+            ...
+        ValueError: A pair grid shows from 2 to 8 variables, got 9: choose \
+them with variables, or plot CopulaPlotOptions.DEPENDENCE, which shows every \
+variable
+    """
+    most = _PlotPairGrid.MAX_PAIR_VARIABLES.value
+    if not fewest <= count <= most:
+        raise ValueError(_PAIR_GRID_SIZE.format(fewest=fewest, most=most, count=count))
+
+
+def _check_variable_count(plot_type: CopulaPlotOptions, count: int) -> None:
+    """Check the number of variables of a joint model's view.
+
+    Args:
+        plot_type: The plot type.
+        count: The number of plotted variables.
+
+    Raises:
+        ValueError: If ``DEPENDENCE`` has fewer than 2 variables, or a pair
+            grid fewer than 2 or more than
+            ``_PlotPairGrid.MAX_PAIR_VARIABLES``.
+
+    Example:
+        >>> _check_variable_count(CopulaPlotOptions.DEPENDENCE, 12)  # No error
+        >>> _check_variable_count(CopulaPlotOptions.DEPENDENCE, 1)
+        Traceback (most recent call last):
+            ...
+        ValueError: CopulaPlotOptions.DEPENDENCE needs at least 2 variables, \
+got 1 in variables
+    """  # noqa: DOC502 -- _check_pair_grid_size raises the pair grid's error
+    if plot_type is not CopulaPlotOptions.DEPENDENCE:
+        _check_pair_grid_size(count, _MIN_PAIR_VARIABLES)
+    elif count < _MIN_PAIR_VARIABLES:
+        raise ValueError(
+            "CopulaPlotOptions.DEPENDENCE needs at least "
+            f"{_MIN_PAIR_VARIABLES} variables, got {count} in variables"
+        )
+
+
+def _check_free_variables(
+    plot_type: CopulaPlotOptions, modes: object, variables: tuple[int, ...]
+) -> None:
+    """Check that a scenario's samples view has variables to draw.
+
+    The samples view draws the plotted variables that aren't ``EQUAL``, so its
+    limits count only those. Other views aren't checked.
+
+    Args:
+        plot_type: The plot type.
+        modes: The (d,) concrete modes of one scenario.
+        variables: The plotted column positions.
+
+    Raises:
+        ValueError: If the plot type is ``SAMPLES`` and every plotted variable
+            is ``EQUAL``, or more than ``_PlotPairGrid.MAX_PAIR_VARIABLES``
+            aren't.
+
+    Example:
+        >>> _check_free_variables(CopulaPlotOptions.SAMPLES, [1, 2, 0], (0, 1))
+        >>> _check_free_variables(CopulaPlotOptions.SAMPLES, [1, 2, 0], (0,))
+        Traceback (most recent call last):
+            ...
+        ValueError: CopulaPlotOptions.SAMPLES needs a plotted variable that \
+isn't EQUAL: every variable in variables is fixed at its value
+    """  # noqa: DOC502 -- _check_pair_grid_size raises the pair grid's error
+    if plot_type is not CopulaPlotOptions.SAMPLES:
+        return
+    plotted_modes = np.asarray(modes)[list(variables)]
+    free = int(np.count_nonzero(plotted_modes != ConditionMode.EQUAL.value))
+    if free < _MIN_FREE_VARIABLES:
+        raise ValueError(
+            "CopulaPlotOptions.SAMPLES needs a plotted variable that isn't "
+            "EQUAL: every variable in variables is fixed at its value"
+        )
+    _check_pair_grid_size(free, _MIN_FREE_VARIABLES)
+
+
+def _strings(name: str, values: object, count: int, each: str) -> tuple[str, ...]:
+    """Return a sequence argument as a tuple of strings of a given length.
+
+    Args:
+        name: The argument's name, for the error.
+        values: The argument's value.
+        count: The number of strings it must hold.
+        each: What each string names, for the error.
+
+    Returns:
+        tuple[str, ...]: The strings, in order.
+
+    Raises:
+        ValueError: If ``values`` isn't ``count`` strings.
+
+    Example:
+        >>> _strings("labels", ["a", "b"], 2, "plotted variable")
+        ('a', 'b')
+        >>> _strings("labels", ["a"], 2, "plotted variable")
+        Traceback (most recent call last):
+            ...
+        ValueError: labels must hold one string per plotted variable (2), \
+got ['a']
+    """
+    items = _as_tuple(name, values)
+    if len(items) != count or not all(isinstance(item, str) for item in items):
+        raise ValueError(
+            f"{name} must hold one string per {each} ({count}), got {values!r}"
+        )
+    return items
+
+
+def _labels(
+    model: MetalogCopula, variables: tuple[int, ...], labels: Sequence[str] | None
+) -> tuple[str, ...]:
+    """Return the plotted variables' labels.
+
+    Args:
+        model: One concrete model.
+        variables: The plotted column positions.
+        labels: The ``labels`` argument, or None for the defaults.
+
+    Returns:
+        tuple[str, ...]: One label per plotted variable; by default
+        ``column {position} (ID {variable_id})``.
+
+    Raises:
+        ValueError: If ``labels`` isn't one string per plotted variable.
+    """  # noqa: DOC502 -- _strings raises it
+    if labels is not None:
+        return _strings("labels", labels, len(variables), "plotted variable")
+    ids = np.asarray(model.variable_ids)
+    return tuple(
+        f"column {position} (ID {int(ids[position])})" for position in variables
+    )
+
+
+def _scenario_labels(
+    count: int | None, scenario_labels: Sequence[str] | None
+) -> tuple[str, ...]:
+    """Return the scenarios' names.
+
+    Args:
+        count: The number of scenarios of the batch, or None for one scenario.
+        scenario_labels: The ``scenario_labels`` argument, or None for the
+            defaults.
+
+    Returns:
+        tuple[str, ...]: One name per scenario; by default
+        ``scenario {position}``, counted from 0. A single scenario has one.
+
+    Raises:
+        ValueError: If ``scenario_labels`` is given for a single scenario, or
+            isn't one string per scenario of the batch.
+
+    Example:
+        >>> _scenario_labels(None, None), _scenario_labels(2, None)
+        (('scenario 0',), ('scenario 0', 'scenario 1'))
+        >>> _scenario_labels(2, ["low", "high"])
+        ('low', 'high')
+    """  # noqa: DOC502 -- _strings raises the batch's error
+    if scenario_labels is None:
+        return tuple(f"scenario {position}" for position in range(count or 1))
+    if count is None:
+        raise ValueError(
+            "scenario_labels names the scenarios of a batch, and this is a "
+            f"single scenario, got {scenario_labels!r}"
+        )
+    return _strings("scenario_labels", scenario_labels, count, "scenario")
+
+
+def _resolution(resolution: object) -> int:
+    """Return the resolution of a pair panel.
+
+    Args:
+        resolution: The ``resolution`` argument, or None for the default.
+
+    Returns:
+        int: The cells along each axis; ``_PlotResolution.RESOLUTION`` by
+        default.
+
+    Raises:
+        ValueError: If ``resolution`` isn't an integer from
+            ``_PlotResolution.MIN_RESOLUTION`` to ``MAX_RESOLUTION``.
+
+    Example:
+        >>> _resolution(None), _resolution(64)
+        (32, 64)
+        >>> _resolution(7)
+        Traceback (most recent call last):
+            ...
+        ValueError: resolution must be an integer from 8 to 128, got 7
+    """
+    if resolution is None:
+        return _PlotResolution.RESOLUTION.value
+    fewest = _PlotResolution.MIN_RESOLUTION.value
+    most = _PlotResolution.MAX_RESOLUTION.value
+    is_integer = isinstance(resolution, (int, np.integer)) and not isinstance(
+        resolution, bool
+    )
+    if not is_integer or not fewest <= resolution <= most:
+        raise ValueError(
+            f"resolution must be an integer from {fewest} to {most}, got {resolution!r}"
+        )
+    return int(resolution)
+
+
+def _check_sampler_accepts(
+    sampler: Callable[[MetalogRandomVariableParameters], Any],
+    rv_params: MetalogRandomVariableParameters,
+) -> None:
+    """Check sampling settings by the sampling operation's own rules.
+
+    The operation is called with the settings, so its rules aren't copied
+    here. Its samples aren't kept.
+
+    Args:
+        sampler: The model's or the scenario's sampling method.
+        rv_params: The sampling settings the caller gave.
+
+    Raises:
+        ValueError: If the operation rejects the settings: its own
+            ``ValueError``, or one carrying the message of its
+            ``AssertionError`` or ``TypeError`` and chained from it.
+    """
+    try:
+        sampler(rv_params)
+    except (AssertionError, TypeError) as error:
+        raise ValueError(
+            f"rv_params was rejected by the sampling operation: {error}"
+        ) from error
+
+
+def _sampling_settings(
+    sampler: Callable[[MetalogRandomVariableParameters], Any],
+    plot_type: CopulaPlotOptions,
+    rv_params: object,
+) -> MetalogRandomVariableParameters:
+    """Return the sampling settings of the samples view.
+
+    Settings given with the samples view are checked by the sampling operation
+    itself. Given with another view they are rejected later, as an argument
+    that doesn't apply, so the operation isn't run for them.
+
+    Args:
+        sampler: The model's or the scenario's sampling method.
+        plot_type: The plot type.
+        rv_params: The ``rv_params`` argument, or None for the defaults.
+
+    Returns:
+        MetalogRandomVariableParameters: The settings; by default the seed
+        ``_PlotSampling.SEED`` of the JAX random source and
+        ``_PlotSampling.SAMPLE_SIZE`` samples.
+
+    Raises:
+        ValueError: If ``rv_params`` isn't a
+            ``MetalogRandomVariableParameters``, or the sampling operation
+            rejects it.
+    """  # noqa: DOC502 -- _check_sampler_accepts raises the operation's error
+    if rv_params is None:
+        return MetalogRandomVariableParameters(
+            prng_params=JaxUniformDistributionParameters(seed=_PlotSampling.SEED.value),
+            size=_PlotSampling.SAMPLE_SIZE.value,
+        )
+    if not isinstance(rv_params, MetalogRandomVariableParameters):
+        raise ValueError(
+            "rv_params must be a MetalogRandomVariableParameters, got "
+            f"{type(rv_params).__name__}"
+        )
+    if plot_type is CopulaPlotOptions.SAMPLES:
+        _check_sampler_accepts(sampler, rv_params)
+    return rv_params
+
+
+def _data(dim: int, data: ArrayLike | None) -> np.ndarray | None:
+    """Return the data to overlay as a finite float64 array.
+
+    Args:
+        dim: The number of variables d.
+        data: The ``data`` argument, or None.
+
+    Returns:
+        np.ndarray | None: A float64 copy of the (n, d) data, or None when
+        none was given.
+
+    Raises:
+        ValueError: If ``data`` isn't numeric, isn't (n, d) with at least one
+            row, or holds a NaN or an infinity.
+
+    Example:
+        >>> _data(2, [[1, 2], [3, 4]])
+        array([[1., 2.],
+               [3., 4.]])
+        >>> _data(2, [1.0, 2.0])
+        Traceback (most recent call last):
+            ...
+        ValueError: data must have shape (n, 2) with at least one row, got \
+shape (2,)
+    """  # noqa: DOC502 -- assert_condition raises the error of non-finite data
+    if data is None:
+        return None
+    try:
+        values = np.array(data, dtype=np.float64)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"data must be an array of numbers: {error}") from error
+    if values.ndim != _DATA_NDIM or values.shape[1] != dim or values.shape[0] < 1:
+        raise ValueError(
+            f"data must have shape (n, {dim}) with at least one row, got "
+            f"shape {values.shape}"
+        )
+    assert_condition(
+        np.isfinite(values).all(),
+        "data must be finite: it holds a NaN or an infinity",
+        error=ValueError,
+    )
+    return values
+
+
+def _check_applies(
+    name: str,
+    value: object,
+    plot_type: CopulaPlotOptions,
+    views: tuple[CopulaPlotOptions, ...],
+) -> None:
+    """Reject an argument given with a view that doesn't take it.
+
+    Args:
+        name: The argument's name, for the error.
+        value: The argument's value, None when it wasn't given.
+        plot_type: The plot type.
+        views: The plot types the argument applies to.
+
+    Raises:
+        ValueError: If the argument was given and the plot type isn't one of
+            ``views``.
+
+    Example:
+        >>> _check_applies("resolution", None, CopulaPlotOptions.SAMPLES, _GRID_VIEWS)
+        >>> _check_applies("resolution", 32, CopulaPlotOptions.SAMPLES, _GRID_VIEWS)
+        Traceback (most recent call last):
+            ...
+        ValueError: resolution applies only to PDF, CDF, SF, and the plot \
+type is SAMPLES: leave it out
+    """
+    if value is not None and plot_type not in views:
+        names = ", ".join(view.name for view in views)
+        raise ValueError(
+            f"{name} applies only to {names}, and the plot type is "
+            f"{plot_type.name}: leave it out"
+        )
+
+
+def _check_not_taken(name: str, value: object) -> None:
+    """Reject an argument that a scenario's plot doesn't take.
+
+    Args:
+        name: The argument's name, for the error.
+        value: The argument's value, None when it wasn't given.
+
+    Raises:
+        ValueError: If the argument was given.
+
+    Example:
+        >>> _check_not_taken("resolution", None)  # No error
+        >>> _check_not_taken("resolution", 32)
+        Traceback (most recent call last):
+            ...
+        ValueError: A scenario's plot takes no resolution: leave it out
+    """
+    if value is not None:
+        raise ValueError(f"A scenario's plot takes no {name}: leave it out")
+
+
+def _check_scenario_view(plot_type: CopulaPlotOptions, scale: CopulaPlotScale) -> None:
+    """Reject the scale and the view a scenario doesn't have.
+
+    Args:
+        plot_type: The plot type.
+        scale: The scale.
+
+    Raises:
+        ValueError: If ``scale`` is ``COPULA`` or the plot type is
+            ``DEPENDENCE``.
+
+    Example:
+        >>> _check_scenario_view(CopulaPlotOptions.CDF, CopulaPlotScale.DATA)
+        >>> _check_scenario_view(CopulaPlotOptions.CDF, CopulaPlotScale.COPULA)
+        Traceback (most recent call last):
+            ...
+        ValueError: A scenario is drawn on the variables' own scales only: \
+scale must be CopulaPlotScale.DATA, got CopulaPlotScale.COPULA
+    """
+    if scale is not CopulaPlotScale.DATA:
+        raise ValueError(
+            "A scenario is drawn on the variables' own scales only: scale "
+            f"must be CopulaPlotScale.DATA, got CopulaPlotScale.{scale.name}"
+        )
+    if plot_type is CopulaPlotOptions.DEPENDENCE:
+        raise ValueError(
+            "A scenario has no CopulaPlotOptions.DEPENDENCE view: plot the "
+            "dependence of its parent model"
+        )
+
+
+def _check_overlay_built(request: PlotRequest) -> None:
+    """Reject a valid request for the data overlay while it isn't built.
+
+    Args:
+        request: The validated request.
+
+    Raises:
+        NotImplementedError: If the request holds data.
+    """
+    if request.data is not None:
+        raise NotImplementedError(
+            "The data overlay of the SAMPLES view isn't built yet"
+        )
+
+
+def _show_view(
+    views: dict[CopulaPlotOptions, Callable[[Any, PlotRequest], go.Figure]],
+    kind: str,
+    subject: Any,
+    request: PlotRequest,
+) -> go.Figure:
+    """Build the requested view, and only then show it and return it.
+
+    Args:
+        views: The builders of the subject's views, by plot type.
+        kind: What the subject is called in the error of a view not built.
+        subject: The model or the scenario.
+        request: The validated request.
+
+    Returns:
+        go.Figure: The finished figure, after ``fig.show()``.
+
+    Raises:
+        NotImplementedError: If the plot type has no builder, naming the view.
+    """
+    builder = views.get(request.option)
+    if builder is None:
+        raise NotImplementedError(
+            f"The {request.option.name} view of {kind} isn't built yet"
+        )
+    figure = builder(subject, request)
+    figure.show()
+    return figure
+
+
+def plot_model(
+    model: MetalogCopula,
+    option: CopulaPlotOptions | MetalogPlotOptions,
+    *,
+    scale: CopulaPlotScale = CopulaPlotScale.DATA,
+    variables: Sequence[int] | None = None,
+    labels: Sequence[str] | None = None,
+    rv_params: MetalogRandomVariableParameters | None = None,
+    resolution: int | None = None,
+    data: ArrayLike | None = None,
+) -> go.Figure:
+    """Validate a joint model's plot request, build the figure, show it, return it.
+
+    Every argument is checked before anything is computed for the figure, in
+    the order the module docstring gives. Nothing is displayed, and no figure
+    returned, unless the whole figure was built. When a call breaks several
+    rules, which one the error names isn't promised.
+
+    Args:
+        model: One concrete, fitted model.
+        option: The plot type, a member of ``CopulaPlotOptions`` or of
+            ``MetalogPlotOptions``.
+        scale: The scale the figure is drawn on.
+        variables: The column positions to plot, distinct and from 0 to d - 1;
+            None for every column, in column order.
+        labels: One label per plotted variable; None for
+            ``column {position} (ID {variable_id})``.
+        rv_params: The sampling settings, for ``SAMPLES`` only; None for the
+            seed ``_PlotSampling.SEED`` and ``_PlotSampling.SAMPLE_SIZE``
+            samples.
+        resolution: The cells along each axis of a pair panel, for ``PDF``,
+            ``CDF`` and ``SF`` only; None for ``_PlotResolution.RESOLUTION``.
+        data: (n, d) finite data on the variables' own scales to overlay, for
+            ``SAMPLES`` only.
+
+    Returns:
+        go.Figure: The figure, after ``fig.show()``.
+
+    Raises:
+        NotFittedError: If a marginal isn't fitted.
+        ValueError: If a leaf of the model, or ``data``, is a JAX tracer (the
+            call is inside ``jax.jit``, ``jax.vmap`` or ``jax.grad``);
+            ``option`` isn't a member of either plot-type enum, or ``scale``
+            of ``CopulaPlotScale`` (a bare value equal to a member's isn't
+            one); the model is a batch of fits (the error says to plot one
+            model of the batch); ``variables`` is empty, repeats a position,
+            or holds anything but integers from 0 to d - 1; a pair grid would
+            show fewer than 2 or more than
+            ``_PlotPairGrid.MAX_PAIR_VARIABLES`` variables, by default or by
+            selection (the error states the limit, how to choose variables,
+            and that ``DEPENDENCE`` shows every variable); ``DEPENDENCE`` has
+            fewer than 2 variables; ``labels`` isn't one string per plotted
+            variable; ``resolution`` isn't an integer from
+            ``_PlotResolution.MIN_RESOLUTION`` to ``MAX_RESOLUTION``, or is
+            given with ``SAMPLES`` or ``DEPENDENCE``; ``rv_params`` isn't a
+            ``MetalogRandomVariableParameters``, is given with a plot type
+            other than ``SAMPLES``, or holds settings the model's own sampling
+            operation rejects (the error carries that operation's message and
+            is chained from its error); ``data`` isn't (n, d) with at least
+            one row, holds a NaN or an infinity, or is given with a plot type
+            other than ``SAMPLES``.
+        NotImplementedError: If the request is valid and its view, or the
+            data overlay, isn't built yet, naming it.
+        checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+
+    Example:
+        >>> import numpy as np
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.copula.fit import fit_copula
+        >>> rng = np.random.default_rng(0)
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.Feasible,
+        ...     lower_bound=0.0, upper_bound=0.0, num_terms=5
+        ... )
+        >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
+        >>> plot_model(model, CopulaPlotOptions.PDF, resolution=4)
+        Traceback (most recent call last):
+            ...
+        ValueError: resolution must be an integer from 8 to 128, got 4
+    """  # noqa: DOC502 -- the checks called here raise these
+    _check_concrete(model, data)
+    plot_type = _plot_type(option)
+    _check_scale(scale)
+    _check_single_fit(model)
+    _check_fitted(model)
+    chosen = _variables(model.dim, variables)
+    _check_variable_count(plot_type, len(chosen))
+    sampler = model.copula_rvs if scale is CopulaPlotScale.COPULA else model.rvs
+    request = PlotRequest(
+        option=plot_type,
+        scale=scale,
+        variables=chosen,
+        labels=_labels(model, chosen, labels),
+        resolution=_resolution(resolution),
+        rv_params=_sampling_settings(sampler, plot_type, rv_params),
+        data=_data(model.dim, data),
+        scenario_labels=(),
+    )
+    _check_applies("resolution", resolution, plot_type, _GRID_VIEWS)
+    _check_applies("rv_params", rv_params, plot_type, _SAMPLE_VIEWS)
+    _check_applies("data", data, plot_type, _SAMPLE_VIEWS)
+    _check_overlay_built(request)
+    return _show_view(_MODEL_VIEWS, _MODEL_KIND, model, request)
+
+
+def plot_scenario(
+    scenario: ConditionalMetalogCopula,
+    option: CopulaPlotOptions | MetalogPlotOptions,
+    *,
+    variables: Sequence[int] | None = None,
+    labels: Sequence[str] | None = None,
+    scenario_labels: Sequence[str] | None = None,
+    rv_params: MetalogRandomVariableParameters | None = None,
+    scale: CopulaPlotScale = CopulaPlotScale.DATA,
+    data: None = None,
+    resolution: None = None,
+) -> go.Figure:
+    """Validate a scenario's plot request, build the figure, show it, return it.
+
+    Takes one scenario, or a batch of scenarios of one model. Every argument
+    is checked before anything is computed for the figure, in the order the
+    module docstring gives. Nothing is displayed, and no figure returned,
+    unless the whole figure was built. When a call breaks several rules, which
+    one the error names isn't promised.
+
+    ``scale``, ``data`` and ``resolution`` are accepted so that giving them
+    raises the ``ValueError`` below and not Python's unknown-argument error.
+
+    Args:
+        scenario: One concrete scenario, or a batch of at most
+            ``_PlotScenarios.MAX_SCENARIOS`` scenarios of one model.
+        option: The plot type, a member of ``CopulaPlotOptions`` or of
+            ``MetalogPlotOptions``.
+        variables: The column positions to plot, one or more, distinct and
+            from 0 to d - 1; None for every column, in column order.
+        labels: One label per plotted variable; None for
+            ``column {position} (ID {variable_id})``.
+        scenario_labels: One name per scenario of a batch; None for
+            ``scenario {position}``, counted from 0.
+        rv_params: The sampling settings, for ``SAMPLES`` only; None for the
+            seed ``_PlotSampling.SEED`` and ``_PlotSampling.SAMPLE_SIZE``
+            samples.
+        scale: ``CopulaPlotScale.DATA``, the only scale a scenario has.
+        data: Not supported: anything but None is rejected.
+        resolution: Not supported: anything but None is rejected.
+
+    Returns:
+        go.Figure: The figure, after ``fig.show()``.
+
+    Raises:
+        NotFittedError: If a marginal of the parent model isn't fitted.
+        ValueError: If a leaf of the scenario, or ``data``, is a JAX tracer
+            (the call is inside ``jax.jit``, ``jax.vmap`` or ``jax.grad``);
+            ``option`` isn't a member of either plot-type enum, or ``scale``
+            of ``CopulaPlotScale`` (a bare value equal to a member's isn't
+            one); it is a scenario of a batch of fits (the error says to plot
+            one model of the batch); a batch has more than
+            ``_PlotScenarios.MAX_SCENARIOS`` scenarios, or is given with
+            ``SAMPLES``; ``variables`` is empty, repeats a position, or holds
+            anything but integers from 0 to d - 1; with ``SAMPLES``, every
+            plotted variable is ``EQUAL``, or more than
+            ``_PlotPairGrid.MAX_PAIR_VARIABLES`` aren't; ``labels`` isn't one
+            string per plotted variable; ``scenario_labels`` isn't one string
+            per scenario of a batch, or is given for a single scenario;
+            ``resolution`` or ``data`` is given; ``rv_params`` isn't a
+            ``MetalogRandomVariableParameters``, is given with a plot type
+            other than ``SAMPLES``, or holds settings the scenario's own
+            sampling operation rejects (the error carries that operation's
+            message and is chained from its error); ``scale`` is ``COPULA``;
+            or the plot type is ``DEPENDENCE``.
+        NotImplementedError: If the request is valid and its view isn't built
+            yet, naming it.
+        checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+
+    Example:
+        >>> import numpy as np
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.copula.enums import ConditionMode
+        >>> from metalog_jax.copula.fit import fit_copula
+        >>> rng = np.random.default_rng(0)
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.Feasible,
+        ...     lower_bound=0.0, upper_bound=0.0, num_terms=5
+        ... )
+        >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
+        >>> modes = (ConditionMode.EQUAL.value, ConditionMode.FREE.value)
+        >>> scenario = model.condition(modes, (0.3, 0.0), (0.0, 0.0))
+        >>> plot_scenario(scenario, CopulaPlotOptions.DEPENDENCE)
+        Traceback (most recent call last):
+            ...
+        ValueError: A scenario has no CopulaPlotOptions.DEPENDENCE view: plot \
+the dependence of its parent model
+    """  # noqa: DOC502 -- the checks called here raise these
+    _check_concrete(scenario, data)
+    plot_type = _plot_type(option)
+    _check_scale(scale)
+    count = _scenario_count(scenario)
+    _check_scenario_batch(count, plot_type)
+    parent = scenario.parent if count is None else _first_member(scenario.parent)
+    _check_fitted(parent)
+    chosen = _variables(parent.dim, variables)
+    _check_free_variables(plot_type, scenario.modes, chosen)
+    plotted_labels = _labels(parent, chosen, labels)
+    names = _scenario_labels(count, scenario_labels)
+    _check_not_taken("resolution", resolution)
+    settings = _sampling_settings(scenario.rvs, plot_type, rv_params)
+    _check_not_taken("data", data)
+    _check_applies("rv_params", rv_params, plot_type, _SAMPLE_VIEWS)
+    _check_scenario_view(plot_type, scale)
+    request = PlotRequest(
+        option=plot_type,
+        scale=scale,
+        variables=chosen,
+        labels=plotted_labels,
+        resolution=_PlotResolution.RESOLUTION.value,
+        rv_params=settings,
+        data=None,
+        scenario_labels=names,
+    )
+    return _show_view(_SCENARIO_VIEWS, _SCENARIO_KIND, scenario, request)
