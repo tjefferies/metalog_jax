@@ -5,8 +5,9 @@ The copula's properties live in one test file per behaviour:
 test_copula_sklar_properties.py (Sklar's invariants, padding and Student-t
 self-fit recovery), test_copula_marginal_properties.py (samples against their
 marginals' laws and supports), test_copula_conditional_properties.py (conditioned
-scenarios against the model) and test_copula_stream_properties.py (sampling
-streams). Each property draws its family from ``strategies.copula_families()``,
+scenarios against the model), test_copula_stream_properties.py (sampling
+streams) and test_copula_plot_properties.py (plotted figures against the
+model). Each property draws its family from ``strategies.copula_families()``,
 so it runs over the empirical beta and the Student-t copula alike.
 
 Datasets come from ``strategies.copula_datasets()``: Gaussian copula data, tie-free,
