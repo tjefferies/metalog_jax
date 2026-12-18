@@ -153,7 +153,13 @@ _PLOT_TUNING_ENUMS = (
     (
         "plot_kernel",
         "_PlotKernel",
-        {"ROW_TILE": 4_096, "BVT_NODES": 16},
+        {
+            "ROW_TILE": 4_096,
+            "BVT_NODES": 8,
+            "BVT_TAIL_LEVELS": 48,
+            "BVT_KINK_LEVELS": 32,
+            "BVT_GRADING_RATIO": 2,
+        },
     ),
 )
 

@@ -596,14 +596,19 @@ _T_CORRELATIONS = (-0.999, -0.95, -0.6, 0.0, 0.3, 0.8, 0.99, 0.999)
 # NODE COUNT SWEEP: the largest absolute error against these references, over
 # every case of ``_t_cases`` (the closed form on all 33 x 33 grid points, the
 # quadrature on its 121 sampled points), with the kernel's static ``nodes``
-# argument at each count tried. To be filled in by the change that adds the
-# kernel:
-#     nodes   cumulative           survival
-#         4   <not yet measured>   <not yet measured>
-#         8   <not yet measured>   <not yet measured>
-#        16   <not yet measured>   <not yet measured>
-#        32   <not yet measured>   <not yet measured>
-#        64   <not yet measured>   <not yet measured>
+# argument at each count tried. Everything else is fixed by ``_PlotKernel``:
+# 48 sub-intervals graded into each tail, 32 sub-interval ends graded on each
+# side of each column's step, and a grading ratio of 2. Measured on the kernel
+# as built (the worst case is df = 1, rho = 0.3 up to 8 nodes; from 12 on the
+# error is the references' and rounding's):
+#     nodes   cumulative   survival
+#         1   1.7e-2       1.7e-2
+#         2   6.8e-4       6.8e-4
+#         4   8.9e-7       8.9e-7
+#         6   9.4e-10      9.4e-10
+#         8   8.8e-13      8.8e-13     <- _PlotKernel.BVT_NODES
+#        12   6.6e-15      6.6e-15
+#        16   6.6e-15      6.6e-15
 _T_ATOL = 1e-9
 
 # Two kernel values that the same true value stands behind, each within 1e-9
@@ -625,11 +630,12 @@ _T_CELL_ATOL = 1e-8
 # error in those cells far below 1e-9: at resolution 128 there are 16,384 cells.
 #
 # LARGEST FLOOR APPLIED: the most negative second difference set to 0, and the
-# largest total a panel's floor removed, over every case of ``_t_cases``. To be
-# filled in by the change that adds the kernel:
-#     resolution   largest floor        largest total in a panel
-#             32   <not yet measured>   <not yet measured>
-#            128   <not yet measured>   <not yet measured>
+# largest total a panel's floor removed, over every case of ``_t_cases``.
+# Measured on the kernel as built, at the default node count (each at
+# rho = -0.999, df = 10 or 50):
+#     resolution   largest floor   largest total in a panel
+#             32   2.2e-16         5.8e-15
+#            128   2.2e-16         3.2e-14
 _T_CELL_SUM_ATOL = 1e-6
 
 # Neighboring values along a grid axis may step the wrong way by the absolute

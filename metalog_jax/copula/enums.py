@@ -728,12 +728,33 @@ class _PlotKernel(Enum):
             holds one beta CDF per plotted variable, grid line and row, so
             the kernel's memory doesn't grow with the number of rows.
             Initially 4,096.
-        BVT_NODES: Gauss-Legendre nodes on each segment between neighboring
-            grid lines in the quadrature of the bivariate t CDF, which gives
-            a Student-t copula's pair panels. More nodes keep the panels
-            accurate for strongly correlated pairs, at a proportional cost.
-            Initially 16.
+        BVT_NODES: Gauss-Legendre nodes on each sub-interval of the quadrature
+            of the bivariate t CDF, which gives a Student-t copula's pair
+            panels. Set from a sweep of the node count against the closed
+            form and a two-dimensional quadrature, for degrees of freedom
+            from 1 to 50 and correlations within +-0.999: the largest error
+            was 9e-7 at 4 nodes, 9e-10 at 6 and 9e-13 at 8, so 8 holds the
+            panels' absolute 1e-9 with room to spare.
+        BVT_TAIL_LEVELS: Sub-intervals on each side of the t distribution's
+            median that the bivariate t quadrature always splits its range
+            into: their ends are the quantiles of the probabilities
+            (1/2) ``BVT_GRADING_RATIO`` ** -j for j from 0 to this count less
+            1, and their mirror images. The probability below the last of
+            them, 4e-15, is left out of every value. Set with ``BVT_NODES``, from the same
+            sweep.
+        BVT_KINK_LEVELS: Sub-interval ends on each side of the point where a
+            column's integrand in the bivariate t quadrature steps from 1 to
+            0, at distances that grow from the step's own width by a factor
+            of ``BVT_GRADING_RATIO`` each. 16 gave the same errors in the
+            sweep that set ``BVT_NODES``; the rest is margin for correlations
+            beyond +-0.999.
+        BVT_GRADING_RATIO: The ratio between neighboring sub-interval ends of
+            the bivariate t quadrature's two gradings: each is twice as far
+            from where the integrand changes fastest as the one before.
     """
 
     ROW_TILE = 4_096
-    BVT_NODES = 16
+    BVT_NODES = 8
+    BVT_TAIL_LEVELS = 48
+    BVT_KINK_LEVELS = 32
+    BVT_GRADING_RATIO = 2
