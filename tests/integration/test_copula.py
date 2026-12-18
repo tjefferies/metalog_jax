@@ -117,8 +117,38 @@ The t copula's margins are exactly uniform too, so its KS tests share the
 module's Bonferroni split. The ``metalog_jax.copula.student_t`` module is
 imported when a test runs, so the empirical beta tests collect and run while it
 is missing.
+
+Four more scenarios cover the samples view of ``plot``, each for both
+families. They carry on the numbering:
+
+9. **One call.** ``model.plot(CopulaPlotOptions.SAMPLES)`` on scenario 1's
+   model shows the figure once and returns it: 3 diagonal panels, each with a
+   histogram of that variable's samples scaled as a density and one curve, and
+   3 pair panels below the diagonal. The points are ``model.rvs`` with seed 0
+   and size 2,000, column for column, bit for bit, and a second call returns a
+   figure with an equal ``to_dict()``.
+10. **Copula scale and HDR.** The same with ``scale=CopulaPlotScale.COPULA``,
+    and on both scales with ``HDRPRNGParameters(trial=1)``: the points are
+    ``model.copula_rvs`` (``model.rvs`` on the variables' own scales) for the
+    same settings, bit for bit, and on the copula scale every point lies in
+    the unit square.
+11. **Selection and the limit.** A 12-variable model: the samples view of all
+    12 fails with a ``ValueError`` that states the limit of 8, how to choose
+    variables and the dependence view, and displays nothing. With
+    ``variables=[0, 3, 7]`` it shows those columns in that order, each axis
+    labelled in the form ``column 3 (ID 1021)``.
+12. **No display.** A plain ``python`` process that sets
+    ``plotly.io.renderers.default = None`` itself, fits a small model and plots
+    its samples gets the figure back. The test process has that renderer from
+    the repository's conftest.py, which a child process doesn't inherit.
+
+A panel is found in a figure by where its axes sit: the columns are the
+horizontal axes' domains from left to right and the rows the vertical axes'
+domains from top to bottom, so panel (r, c) is the one in row r and column c.
+A pair panel's points are its one ``Scatter`` or ``Scattergl`` trace.
 """
 
+import collections
 import contextlib
 import functools
 import importlib
@@ -127,12 +157,16 @@ import json
 import logging
 import pathlib
 import re
+import subprocess
+import sys
 import tempfile
 from typing import NamedTuple
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import plotly.graph_objects as go
 from absl.testing import absltest, parameterized
 from jax.experimental import checkify
 from scipy import special, stats
@@ -149,8 +183,12 @@ from metalog_jax.copula.base import MetalogCopula
 from metalog_jax.copula.enums import (
     ConditionMode,
     CopulaFamily,
+    CopulaPlotOptions,
+    CopulaPlotScale,
     DegreesOfFreedomMethod,
     _DfGrid,
+    _PlotPairGrid,
+    _PlotSampling,
 )
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import TermOrder, get_engine, is_feasible
@@ -2885,6 +2923,452 @@ class BatchingScenarioTest(parameterized.TestCase):
             _assert_quantiles_match(quantiles[b], alone.ppf(probabilities), message)
             _assert_quantiles_match(samples[b], alone.rvs(rv_params), message)
             _assert_samples_satisfy(self, np.asarray(samples[b]), *own)
+
+
+# The samples view. A pair grid shows from 2 to 8 variables, so the wide model
+# has 12; its IDs differ from the column positions, so a label built from the
+# wrong one of the two fails. 500 rows keep its two fits cheap.
+_SAMPLES = CopulaPlotOptions.SAMPLES
+_WIDE_DIM = 12
+_WIDE_IDS = tuple(1_000 + 7 * position for position in range(_WIDE_DIM))
+_WIDE_NUM_ROWS = 500
+_WIDE_DATA_SEED = 20261218
+_SELECTED_VARIABLES = (0, 3, 7)
+
+# The sampling method whose output each scale plots
+_PLOT_SCALES = (
+    ("data_scale", CopulaPlotScale.DATA, "rvs"),
+    ("copula_scale", CopulaPlotScale.COPULA, "copula_rvs"),
+)
+_SAMPLER_OF_SCALE = {scale: sampler for _, scale, sampler in _PLOT_SCALES}
+_DEFAULT_SETTINGS = "default_settings"
+_HDR_SETTINGS = "hdr_settings"
+_SAMPLES_CASES = tuple(
+    (f"{family_name}_{scale_name}_{settings}", family, scale, settings)
+    for family_name, family in _FAMILIES
+    for scale_name, scale, _ in _PLOT_SCALES
+    for settings in (_DEFAULT_SETTINGS, _HDR_SETTINGS)
+)
+_COPULA_SCALE_CASES = tuple(
+    case for case in _SAMPLES_CASES if case[2] == CopulaPlotScale.COPULA
+)
+
+# Two axes share a row or a column when their domains start at the same place;
+# the starts are compared after rounding to 9 decimals, far finer than the gap
+# between two panels of a grid of at most 8 and coarser than float rounding.
+_DOMAIN_DECIMALS = 9
+_WHOLE_DOMAIN = (0.0, 1.0)
+_POINT_TRACES = (go.Scatter, go.Scattergl)
+
+# What a plain Python process runs for the no-display scenario: it takes the
+# family's name as its one argument, fits 200 rows of 3 related normal columns
+# with 5-term unbounded marginals, and prints one line of JSON.
+_NO_DISPLAY_SCRIPT = """
+import json
+import sys
+
+import numpy as np
+import plotly.graph_objects as go
+import plotly.io as pio
+
+pio.renderers.default = None
+
+from metalog_jax.base import MetalogBoundedness, MetalogFitMethod, MetalogParameters
+from metalog_jax.copula.enums import CopulaFamily, CopulaPlotOptions
+from metalog_jax.copula.fit import fit_copula
+
+rows = np.random.default_rng(20261219).standard_normal((200, 3))
+rows[:, 1:] += rows[:, :1]
+entry = MetalogParameters(
+    boundedness=MetalogBoundedness.UNBOUNDED,
+    method=MetalogFitMethod.Feasible,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    num_terms=5,
+)
+model = fit_copula(rows, [entry] * 3, [101, 205, 330], family=CopulaFamily[sys.argv[1]])
+figure = model.plot(CopulaPlotOptions.SAMPLES)
+report = {
+    "renderer": pio.renderers.default,
+    "returned_a_figure": isinstance(figure, go.Figure),
+}
+print(json.dumps(report))
+"""
+# Plotly stores "no default renderer" as the empty string.
+_NO_RENDERER = ""
+
+
+@functools.cache
+def _wide_model(family):
+    """Fit the 12-variable model of one family once.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        MetalogCopula: A model of 12 unbounded variables with _WIDE_IDS.
+    """
+    rows = _multivariate_t_rows(_WIDE_DATA_SEED, _WIDE_NUM_ROWS, _WIDE_DIM)
+    entry = _support_params(
+        MetalogBoundedness.UNBOUNDED, MetalogFitMethod.Feasible, TermOrder.METALOG_2
+    )
+    return fit_copula(rows, [entry] * _WIDE_DIM, list(_WIDE_IDS), family=family)
+
+
+def _default_plot_settings():
+    """Return the sampling settings the samples view uses when given none.
+
+    Returns:
+        MetalogRandomVariableParameters: The jax.random source with the
+            documented seed 0, and the documented size 2,000.
+    """
+    return MetalogRandomVariableParameters(
+        prng_params=JaxUniformDistributionParameters(seed=_PlotSampling.SEED.value),
+        size=_PlotSampling.SAMPLE_SIZE.value,
+    )
+
+
+def _plot_settings(settings):
+    """Return what a named case passes to ``plot`` and to the sampling method.
+
+    Args:
+        settings: _DEFAULT_SETTINGS or _HDR_SETTINGS.
+
+    Returns:
+        tuple: The ``rv_params`` given to ``plot`` (None for the defaults) and
+            the equal settings given to the sampling method.
+    """
+    if settings == _DEFAULT_SETTINGS:
+        return None, _default_plot_settings()
+    return _hdr_rv_params(), _hdr_rv_params()
+
+
+@functools.cache
+def _samples_figure(family, scale, settings):
+    """Plot the samples of scenario 1's model once per case.
+
+    Args:
+        family: The copula family.
+        scale: The scale the samples are plotted on.
+        settings: _DEFAULT_SETTINGS or _HDR_SETTINGS.
+
+    Returns:
+        go.Figure: The figure ``plot`` returned.
+    """
+    rv_params, _ = _plot_settings(settings)
+    return _scenario_model(family).plot(_SAMPLES, scale=scale, rv_params=rv_params)
+
+
+def _sampled(model, scale, settings):
+    """Return what the model's own sampling method gives for a case.
+
+    Args:
+        model: The fitted model.
+        scale: The scale, which picks ``rvs`` or ``copula_rvs``.
+        settings: _DEFAULT_SETTINGS or _HDR_SETTINGS.
+
+    Returns:
+        np.ndarray: The (size, d) samples, every column of the model.
+    """
+    _, sampler_settings = _plot_settings(settings)
+    return np.asarray(getattr(model, _SAMPLER_OF_SCALE[scale])(sampler_settings))
+
+
+def _layout_axis(figure, trace, letter):
+    """Return the layout axis a trace is drawn on.
+
+    Args:
+        figure: The figure that holds the trace.
+        trace: A trace with cartesian axes.
+        letter: "x" for its horizontal axis, "y" for its vertical one.
+
+    Returns:
+        The layout's axis object: ``xaxis`` for the reference "x" (or none),
+            ``xaxis2`` for "x2", and so on.
+    """
+    reference = getattr(trace, f"{letter}axis") or letter
+    return figure.layout[f"{letter}axis{reference[1:]}"]
+
+
+def _domain_start(axis):
+    """Return where an axis starts on the figure, rounded for comparison.
+
+    Args:
+        axis: A layout axis.
+
+    Returns:
+        float: The start of its domain, 0 for an axis that spans the figure.
+    """
+    return round((axis.domain or _WHOLE_DOMAIN)[0], _DOMAIN_DECIMALS)
+
+
+def _panels(figure):
+    """Group a pair grid's traces by the panel they are drawn in.
+
+    Columns are numbered from the left and rows from the top, by where each
+    trace's axes sit on the figure, so this relies on the panels' places only,
+    not on the order or the names of the traces.
+
+    Args:
+        figure: A pair-grid figure.
+
+    Returns:
+        dict: The traces of each panel that has any, by (row, column).
+    """
+    placed = [
+        (
+            trace,
+            _domain_start(_layout_axis(figure, trace, "x")),
+            _domain_start(_layout_axis(figure, trace, "y")),
+        )
+        for trace in figure.data
+    ]
+    lefts = sorted({left for _, left, _ in placed})
+    bottoms = sorted({bottom for _, _, bottom in placed}, reverse=True)
+    panels = collections.defaultdict(list)
+    for trace, left, bottom in placed:
+        panels[bottoms.index(bottom), lefts.index(left)].append(trace)
+    return dict(panels)
+
+
+def _pair_panels(figure):
+    """Return the traces of each panel off the diagonal.
+
+    Args:
+        figure: A pair-grid figure.
+
+    Returns:
+        dict: The traces of each off-diagonal panel, by (row, column).
+    """
+    return {
+        (row, column): traces
+        for (row, column), traces in _panels(figure).items()
+        if row != column
+    }
+
+
+def _diagonal_panels(figure):
+    """Return the traces of each diagonal panel.
+
+    Args:
+        figure: A pair-grid figure.
+
+    Returns:
+        dict: The traces of each diagonal panel, by its position.
+    """
+    return {
+        row: traces
+        for (row, column), traces in _panels(figure).items()
+        if row == column
+    }
+
+
+def _below_diagonal(size):
+    """Return the places of the pair panels of a grid.
+
+    Args:
+        size: The number of plotted variables.
+
+    Returns:
+        list: Every (row, column) with the column before the row.
+    """
+    return [(row, column) for row in range(size) for column in range(row)]
+
+
+def _assert_points_are(test_case, figure, samples):
+    """Assert a figure's pair panels plot the given columns, bit for bit.
+
+    Panel (r, c) must hold one series of points, with column c on its
+    horizontal axis and column r on its vertical axis.
+
+    Args:
+        test_case: The running test case.
+        figure: A samples figure drawn without data.
+        samples: The (size, k) plotted columns, in plotted order.
+    """
+    pair_panels = _pair_panels(figure)
+    test_case.assertCountEqual(pair_panels, _below_diagonal(samples.shape[1]))
+    for (row, column), traces in pair_panels.items():
+        panel = f"panel ({row}, {column})"
+        test_case.assertLen(traces, 1, panel)
+        test_case.assertIsInstance(traces[0], _POINT_TRACES, panel)
+        np.testing.assert_array_equal(traces[0].x, samples[:, column], err_msg=panel)
+        np.testing.assert_array_equal(traces[0].y, samples[:, row], err_msg=panel)
+
+
+def _default_label(model, position):
+    """Return the default label of one of a model's variables.
+
+    Args:
+        model: The fitted model.
+        position: The variable's column position.
+
+    Returns:
+        str: The label, in the form ``column 3 (ID 1021)``.
+    """
+    return f"column {position} (ID {int(model.variable_ids[position])})"
+
+
+class SamplesViewScenarioTest(parameterized.TestCase):
+    """Scenarios 9 and 10: the samples of scenario 1's model, both families."""
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_one_call_shows_the_figure_once_and_returns_it(self, family):
+        """``plot(SAMPLES)`` shows a Plotly figure once and returns that figure."""
+        model = _scenario_model(family)
+
+        with mock.patch.object(go.Figure, "show", autospec=True) as show:
+            figure = model.plot(CopulaPlotOptions.SAMPLES)
+
+        self.assertIsInstance(figure, go.Figure)
+        show.assert_called_once_with(figure)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_figure_has_three_pair_panels_below_three_diagonal_panels(self, family):
+        """Each diagonal panel has a histogram and a curve; nothing sits above."""
+        figure = _samples_figure(family, CopulaPlotScale.DATA, _DEFAULT_SETTINGS)
+
+        self.assertCountEqual(_pair_panels(figure), _below_diagonal(len(_IDS)))
+        diagonal_panels = _diagonal_panels(figure)
+        self.assertCountEqual(diagonal_panels, range(len(_IDS)))
+        for position, traces in diagonal_panels.items():
+            panel = f"diagonal panel {position}"
+            self.assertLen(traces, 2, panel)
+            self.assertLen(
+                [trace for trace in traces if isinstance(trace, go.Histogram)],
+                1,
+                panel,
+            )
+            self.assertLen(
+                [trace for trace in traces if isinstance(trace, _POINT_TRACES)],
+                1,
+                panel,
+            )
+
+    @parameterized.named_parameters(*_SAMPLES_CASES)
+    def test_points_are_the_sampling_methods_output(self, family, scale, settings):
+        """The points are ``rvs``, or ``copula_rvs``, for the same settings."""
+        figure = _samples_figure(family, scale, settings)
+
+        expected = _sampled(_scenario_model(family), scale, settings)
+        _assert_points_are(self, figure, expected)
+
+    @parameterized.named_parameters(*_COPULA_SCALE_CASES)
+    def test_copula_scale_points_lie_in_the_unit_square(self, family, scale, settings):
+        """Every plotted coordinate on the copula scale is in [0, 1]."""
+        figure = _samples_figure(family, scale, settings)
+
+        pair_panels = _pair_panels(figure)
+        self.assertCountEqual(pair_panels, _below_diagonal(len(_IDS)))
+        for traces in pair_panels.values():
+            for trace in traces:
+                for coordinates in (np.asarray(trace.x), np.asarray(trace.y)):
+                    self.assertTrue(np.all((coordinates >= 0.0) & (coordinates <= 1.0)))
+
+    @parameterized.named_parameters(*_SAMPLES_CASES)
+    def test_each_histogram_holds_its_variables_samples_as_a_density(
+        self, family, scale, settings
+    ):
+        """Diagonal panel i's histogram holds column i's samples, as a density."""
+        figure = _samples_figure(family, scale, settings)
+
+        expected = _sampled(_scenario_model(family), scale, settings)
+        diagonal_panels = _diagonal_panels(figure)
+        self.assertCountEqual(diagonal_panels, range(len(_IDS)))
+        for position, traces in diagonal_panels.items():
+            panel = f"diagonal panel {position}"
+            histograms = [trace for trace in traces if isinstance(trace, go.Histogram)]
+            self.assertLen(histograms, 1, panel)
+            np.testing.assert_array_equal(
+                histograms[0].x, expected[:, position], err_msg=panel
+            )
+            self.assertEqual(histograms[0].histnorm, "probability density", panel)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_second_call_returns_an_equal_figure(self, family):
+        """Two calls with the same arguments give figures with an equal dictionary."""
+        model = _scenario_model(family)
+
+        first = model.plot(CopulaPlotOptions.SAMPLES)
+        second = model.plot(CopulaPlotOptions.SAMPLES)
+
+        self.assertIsNot(first, second)
+        np.testing.assert_equal(second.to_dict(), first.to_dict())
+
+
+class SamplesViewSelectionScenarioTest(parameterized.TestCase):
+    """Scenario 11: a 12-variable model, all of it and three of its columns."""
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_twelve_variables_fail_stating_the_limit_and_display_nothing(self, family):
+        """The error states the limit, how to choose variables and the other view."""
+        model = _wide_model(family)
+
+        with (
+            mock.patch.object(go.Figure, "show", autospec=True) as show,
+            self.assertRaises(ValueError) as caught,
+        ):
+            model.plot(CopulaPlotOptions.SAMPLES)
+
+        message = str(caught.exception)
+        self.assertNotIsInstance(caught.exception, NotImplementedError)
+        self.assertIn(f"to {_PlotPairGrid.MAX_PAIR_VARIABLES.value} variables", message)
+        self.assertIn(f"got {_WIDE_DIM}", message)
+        self.assertIn("choose them with variables", message)
+        self.assertIn("CopulaPlotOptions.DEPENDENCE", message)
+        show.assert_not_called()
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_selection_shows_the_chosen_columns_in_order(self, family):
+        """Panel (r, c) plots the c-th chosen column against the r-th."""
+        model = _wide_model(family)
+
+        figure = model.plot(CopulaPlotOptions.SAMPLES, variables=_SELECTED_VARIABLES)
+
+        expected = _sampled(model, CopulaPlotScale.DATA, _DEFAULT_SETTINGS)
+        _assert_points_are(self, figure, expected[:, list(_SELECTED_VARIABLES)])
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_selection_is_labelled_by_column_position_and_variable_id(self, family):
+        """Every axis that shows a variable is titled ``column 3 (ID 1021)``."""
+        model = _wide_model(family)
+        labels = [_default_label(model, position) for position in _SELECTED_VARIABLES]
+
+        figure = model.plot(CopulaPlotOptions.SAMPLES, variables=_SELECTED_VARIABLES)
+
+        pair_panels = _pair_panels(figure)
+        self.assertCountEqual(pair_panels, _below_diagonal(len(labels)))
+        for (row, column), traces in pair_panels.items():
+            panel = f"panel ({row}, {column})"
+            horizontal = _layout_axis(figure, traces[0], "x")
+            vertical = _layout_axis(figure, traces[0], "y")
+            self.assertEqual(horizontal.title.text, labels[column], panel)
+            self.assertEqual(vertical.title.text, labels[row], panel)
+        diagonal_panels = _diagonal_panels(figure)
+        self.assertCountEqual(diagonal_panels, range(len(labels)))
+        for position, traces in diagonal_panels.items():
+            horizontal = _layout_axis(figure, traces[0], "x")
+            self.assertEqual(
+                horizontal.title.text, labels[position], f"diagonal panel {position}"
+            )
+
+
+class SamplesViewWithoutDisplayScenarioTest(parameterized.TestCase):
+    """Scenario 12: a plain Python process with no default renderer."""
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_plain_process_with_no_renderer_gets_the_figure_back(self, family):
+        """The child sets no default renderer, plots, and reports the figure."""
+        result = subprocess.run(
+            [sys.executable, "-c", _NO_DISPLAY_SCRIPT, family.name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout.splitlines()[-1])
+        self.assertEqual(report, {"renderer": _NO_RENDERER, "returned_a_figure": True})
 
 
 if __name__ == "__main__":
