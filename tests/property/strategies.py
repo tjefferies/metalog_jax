@@ -22,9 +22,15 @@ from metalog_jax.base import (
     MetalogFitMethod,
     MetalogInputData,
     MetalogParameters,
+    MetalogRandomVariableParameters,
     SPTMetalogParameters,
 )
-from metalog_jax.copula.enums import ConditionMode, CopulaFamily
+from metalog_jax.copula.enums import (
+    ConditionMode,
+    CopulaFamily,
+    CopulaPlotOptions,
+    CopulaPlotScale,
+)
 from metalog_jax.feasibility import (
     DEFAULT_TERM_ORDER,
     TermOrder,
@@ -33,7 +39,11 @@ from metalog_jax.feasibility import (
     highest_mode,
 )
 from metalog_jax.metalog import THETA_3, Metalog, fit
-from metalog_jax.utils import DEFAULT_Y
+from metalog_jax.utils import (
+    DEFAULT_Y,
+    HDRPRNGParameters,
+    JaxUniformDistributionParameters,
+)
 
 BOUNDEDNESS = tuple(MetalogBoundedness)
 FIT_METHODS = (MetalogFitMethod.Feasible, MetalogFitMethod.OLS, MetalogFitMethod.Lasso)
@@ -75,6 +85,40 @@ CONDITION_VALUE_LEVELS = (0.1, 0.25, 0.5, 0.75, 0.9)
 # Copula-scale interval ends, at least 0.2 apart, so no condition is near the
 # 1e-300 rejection limit; 0 stands for -inf and 1 for +inf
 CONDITION_INTERVAL_LEVELS = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+
+# A copula plot compiles anew for each plot type, scale, number of plotted
+# variables, resolution, sample size and kind of random source, so each comes
+# from a short fixed list.
+COPULA_PLOT_TYPES = tuple(CopulaPlotOptions)
+# The plot types whose pair panels are drawn on a grid of cells
+COPULA_GRID_PLOT_TYPES = (
+    CopulaPlotOptions.PDF,
+    CopulaPlotOptions.CDF,
+    CopulaPlotOptions.SF,
+)
+COPULA_PLOT_SCALES = tuple(CopulaPlotScale)
+# Plotted variables in a pair grid: the fewest a grid takes, and one more, so a
+# grid has one pair panel or three
+COPULA_PLOT_VARIABLE_COUNTS = (2, 3)
+# Cells along each axis of a pair panel: the smallest allowed, and twice it. Both
+# are below the default of 32, so a grid stays cheap.
+COPULA_PLOT_RESOLUTIONS = (8, 16)
+# Samples in a samples view: two sizes in different power-of-two bands, both far
+# below the default of 2,000
+COPULA_PLOT_SAMPLE_SIZES = (64, 256)
+# Axis labels: plain, with spaces and symbols, non-ASCII, and HTML-like text
+COPULA_PLOT_LABELS = (
+    "x",
+    "price ($)",
+    "load factor",
+    "température",
+    "a < b",
+    "<b>bold</b>",
+)
+# The largest seed and HDR coordinate a plot's sampling settings are drawn with;
+# the coordinates' range is the one hdr_streams() draws from
+MAX_PLOT_SEED = 2**31 - 1
+MAX_PLOT_HDR_COORDINATE = 1_000_000
 
 
 MIRROR_BOUNDEDNESS = {
@@ -785,3 +829,90 @@ def student_t_copula_datasets(draw, dim=None, dependence=None, df=None):
         size=STUDENT_T_SAMPLE_SIZE, random_state=rng
     )
     return StudentTCopulaDataset(data=data, correlation=correlation, df=df)
+
+
+def copula_plot_types(plot_types=COPULA_PLOT_TYPES):
+    """A copula plot type from the given ones (every type by default).
+
+    Args:
+        plot_types: The CopulaPlotOptions to draw from; COPULA_GRID_PLOT_TYPES
+            gives the views drawn on a grid of cells.
+
+    Returns:
+        A strategy of CopulaPlotOptions members.
+    """
+    return st.sampled_from(plot_types)
+
+
+def copula_plot_scales():
+    """A copula plot scale from COPULA_PLOT_SCALES (shrinking prefers DATA)."""
+    return st.sampled_from(COPULA_PLOT_SCALES)
+
+
+@st.composite
+def copula_plot_variables(draw, dim, counts=COPULA_PLOT_VARIABLE_COUNTS):
+    """Distinct column positions to plot, in a drawn order.
+
+    The order is drawn too, so a selection need not be increasing.
+
+    Args:
+        draw: Hypothesis's draw function.
+        dim: Number of variables d of the model.
+        counts: The numbers of plotted variables to draw from; those above dim
+            are left out.
+
+    Returns:
+        tuple[int, ...]: The positions, each from 0 to dim - 1.
+    """
+    count = draw(st.sampled_from([count for count in counts if count <= dim]))
+    return tuple(draw(st.permutations(range(dim)))[:count])
+
+
+@st.composite
+def copula_plot_labels(draw, count):
+    """Labels for count plotted variables, or None for the default labels.
+
+    Args:
+        draw: Hypothesis's draw function.
+        count: Number of plotted variables, at most len(COPULA_PLOT_LABELS).
+
+    Returns:
+        tuple[str, ...] | None: count distinct labels from COPULA_PLOT_LABELS in
+            a drawn order, or None (which shrinking prefers).
+    """
+    if not draw(st.booleans()):
+        return None
+    return tuple(draw(st.permutations(COPULA_PLOT_LABELS))[:count])
+
+
+def copula_plot_resolutions():
+    """A pair panel's resolution from COPULA_PLOT_RESOLUTIONS."""
+    return st.sampled_from(COPULA_PLOT_RESOLUTIONS)
+
+
+@st.composite
+def copula_plot_sampling(draw):
+    """Sampling settings for a samples view, from either random source.
+
+    Args:
+        draw: Hypothesis's draw function.
+
+    Returns:
+        MetalogRandomVariableParameters: A size from COPULA_PLOT_SAMPLE_SIZES,
+            drawn from jax.random with a drawn seed (which shrinking prefers) or
+            from the HDR generator with drawn trial, entity, time and agent.
+    """
+    size = draw(st.sampled_from(COPULA_PLOT_SAMPLE_SIZES))
+    if draw(st.booleans()):
+        coordinate = st.integers(0, MAX_PLOT_HDR_COORDINATE)
+        prng_params = HDRPRNGParameters(
+            # trial starts at 1, the least HDRPRNGParameters accepts
+            trial=draw(st.integers(1, MAX_PLOT_HDR_COORDINATE)),
+            entity=draw(coordinate),
+            time=draw(coordinate),
+            agent=draw(coordinate),
+        )
+    else:
+        seed = draw(st.integers(0, MAX_PLOT_SEED))
+        prng_params = JaxUniformDistributionParameters(seed=seed)
+    return MetalogRandomVariableParameters(prng_params=prng_params, size=size)
