@@ -3,7 +3,10 @@
 
 The public enums choose a copula family, its dependence estimator, how its
 degrees of freedom are chosen and how each variable is conditioned. They are
-saved by integer value, so a member's value never changes.
+saved by integer value, so a member's value never changes. Two more public
+enums choose what a copula plot shows and on which scale. They aren't saved,
+but the single-variable plot types keep the integer values of
+``MetalogPlotOptions``.
 
 The private tuning Enums hold every numerical setting of the copula code: block
 sizes, iteration counts, grids, floors and clamps. Each is ``@unique``, so two
@@ -12,11 +15,18 @@ through ``.value``. Their values may change between releases, because saved
 files don't depend on them, except for the two floors in ``_Floors`` that load
 checks saved files against.
 
+The plot settings are split over six tuning Enums, one per concern
+(``_PlotPairGrid``, ``_PlotScenarios``, ``_PlotResolution``, ``_PlotSampling``,
+``_PlotCurve`` and ``_PlotKernel``), because three of them are 8 and a
+``@unique`` Enum can't hold two equal values.
+
 Classes:
     CopulaFamily: Copula families (EMPIRICAL_BETA, STUDENT_T).
     DependenceEstimator: Dependence estimators (EMPIRICAL_RANKS, KENDALL_TAU_B).
     DegreesOfFreedomMethod: Student-t degrees of freedom (FIXED, PROFILE_LIKELIHOOD).
     ConditionMode: How a variable is conditioned (FREE, EQUAL, INTERVAL).
+    CopulaPlotOptions: Copula plot types (PDF, CDF, SF, SAMPLES, DEPENDENCE).
+    CopulaPlotScale: The scale a copula plot is drawn on (DATA, COPULA).
 
 Example:
     >>> from metalog_jax.copula.enums import CopulaFamily
@@ -26,7 +36,8 @@ Example:
     <CopulaFamily.EMPIRICAL_BETA: 0>
 
 See Also:
-    metalog_jax.base.enums: CustomIntEnum, the base of the public enums.
+    metalog_jax.base.enums: CustomIntEnum, the base of the public enums, and
+        MetalogPlotOptions, the plot types of a single metalog.
     metalog_jax.copula: The copula package these enums configure.
 
 References:
@@ -135,6 +146,61 @@ class ConditionMode(CustomIntEnum):
     FREE = 0
     EQUAL = 1
     INTERVAL = 2
+
+
+@unique
+class CopulaPlotOptions(CustomIntEnum):
+    """Enumeration of the plot types of a copula with metalog marginals.
+
+    PDF, CDF and SF have the names and integer values of
+    ``MetalogPlotOptions.PDF``, ``.CDF`` and ``.SF``, so a single metalog's
+    plot type is converted to a copula's by its integer value. Their values
+    are written out here, not generated, so a change in either enum is seen.
+
+    Attributes:
+        PDF: The density view: each pair of variables as the probability of
+            each grid cell, and each variable's own density curve.
+        CDF: The cumulative view: each pair's joint cumulative probability,
+            and each variable's own cumulative curve.
+        SF: The survival view: each pair's joint exceedance probability, and
+            each variable's own survival curve.
+        SAMPLES: The samples view: a scatter of the model's samples for each
+            pair, and a histogram of each variable's.
+        DEPENDENCE: The dependence view: the strength of dependence between
+            every pair of variables, for any number of variables.
+
+    Example:
+        >>> CopulaPlotOptions.SAMPLES.value
+        4
+        >>> from metalog_jax.base.enums import MetalogPlotOptions
+        >>> CopulaPlotOptions.from_value(int(MetalogPlotOptions.CDF))
+        <CopulaPlotOptions.CDF: 2>
+    """
+
+    PDF = 1
+    CDF = 2
+    SF = 3
+    SAMPLES = 4
+    DEPENDENCE = 5
+
+
+@unique
+class CopulaPlotScale(CustomIntEnum):
+    """Enumeration of the scales a copula plot is drawn on.
+
+    Attributes:
+        DATA: The variables' own scales: each axis runs over its variable's
+            values, through that variable's metalog marginal.
+        COPULA: The copula scale: each axis runs over probabilities in (0, 1),
+            so the plot shows the dependence alone, without the marginals.
+
+    Example:
+        >>> CopulaPlotScale.COPULA.value
+        1
+    """
+
+    DATA = 0
+    COPULA = 1
 
 
 @unique
@@ -535,3 +601,139 @@ class _MvtCdf(Enum):
     SHIFTS = 10
     SHIFT_SEED = 0
     ERROR_MULTIPLIER = 3.0
+
+
+@unique
+class _PlotPairGrid(Enum):
+    """Limits of a copula plot's grid of pair panels.
+
+    Initial values: the change that measures a figure's size and drawing time
+    confirms each and may tighten it.
+
+    Attributes:
+        MAX_PAIR_VARIABLES: The most variables one pair grid shows, so its
+            panels stay readable. A request for more is rejected, with an
+            error that states this limit; variables are never dropped
+            silently. Initially 8.
+        WEBGL_POINTS: The number of scatter points in a whole figure above
+            which every scatter is drawn with the WebGL trace type, so a
+            large samples view stays responsive. The count is the sum over
+            the figure's scatter traces: the sample size times the number of
+            pair panels, plus the data's row count times the number of pair
+            panels when data is overlaid. Histograms and curves aren't
+            counted. Initially 20,000.
+    """
+
+    MAX_PAIR_VARIABLES = 8
+    WEBGL_POINTS = 20_000
+
+
+@unique
+class _PlotScenarios(Enum):
+    """Limits and layout of a copula plot of conditioned scenarios.
+
+    Initial values: the change that measures a figure's readability confirms
+    each and may tighten it.
+
+    Attributes:
+        MAX_SCENARIOS: The most scenarios of one model drawn in one figure,
+            so each scenario's curves can still be told apart. A larger batch
+            is rejected. Initially 8.
+        SCENARIO_COLUMNS: Panels across in a scenario's figure of curves, one
+            panel per variable; further variables go on further rows.
+            Initially 4.
+    """
+
+    MAX_SCENARIOS = 8
+    SCENARIO_COLUMNS = 4
+
+
+@unique
+class _PlotResolution(Enum):
+    """Default and allowed range of a pair panel's resolution.
+
+    The resolution is the number of cells along each axis of a pair panel; its
+    grid lines are equally spaced in probability across ``_PlotCurve.WINDOW``.
+    Initial values: the change that measures a pair grid's time and memory
+    confirms each and may tighten it.
+
+    Attributes:
+        RESOLUTION: The resolution used when the user gives none. Initially
+            32.
+        MIN_RESOLUTION: The smallest resolution a user may set; a smaller one
+            is rejected. Initially 8.
+        MAX_RESOLUTION: The largest resolution a user may set, which bounds a
+            pair grid's time and memory; a larger one is rejected. Initially
+            128.
+    """
+
+    RESOLUTION = 32
+    MIN_RESOLUTION = 8
+    MAX_RESOLUTION = 128
+
+
+@unique
+class _PlotSampling(Enum):
+    """Default sampling settings of a copula plot's samples view.
+
+    Used when the user gives no sampling settings, so the view is the same on
+    every call. Initial values: the change that measures the samples view
+    confirms each and may change it.
+
+    Attributes:
+        SAMPLE_SIZE: The default number of samples drawn and plotted.
+            Initially 2,000.
+        SEED: The default seed of the JAX random source the samples are drawn
+            from. Initially 0.
+    """
+
+    SAMPLE_SIZE = 2_000
+    SEED = 0
+
+
+@unique
+class _PlotCurve(Enum):
+    """The probabilities a copula plot's curves and pair panels cover.
+
+    Initial values: the change that measures a figure's drawing time confirms
+    each and may change it.
+
+    Attributes:
+        WINDOW: The lowest and highest probability every curve and every
+            color-mapped pair panel covers. On the variables' own scales a
+            panel runs from each variable's marginal quantile at the first to
+            its quantile at the second, and on the copula scale between the
+            two probabilities themselves, so no curve or cell reaches outside
+            a variable's support. Initially (0.001, 0.999).
+        CURVE_POINTS: The number of probabilities on a curve, equally spaced
+            across ``WINDOW`` with both ends included. A variable's own curve
+            and a scenario's conditional curve use the same points. Initially
+            201.
+    """
+
+    WINDOW = (0.001, 0.999)
+    CURVE_POINTS = 201
+
+
+@unique
+class _PlotKernel(Enum):
+    """Numerical settings of the kernels that compute a copula plot's pair grids.
+
+    Initial values: the change that measures each kernel's accuracy, time and
+    memory confirms each and may change it.
+
+    Attributes:
+        ROW_TILE: Rank rows per tile of the empirical beta pair-grid kernel,
+            which sums every pair's grid in one pass over the rows. A tile
+            holds one beta CDF per plotted variable, grid line and row, so
+            the kernel's memory doesn't grow with the number of rows.
+            Initially 4,096.
+        BVT_NODES: Gauss-Legendre nodes on each segment between neighboring
+            grid lines in the quadrature of the bivariate t CDF, which gives
+            a Student-t copula's pair panels. More nodes keep the panels
+            accurate for strongly correlated pairs, at a proportional cost.
+            Initially 16.
+    """
+
+    ROW_TILE = 4_096
+    BVT_NODES = 16
