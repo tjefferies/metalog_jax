@@ -73,10 +73,25 @@ Dependence:
 
 - ``kendall_tau_b(first, second)``: Kendall's tau-b of two columns, by
   ``scipy.stats.kendalltau``.
+
+Each variable's conditional density on the copula scale: the density of
+U_k = F_k(X_k) with respect to u in (0, 1) given a scenario's conditions, so
+X_k's own conditional density is it times the marginal's density:
+
+- ``empirical_beta_conditional_marginal_pdf(ranks, modes, lower_logit,
+  upper_logit, t)``: the mixture of ``scipy.stats.beta`` densities over the
+  rows, weighted by the other variables' conditions and truncated to an
+  ``INTERVAL`` variable's own interval.
+- ``student_t_conditional_marginal_pdf(correlation, df, modes, value_logit,
+  t)``: the univariate conditional t density at the t_nu quantile of u, over
+  the t_nu density there, with ``scipy.stats.t``.
+- ``central_difference(function, x, step)``: the numerical derivative of any
+  elementwise function, for differentiating a scenario's ``cdf``.
 """
 
 import itertools
 import math
+from collections.abc import Callable
 
 import numpy as np
 from scipy import integrate, optimize, special, stats
@@ -1363,3 +1378,202 @@ def kendall_tau_b(first: np.ndarray, second: np.ndarray) -> float:
         variant="b",
     )
     return float(result.statistic)
+
+
+def _empirical_beta_marginal_column(
+    copula: EmpiricalBetaConditionalCopula, column: int, t: np.ndarray
+) -> np.ndarray:
+    """Return one non-``EQUAL`` variable's conditional copula-scale density.
+
+    By the definition of a conditional density, with A the other variables'
+    conditions and (l, h] variable k's own interval (all of (0, 1) when k is
+    ``FREE``):
+
+        f(u | A, l < U_k <= h) = sum_i w_i beta(u; a_ik, b_ik) 1{l < u <= h}
+                                 / sum_i w_i (I_h(a_ik, b_ik) - I_l(a_ik, b_ik)),
+
+    where a_ik = R_ik, b_ik = n + 1 - R_ik, and w_i is row i's weight given A
+    alone: 1/n, times its beta density at each ``EQUAL`` value, times its beta
+    mass on each other ``INTERVAL`` variable's interval. The numerator is
+    P(U_k in du, A) and the denominator P(l < U_k <= h, A), so the w_i need no
+    normalizing: their common scale cancels.
+
+    Args:
+        copula: The conditioned copula.
+        column: The non-``EQUAL`` variable k.
+        t: Logits of the query points, shape (m,).
+
+    Returns:
+        The (m,) densities with respect to u: 0 outside (l, h] and at an
+        infinite logit.
+    """
+    a = copula._a[:, column]
+    b = copula._b[:, column]
+    lower = copula.lower_logit[column]
+    upper = copula.upper_logit[column]
+    log_weights = copula._log_weights_without(column)
+    log_total = special.logsumexp(log_weights + _log_interval_mass(a, b, lower, upper))
+    inside = np.isfinite(t) & (t > lower) & (t <= upper)
+    u = special.expit(np.where(inside, t, 0.0))[:, None]
+    log_mixture = special.logsumexp(log_weights + stats.beta.logpdf(u, a, b), axis=1)
+    return np.where(inside, np.exp(log_mixture - log_total), 0.0)
+
+
+def empirical_beta_conditional_marginal_pdf(
+    ranks: np.ndarray,
+    modes: np.ndarray,
+    lower_logit: np.ndarray,
+    upper_logit: np.ndarray,
+    t: np.ndarray,
+) -> np.ndarray:
+    """Return each variable's conditional density on the copula scale.
+
+    Column k is the density, with respect to u in (0, 1), of U_k = F_k(X_k)
+    given every condition of the scenario: the other variables' ``EQUAL``
+    values and ``INTERVAL`` intervals, and k's own interval when k is
+    ``INTERVAL``. It is the mixture over the data's rows of the
+    ``scipy.stats.beta`` densities Beta(R_ik, n + 1 - R_ik), weighted by the
+    other variables' conditions, set to 0 outside k's interval and divided by
+    the weighted mass of that interval, so it integrates to 1 over the
+    interval (over (0, 1) for a ``FREE`` variable). X_k's conditional density
+    at x is this value at logit(F_k(x)) times the marginal's density f_k(x).
+
+    Each column takes its own query points: row m, column k is variable k's
+    density at ``t[m, k]``, whatever the row's other columns hold.
+
+    Args:
+        ranks: Unpadded average ranks, shape (n, d).
+        modes: ``ConditionMode`` values, shape (d,).
+        lower_logit: Copula-scale logits of the ``EQUAL`` values and of the
+            ``INTERVAL`` lower ends, shape (d,); ignored for ``FREE``.
+        upper_logit: Copula-scale logits of the ``INTERVAL`` upper ends,
+            shape (d,); ignored for the other modes.
+        t: Copula-scale logits of the query points, t = logit(u), shape
+            (m, d).
+
+    Returns:
+        The (m, d) densities with respect to u, not their logarithms: 0
+        outside an ``INTERVAL`` variable's (lower, upper] and at an infinite
+        logit, and nan in an ``EQUAL`` variable's column, which has no
+        density.
+    """
+    copula = EmpiricalBetaConditionalCopula(ranks, modes, lower_logit, upper_logit)
+    t = np.asarray(t, dtype=np.float64)
+    densities = np.full(t.shape, np.nan)
+    for column in np.flatnonzero(copula.modes != ConditionMode.EQUAL.value):
+        densities[:, column] = _empirical_beta_marginal_column(
+            copula, column, t[:, column]
+        )
+    return densities
+
+
+def _t_quantile_at_logit(t: np.ndarray, df: float) -> np.ndarray:
+    """Return the t_nu quantile of u = sigmoid(t), from the small tail.
+
+    ``scipy.stats.t.ppf`` of u at or below 1/2, and ``isf`` of 1 - u =
+    sigmoid(-t) above it, so a u that rounds to 1 keeps its quantile.
+
+    Args:
+        t: Copula-scale logits, any shape.
+        df: The degrees of freedom nu.
+
+    Returns:
+        The quantiles, with the shape of t: -inf and +inf at infinite logits.
+    """
+    t = np.asarray(t, dtype=np.float64)
+    below = stats.t.ppf(special.expit(np.minimum(t, 0.0)), df)
+    above = stats.t.isf(special.expit(-np.maximum(t, 0.0)), df)
+    return np.where(t <= 0.0, below, above)
+
+
+def student_t_conditional_marginal_pdf(
+    correlation: np.ndarray,
+    df: float,
+    modes: np.ndarray,
+    value_logit: np.ndarray,
+    t: np.ndarray,
+) -> np.ndarray:
+    """Return each variable's conditional density on the copula scale.
+
+    Column j is the density, with respect to u in (0, 1), of U_j = F_j(X_j)
+    given the ``EQUAL`` variables' values. On the t scale q = t_nu^-1(u), a
+    free variable given the k ``EQUAL`` ones follows a univariate t with
+    nu + k degrees of freedom and the location and scale of
+    ``StudentTConditionalReference`` (Kotz & Nadarajah 2004, section 1.11).
+    Changing variables from q to u divides its ``scipy.stats.t`` density by
+    du/dq, the t_nu density at q:
+
+        c_j(u) = t_{nu + k}(q; location_j, scale_j) / t_nu(q).
+
+    X_j's conditional density at x is this value at logit(F_j(x)) times the
+    marginal's density f_j(x). With no ``EQUAL`` variable it is 1 everywhere.
+    With an ``EQUAL`` variable it isn't 1 even at zero correlation: the
+    conditional scale and degrees of freedom still depend on the condition,
+    since uncorrelated t variables aren't independent.
+
+    Each column takes its own query points: row m, column j is variable j's
+    density at ``t[m, j]``, whatever the row's other columns hold.
+
+    Args:
+        correlation: The correlation matrix P, shape (d, d), positive
+            definite.
+        df: The copula's degrees of freedom nu, positive.
+        modes: ``ConditionMode`` values, shape (d,); anything that isn't
+            ``EQUAL`` counts as free.
+        value_logit: Copula-scale logits of the ``EQUAL`` values,
+            logit(F_j(x_j)), shape (d,); ignored for the other modes.
+        t: Copula-scale logits of the query points, t = logit(u), shape
+            (m, d).
+
+    Returns:
+        The (m, d) densities with respect to u, not their logarithms: nan in
+        an ``EQUAL`` variable's column, which has no density, and at an
+        infinite logit.
+    """
+    modes = np.asarray(modes, dtype=np.int64)
+    equal = modes == ConditionMode.EQUAL.value
+    equal_logits = np.where(equal, np.asarray(value_logit, dtype=np.float64), 0.0)
+    conditional = StudentTConditionalReference(
+        correlation, df, modes, _t_quantile_at_logit(equal_logits, df)
+    )
+    t = np.asarray(t, dtype=np.float64)
+    free = conditional.free_index
+    quantiles = _t_quantile_at_logit(t[:, free], df)
+    log_conditional = stats.t.logpdf(
+        quantiles, conditional.df, conditional.location, conditional._free_scales()
+    )
+    densities = np.full(t.shape, np.nan)
+    with np.errstate(invalid="ignore"):
+        densities[:, free] = np.exp(log_conditional - stats.t.logpdf(quantiles, df))
+    return densities
+
+
+def central_difference(
+    function: Callable[[np.ndarray], np.ndarray],
+    x: np.ndarray,
+    step: float | np.ndarray,
+) -> np.ndarray:
+    """Return the central difference (f(x + h) - f(x - h)) / (2 h), elementwise.
+
+    For a function that acts on each element (or each column) separately, as
+    a scenario's ``cdf`` does, this is its derivative at every element at
+    once. Applied to ``scenario.cdf`` at values x it gives each variable's
+    conditional density on its own scale; dividing by the marginal's density
+    at x gives the density on the copula scale. The truncation error is
+    h^2 / 6 times the function's third derivative, and the rounding error
+    about the function's absolute error over h.
+
+    Args:
+        function: Maps a float64 array to an array of the same shape, each
+            output element depending only on the matching input element.
+        x: The points, any shape the function accepts.
+        step: The half-width h, in the units of x, positive: one number, or
+            an array broadcastable with x that gives each element its own.
+
+    Returns:
+        The differences, float64, with the shape of x.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    above = np.asarray(function(x + step), dtype=np.float64)
+    below = np.asarray(function(x - step), dtype=np.float64)
+    return (above - below) / (2.0 * step)

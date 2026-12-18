@@ -37,9 +37,19 @@ against a one-dimensional integral of the conditional t CDF at a df that
 isn't an integer, and against the copula's symmetries and margins.
 ``kendall_tau_b`` is checked against a hand count and a count of every pair
 of rows, with ties.
+
+``empirical_beta_conditional_marginal_pdf`` and
+``student_t_conditional_marginal_pdf``, each variable's conditional density on
+the copula scale, are checked against what defines a conditional density:
+each integrates to 1 over its support, and each is the derivative of the
+library scenario's own ``cdf``, taken by ``central_difference`` and divided by
+the marginal's density, on data with independence, positive and negative
+dependence, with ties and without. Without conditions they are the uniform
+density, 1.
 """
 
 import decimal
+import functools
 import itertools
 import math
 
@@ -54,7 +64,9 @@ from metalog_jax.base import (
     MetalogInputData,
     MetalogParameters,
 )
-from metalog_jax.copula.enums import ConditionMode
+from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
+from metalog_jax.copula.enums import ConditionMode, DegreesOfFreedomMethod
+from metalog_jax.copula.student_t import StudentTMetalogCopula
 from metalog_jax.metalog import fit
 from metalog_jax.utils import DEFAULT_Y
 from tests.unit.copula import reference
@@ -1157,6 +1169,417 @@ class KendallTauBTest(absltest.TestCase):
         self.assertAlmostEqual(
             reference.kendall_tau_b(column, -column), -1.0, delta=_TAU_ATOL
         )
+
+
+_DENSITY_SEED = 20261218
+_DENSITY_IDS = (101, 205, 330)
+_DENSITY_ROW_STREAM_ID = 999
+# Correlations of the normal data behind the ranks, and of the Student-t
+# models: independence, strong positive dependence and negative dependence.
+_DENSITY_CORRELATIONS = {
+    "independent": np.eye(_DIM),
+    "positive": np.full((_DIM, _DIM), 0.8) + 0.2 * np.eye(_DIM),
+    "negative": np.array([[1.0, -0.6, -0.5], [-0.6, 1.0, 0.2], [-0.5, 0.2, 1.0]]),
+}
+# Rounding the data to halves ties about a fifth of each column's 40 values.
+_DENSITY_TIE_GRID = 2.0
+# The empirical beta scenario: variable 0 EQUAL to its 0.4 quantile, variable 1
+# between its 0.3 and 0.8 quantiles, variable 2 FREE.
+_DENSITY_MODES = np.array([_EQUAL, _INTERVAL, _FREE])
+_DENSITY_EQUAL_PROBABILITY = 0.4
+_DENSITY_INTERVAL = (0.3, 0.8)
+# Query points as marginal probabilities, all inside the interval.
+_DENSITY_PROBABILITIES = np.array([0.35, 0.45, 0.6, 0.75])
+# The Student-t scenarios condition on a 0.7 quantile, off the median, so the
+# conditional location isn't 0.
+_T_DENSITY_EQUAL_PROBABILITY = 0.7
+_T_DENSITY_CASES = (
+    ("independent", np.eye(2), (_EQUAL, _FREE)),
+    ("positive", np.array([[1.0, 0.8], [0.8, 1.0]]), (_EQUAL, _FREE)),
+    ("negative", np.array([[1.0, -0.6], [-0.6, 1.0]]), (_EQUAL, _FREE)),
+    ("two_free", _POSITIVE_DEFINITE, (_FREE, _EQUAL, _FREE)),
+    ("two_equal", _POSITIVE_DEFINITE, (_EQUAL, _FREE, _EQUAL)),
+)
+# The central difference of a scenario's cdf: a step of 1e-5 in probability
+# (1e-5 over the marginal's density, in the variable's units) leaves a
+# truncation error of h^2 / 6 times the density's relative curvature and a
+# rounding error of the cdf's noise over h. Measured against the references
+# on these cases: at most 1.3e-8 relative for the empirical beta family and
+# 7e-10 for the Student-t, falling 9 times per 3 times smaller step as a
+# truncation error does. 1e-6 is the tolerance the library's densities are
+# held to against these references.
+_DENSITY_STEP = 1e-5
+_DENSITY_RTOL = 1e-6
+# A density's integral over its support by scipy's quad, asked for 1e-13:
+# measured within 2e-15 of 1, with quad's own error estimate up to 1e-13.
+# 1e-11 leaves room for that estimate.
+_UNIT_MASS_EPS = 1e-13
+_UNIT_MASS_ATOL = 1e-11
+# The logits between which a FREE variable's density is integrated: the mass
+# beyond +-40 is at most n e^-40 = 1.7e-16 for 40 rows' beta distributions,
+# and of order e^-40 for the t copula, whose density is bounded.
+_UNIT_MASS_LOGIT = 40.0
+# Two sums of the same beta or t densities in a different order: a few ulps of
+# each of 40 terms.
+_SAME_DENSITY_RTOL = 1e-12
+# An uncorrelated t copula conditioned on a 0.7 quantile: the density at the
+# query points is 1.049 to 1.088 (measured), so it differs from 1 by more than
+# 0.04; under independence it would be exactly 1.
+_NOT_INDEPENDENT_GAP = 0.04
+# The side of a full grid of two variables' values, 6 x 6 = 36 rows, each pair
+# of levels once: the columns are exactly independent, with ties.
+_GRID_LEVELS = 6
+
+
+_density_marginals = functools.cache(_marginals)
+
+
+def _density_ranks(name, ties):
+    """Average ranks of normal data with one of the test correlations.
+
+    Args:
+        name: A key of ``_DENSITY_CORRELATIONS``.
+        ties: Whether to round the data so that it has ties.
+
+    Returns:
+        np.ndarray: The (40, 3) ranks.
+    """
+    rng = np.random.default_rng(_DENSITY_SEED)
+    cholesky = np.linalg.cholesky(_DENSITY_CORRELATIONS[name])
+    data = rng.standard_normal((_NUM_ROWS, _DIM)) @ cholesky.T
+    if ties:
+        data = np.round(data * _DENSITY_TIE_GRID) / _DENSITY_TIE_GRID
+    return stats.rankdata(data, axis=0)
+
+
+def _beta_scenario(ranks, modes):
+    """The library's empirical beta scenario of the given ranks and modes.
+
+    Args:
+        ranks: Unpadded average ranks, (n, d).
+        modes: ``ConditionMode`` values, (d,): an EQUAL variable takes its 0.4
+            quantile and an INTERVAL one the interval between its 0.3 and 0.8
+            quantiles.
+
+    Returns:
+        EmpiricalBetaConditionalMetalogCopula: The scenario.
+    """
+    dim = ranks.shape[1]
+    marginals = _density_marginals()[:dim]
+    model = EmpiricalBetaMetalogCopula.from_ranks(
+        ranks=jnp.asarray(ranks),
+        marginals=marginals,
+        variable_ids=jnp.asarray(_DENSITY_IDS[:dim]),
+        row_stream_id=_DENSITY_ROW_STREAM_ID,
+    )
+    low, high = _DENSITY_INTERVAL
+    lower = [
+        float(marginal.ppf(_DENSITY_EQUAL_PROBABILITY if mode == _EQUAL else low))
+        for marginal, mode in zip(marginals, modes, strict=True)
+    ]
+    upper = [float(marginal.ppf(high)) for marginal in marginals]
+    return model.condition(jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper))
+
+
+def _beta_reference_pdf(scenario, t):
+    """The mixture reference at the scenario's own stored fields.
+
+    Args:
+        scenario: The library's empirical beta scenario.
+        t: Copula-scale logits, (m, d).
+
+    Returns:
+        np.ndarray: The (m, d) copula-scale densities.
+    """
+    parent = scenario.parent
+    return reference.empirical_beta_conditional_marginal_pdf(
+        np.asarray(parent.ranks)[: int(parent.num_rows)],
+        np.asarray(scenario.modes),
+        np.asarray(scenario.lower_logit),
+        np.asarray(scenario.upper_logit),
+        t,
+    )
+
+
+def _t_scenario(correlation, modes):
+    """The library's Student-t scenario, with nu = 4 and the given modes.
+
+    Args:
+        correlation: The (d, d) correlation matrix.
+        modes: ``ConditionMode`` values, (d,): an EQUAL variable takes its 0.7
+            quantile.
+
+    Returns:
+        StudentTConditionalMetalogCopula: The scenario.
+    """
+    dim = len(modes)
+    marginals = _density_marginals()[:dim]
+    model = StudentTMetalogCopula.from_correlation(
+        correlation=jnp.asarray(correlation),
+        df=_T_DF,
+        df_method=DegreesOfFreedomMethod.FIXED,
+        projected=False,
+        marginals=marginals,
+        variable_ids=_DENSITY_IDS[:dim],
+    )
+    lower = [
+        float(marginal.ppf(_T_DENSITY_EQUAL_PROBABILITY)) for marginal in marginals
+    ]
+    return model.condition(
+        jnp.asarray(modes), jnp.asarray(lower), jnp.zeros(dim, dtype=jnp.float64)
+    )
+
+
+def _value_logits(scenario, x):
+    """Each column's copula-scale logit, logit(F_j(x_j)), from the marginals.
+
+    Args:
+        scenario: A library scenario.
+        x: Values, (m, d).
+
+    Returns:
+        np.ndarray: The (m, d) logits.
+    """
+    return np.column_stack(
+        [
+            np.asarray(marginal._cdf_logit(jnp.asarray(x[:, column])))
+            for column, marginal in enumerate(scenario.parent.marginals)
+        ]
+    )
+
+
+def _t_reference_pdf(scenario, t):
+    """The conditional t reference at the scenario's own stored fields.
+
+    Args:
+        scenario: The library's Student-t scenario.
+        t: Copula-scale logits, (m, d).
+
+    Returns:
+        np.ndarray: The (m, d) copula-scale densities.
+    """
+    parent = scenario.parent
+    lower = np.asarray(scenario.lower, dtype=np.float64)
+    return reference.student_t_conditional_marginal_pdf(
+        np.asarray(parent.correlation),
+        float(parent.df),
+        np.asarray(scenario.modes),
+        _value_logits(scenario, lower[None, :])[0],
+        t,
+    )
+
+
+def _query_values(scenario):
+    """Each variable's values at the query probabilities, with their densities.
+
+    Args:
+        scenario: A library scenario.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: The (4, d) values x and the marginals'
+        densities f_j(x_j) at them, from the public ``ppf`` and ``pdf``.
+    """
+    p = jnp.asarray(_DENSITY_PROBABILITIES)
+    marginals = scenario.parent.marginals
+    values = np.column_stack([np.asarray(marginal.ppf(p)) for marginal in marginals])
+    densities = np.column_stack([np.asarray(marginal.pdf(p)) for marginal in marginals])
+    return values, densities
+
+
+def _cdf_difference(scenario, x, marginal_density):
+    """Each variable's copula-scale conditional density from the scenario's cdf.
+
+    The central difference of ``scenario.cdf`` is the density on the
+    variable's own scale, f(x) = c(F_j(x)) f_j(x); dividing by the marginal's
+    density f_j(x) gives c. The step is ``_DENSITY_STEP`` in probability.
+
+    Args:
+        scenario: A library scenario.
+        x: Values, (m, d).
+        marginal_density: The marginals' densities at x, (m, d).
+
+    Returns:
+        np.ndarray: The (m, d) densities with respect to u.
+    """
+
+    def cdf(values):
+        return np.asarray(scenario.cdf(jnp.asarray(values)))
+
+    slopes = reference.central_difference(cdf, x, _DENSITY_STEP / marginal_density)
+    return slopes / marginal_density
+
+
+def _unit_mass(density, column, limits):
+    """The integral over u of one column of a copula-scale density.
+
+    Integrated over the logit t, with du = u (1 - u) dt, so both tails are
+    resolved.
+
+    Args:
+        density: Maps (1, d) logits to (1, d) densities with respect to u.
+        column: The variable integrated.
+        limits: The logits integrated between, a pair.
+
+    Returns:
+        float: The integral.
+    """
+    dim = len(_DENSITY_IDS)
+
+    def integrand(t):
+        point = np.zeros((1, dim))
+        point[0, column] = t
+        return density(point)[0, column] * special.expit(t) * special.expit(-t)
+
+    value, _ = integrate.quad(
+        integrand, *limits, epsabs=_UNIT_MASS_EPS, epsrel=_UNIT_MASS_EPS, limit=200
+    )
+    return value
+
+
+def _dependence_cases():
+    """Named (dependence, ties) cases for the empirical beta densities.
+
+    Returns:
+        list[tuple]: One (name, dependence, ties) entry per combination.
+    """
+    return [
+        (f"{name}_{'ties' if ties else 'no_ties'}", name, ties)
+        for name in _DENSITY_CORRELATIONS
+        for ties in (False, True)
+    ]
+
+
+class EmpiricalBetaMarginalDensityTest(parameterized.TestCase):
+    """The beta mixture is each variable's conditional density."""
+
+    @parameterized.named_parameters(*_dependence_cases())
+    def test_integrates_to_one(self, dependence, ties):
+        """An INTERVAL variable's density has mass 1 on its interval, a FREE one's on (0, 1)."""
+        scenario = _beta_scenario(_density_ranks(dependence, ties), _DENSITY_MODES)
+        interval = (float(scenario.lower_logit[1]), float(scenario.upper_logit[1]))
+        whole = (-_UNIT_MASS_LOGIT, _UNIT_MASS_LOGIT)
+        for column, limits in ((1, interval), (2, whole)):
+            mass = _unit_mass(
+                functools.partial(_beta_reference_pdf, scenario), column, limits
+            )
+            self.assertAlmostEqual(mass, 1.0, delta=_UNIT_MASS_ATOL)
+
+    @parameterized.named_parameters(*_dependence_cases())
+    def test_is_the_derivative_of_the_scenario_cdf(self, dependence, ties):
+        """INTERVAL and FREE columns match the central difference of ``cdf``."""
+        scenario = _beta_scenario(_density_ranks(dependence, ties), _DENSITY_MODES)
+        x, marginal_density = _query_values(scenario)
+        mixture = _beta_reference_pdf(scenario, _value_logits(scenario, x))
+        difference = _cdf_difference(scenario, x, marginal_density)
+        np.testing.assert_allclose(
+            mixture[:, 1:], difference[:, 1:], rtol=_DENSITY_RTOL
+        )
+
+    def test_equal_has_no_density_and_an_interval_none_outside(self):
+        """An EQUAL column is nan, and an INTERVAL column 0 off (lower, upper]."""
+        scenario = _beta_scenario(_density_ranks("positive", True), _DENSITY_MODES)
+        lower = float(scenario.lower_logit[1])
+        upper = float(scenario.upper_logit[1])
+        t = np.zeros((6, _DIM))
+        t[:, 1] = [lower - 1.0, lower, upper, upper + 1.0, -np.inf, np.inf]
+        density = _beta_reference_pdf(scenario, t)
+        self.assertTrue(np.all(np.isnan(density[:, 0])))
+        np.testing.assert_array_equal(density[[0, 1, 3, 4, 5], 1], 0.0)
+        self.assertGreater(density[2, 1], 0.0)
+
+    def test_is_uniform_without_conditions_or_ties(self):
+        """With every mode FREE and no ties, each margin's density is 1."""
+        t = _query_logits()
+        density = reference.empirical_beta_conditional_marginal_pdf(
+            _density_ranks("positive", False),
+            np.full(_DIM, _FREE),
+            np.zeros(_DIM),
+            np.zeros(_DIM),
+            t,
+        )
+        np.testing.assert_allclose(density, 1.0, rtol=_SAME_DENSITY_RTOL)
+
+    @parameterized.named_parameters(("equal", _EQUAL), ("interval", _INTERVAL))
+    def test_independent_columns_ignore_the_condition(self, mode):
+        """On a full grid of two variables, conditioning on one changes nothing."""
+        levels = np.arange(_GRID_LEVELS, dtype=np.float64)
+        first, second = np.meshgrid(levels, levels, indexing="ij")
+        ranks = stats.rankdata(np.column_stack([first.ravel(), second.ravel()]), axis=0)
+        t = np.column_stack([np.zeros_like(_LOGITS), _LOGITS])
+        conditioned = reference.empirical_beta_conditional_marginal_pdf(
+            ranks,
+            np.array([mode, _FREE]),
+            np.array([-0.5, 0.0]),
+            np.array([1.5, 0.0]),
+            t,
+        )
+        unconditioned = reference.empirical_beta_conditional_marginal_pdf(
+            ranks, np.array([_FREE, _FREE]), np.zeros(2), np.zeros(2), t
+        )
+        np.testing.assert_allclose(
+            conditioned[:, 1], unconditioned[:, 1], rtol=_SAME_DENSITY_RTOL
+        )
+
+
+class StudentTMarginalDensityTest(parameterized.TestCase):
+    """The conditional t over the t_nu density is each variable's conditional density."""
+
+    @parameterized.named_parameters(*_T_DENSITY_CASES)
+    def test_integrates_to_one(self, correlation, modes):
+        """Every free variable's density has mass 1 on (0, 1)."""
+        scenario = _t_scenario(correlation, modes)
+        for column in np.flatnonzero(np.asarray(modes) != _EQUAL):
+            mass = _unit_mass(
+                functools.partial(_t_reference_pdf, scenario),
+                column,
+                (-_UNIT_MASS_LOGIT, _UNIT_MASS_LOGIT),
+            )
+            self.assertAlmostEqual(mass, 1.0, delta=_UNIT_MASS_ATOL)
+
+    @parameterized.named_parameters(*_T_DENSITY_CASES)
+    def test_is_the_derivative_of_the_scenario_cdf(self, correlation, modes):
+        """Free columns match the central difference of ``cdf``; EQUAL ones are nan."""
+        scenario = _t_scenario(correlation, modes)
+        x, marginal_density = _query_values(scenario)
+        conditional = _t_reference_pdf(scenario, _value_logits(scenario, x))
+        difference = _cdf_difference(scenario, x, marginal_density)
+        free = np.asarray(modes) != _EQUAL
+        np.testing.assert_allclose(
+            conditional[:, free], difference[:, free], rtol=_DENSITY_RTOL
+        )
+        self.assertTrue(np.all(np.isnan(conditional[:, ~free])))
+
+    def test_is_uniform_without_conditions(self):
+        """With every mode FREE each margin's density is 1, whatever the correlation."""
+        density = reference.student_t_conditional_marginal_pdf(
+            _POSITIVE_DEFINITE,
+            _T_DF,
+            np.full(_DIM, _FREE),
+            np.zeros(_DIM),
+            _query_logits(),
+        )
+        np.testing.assert_allclose(density, 1.0, rtol=_SAME_DENSITY_RTOL)
+
+    def test_uncorrelated_is_not_independent(self):
+        """At zero correlation and finite nu, a condition still moves the density off 1."""
+        scenario = _t_scenario(np.eye(2), (_EQUAL, _FREE))
+        x, _ = _query_values(scenario)
+        density = _t_reference_pdf(scenario, _value_logits(scenario, x))[:, 1]
+        self.assertGreater(np.min(np.abs(density - 1.0)), _NOT_INDEPENDENT_GAP)
+
+
+class CentralDifferenceTest(absltest.TestCase):
+    """The central difference is exact for a quadratic."""
+
+    def test_differentiates_a_quadratic_with_one_step_or_many(self):
+        """(x^2)' = 2 x for any step, with no truncation error."""
+        x = np.array([[0.5, -1.25], [2.0, 3.0]])
+        steps = np.array([[0.25, 0.5], [0.125, 1.0]])
+        for step in (0.5, steps):
+            # x, the steps and every square are exact binary fractions.
+            np.testing.assert_array_equal(
+                reference.central_difference(np.square, x, step), 2.0 * x
+            )
 
 
 if __name__ == "__main__":
