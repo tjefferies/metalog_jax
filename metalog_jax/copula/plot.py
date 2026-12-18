@@ -59,6 +59,19 @@ diagonal panel show. The dependence view reads ``_DEPENDENCE_VALUES`` by
 family. The plotted columns are always chosen on the host or passed as traced
 values, so a new selection compiles nothing.
 
+A scenario's density, cumulative and survival views share one builder too,
+which ``_SCENARIO_VIEW_PARTS`` parts by plot type. A variable's conditional
+curve is the scenario's quantiles at the curve's probabilities, from one call
+of ``scenario.ppf`` for every variable. Its cumulative heights are those
+probabilities, its survival heights one minus them, and its densities the
+scenario's own conditional density kernel plus the marginal's log density at
+the same logits. The marks come from the scenario's stored conditions. A batch
+of scenarios is split on the host, each leaf indexed with NumPy, and each
+scenario is drawn by the path of a single one, so a new number of scenarios
+compiles nothing. A scenario's samples view draws its plotted variables that
+aren't ``EQUAL``, from the scenario's own samples, with their conditional
+densities on the diagonal.
+
 Classes:
     PlotRequest: The validated arguments of one plot.
 
@@ -72,6 +85,7 @@ Functions:
     _is_constant_along_leading_axis: Whether a leaf repeats one value (private).
     _scenario_count: The number of scenarios of a batch, None for one (private).
     _check_scenario_batch: Check a batch's size and its plot type (private).
+    _member: One member of a batch, taken on the host (private).
     _first_member: The first member of a batch (private).
     _check_fitted: Check each marginal's fit by its own check (private).
     _as_tuple: A sequence argument as a tuple (private).
@@ -113,6 +127,20 @@ Functions:
     _empirical_beta_tau: Kendall's tau-b of the plotted rank columns (private).
     _student_t_tau: Kendall's tau the stored correlation implies (private).
     _dependence_view: The dependence view of a joint model (private).
+    _scenario_members: The scenarios of a batch, taken on the host (private).
+    _conditional_quantiles: Every variable's conditional quantiles (private).
+    _conditional_densities: Each variable's conditional density (private).
+    _conditional_density_curves: Each variable's density curve (private).
+    _conditional_cumulative_curves: Each variable's cumulative curve (private).
+    _conditional_survival_curves: Each variable's survival curve (private).
+    _density_heights: The densities of curves (private).
+    _cumulative_heights: The cumulative probabilities along curves (private).
+    _survival_heights: The survival probabilities along curves (private).
+    _stored_conditions: A scenario's conditions on the plotted variables (private).
+    _legend_names: The scenarios' legend names (private).
+    _scenario_curve_view: A scenario's density, cumulative or survival view (private).
+    _fixed_variables: Every EQUAL variable with its label and value (private).
+    _scenario_samples_view: The samples view of a scenario (private).
     _show_view: Build the requested view, show it and return it (private).
 
 Example:
@@ -134,6 +162,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, Final, NamedTuple
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import plotly.graph_objects as go
 from flax import struct
@@ -434,20 +463,41 @@ def _check_scenario_batch(count: int | None, plot_type: CopulaPlotOptions) -> No
         )
 
 
+def _member(tree: Any, position: int) -> Any:
+    """Return one member of a batch: every leaf at one index, taken on the host.
+
+    Each leaf is indexed with NumPy and put back on the device, so a batch of
+    any size, and any position in it, compiles nothing. Indexing a JAX array
+    directly would compile an indexing operation for each new batch size.
+
+    Args:
+        tree: A concrete pytree whose leaves share a leading batch axis.
+        position: The member's index along that axis.
+
+    Returns:
+        Any: The pytree without the batch axis, with JAX arrays as leaves.
+
+    Example:
+        >>> _member({"a": np.asarray([[1.0, 2.0], [3.0, 4.0]])}, 1)
+        {'a': Array([3., 4.], dtype=float64)}
+    """
+    return jax.tree.map(lambda leaf: jnp.asarray(np.asarray(leaf)[position]), tree)
+
+
 def _first_member(tree: Any) -> Any:
     """Return the first member of a batch: every leaf at index 0.
 
     Args:
-        tree: A pytree whose leaves share a leading batch axis.
+        tree: A concrete pytree whose leaves share a leading batch axis.
 
     Returns:
-        Any: The pytree without the batch axis.
+        Any: The pytree without the batch axis, taken as ``_member`` takes it.
 
     Example:
-        >>> _first_member({"a": np.asarray([[1, 2], [3, 4]])})
-        {'a': array([1, 2])}
+        >>> _first_member({"a": np.asarray([[1.0, 2.0], [3.0, 4.0]])})
+        {'a': Array([1., 2.], dtype=float64)}
     """
-    return jax.tree.map(lambda leaf: leaf[0], tree)
+    return _member(tree, 0)
 
 
 def _check_fitted(model: MetalogCopula) -> None:
@@ -1615,6 +1665,366 @@ def _dependence_view(model: MetalogCopula, request: PlotRequest) -> go.Figure:
     )
 
 
+class _Conditions(NamedTuple):
+    """A scenario's stored conditions on the plotted variables, on the host.
+
+    Attributes:
+        modes: The (k,) ``ConditionMode`` values.
+        lower: The (k,) ``EQUAL`` values and ``INTERVAL`` lower ends.
+        upper: The (k,) ``INTERVAL`` upper ends.
+    """
+
+    modes: np.ndarray
+    lower: np.ndarray
+    upper: np.ndarray
+
+
+class _ScenarioViewParts(NamedTuple):
+    """What one of a scenario's curve views draws for a variable.
+
+    Attributes:
+        marginal: Gives the heights of the marginal's curves from them.
+        conditional: Gives one scenario's curves of the plotted variables.
+    """
+
+    marginal: Callable[[_Curves], np.ndarray]
+    conditional: Callable[[ConditionalMetalogCopula, tuple[int, ...]], _Diagonal]
+
+
+def _scenario_members(
+    scenario: ConditionalMetalogCopula,
+) -> tuple[ConditionalMetalogCopula, ...]:
+    """Return the scenarios of a batch, each taken on the host, or the one given.
+
+    Args:
+        scenario: One concrete scenario, or a batch of scenarios of one model.
+
+    Returns:
+        tuple[ConditionalMetalogCopula, ...]: The scenario itself, or each
+        scenario of the batch in order, as ``_member`` takes it.
+    """
+    shape = np.shape(scenario.modes)
+    if len(shape) == _SCENARIO_NDIM:
+        return (scenario,)
+    return tuple(_member(scenario, position) for position in range(shape[0]))
+
+
+def _conditional_quantiles(scenario: ConditionalMetalogCopula) -> jax.Array:
+    """Return every variable's conditional quantiles along a curve, in one call.
+
+    Args:
+        scenario: One concrete scenario.
+
+    Returns:
+        jax.Array: The (P, d) values of ``scenario.ppf`` at the curve's
+        probabilities, the same in every column.
+    """
+    p = _curve_probabilities()
+    return scenario.ppf(np.tile(p[:, None], (1, scenario.parent.dim)))
+
+
+def _conditional_densities(
+    scenario: ConditionalMetalogCopula,
+    quantiles: jax.Array,
+    variables: tuple[int, ...],
+) -> np.ndarray:
+    """Return each plotted variable's own conditional density at its quantiles.
+
+    The scenario's kernel gives each variable's log density on the copula
+    scale, and the marginal's log density at the same logit turns it into the
+    density on the variable's own scale.
+
+    Args:
+        scenario: One concrete scenario.
+        quantiles: The (P, d) values of ``_conditional_quantiles``.
+        variables: The plotted column positions.
+
+    Returns:
+        np.ndarray: The (k, P) densities, in the order of ``variables``.
+    """
+    marginals = scenario.parent.marginals
+    logits = scenario.parent._marginal_logits(quantiles)
+    log_copula = np.asarray(scenario._conditional_marginal_logpdf_logits(logits))
+    logits = np.asarray(logits)
+    log_densities = [
+        log_copula[:, position]
+        + np.asarray(marginals[position]._logpdf_logit(logits[:, position]))
+        for position in variables
+    ]
+    return np.exp(np.stack(log_densities))
+
+
+def _conditional_density_curves(
+    scenario: ConditionalMetalogCopula, variables: tuple[int, ...]
+) -> _Diagonal:
+    """Return each plotted variable's conditional density curve.
+
+    Args:
+        scenario: One concrete scenario.
+        variables: The plotted column positions.
+
+    Returns:
+        _Diagonal: The conditional quantiles and the densities at them.
+    """
+    quantiles = _conditional_quantiles(scenario)
+    return _Diagonal(
+        x=_columns(quantiles, variables).T,
+        y=_conditional_densities(scenario, quantiles, variables),
+    )
+
+
+def _conditional_cumulative_curves(
+    scenario: ConditionalMetalogCopula, variables: tuple[int, ...]
+) -> _Diagonal:
+    """Return each plotted variable's conditional cumulative curve.
+
+    The conditional quantile at p has cumulative probability p, so the
+    heights are the probabilities themselves and need no second solve.
+
+    Args:
+        scenario: One concrete scenario.
+        variables: The plotted column positions.
+
+    Returns:
+        _Diagonal: The conditional quantiles and their probabilities.
+    """
+    x = _columns(_conditional_quantiles(scenario), variables).T
+    return _Diagonal(x=x, y=np.tile(_curve_probabilities(), (len(variables), 1)))
+
+
+def _conditional_survival_curves(
+    scenario: ConditionalMetalogCopula, variables: tuple[int, ...]
+) -> _Diagonal:
+    """Return each plotted variable's conditional survival curve.
+
+    Args:
+        scenario: One concrete scenario.
+        variables: The plotted column positions.
+
+    Returns:
+        _Diagonal: The conditional quantiles, and one minus their
+        probabilities.
+    """
+    cumulative = _conditional_cumulative_curves(scenario, variables)
+    return _Diagonal(x=cumulative.x, y=1.0 - cumulative.y)
+
+
+def _density_heights(curves: _Curves) -> np.ndarray:
+    """Return the densities of curves.
+
+    Args:
+        curves: One curve per plotted variable.
+
+    Returns:
+        np.ndarray: The (k, P) densities.
+    """
+    return curves.density
+
+
+def _cumulative_heights(curves: _Curves) -> np.ndarray:
+    """Return the cumulative probabilities along curves at quantiles.
+
+    Args:
+        curves: One curve per plotted variable, at quantiles of ``curves.p``.
+
+    Returns:
+        np.ndarray: The (k, P) probabilities, ``curves.p`` on every row.
+    """
+    return np.tile(curves.p, (len(curves.x), 1))
+
+
+def _survival_heights(curves: _Curves) -> np.ndarray:
+    """Return the survival probabilities along curves at quantiles.
+
+    Args:
+        curves: One curve per plotted variable, at quantiles of ``curves.p``.
+
+    Returns:
+        np.ndarray: The (k, P) probabilities, one minus ``curves.p``.
+    """
+    return 1.0 - _cumulative_heights(curves)
+
+
+# What the marginal's and a scenario's curves show, by scenario curve view.
+_SCENARIO_VIEW_PARTS: Final[dict[CopulaPlotOptions, _ScenarioViewParts]] = {
+    CopulaPlotOptions.PDF: _ScenarioViewParts(
+        _density_heights, _conditional_density_curves
+    ),
+    CopulaPlotOptions.CDF: _ScenarioViewParts(
+        _cumulative_heights, _conditional_cumulative_curves
+    ),
+    CopulaPlotOptions.SF: _ScenarioViewParts(
+        _survival_heights, _conditional_survival_curves
+    ),
+}
+
+
+def _stored_conditions(
+    scenario: ConditionalMetalogCopula, variables: tuple[int, ...]
+) -> _Conditions:
+    """Return a scenario's stored conditions on the plotted variables.
+
+    Args:
+        scenario: One concrete scenario.
+        variables: The plotted column positions.
+
+    Returns:
+        _Conditions: The modes and both ends as stored, in the order of
+        ``variables``.
+    """
+    columns = list(variables)
+    return _Conditions(
+        modes=np.asarray(scenario.modes)[columns],
+        lower=np.asarray(scenario.lower)[columns],
+        upper=np.asarray(scenario.upper)[columns],
+    )
+
+
+def _legend_names(
+    scenario: ConditionalMetalogCopula, request: PlotRequest
+) -> tuple[str, ...] | None:
+    """Return the scenarios' legend names, or None for a single scenario.
+
+    Args:
+        scenario: One concrete scenario, or a batch of scenarios of one model.
+        request: The validated request.
+
+    Returns:
+        tuple[str, ...] | None: The request's scenario labels for a batch;
+        None for a single scenario, which the figure names itself.
+    """
+    if np.ndim(scenario.modes) == _SCENARIO_NDIM:
+        return None
+    return request.scenario_labels
+
+
+def _scenario_curve_view(
+    scenario: ConditionalMetalogCopula, request: PlotRequest
+) -> go.Figure:
+    """Build the density, cumulative or survival view of a scenario or a batch.
+
+    Each scenario of a batch is drawn by the path of a single scenario, so it
+    looks as it does alone. The marginal's curves are drawn once, and each
+    scenario's marks come from its stored conditions.
+
+    Args:
+        scenario: One concrete scenario, or a batch of scenarios of one model.
+        request: The validated request, for ``PDF``, ``CDF`` or ``SF``.
+
+    Returns:
+        go.Figure: The finished figure, not displayed.
+
+    Example:
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.copula.fit import fit_copula
+        >>> rng = np.random.default_rng(0)
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.Feasible,
+        ...     lower_bound=0.0, upper_bound=0.0, num_terms=5
+        ... )
+        >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
+        >>> modes = (ConditionMode.EQUAL.value, ConditionMode.FREE.value)
+        >>> scenario = model.condition(modes, (0.3, 0.0), (0.0, 0.0))
+        >>> request = PlotRequest(
+        ...     option=CopulaPlotOptions.CDF,
+        ...     scale=CopulaPlotScale.DATA,
+        ...     variables=(0, 1),
+        ...     labels=("cost", "weeks"),
+        ...     resolution=_PlotResolution.RESOLUTION.value,
+        ...     rv_params=MetalogRandomVariableParameters(
+        ...         prng_params=JaxUniformDistributionParameters(seed=0), size=50
+        ...     ),
+        ...     data=None,
+        ...     scenario_labels=("scenario 0",),
+        ... )
+        >>> figure = _scenario_curve_view(scenario, request)
+        >>> [trace.name for trace in figure.data]
+        ['marginal', 'conditional', 'marginal', 'conditional']
+    """
+    parts = _SCENARIO_VIEW_PARTS[request.option]
+    members = _scenario_members(scenario)
+    parent = members[0].parent
+    marginal = _marginal_curves(parent, request.variables)
+    curves = [parts.conditional(member, request.variables) for member in members]
+    conditions = [_stored_conditions(member, request.variables) for member in members]
+    return _figures.scenario_curves(
+        view=request.option,
+        marginal_x=marginal.x,
+        marginal_y=parts.marginal(marginal),
+        conditional_x=np.stack([curve.x for curve in curves]),
+        conditional_y=np.stack([curve.y for curve in curves]),
+        modes=np.stack([condition.modes for condition in conditions]),
+        lower=np.stack([condition.lower for condition in conditions]),
+        upper=np.stack([condition.upper for condition in conditions]),
+        labels=request.labels,
+        family=parent.family,
+        scenario_labels=_legend_names(scenario, request),
+    )
+
+
+def _fixed_variables(
+    scenario: ConditionalMetalogCopula, request: PlotRequest
+) -> tuple[tuple[str, float], ...]:
+    """Return every ``EQUAL`` variable of a scenario with its label and value.
+
+    Args:
+        scenario: One concrete scenario.
+        request: The validated request.
+
+    Returns:
+        tuple[tuple[str, float], ...]: One (label, value) pair per ``EQUAL``
+        variable, plotted or not, in column order. A plotted variable has its
+        label in the request; any other its default label.
+    """
+    parent = scenario.parent
+    given = dict(zip(request.variables, request.labels, strict=True))
+    defaults = _labels(parent, tuple(range(parent.dim)), None)
+    values = np.asarray(scenario.lower)
+    equal = np.asarray(scenario.modes) == ConditionMode.EQUAL.value
+    return tuple(
+        (given.get(position, defaults[position]), float(values[position]))
+        for position in map(int, np.flatnonzero(equal))
+    )
+
+
+def _scenario_samples_view(
+    scenario: ConditionalMetalogCopula, request: PlotRequest
+) -> go.Figure:
+    """Build the samples view of a scenario: a pair grid of its free variables.
+
+    The grid shows the plotted variables that aren't ``EQUAL``, in the order
+    of the selection: their columns of the scenario's own samples, and on each
+    diagonal the variable's conditional density, on the points of its density
+    curve. The title states every ``EQUAL`` variable at its value.
+
+    Args:
+        scenario: One concrete scenario.
+        request: The validated request, for ``SAMPLES``.
+
+    Returns:
+        go.Figure: The finished figure, not displayed.
+    """
+    modes = np.asarray(scenario.modes)
+    free = tuple(
+        (position, label)
+        for position, label in zip(request.variables, request.labels, strict=True)
+        if modes[position] != ConditionMode.EQUAL.value
+    )
+    variables = tuple(position for position, _ in free)
+    curves = _conditional_density_curves(scenario, variables)
+    return _figures.samples_pair_grid(
+        samples=_columns(scenario.rvs(request.rv_params), variables),
+        curve_x=curves.x,
+        curve_density=curves.y,
+        labels=[label for _, label in free],
+        family=scenario.parent.family,
+        scale=request.scale,
+        fixed=_fixed_variables(scenario, request),
+    )
+
+
 # The builders of the views that exist, by plot type. A builder takes the model
 # (or the scenario) and its validated request, and returns the finished figure.
 # A plot type that isn't a key raises NotImplementedError in ``_show_view``.
@@ -1627,7 +2037,12 @@ _MODEL_VIEWS: dict[CopulaPlotOptions, _ModelView] = {
     CopulaPlotOptions.SF: _grid_view,
     CopulaPlotOptions.DEPENDENCE: _dependence_view,
 }
-_SCENARIO_VIEWS: dict[CopulaPlotOptions, _ScenarioView] = {}
+_SCENARIO_VIEWS: dict[CopulaPlotOptions, _ScenarioView] = {
+    CopulaPlotOptions.SAMPLES: _scenario_samples_view,
+    CopulaPlotOptions.PDF: _scenario_curve_view,
+    CopulaPlotOptions.CDF: _scenario_curve_view,
+    CopulaPlotOptions.SF: _scenario_curve_view,
+}
 
 
 def _show_view(
@@ -1865,6 +2280,63 @@ def plot_scenario(
     unless the whole figure was built. When a call breaks several rules, which
     one the error names isn't promised.
 
+    ``PDF``, ``CDF`` and ``SF`` give one panel per plotted variable, in the
+    order of ``variables``, 4 panels across (``_PlotScenarios.SCENARIO_COLUMNS``)
+    and with no limit on the number of variables. Every panel holds the
+    marginal's curve, solid gray, from its 0.001 quantile to its 0.999
+    quantile (``_PlotCurve.WINDOW``), and then the scenario's content, which
+    depends on the variable's mode:
+
+    - ``FREE``: the conditional curve.
+    - ``INTERVAL``: the conditional curve, and a vertical mark at each finite
+      end of the interval.
+    - ``EQUAL``: a vertical mark at the value and no curve, since the value is
+      known; the panel's range includes the value.
+
+    A conditional curve is drawn at the scenario's quantiles of 201
+    probabilities (``_PlotCurve.CURVE_POINTS``) from 0.001 to 0.999, all
+    variables in one call of ``scenario.ppf``. ``CDF`` draws those
+    probabilities, ``SF`` one minus them, and ``PDF`` the variable's own
+    conditional density there, given every condition. A mark is a line with
+    its own hover text, in its scenario's color and dash style. The plotted
+    cumulative probabilities are within an absolute 1e-10 of the scenario's
+    own ``cdf`` at the plotted values, and the densities within a relative
+    1e-6 of the exact conditional density. Where the copula itself is only
+    best-effort, for an interval whose probability is below 1e-12, the curves
+    are still drawn and stay valid (finite, rising, a density not negative
+    and a probability in [0, 1]), but those accuracies aren't promised.
+
+    A batch of scenarios of one model, from ``condition`` with (K, d) arrays,
+    is drawn in one figure for ``PDF``, ``CDF`` and ``SF``, at most 8
+    scenarios (``_PlotScenarios.MAX_SCENARIOS``); a larger batch, or a batch
+    with ``SAMPLES``, is rejected. Each panel holds the marginal's curve once
+    and each scenario's content, drawn exactly as when that scenario is
+    plotted alone. Each scenario has its own color and dash style, set by its
+    position in the batch, and one legend entry that shows and hides all its
+    lines, named by ``scenario_labels`` or ``scenario 0`` onwards. A single
+    scenario is named ``conditional``.
+
+    ``SAMPLES`` gives a pair grid of the plotted variables that aren't
+    ``EQUAL``, in the order of ``variables``: their columns of the scenario's
+    own samples ``scenario.rvs(rv_params)``, 2,000 from the JAX random source
+    with seed 0 by default. At most 8 such variables
+    (``_PlotPairGrid.MAX_PAIR_VARIABLES``) are drawn, and one gives a single
+    panel. Each diagonal panel is a histogram of the variable's samples under
+    its conditional density, on the points of its ``PDF`` curve. The title
+    states every ``EQUAL`` variable of the scenario, in column order, whether
+    or not ``variables`` names it, as ``label = value`` with the value to 6
+    significant digits, for example ``column 0 (ID 101) = 14``. A variable
+    that ``variables`` names has the label given for it; any other its
+    default label.
+
+    The first figure of a kind compiles its computations, and a later one
+    reuses them. A batch of another number of scenarios, new condition
+    values, or another pattern of modes compiles nothing anew; for
+    ``SAMPLES``, another pattern with as many plotted variables that aren't
+    ``EQUAL`` doesn't either. A new plot type, number of plotted variables,
+    sample size or type of ``prng_params`` may compile anew, and so may a
+    scenario of another model whose own choices differ.
+
     ``scale``, ``data`` and ``resolution`` are accepted so that giving them
     raises the ``ValueError`` below and not Python's unknown-argument error.
 
@@ -1910,8 +2382,6 @@ def plot_scenario(
             sampling operation rejects (the error carries that operation's
             message and is chained from its error); ``scale`` is ``COPULA``;
             or the plot type is ``DEPENDENCE``.
-        NotImplementedError: If the request is valid and its view isn't built
-            yet, naming it.
         checkify.JaxRuntimeError: If a marginal's fit is infeasible.
 
     Example:
@@ -1929,6 +2399,12 @@ def plot_scenario(
         >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
         >>> modes = (ConditionMode.EQUAL.value, ConditionMode.FREE.value)
         >>> scenario = model.condition(modes, (0.3, 0.0), (0.0, 0.0))
+        >>> figure = plot_scenario(scenario, CopulaPlotOptions.CDF)
+        >>> [trace.name for trace in figure.data]
+        ['marginal', 'conditional', 'marginal', 'conditional']
+        >>> figure = plot_scenario(scenario, CopulaPlotOptions.SAMPLES)
+        >>> figure.layout.title.text.endswith("column 0 (ID 101) = 0.3")
+        True
         >>> plot_scenario(scenario, CopulaPlotOptions.DEPENDENCE)
         Traceback (most recent call last):
             ...

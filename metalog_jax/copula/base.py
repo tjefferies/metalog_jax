@@ -3402,13 +3402,49 @@ class ConditionalMetalogCopula:
           ``Metalog.plot``'s curve ends at 0.9999;
         - there are further arguments, each optional and keyword-only.
 
-        ``PDF``, ``CDF`` and ``SF`` give one panel per plotted variable, with
-        the variable's conditional curve beside its marginal's and a mark at
-        each condition. ``SAMPLES`` gives a grid of the plotted variables
-        that aren't ``EQUAL``. A scenario has no ``DEPENDENCE`` view, and is
-        drawn on the variables' own scales only. A batch of scenarios of one
-        model (from ``condition`` with (K, d) arrays) is drawn together for
-        ``PDF``, ``CDF`` and ``SF``.
+        ``PDF``, ``CDF`` and ``SF`` give one panel per plotted variable, in
+        the order of ``variables``, with no limit on their number. Each panel
+        holds the marginal's curve, solid gray, from its 0.001 quantile to
+        its 0.999 quantile, and then the scenario's content, by the
+        variable's mode:
+
+        - ``FREE``: the conditional curve.
+        - ``INTERVAL``: the conditional curve, and a vertical mark at each
+          finite end of the interval.
+        - ``EQUAL``: a vertical mark at the value and no curve; the panel's
+          range includes the value.
+
+        A conditional curve is drawn at the scenario's quantiles of 201
+        probabilities from 0.001 to 0.999, the values of ``ppf``. ``CDF``
+        draws those probabilities, ``SF`` one minus them, and ``PDF`` the
+        variable's own density given every condition. The plotted cumulative
+        probabilities are within an absolute 1e-10 of ``cdf`` at the plotted
+        values, and the densities within a relative 1e-6 of the exact
+        conditional density. For an interval whose probability is below
+        1e-12, where conditioning itself is best-effort, the curves are still
+        drawn and stay valid, but those accuracies aren't promised.
+
+        A batch of scenarios of one model (from ``condition`` with (K, d)
+        arrays) is drawn in one figure for ``PDF``, ``CDF`` and ``SF``, at
+        most 8 scenarios (``_PlotScenarios.MAX_SCENARIOS``). Each scenario is
+        drawn exactly as it is alone, with its own color, dash style and
+        legend entry, named by ``scenario_labels`` or ``scenario 0`` onwards;
+        a single scenario is named ``conditional``.
+
+        ``SAMPLES`` gives a pair grid of the plotted variables that aren't
+        ``EQUAL``, from the scenario's own ``rvs(rv_params)``, with each
+        variable's conditional density over its histogram. At most 8 such
+        variables are drawn, and one gives a single panel. The title states
+        every ``EQUAL`` variable of the scenario, plotted or not, in column
+        order, as ``label = value`` with the value to 6 significant digits,
+        for example ``column 0 (ID 101) = 14``.
+
+        A scenario has no ``DEPENDENCE`` view, and is drawn on the
+        variables' own scales only. The first figure of a kind compiles its
+        computations: a batch of another number of scenarios, new condition
+        values or another pattern of modes then compiles nothing anew (for
+        ``SAMPLES``, another pattern with as many plotted variables that
+        aren't ``EQUAL``).
 
         ``scale``, ``data`` and ``resolution`` are accepted so that giving
         them raises the ``ValueError`` below and not Python's
@@ -3463,8 +3499,6 @@ class ConditionalMetalogCopula:
                 settings the scenario's own sampling operation rejects (the
                 error carries that operation's message); ``scale`` is
                 ``COPULA``; or the plot type is ``DEPENDENCE``.
-            NotImplementedError: If the request is valid and its view isn't
-                built yet, naming it.
             checkify.JaxRuntimeError: If a marginal's fit is infeasible.
 
         Example:
@@ -3481,6 +3515,9 @@ class ConditionalMetalogCopula:
             >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
             >>> modes = (ConditionMode.EQUAL.value, ConditionMode.FREE.value)
             >>> scenario = model.condition(modes, (0.3, 0.0), (0.0, 0.0))
+            >>> figure = scenario.plot(CopulaPlotOptions.PDF)
+            >>> [trace.name for trace in figure.data]
+            ['marginal', 'conditional', 'marginal', 'conditional']
             >>> scenario.plot(CopulaPlotOptions.DEPENDENCE)
             Traceback (most recent call last):
                 ...
