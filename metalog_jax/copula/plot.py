@@ -37,6 +37,15 @@ scenario and the request and returns the finished figure. A plot type with no
 builder raises ``NotImplementedError`` naming the view, after the request has
 passed every check.
 
+A builder computes with the model's own operations and hands NumPy arrays to
+``metalog_jax.copula._figures``, which draws them. The curve of a variable's
+diagonal panel depends on the scale. On the variables' own scales it is the
+marginal's quantile and density at ``_PlotCurve.CURVE_POINTS`` probabilities
+across ``_PlotCurve.WINDOW``. On the copula scale it is the copula's
+one-variable margin, which ``_COPULA_MARGIN_CURVES`` holds by family: the
+Student-t copula's is uniform, and the empirical beta copula's follows its
+ranks, so it is drawn as the average density over each step between grid lines.
+
 Classes:
     PlotRequest: The validated arguments of one plot.
 
@@ -69,6 +78,14 @@ Functions:
     _check_not_taken: Reject an argument a scenario's plot doesn't take (private).
     _check_scenario_view: Reject the views a scenario doesn't have (private).
     _check_overlay_built: Reject the data overlay while it isn't built (private).
+    _curve_probabilities: The probabilities along a curve (private).
+    _grid_lines: The grid lines of a resolution, on the copula scale (private).
+    _columns: The plotted variables' columns of an array, on the host (private).
+    _marginal_curves: Each marginal's quantile and density curve (private).
+    _uniform_margin_curves: The uniform margin's density curve (private).
+    _empirical_beta_margin_curves: The rank margin's step curve (private).
+    _diagonal_curves: The diagonal panels' curves on a scale (private).
+    _samples_view: The samples view of a joint model (private).
     _show_view: Build the requested view, show it and return it (private).
 
 Example:
@@ -79,6 +96,8 @@ Example:
     ((0, 1, 2), (2, 0))
 
 See Also:
+    metalog_jax.copula._figures: Draws the arrays the builders compute.
+    metalog_jax.copula._plot_kernels: The empirical beta copula's margin.
     metalog_jax.copula.base: MetalogCopula and ConditionalMetalogCopula, whose
         ``plot`` methods call this module.
     metalog_jax.copula.enums: CopulaPlotOptions, CopulaPlotScale and the plot
@@ -87,7 +106,7 @@ See Also:
 """
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import numpy as np
@@ -97,15 +116,20 @@ from jax.typing import ArrayLike
 
 from metalog_jax.base.enums import MetalogPlotOptions
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
+from metalog_jax.copula import _figures
+from metalog_jax.copula._plot_kernels import empirical_beta_margin
 from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
     _is_traced,
 )
+from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
 from metalog_jax.copula.enums import (
     ConditionMode,
+    CopulaFamily,
     CopulaPlotOptions,
     CopulaPlotScale,
+    _PlotCurve,
     _PlotPairGrid,
     _PlotResolution,
     _PlotSampling,
@@ -926,6 +950,225 @@ def _check_overlay_built(request: PlotRequest) -> None:
         raise NotImplementedError(
             "The data overlay of the SAMPLES view isn't built yet"
         )
+
+
+class _Curves(NamedTuple):
+    """One curve per plotted variable, for the variables' own panels.
+
+    Attributes:
+        p: The (P,) probabilities along every curve.
+        x: The (k, P) values on the scale drawn: row i is plotted variable
+            i's.
+        density: The (k, P) densities at ``x``.
+    """
+
+    p: np.ndarray
+    x: np.ndarray
+    density: np.ndarray
+
+
+def _curve_probabilities() -> np.ndarray:
+    """Return the probabilities along a curve.
+
+    Returns:
+        np.ndarray: ``_PlotCurve.CURVE_POINTS`` probabilities equally spaced
+        across ``_PlotCurve.WINDOW``, both ends included.
+
+    Example:
+        >>> p = _curve_probabilities()
+        >>> p.shape, float(p[0]), float(p[-1])
+        ((201,), 0.001, 0.999)
+    """
+    low, high = _PlotCurve.WINDOW.value
+    return np.linspace(low, high, _PlotCurve.CURVE_POINTS.value)
+
+
+def _grid_lines(resolution: int) -> np.ndarray:
+    """Return the grid lines of a resolution, on the copula scale.
+
+    Args:
+        resolution: The number of cells G along an axis.
+
+    Returns:
+        np.ndarray: The G + 1 probabilities equally spaced across
+        ``_PlotCurve.WINDOW``, both ends included.
+
+    Example:
+        >>> print(_grid_lines(4))
+        [0.001  0.2505 0.5    0.7495 0.999 ]
+    """
+    low, high = _PlotCurve.WINDOW.value
+    return low + np.arange(resolution + 1) * (high - low) / resolution
+
+
+def _columns(values: ArrayLike, variables: tuple[int, ...]) -> np.ndarray:
+    """Return the plotted variables' columns of an array, on the host.
+
+    The columns are taken with NumPy, so a new selection compiles nothing.
+
+    Args:
+        values: A concrete (rows, d) array with one column per variable.
+        variables: The plotted column positions.
+
+    Returns:
+        np.ndarray: The (rows, k) columns, in the order of ``variables``.
+
+    Example:
+        >>> _columns([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], (2, 0))
+        array([[3., 1.],
+               [6., 4.]])
+    """
+    return np.asarray(values)[:, list(variables)]
+
+
+def _marginal_curves(model: MetalogCopula, variables: tuple[int, ...]) -> _Curves:
+    """Return each plotted variable's marginal quantile and density curve.
+
+    Each marginal's own ``ppf`` and ``pdf`` are called at the curve's
+    probabilities, as the single metalog's plot builds its density curve.
+
+    Args:
+        model: One concrete, fitted model.
+        variables: The plotted column positions.
+
+    Returns:
+        _Curves: The quantiles as ``x`` and the densities at them.
+    """
+    p = _curve_probabilities()
+    marginals = [model.marginals[position] for position in variables]
+    return _Curves(
+        p=p,
+        x=np.stack([np.asarray(marginal.ppf(p)) for marginal in marginals]),
+        density=np.stack([np.asarray(marginal.pdf(p)) for marginal in marginals]),
+    )
+
+
+def _uniform_margin_curves(model: MetalogCopula, request: PlotRequest) -> _Curves:
+    """Return the density curves of a copula whose margins are uniform.
+
+    Args:
+        model: One concrete model. Not read: every margin is uniform.
+        request: The validated request.
+
+    Returns:
+        _Curves: A density of exactly 1 at the curve's probabilities.
+    """
+    p = _curve_probabilities()
+    x = np.tile(p, (len(request.variables), 1))
+    return _Curves(p=p, x=x, density=np.ones_like(x))
+
+
+def _empirical_beta_margin_curves(
+    model: EmpiricalBetaMetalogCopula, request: PlotRequest
+) -> _Curves:
+    """Return the empirical beta copula's margins as step curves of density.
+
+    A variable's margin follows its ranks, and isn't uniform when the data had
+    ties. Its density is drawn as the margin's rise over each step between two
+    grid lines of the request's resolution, divided by the step: the average
+    density over the step. Each step is a flat segment between its two grid
+    lines, so a curve has 2 G points for G steps.
+
+    Args:
+        model: One concrete empirical beta model.
+        request: The validated request.
+
+    Returns:
+        _Curves: The grid lines, each inner one twice, and the steps' average
+        densities.
+    """
+    lines = _grid_lines(request.resolution)
+    ranks = _columns(model.ranks, request.variables)
+    margin = np.asarray(empirical_beta_margin(ranks, model.num_rows, lines))
+    step_density = np.diff(margin, axis=1) / np.diff(lines)
+    edges = np.repeat(lines, 2)[1:-1]
+    return _Curves(
+        p=edges,
+        x=np.tile(edges, (len(request.variables), 1)),
+        density=np.repeat(step_density, 2, axis=1),
+    )
+
+
+# The copula's one-variable margin on the copula scale, by family: the curves
+# of the diagonal panels of a figure drawn on that scale.
+_COPULA_MARGIN_CURVES: dict[CopulaFamily, Callable[[Any, PlotRequest], _Curves]] = {
+    CopulaFamily.EMPIRICAL_BETA: _empirical_beta_margin_curves,
+    CopulaFamily.STUDENT_T: _uniform_margin_curves,
+}
+
+
+def _diagonal_curves(model: MetalogCopula, request: PlotRequest) -> _Curves:
+    """Return the curves of the diagonal panels, on the request's scale.
+
+    Args:
+        model: One concrete, fitted model.
+        request: The validated request.
+
+    Returns:
+        _Curves: Each marginal's density curve on the variables' own scales,
+        and the copula's one-variable margin's on the copula scale.
+    """
+    if request.scale is CopulaPlotScale.DATA:
+        return _marginal_curves(model, request.variables)
+    return _COPULA_MARGIN_CURVES[model.family](model, request)
+
+
+def _samples_view(model: MetalogCopula, request: PlotRequest) -> go.Figure:
+    """Build the samples view of a joint model: a pair grid of its samples.
+
+    The model's own sampling operation is called once for all d variables,
+    ``copula_rvs`` on the copula scale and ``rvs`` otherwise, and the plotted
+    columns are taken from its result, so the points are the model's samples
+    whatever the selection. Every sample is drawn, in a scatter of each pair
+    and in each variable's histogram, under the curve of ``_diagonal_curves``.
+
+    Args:
+        model: One concrete, fitted model.
+        request: The validated request.
+
+    Returns:
+        go.Figure: The finished figure, not displayed.
+
+    Example:
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.copula.fit import fit_copula
+        >>> rng = np.random.default_rng(0)
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.Feasible,
+        ...     lower_bound=0.0, upper_bound=0.0, num_terms=5
+        ... )
+        >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
+        >>> request = PlotRequest(
+        ...     option=CopulaPlotOptions.SAMPLES,
+        ...     scale=CopulaPlotScale.COPULA,
+        ...     variables=(0, 1),
+        ...     labels=("cost", "weeks"),
+        ...     resolution=_PlotResolution.RESOLUTION.value,
+        ...     rv_params=MetalogRandomVariableParameters(
+        ...         prng_params=JaxUniformDistributionParameters(seed=0), size=50
+        ...     ),
+        ...     data=None,
+        ...     scenario_labels=(),
+        ... )
+        >>> figure = _samples_view(model, request)
+        >>> [type(trace).__name__ for trace in figure.data]
+        ['Histogram', 'Scatter', 'Scatter', 'Histogram', 'Scatter']
+        >>> figure.data[2].x.shape
+        (50,)
+    """
+    on_copula_scale = request.scale is CopulaPlotScale.COPULA
+    sampler = model.copula_rvs if on_copula_scale else model.rvs
+    curves = _diagonal_curves(model, request)
+    return _figures.samples_pair_grid(
+        samples=_columns(sampler(request.rv_params), request.variables),
+        curve_x=curves.x,
+        curve_density=curves.density,
+        labels=request.labels,
+        family=model.family,
+        scale=request.scale,
+    )
 
 
 def _show_view(
