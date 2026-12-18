@@ -13,6 +13,9 @@ evaluation per data row and query point:
 - ``empirical_beta_margin_cdf(ranks, u)``: each variable's one-variable
   margin of that CDF, C_j(u) = C(1, ..., u, ..., 1), with
   ``scipy.special.betainc``.
+- ``empirical_beta_pair_grid(ranks, u)``: every pair margin's cumulative and
+  survival (joint exceedance) values on the product grid u x u, from each
+  row's ``scipy.special.betainc`` and ``betaincc``.
 - ``empirical_beta_logpdf(ranks, u)`` and ``empirical_beta_pdf(ranks, u)``:
   the copula density, eq. (2.4), and its logarithm.
 - ``empirical_beta_rvs(ranks, rng, size)``: samples from the mixture
@@ -54,17 +57,29 @@ Student-t copula, each written from its paper:
 - ``dunnett_sobel_cdf(upper, rho, df)``: the bivariate Student-t CDF in closed
   form for an integer df (Dunnett & Sobel 1954), in the recursive form of
   Genz (2004, section 2.2).
+- ``bivariate_t_copula_cdf(u, rho, df)``: the bivariate Student-t copula's
+  CDF at copula-scale points, the closed form at the t quantiles of the
+  points, for an integer df.
+- ``bivariate_t_copula_cdf_quad(u, rho, df)``: the same CDF for any df of at
+  least 1, by ``scipy.integrate.dblquad`` of the pair's density, with the
+  quadrature's error estimate.
 - ``StudentTConditionalReference(correlation, df, modes, values)``: the
   standard multivariate t conditioned on its ``EQUAL`` variables, from
   index-sliced matrices (Kotz & Nadarajah 2004, section 1.11), with values on
   the t scale, and per-dimension CDFs and quantiles and the joint conditional
   log density from ``scipy.stats.t`` and ``scipy.stats.multivariate_t``.
+
+Dependence:
+
+- ``kendall_tau_b(first, second)``: Kendall's tau-b of two columns, by
+  ``scipy.stats.kendalltau``.
 """
 
+import itertools
 import math
 
 import numpy as np
-from scipy import optimize, special, stats
+from scipy import integrate, optimize, special, stats
 
 from metalog_jax.copula.enums import ConditionMode
 
@@ -122,6 +137,93 @@ def empirical_beta_margin_cdf(ranks: np.ndarray, u: np.ndarray) -> np.ndarray:
     a, b = _beta_parameters(ranks)
     points = np.asarray(u, dtype=np.float64)
     return np.mean(special.betainc(a, b, points[:, None, None]), axis=1)
+
+
+# Rows summed per matrix product in the pair grid: 4,096 rows of d * (G + 1)
+# doubles are 4.3 MB at d = 4 and 33 grid lines, whatever n is.
+_PAIR_GRID_ROW_CHUNK = 4096
+
+
+def _beta_tail_tables(
+    a: np.ndarray, points: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return each distinct rank's beta CDF and survival function at the points.
+
+    A column without ties holds every rank from 1 to n once, so the columns
+    share their beta distributions: each distinct rank is evaluated once, and
+    the rows look their values up.
+
+    Args:
+        a: Average ranks, shape (n, d), float64.
+        points: The grid lines, shape (m,).
+
+    Returns:
+        The triple (lower, upper, index). lower[r, g] = I_{u_g}(a_r, n + 1 - a_r)
+        from ``betainc`` and upper[r, g] = 1 - lower[r, g] from ``betaincc``,
+        each of shape (distinct ranks, m); index, of shape (n, d), holds each
+        row and variable's position among the distinct ranks.
+    """
+    n = a.shape[0]
+    distinct, index = np.unique(a, return_inverse=True)
+    first = distinct[:, None]
+    second = n + 1 - first
+    lower = special.betainc(first, second, points)
+    upper = special.betaincc(first, second, points)
+    return lower, upper, index.reshape(a.shape)
+
+
+def _mean_cross_products(table: np.ndarray, index: np.ndarray) -> np.ndarray:
+    """Return the mean over the rows of every product of two variables' values.
+
+    Args:
+        table: Each distinct rank's values at the m grid lines, shape
+            (distinct ranks, m).
+        index: Each row and variable's position in the table, shape (n, d).
+
+    Returns:
+        The (d, d, m, m) array whose entry [i, j, a, b] is
+        (1/n) sum_r table[index[r, i], a] * table[index[r, j], b].
+    """
+    n, d = index.shape
+    m = table.shape[1]
+    total = np.zeros((d * m, d * m))
+    for start in range(0, n, _PAIR_GRID_ROW_CHUNK):
+        rows = table[index[start : start + _PAIR_GRID_ROW_CHUNK]].reshape(-1, d * m)
+        total += rows.T @ rows
+    return (total / n).reshape(d, m, d, m).transpose(0, 2, 1, 3)
+
+
+def empirical_beta_pair_grid(
+    ranks: np.ndarray, u: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate every pair margin of the empirical beta copula on a product grid.
+
+    Integrating a variable out of the copula's density replaces its beta
+    factor by 1, so the margin of variables i and j is the empirical beta
+    copula of their two rank columns (Segers, Sibuya & Tsukahara 2017,
+    eq. (2.2)). With F_ri the CDF of Beta(R_ri, n + 1 - R_ri):
+
+        C_ij(u_a, u_b) = (1/n) sum_r F_ri(u_a) F_rj(u_b),
+        S_ij(u_a, u_b) = (1/n) sum_r (1 - F_ri(u_a)) (1 - F_rj(u_b)).
+
+    S_ij is the probability that both variables exceed their grid lines. Each
+    1 - F comes from ``scipy.special.betaincc``, not from a subtraction, so a
+    small S_ij in the upper tail keeps its relative accuracy.
+
+    Args:
+        ranks: Average ranks, shape (n, d).
+        u: The grid lines in [0, 1], shape (m,), the same for every variable.
+
+    Returns:
+        The pair (cumulative, survival), each of shape (d, d, m, m). Entry
+        [i, j, a, b] is the value at variable i = u[a] and variable j = u[b],
+        so [j, i] is the transpose of [i, j]. Entry [i, i] is the pair of a
+        variable with itself, not its one-variable margin.
+    """
+    a, _ = _beta_parameters(ranks)
+    points = np.asarray(u, dtype=np.float64)
+    lower, upper, index = _beta_tail_tables(a, points)
+    return _mean_cross_products(lower, index), _mean_cross_products(upper, index)
 
 
 def empirical_beta_logpdf(ranks: np.ndarray, u: np.ndarray) -> np.ndarray:
@@ -961,6 +1063,138 @@ def dunnett_sobel_cdf(upper: np.ndarray, rho: float, df: int) -> np.ndarray:
     )
 
 
+def bivariate_t_copula_cdf(u: np.ndarray, rho: float, df: int) -> np.ndarray:
+    """Evaluate the bivariate Student-t copula's CDF in closed form.
+
+    C(u, v) = P(X_1 <= t_df^-1(u), X_2 <= t_df^-1(v)) for the standard
+    bivariate t with correlation rho: ``dunnett_sobel_cdf`` at the points' t
+    quantiles, from ``scipy.stats.t.ppf``.
+
+    Args:
+        u: Copula-scale points (u, v) in [0, 1]^2, shape (m, 2).
+        rho: The correlation, in (-1, 1).
+        df: The degrees of freedom, a positive integer.
+
+    Returns:
+        The copula CDF at each point, shape (m,).
+    """
+    points = np.asarray(u, dtype=np.float64).reshape(-1, 2)
+    return dunnett_sobel_cdf(stats.t.ppf(points, df), rho, df)
+
+
+# dblquad's absolute and relative tolerances, for the inner and the outer
+# integral alike: 1e-13 is 10,000 times tighter than the absolute 1e-9 the
+# bivariate t CDF is compared at, and QUADPACK reaches it on the smooth
+# integrand below without a warning for df from 1 to 50 and |rho| <= 0.999.
+_DBLQUAD_TOLERANCE = 1e-13
+_HALF_PI = math.pi / 2
+
+
+def _bivariate_t_quad_point(
+    h: float, k: float, rho: float, df: float
+) -> tuple[float, float]:
+    """Integrate the bivariate t density over (-inf, h] x (-inf, k].
+
+    The substitution x = sqrt(df) tan(alpha),
+    y = rho x + sqrt(1 - rho^2) sqrt(df) tan(theta) / cos(alpha) maps the plane
+    to the square (-pi/2, pi/2)^2, where the density becomes
+
+        df / (2 pi) * cos(alpha)^(df - 1) * cos(theta)^df:
+
+    bounded for df >= 1, with no ridge however close |rho| is to 1 and no
+    infinite range however heavy the tails. x <= h is
+    alpha <= atan(h / sqrt(df)), and y <= k is
+
+        theta <= atan((k cos(alpha) / sqrt(df) - rho sin(alpha))
+                      / sqrt(1 - rho^2)),
+
+    a smooth bound that crosses 0 at tan(alpha) = k / (rho sqrt(df)). The
+    outer range is split there and at alpha = 0, where cos(alpha)^(df - 1)
+    peaks, so the adaptive rule starts from the integrand's two features.
+
+    Args:
+        h: The first upper limit; +inf allowed.
+        k: The second upper limit; +inf allowed.
+        rho: The correlation, in (-1, 1).
+        df: The degrees of freedom, at least 1.
+
+    Returns:
+        The pair (probability, error): the sum of ``dblquad``'s values over
+        the pieces of the outer range, and the sum of its error estimates.
+    """
+    root_df = math.sqrt(df)
+    root = math.sqrt(1.0 - rho * rho)
+    constant = df / (2 * math.pi)
+
+    def density(theta: float, alpha: float) -> float:
+        return constant * math.cos(alpha) ** (df - 1) * math.cos(theta) ** df
+
+    def theta_limit(alpha: float) -> float:
+        return math.atan((k * math.cos(alpha) / root_df - rho * math.sin(alpha)) / root)
+
+    alpha_limit = math.atan(h / root_df)
+    breaks = {0.0, math.atan(k / (rho * root_df))} if rho else {0.0}
+    edges = [
+        -_HALF_PI,
+        *sorted(point for point in breaks if -_HALF_PI < point < alpha_limit),
+        alpha_limit,
+    ]
+    probability = error = 0.0
+    for start, stop in itertools.pairwise(edges):
+        piece, piece_error = integrate.dblquad(
+            density,
+            start,
+            stop,
+            -_HALF_PI,
+            theta_limit,
+            epsabs=_DBLQUAD_TOLERANCE,
+            epsrel=_DBLQUAD_TOLERANCE,
+        )
+        probability += piece
+        error += piece_error
+    return probability, error
+
+
+def bivariate_t_copula_cdf_quad(
+    u: np.ndarray, rho: float, df: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate the bivariate Student-t copula's CDF by ``scipy.integrate.dblquad``.
+
+    C(u, v) is the integral of the standard bivariate t density with
+    correlation rho over (-inf, t_df^-1(u)] x (-inf, t_df^-1(v)], taken in the
+    coordinates of ``_bivariate_t_quad_point``. Unlike the closed form, it
+    holds for a df that isn't an integer.
+
+    The error estimate is ``dblquad``'s own: QUADPACK's estimate for the outer
+    integral, summed over the pieces of its range. It doesn't include the
+    inner integrals' errors, each requested to the same 1e-13, nor the
+    rounding of the t quantiles.
+
+    Args:
+        u: Copula-scale points (u, v) in [0, 1]^2, shape (m, 2).
+        rho: The correlation, in (-1, 1).
+        df: The degrees of freedom, at least 1: below 1 the transformed
+            density is unbounded.
+
+    Returns:
+        The pair (cdf, error), each of shape (m,): the copula CDF at each
+        point and the quadrature's absolute error estimate for it.
+
+    Raises:
+        ValueError: If df is below 1 or rho is not in (-1, 1).
+    """
+    if not df >= 1:
+        raise ValueError(f"df must be at least 1, got {df}")
+    if not -1.0 < rho < 1.0:
+        raise ValueError(f"rho must lie in (-1, 1), got {rho}")
+    points = np.asarray(u, dtype=np.float64).reshape(-1, 2)
+    results = np.zeros((points.shape[0], 2))
+    for row, (h, k) in enumerate(stats.t.ppf(points, df)):
+        if h > -np.inf and k > -np.inf:
+            results[row] = _bivariate_t_quad_point(h, k, float(rho), float(df))
+    return results[:, 0], results[:, 1]
+
+
 class StudentTConditionalReference:
     """The standard multivariate t conditioned on its ``EQUAL`` variables.
 
@@ -1105,3 +1339,27 @@ class StudentTConditionalReference:
         t = np.asarray(t, dtype=np.float64)
         margins = stats.t.logpdf(t[:, self.free_index], self.parent_df)
         return self.logpdf(t) - np.sum(margins, axis=1)
+
+
+def kendall_tau_b(first: np.ndarray, second: np.ndarray) -> float:
+    """Return Kendall's tau-b of two columns, from ``scipy.stats.kendalltau``.
+
+    tau-b = (C - D) / sqrt((n0 - n1) (n0 - n2)), with C and D the numbers of
+    concordant and discordant pairs of rows, n0 = n (n - 1) / 2, and n1 and n2
+    the numbers of pairs tied in the first and in the second column (Kendall
+    1945). Ranking is increasing, so a column's average ranks give the same
+    value as its data.
+
+    Args:
+        first: One column's values or average ranks, shape (n,).
+        second: The other column's, shape (n,).
+
+    Returns:
+        tau-b, in [-1, 1]; nan when a column is constant.
+    """
+    result = stats.kendalltau(
+        np.asarray(first, dtype=np.float64),
+        np.asarray(second, dtype=np.float64),
+        variant="b",
+    )
+    return float(result.statistic)
