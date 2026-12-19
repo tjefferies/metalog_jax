@@ -1256,3 +1256,175 @@ def heavy_tailed_samples(draw):
         num_terms=num_terms,
         term_order=term_order,
     )
+
+
+# Marginal entries for a joint-model fit (data-model.md, Generated input
+# families, "Marginal entries"): fit settings, three-quantile settings, or a
+# metalog already fitted to the column
+MARGINAL_ENTRY_KINDS = ("fit", "three_quantile", "fitted")
+# The kind of the heavy-tailed column some draws hold: least-squares or Lasso fit
+# settings on heavy-tailed data, so that some marginals are ones the certificate
+# rejects
+HEAVY_TAILED_ENTRY_KIND = "heavy_tailed"
+# Seven terms for the ordinary columns, as the copula properties fit, so the two
+# term orders span different functions; one count bounds compilation
+MARGINAL_ENTRY_TERMS = 7
+
+
+class CopulaMarginalEntries(NamedTuple):
+    """One draw of copula_marginal_entries(): a dataset and an entry per column.
+
+    Attributes:
+        dataset: The CopulaDataset, at the smaller row count of
+            COPULA_SAMPLE_SIZES and the fixed mix of boundedness. A heavy-tailed
+            column's data, boundedness and bounds are replaced: its values come
+            from heavy_tailed_values() and its marginal is unbounded, and the
+            dataset's correlation no longer describes that column.
+        entries: Each column's marginal entry: a MetalogParameters, an
+            SPTMetalogParameters or a fitted Metalog.
+        kinds: Each column's kind, from MARGINAL_ENTRY_KINDS or
+            HEAVY_TAILED_ENTRY_KIND.
+        heavy_tailed: For a draw with a heavy-tailed column, its (column,
+            family, seed, shape), as heavy_tailed_values() takes them; else None.
+    """
+
+    dataset: CopulaDataset
+    entries: tuple[MetalogParameters | SPTMetalogParameters | Metalog, ...]
+    kinds: tuple[str, ...]
+    heavy_tailed: tuple[int, str, int, float] | None
+
+
+@st.composite
+def _ordinary_entry(draw, dataset, column):
+    """A fit, three-quantile or fitted entry for one column of a CopulaDataset.
+
+    Args:
+        draw: Hypothesis's draw function.
+        dataset: The CopulaDataset.
+        column: The column's position.
+
+    Returns:
+        tuple[str, MetalogParameters | SPTMetalogParameters | Metalog]: The
+            entry's kind and the entry. A fitted entry is fitted to the column
+            itself, with fit_certified, so the column lies inside its support.
+    """
+    kind = draw(st.sampled_from(MARGINAL_ENTRY_KINDS))
+    boundedness = dataset.boundedness[column]
+    lower, upper = dataset.lower_bounds[column], dataset.upper_bounds[column]
+    if kind == "three_quantile":
+        params = SPTMetalogParameters(
+            boundedness=boundedness,
+            alpha=draw(alphas()),
+            lower_bound=lower,
+            upper_bound=upper,
+        )
+        return kind, params
+    params = MetalogParameters(
+        boundedness=boundedness,
+        method=draw(st.sampled_from(FIT_METHODS)),
+        lower_bound=lower,
+        upper_bound=upper,
+        num_terms=MARGINAL_ENTRY_TERMS,
+        term_order=dataset.term_order,
+    )
+    if kind == "fit":
+        return kind, params
+    values = MetalogInputData.from_values(
+        jnp.asarray(dataset.data[:, column]), DEFAULT_Y, precomputed_quantiles=False
+    )
+    return kind, fit_certified(values, params)
+
+
+@st.composite
+def _heavy_tailed_column(draw, dataset, column):
+    """Put heavy-tailed data and OLS or Lasso fit settings in one column.
+
+    Args:
+        draw: Hypothesis's draw function.
+        dataset: The CopulaDataset.
+        column: The column to replace.
+
+    Returns:
+        tuple[CopulaDataset, MetalogParameters, tuple[int, str, int, float]]:
+            The dataset with the column's data replaced and its marginal
+            unbounded, the column's entry, and its (column, family, seed,
+            shape).
+    """
+    family = draw(st.sampled_from(HEAVY_TAILED_FAMILIES))
+    shape = draw(st.floats(0, 1))
+    seed = draw(st.integers(0, MAX_HEAVY_TAILED_SEED))
+    data = dataset.data.copy()
+    data[:, column] = heavy_tailed_values(family, seed, shape, size=data.shape[0])
+    unbounded = MetalogBoundedness.UNBOUNDED
+    dataset = dataset._replace(
+        data=data,
+        boundedness=tuple(
+            unbounded if j == column else b for j, b in enumerate(dataset.boundedness)
+        ),
+        lower_bounds=tuple(
+            0.0 if j == column else b for j, b in enumerate(dataset.lower_bounds)
+        ),
+        upper_bounds=tuple(
+            0.0 if j == column else b for j, b in enumerate(dataset.upper_bounds)
+        ),
+    )
+    params = MetalogParameters(
+        boundedness=unbounded,
+        method=draw(st.sampled_from(HEAVY_TAILED_METHODS)),
+        lower_bound=0.0,
+        upper_bound=0.0,
+        num_terms=draw(st.sampled_from(HEAVY_TAILED_TERMS)),
+        term_order=dataset.term_order,
+    )
+    return dataset, params, (column, family, seed, shape)
+
+
+@st.composite
+def copula_marginal_entries(draw, dim=None, dependence=None):
+    """A joint-model dataset with an entry of a drawn kind for each column.
+
+    The dataset comes from copula_datasets() at the smaller row count of
+    COPULA_SAMPLE_SIZES, with the first dim types of BOUNDEDNESS, so the
+    columns' static fields come from one fixed mix. Each column's entry is fit
+    settings, three-quantile settings or a metalog already fitted to it (see
+    _ordinary_entry). In about half the draws one column, at a drawn position,
+    instead holds heavy-tailed data with least-squares or Lasso fit settings at
+    a term count from HEAVY_TAILED_TERMS, a marginal the certificate may reject.
+
+    Args:
+        draw: Hypothesis's draw function.
+        dim: Number of variables, or None to draw from COPULA_DIMS.
+        dependence: Correlation, or None to draw from DEPENDENCE.
+
+    Returns:
+        CopulaMarginalEntries: The dataset, its entries and their kinds.
+    """
+    if dim is None:
+        dim = draw(st.sampled_from(COPULA_DIMS))
+    dataset = draw(
+        copula_datasets(
+            num_rows=min(COPULA_SAMPLE_SIZES),
+            dependence=dependence,
+            boundedness=BOUNDEDNESS[:dim],
+        )
+    )
+    heavy_tailed = None
+    heavy_column = draw(st.integers(0, dim - 1)) if draw(st.booleans()) else None
+    if heavy_column is not None:
+        dataset, heavy_entry, heavy_tailed = draw(
+            _heavy_tailed_column(dataset, heavy_column)
+        )
+    kinds, entries = [], []
+    for column in range(dim):
+        if column == heavy_column:
+            kind, entry = HEAVY_TAILED_ENTRY_KIND, heavy_entry
+        else:
+            kind, entry = draw(_ordinary_entry(dataset, column))
+        kinds.append(kind)
+        entries.append(entry)
+    return CopulaMarginalEntries(
+        dataset=dataset,
+        entries=tuple(entries),
+        kinds=tuple(kinds),
+        heavy_tailed=heavy_tailed,
+    )
