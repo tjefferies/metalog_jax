@@ -241,10 +241,10 @@ def mirror(m):
     return Metalog(params, mirror_coefficients(m.a, m.term_order))
 
 
-def feasibility_report(a):
-    """check_feasibility's report for the coefficients."""
+def feasibility_report(a, order=DEFAULT_TERM_ORDER):
+    """check_feasibility's report for the coefficients, written in the term order."""
     a = jnp.asarray(a, dtype=jnp.float64)
-    return check_feasibility(get_engine(a.shape[0]), a)
+    return check_feasibility(get_engine(a.shape[0], order), a)
 
 
 def highest_density_mode(a):
@@ -253,9 +253,9 @@ def highest_density_mode(a):
     return highest_mode(get_engine(a.shape[0]), a)
 
 
-def is_certified(a):
-    """Whether check_feasibility certifies the coefficients feasible."""
-    return bool(feasibility_report(a).feasible)
+def is_certified(a, order=DEFAULT_TERM_ORDER):
+    """Whether check_feasibility certifies the coefficients, in the term order."""
+    return bool(feasibility_report(a, order).feasible)
 
 
 def fit_certified(data, params):

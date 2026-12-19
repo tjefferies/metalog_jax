@@ -10,6 +10,10 @@ written apart from it:
   compared as certificate_agreement.py does for every P-F1 test.
 - P-F2 and P-F3: for 3 and for 4 terms, the closed-form feasible sets of
   Baucells et al. (2025), Proposition 6, on both sides of their boundary.
+- P-F5: every model an OLS, Lasso or Feasible fit of heavy-tailed data returns
+  passes the certificate and isn't one the monotonicity check decides
+  infeasible, and every fit refused as infeasible is one the certificate
+  rejects (constitution II).
 
 The property names follow contracts/property-catalogue.md, section F, of the
 property-contracts spec. A failure shrinks to a minimal counterexample; pin it
@@ -18,16 +22,25 @@ tests/feasibility or tests/unit.
 """
 # Copyright: Travis Jefferies 2026
 
+import collections
+import re
+from typing import NamedTuple
+
 import numpy as np
 from absl.testing import absltest, parameterized
 from hypothesis import assume, event, example, given
 from hypothesis import strategies as st
+from jax.experimental import checkify
 
+from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
 from metalog_jax.feasibility import TermOrder
-from metalog_jax.metalog import THETA_3
+from metalog_jax.feasibility.a_star import NOT_CERTIFIED_MESSAGE
+from metalog_jax.metalog import THETA_3, _fit_regression, fit
+from metalog_jax.regression.base import RANK_DEFICIENT_MESSAGE
 from tests.property import strategies
 from tests.property.certificate_agreement import agreement_failure
 from tests.property.copula_helpers import FEW
+from tests.property.monotonicity import Verdict, monotonicity_verdict
 from tests.property.strategies import (
     A1_RANGE,
     FOUR_TERM_RATIO_RANGE,
@@ -159,6 +172,169 @@ class ClosedFormCertificatePropertiesTest(parameterized.TestCase):
         assume(not tails_hold or abs(a4 - floor) > CLOSED_FORM_BOUNDARY_BAND * size)
         self.assert_certified_exactly_when(
             np.array([a1, a2, a3, a4]), closed_form=tails_hold and a4 > floor
+        )
+
+
+# A fit raises these for a reason other than infeasibility: a rank-deficient
+# basis, a Lasso solve that isn't finite or didn't converge, or a Feasible fit
+# whose exchange method stopped. P-F5 is about refusals for infeasibility, so it
+# skips them (spec FR-002: certifying adds no other reason to refuse a fit).
+_OTHER_FIT_ERRORS = re.compile(
+    "|".join(
+        re.escape(message)
+        for message in (
+            RANK_DEFICIENT_MESSAGE,
+            "The Lasso coefficients aren't finite",
+            "Lasso stopped after",
+            NOT_CERTIFIED_MESSAGE,
+        )
+    )
+)
+# P-F5's shrunk counterexample: a 12-term OLS fit, in the Keelin (2016) term
+# order, of a Student-t sample (seed 0) returned before every fit was certified,
+# though it fails the certificate and decreases on the monotonicity check's grid.
+# Repeated to fill the draw, as the shrinker left it.
+_SHRUNK_STUDENT_T = ("student_t", 0, 0.0)
+SHRUNK_HEAVY_TAILED_DRAW = strategies.HeavyTailedSamples(
+    samples=np.tile(
+        strategies.heavy_tailed_values(*_SHRUNK_STUDENT_T),
+        (strategies.HEAVY_TAILED_DATASETS, 1),
+    ),
+    families=(_SHRUNK_STUDENT_T[0],) * strategies.HEAVY_TAILED_DATASETS,
+    seeds=(_SHRUNK_STUDENT_T[1],) * strategies.HEAVY_TAILED_DATASETS,
+    shapes=(_SHRUNK_STUDENT_T[2],) * strategies.HEAVY_TAILED_DATASETS,
+    boundedness=MetalogBoundedness.UNBOUNDED,
+    lower_bounds=(0.0,) * strategies.HEAVY_TAILED_DATASETS,
+    upper_bounds=(0.0,) * strategies.HEAVY_TAILED_DATASETS,
+    num_terms=12,
+    term_order=TermOrder.KEELIN_2016,
+)
+# The two fit methods P-F5 counts, as in spec SC-002
+_REGRESSION = "OLS or Lasso"
+_FEASIBLE = "Feasible"
+
+
+class _Outcome(NamedTuple):
+    """What one fit did, for P-F5.
+
+    Attributes:
+        kind: "returned", "refused" (raised as infeasible) or "other" (raised
+            one of _OTHER_FIT_ERRORS).
+        a: The coefficients the fit computed: the returned model's, or for a
+            refusal those it computed before it refused; None for "other".
+        message: The error's message, or "" when the fit returned.
+    """
+
+    kind: str
+    a: np.ndarray | None
+    message: str
+
+
+def _fit_outcome(data, params):
+    """Fit, and say whether the fit returned, was refused or raised otherwise.
+
+    A refused fit returns no model, so its coefficients come from
+    ``_fit_regression``, the step of ``fit`` that computes them before any
+    check; that is the only way to read what a refusal refused.
+
+    Args:
+        data: The fit's MetalogInputData.
+        params: The fit's MetalogParameters.
+
+    Returns:
+        _Outcome: What the fit did, with its coefficients.
+    """
+    try:
+        metalog = fit(data, params)
+    except checkify.JaxRuntimeError as exc:
+        if _OTHER_FIT_ERRORS.search(str(exc)):
+            return _Outcome("other", None, str(exc))
+        refused, _ = _fit_regression(data, params)
+        return _Outcome("refused", np.asarray(refused.a), str(exc))
+    return _Outcome("returned", np.asarray(metalog.a), "")
+
+
+def _describe_fit(draw, row, params, outcome):
+    """Return the failure text for one fit: enough to fix it as a regression case.
+
+    Args:
+        draw: The HeavyTailedSamples the dataset comes from.
+        row: The dataset's position in the draw.
+        params: The fit's MetalogParameters.
+        outcome: The fit's _Outcome.
+
+    Returns:
+        str: The dataset's family, seed and shape, the fit settings, the outcome
+            and the coefficients at full precision.
+    """
+    a = None if outcome.a is None else outcome.a.tolist()
+    return (
+        f"{params.method.name} fit of dataset {row}: family={draw.families[row]!r}, "
+        f"seed={draw.seeds[row]}, shape={draw.shapes[row]!r}, "
+        f"boundedness={params.boundedness!r}, lower_bound={params.lower_bound!r}, "
+        f"upper_bound={params.upper_bound!r}, num_terms={params.num_terms}, "
+        f"term_order={params.term_order!r}\n  {outcome.kind}: a={a}"
+    )
+
+
+class FitCertificationPropertiesTest(parameterized.TestCase):
+    """P-F5: every fit returned is certified; every refusal is rejected."""
+
+    def assert_fit_is_valid(self, draw, row, params, outcome):
+        """Fail unless a returned fit is valid and a refused one is rejected."""
+        where = _describe_fit(draw, row, params, outcome)
+        if outcome.kind == "returned":
+            self.assertTrue(
+                strategies.is_certified(outcome.a, params.term_order),
+                f"a returned fit fails the certificate:\n{where}",
+            )
+            self.assertIsNot(
+                monotonicity_verdict(outcome.a, order=params.term_order),
+                Verdict.INFEASIBLE,
+                f"a returned fit decreases on the check's grid:\n{where}",
+            )
+        elif outcome.kind == "refused":
+            self.assertFalse(
+                strategies.is_certified(outcome.a, params.term_order),
+                f"a fit the certificate accepts was refused ({outcome.message}):"
+                f"\n{where}",
+            )
+        else:
+            event(f"{params.method.name} raised another error")
+
+    def test_every_fit_returned_is_certified_and_every_refusal_rejected(self):
+        """Heavy tails: fits returned pass the certificate, refusals fail it."""
+        tally = collections.Counter()
+
+        @FEW
+        @given(draw=strategies.heavy_tailed_samples())
+        @example(draw=SHRUNK_HEAVY_TAILED_DRAW)
+        def every_fit_is_valid(draw):
+            for method in (*strategies.HEAVY_TAILED_METHODS, MetalogFitMethod.Feasible):
+                group = (
+                    _FEASIBLE if method == MetalogFitMethod.Feasible else _REGRESSION
+                )
+                for row, (data, params) in enumerate(draw.fit_inputs(method)):
+                    outcome = _fit_outcome(data, params)
+                    event(f"{method.name} {outcome.kind}")
+                    self.assert_fit_is_valid(draw, row, params, outcome)
+                    tally[group, outcome.kind] += 1
+
+        every_fit_is_valid()
+        # Spec SC-002: at least 80 OLS and Lasso fits under the default profile,
+        # each returned or refused as infeasible, and at least one refusal
+        fits = tally[_REGRESSION, "returned"] + tally[_REGRESSION, "refused"]
+        expected = (
+            len(strategies.HEAVY_TAILED_METHODS)
+            * strategies.HEAVY_TAILED_DATASETS
+            * FEW.max_examples
+        )
+        self.assertGreaterEqual(fits, expected, f"too few fits: {dict(tally)}")
+        self.assertGreater(
+            tally[_REGRESSION, "refused"],
+            0,
+            f"no fit was refused, so the run never reached the failing region: "
+            f"{dict(tally)}",
         )
 
 
