@@ -6,8 +6,9 @@ the coefficients of the model, and checks the result against an oracle that
 doesn't use the derivative: the density (FR-007), or central differences of the
 function itself, or of its first derivatives at second order (SC-006; spec
 research R12). The differences are five-point ones, accurate enough that the
-comparison tests the derivative and not the difference. A first-order comparison is made in both modes, forward and
-reverse, and the two modes must also agree with each other.
+comparison tests the derivative and not the difference. A first-order comparison
+is made in both modes, forward and reverse, and the two modes must also agree
+with each other.
 
 The generic tools come first: the tolerances, the comparisons and the central
 differences. Each model family then has its own functions and strategies. A
@@ -23,6 +24,7 @@ support with a cumulative probability between 0.001 and 0.999.
 import contextlib
 import dataclasses
 import enum
+import functools
 from unittest import mock
 
 import jax
@@ -31,6 +33,7 @@ import numpy as np
 from absl.testing import absltest, parameterized
 from hypothesis import assume, given
 from hypothesis import strategies as st
+from jax.experimental import checkify
 
 from metalog_jax import metalog as metalog_module
 from metalog_jax.base import MetalogFitMethod
@@ -132,10 +135,24 @@ def _value_derivative(function, values, mode):
     return jax.grad(lambda v: jnp.sum(function(v)))(values)
 
 
-def _coefficient_derivative(function, coefficients, mode):
-    """The Jacobian of function(coefficients), the coefficients as the last axis."""
+def _jacobian(function, point, mode):
+    """The Jacobian of function at point in one mode, point's axes last."""
     jacobian = jax.jacfwd if mode is _Mode.FORWARD else jax.jacrev
-    return jacobian(function)(coefficients)
+    return jacobian(function)(point)
+
+
+# Errors FR-010a accepts in place of a derivative: JAX raises a TypeError or a
+# ValueError for a derivative it can't build, and a rule may refuse one with
+# NotImplementedError
+_REFUSALS = (TypeError, ValueError, NotImplementedError)
+
+
+def _jacobian_or_refusal(function, point, mode):
+    """_jacobian(function, point, mode), or None where it raises a _REFUSALS error."""
+    try:
+        return _jacobian(function, point, mode)
+    except _REFUSALS:
+        return None
 
 
 def _central_difference(function, point, shift, step):
@@ -158,20 +175,50 @@ def _central_difference(function, point, shift, step):
     return (8 * near - far) / (12 * step)
 
 
+def _representable(point, step):
+    """The step nearest to step that point + step represents exactly.
+
+    A value close to a bound, such as 3 + 1.5e-5 next to 3, needs a step far
+    below the bound's own rounding, which would otherwise change the step by
+    more than SC-006's tolerance.
+    """
+    return (point + step) - point
+
+
 def _value_differences(function, values, steps):
     """Central differences of an elementwise function, one step per value."""
+    steps = _representable(values, steps)
     return _central_difference(function, values, steps, steps)
 
 
 def _coefficient_differences(function, coefficients, step):
     """Central differences of function(coefficients), the coefficients last."""
-    columns = [
-        _central_difference(
-            function, coefficients, jnp.zeros_like(coefficients).at[i].set(step), step
-        )
-        for i in range(coefficients.shape[0])
-    ]
+    columns = []
+    for i in range(coefficients.shape[0]):
+        exact = _representable(coefficients[i], step)
+        shift = jnp.zeros_like(coefficients).at[i].set(exact)
+        columns.append(_central_difference(function, coefficients, shift, exact))
     return np.stack(columns, axis=-1)
+
+
+def _compiled(derivative):
+    """Compile derivative with jax.jit, raising what the library's checks find.
+
+    The library checks feasibility with checkify, so the compiled function is
+    functionalized with checkify.checkify, as in the library's own tests.
+    Build it once per derivative: JAX keeps one compiled copy per function.
+
+    Returns:
+        A function with derivative's arguments and results.
+    """
+    checked = checkify.checkify(jax.jit(derivative))
+
+    def run(*args):
+        error, result = checked(*args)
+        error.throw()
+        return result
+
+    return run
 
 
 def _pointwise(derivative, values):
@@ -271,6 +318,48 @@ def _in_coefficients(function, model, values):
     return lambda a: function(model.replace(a=a), values)
 
 
+# What each of a pair of first derivatives is taken in, for failure messages
+_FIRST_DERIVATIVES = ("in the values", "in the coefficients")
+
+
+def _first_derivatives(function, mode, model, values):
+    """The derivatives of function in the values and in the coefficients.
+
+    Args:
+        function: The function, called as function(model, values).
+        mode: The _Mode to take them in.
+        model: The model whose coefficients are differentiated.
+        values: The values.
+
+    Returns:
+        tuple: One derivative per value, and a Jacobian with one row per value.
+    """
+    return (
+        _value_derivative(_in_values(function, model), values, mode),
+        _jacobian(_in_coefficients(function, model, values), model.a, mode),
+    )
+
+
+def _first_differences(function, model, values, steps):
+    """Central differences in the shapes _first_derivatives returns.
+
+    Args:
+        function: The function, called as function(model, values).
+        model: The model whose coefficients are differenced.
+        values: The values.
+        steps: The first-order _Steps for the model and values.
+
+    Returns:
+        tuple: The differences in the values and in the coefficients.
+    """
+    return (
+        _value_differences(_in_values(function, model), values, steps.values),
+        _coefficient_differences(
+            _in_coefficients(function, model, values), model.a, steps.coefficients
+        ),
+    )
+
+
 def _assert_first_derivatives_match(name, function, model, values, steps):
     """Assert P-D2 for one function: both modes, in the values and coefficients.
 
@@ -281,24 +370,15 @@ def _assert_first_derivatives_match(name, function, model, values, steps):
         values: The values, inside SC-006's region.
         steps: The first-order _Steps for the model and values.
     """
-    of_values = _in_values(function, model)
-    of_coefficients = _in_coefficients(function, model, values)
-    in_values = _value_differences(of_values, values, steps.values)
-    in_coefficients = _coefficient_differences(
-        of_coefficients, model.a, steps.coefficients
-    )
+    differences = _first_differences(function, model, values, steps)
     automatic = {}
     for mode in _Mode:
-        automatic[mode] = (
-            _value_derivative(of_values, values, mode),
-            _coefficient_derivative(of_coefficients, model.a, mode),
-        )
-        by_value, by_coefficient = automatic[mode]
-        what = f"{name}, {mode.value} mode"
-        _assert_matches(by_value, in_values, _FIRST_ORDER, f"{what}, in the values")
-        _assert_matches(
-            by_coefficient, in_coefficients, _FIRST_ORDER, f"{what}, in coefficients"
-        )
+        automatic[mode] = _first_derivatives(function, mode, model, values)
+        for of, derivative, difference in zip(
+            _FIRST_DERIVATIVES, automatic[mode], differences, strict=True
+        ):
+            what = f"{name}, {mode.value} mode, {of}"
+            _assert_matches(derivative, difference, _FIRST_ORDER, what)
     for forward, reverse in zip(
         automatic[_Mode.FORWARD], automatic[_Mode.REVERSE], strict=True
     ):
@@ -328,7 +408,7 @@ def _assert_second_derivatives_match(name, function, model, values, steps, inner
 
     def in_coefficients(coefficients):
         of_coefficients = _in_coefficients(function, model, values)
-        return _coefficient_derivative(of_coefficients, coefficients, inner)
+        return _jacobian(of_coefficients, coefficients, inner)
 
     _assert_matches(
         _value_derivative(_in_values(in_values, model), values, _Mode.FORWARD),
@@ -512,12 +592,59 @@ def _pointwise_derivatives(function, m, x, mode):
             lambda v: _value_derivative(_in_values(function, m), v, mode), x
         ),
         "in the coefficients": _pointwise(
-            lambda v: _coefficient_derivative(
-                _in_coefficients(function, m, v), m.a, mode
-            ),
+            lambda v: _jacobian(_in_coefficients(function, m, v), m.a, mode),
             x,
         ),
     }
+
+
+# The first derivatives of each function and mode under jax.jit, built once
+_COMPILED_FIRST_DERIVATIVES = {
+    (name, mode): _compiled(functools.partial(_first_derivatives, function, mode))
+    for name, function in _METALOG_FUNCTIONS.items()
+    for mode in _Mode
+}
+# The bounds a metalog's parameters hold, and whether a boundedness type uses each
+_BOUNDS = (
+    ("lower_bound", strategies.uses_lower),
+    ("upper_bound", strategies.uses_upper),
+)
+
+
+def _with_bound(m, field, value):
+    """The metalog m with the bound named field set to value."""
+    return m.replace(metalog_params=m.metalog_params.replace(**{field: value}))
+
+
+def _bound_steps(m, x, field, size):
+    """Central-difference steps for a bound: size times its distance to each value.
+
+    A value's transform to the unbounded scale changes with the bound on the
+    scale of that distance, as log(x - lower) does, and the distances of the
+    values can differ by many orders of magnitude.
+
+    Returns:
+        jax.Array: One step per value.
+    """
+    return size * jnp.abs(x - getattr(m.metalog_params, field))
+
+
+def _bound_differences(function, bound, steps):
+    """Central differences of an elementwise function(bound), one step per value.
+
+    The bound is shared by every value, so each value's difference takes its
+    own evaluations.
+
+    Returns:
+        np.ndarray: One difference per value.
+    """
+    exact = _representable(bound, steps)
+    return np.array(
+        [
+            _central_difference(function, bound, step, step)[i]
+            for i, step in enumerate(exact)
+        ]
+    )
 
 
 def _probabilities():
@@ -569,6 +696,63 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
             _assert_first_derivatives_match(name, function, m, x, first)
             for inner in _Mode:
                 _assert_second_derivatives_match(name, function, m, x, second, inner)
+
+    @FEW
+    @given(m=_moved_metalogs(), y=_probabilities())
+    def test_compiled_derivatives_are_right_alone_and_in_a_batch(self, m, y):
+        """P-D12: derivatives hold under jax.jit, alone as in a batch (FR-008c).
+
+        Compiled first derivatives match central differences, and each value's
+        derivative alone has the same bits as its row of the batch's (FR-045).
+        """
+        x = _interior_values(m, y)
+        steps = _metalog_steps(m, x, _FIRST_ORDER_STEP)
+        for name, function in _METALOG_FUNCTIONS.items():
+            differences = _first_differences(function, m, x, steps)
+            for mode in _Mode:
+                compiled = _COMPILED_FIRST_DERIVATIVES[name, mode]
+                batch = compiled(m, x)
+                what = f"compiled {name}, {mode.value} mode"
+                for of, derivative, difference in zip(
+                    _FIRST_DERIVATIVES, batch, differences, strict=True
+                ):
+                    _assert_matches(
+                        derivative, difference, _FIRST_ORDER, f"{what}, {of}"
+                    )
+                for i, value in enumerate(x):
+                    for of, alone, in_batch in zip(
+                        _FIRST_DERIVATIVES, compiled(m, value), batch, strict=True
+                    ):
+                        np.testing.assert_array_equal(
+                            alone, in_batch[i], err_msg=f"{what}, {of}, value {i}"
+                        )
+
+    @FEW
+    @given(m=_metalogs(), y=_probabilities())
+    def test_bound_derivatives_are_right_or_raise(self, m, y):
+        """P-D13: a derivative in a bound is right or raises (FR-010a).
+
+        Each bound the boundedness type uses, each function, both modes: a
+        derivative JAX returns matches central differences, so it is never 0
+        where they aren't.
+        """
+        x = _interior_values(m, y)
+        for field, uses in _BOUNDS:
+            if not uses(m.boundedness):
+                continue
+            bound = jnp.asarray(getattr(m.metalog_params, field), dtype=jnp.float64)
+            steps = _bound_steps(m, x, field, _FIRST_ORDER_STEP)
+            for name, function in _METALOG_FUNCTIONS.items():
+
+                def in_bound(b, function=function, field=field):
+                    return function(_with_bound(m, field, b), x)
+
+                difference = _bound_differences(in_bound, bound, steps)
+                for mode in _Mode:
+                    derivative = _jacobian_or_refusal(in_bound, bound, mode)
+                    if derivative is not None:
+                        what = f"{name} in its {field}, {mode.value} mode"
+                        _assert_matches(derivative, difference, _FIRST_ORDER, what)
 
     @FEW
     @given(m=_metalogs(), y=_probabilities(), distance=_DISTANCES)
