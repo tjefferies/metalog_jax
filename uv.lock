@@ -2202,7 +2202,7 @@ wheels = [
 
 [[package]]
 name = "metalog-jax"
-version = "3.0.2"
+version = "4.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "chex" },

@@ -67,6 +67,13 @@ jitted ``_condition_fits`` on a direct call, and one fit after another through
 evaluators, which run a family's four conditional kernels through the same
 query tiles and marginal conversions as the model's.
 
+``MetalogCopula.plot`` and ``ConditionalMetalogCopula.plot`` draw a model and
+a scenario as Plotly figures. Each is a thin method: it imports
+``metalog_jax.copula.plot`` when it is called and hands its arguments to
+``plot_model`` or ``plot_scenario``, which validate them and build the figure.
+So importing this module, or ``metalog_jax.copula``, doesn't load the plotting
+module, and that module can import the model classes from here.
+
 Classes:
     MetalogCopula: Abstract joint model of metalog marginals and a copula.
     ConditionalMetalogCopula: Abstract model conditioned on a scenario.
@@ -134,6 +141,7 @@ Example:
 See Also:
     metalog_jax.copula.enums: The family and estimator enums stored on the model.
     metalog_jax.base.core: MetalogBase, the class of each marginal.
+    metalog_jax.copula.plot: What the two ``plot`` methods call.
 
 References:
     Sklar, A. (1959). Fonctions de répartition à n dimensions et leurs marges.
@@ -151,7 +159,7 @@ import math
 import operator
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import chex
 import jax
@@ -169,11 +177,13 @@ from metalog_jax.base.core import (
     _jax_uniforms,
     _LogitScale,
 )
-from metalog_jax.base.enums import MetalogBoundedness
+from metalog_jax.base.enums import MetalogBoundedness, MetalogPlotOptions
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula.enums import (
     ConditionMode,
     CopulaFamily,
+    CopulaPlotOptions,
+    CopulaPlotScale,
     DependenceEstimator,
     _Blocks,
     _UniformClamp,
@@ -185,6 +195,9 @@ from metalog_jax.utils import (
     JaxUniformDistributionParameters,
     assert_condition,
 )
+
+if TYPE_CHECKING:
+    import plotly.graph_objects as go
 
 # The fewest variables a copula joins
 _MIN_DIM = 2
@@ -2517,6 +2530,255 @@ class MetalogCopula:
             error.throw()
         return scenario
 
+    # Plotting
+
+    def plot(
+        self,
+        plot_option: CopulaPlotOptions | MetalogPlotOptions,
+        *,
+        scale: CopulaPlotScale = CopulaPlotScale.DATA,
+        variables: Sequence[int] | None = None,
+        labels: Sequence[str] | None = None,
+        rv_params: MetalogRandomVariableParameters | None = None,
+        resolution: int | None = None,
+        data: ArrayLike | None = None,
+    ) -> "go.Figure":
+        """Plot the joint model as an interactive Plotly figure.
+
+        The call is ``Metalog.plot``'s: the plot type comes first and is
+        positional, the figure is displayed with ``fig.show()``, through
+        Plotly's configured renderer, and then returned, and a model with an
+        unfitted marginal raises ``NotFittedError``. ``PDF``, ``CDF`` and
+        ``SF`` have the same names and integer values in ``CopulaPlotOptions``
+        and ``MetalogPlotOptions``, and a member of either enum is accepted,
+        so ``model.plot(MetalogPlotOptions.CDF)`` works as it does on a
+        ``Metalog``. No file is written.
+
+        Three things differ from ``Metalog.plot``:
+
+        - a value that isn't a plot type raises ``ValueError``, where
+          ``Metalog.plot`` returns an empty figure;
+        - each variable's window ends at its 0.999 quantile, where
+          ``Metalog.plot``'s curve ends at 0.9999;
+        - there are further arguments, each optional and keyword-only.
+
+        ``SAMPLES``, ``PDF``, ``CDF`` and ``SF`` give a grid of the plotted
+        variables, a panel per pair below the diagonal and a panel per
+        variable on it. ``DEPENDENCE`` gives one matrix of Kendall's tau for
+        every pair.
+
+        ``SAMPLES`` draws the model's own samples, restricted to the plotted
+        variables: ``rvs(rv_params)`` on the ``DATA`` scale and
+        ``copula_rvs(rv_params)`` on the ``COPULA`` scale. Without
+        ``rv_params`` it draws 2,000 samples (``_PlotSampling.SAMPLE_SIZE``)
+        from the JAX random source with seed 0 (``_PlotSampling.SEED``). Both
+        are fixed, so two calls give the same figure; pass ``rv_params`` for
+        another seed, sample size or random source. Every sample is plotted
+        and none is thinned: the figure holds them all, so a large sample
+        makes a heavy figure that is slow to display.
+
+        ``data`` overlays an (n, d) table, one column per variable of the
+        model, on ``SAMPLES``. Every pair panel shows the samples and then
+        every data row, as a second series with its own color and marker
+        symbol, and each diagonal panel shows the data's histogram, scaled as
+        a density, in place of the samples', under the same curve. On the
+        ``DATA`` scale the data is drawn as given, values outside a marginal's
+        support included. On the ``COPULA`` scale each value is drawn as its
+        average rank within its column (tied values share the mean of the
+        ranks they span) divided by n + 1, so a single row sits at 0.5. The
+        data's row count needn't match the model's, and one row is enough.
+
+        A figure drawn with ``data`` contains that data: its values on the
+        ``DATA`` scale and its ranks on the ``COPULA`` scale, in the figure's
+        arrays and its hover text. Don't share such a figure where the data
+        must stay private. A figure drawn without ``data`` holds no data
+        value, and nothing of the model's stored ranks or its marginals'
+        coefficients.
+
+        Every data row is drawn, as every sample is, and none is thinned. When
+        the pair panels hold more than 20,000 points together
+        (``_PlotPairGrid.WEBGL_POINTS``), counted as the sample size plus the
+        data's row count, times the k(k - 1)/2 pair panels, every scatter is
+        drawn with WebGL (``go.Scattergl``) so that the figure stays
+        responsive to pan and zoom. The figure still grows with every row: 8
+        variables with 2,000 samples and 5,000 data rows make 196,000 points
+        and about 6 MB of figure JSON, which builds in well under a second
+        once compiled and stays usable. For much larger data, plot fewer
+        variables or a subset of the rows.
+
+        ``PDF``, ``CDF`` and ``SF`` draw each pair's own joint distribution,
+        with every other variable unrestricted, on a grid. Each plotted
+        variable runs from its 0.001 quantile to its 0.999 quantile
+        (``_PlotCurve.WINDOW``), with ``resolution`` cells along each axis: 32
+        by default (``_PlotResolution.RESOLUTION``), and any integer from 8 to
+        128 (``MIN_RESOLUTION`` and ``MAX_RESOLUTION``) when given. The grid
+        lines are equally spaced in probability: on the ``COPULA`` scale they
+        are the probabilities 0.001 + g * 0.998 / resolution, and on the
+        ``DATA`` scale each marginal's quantiles of those. ``CDF`` shows, as
+        contours, the probability that both variables are at or below the grid
+        lines, and ``SF`` the probability that both exceed them. ``PDF`` shows
+        each cell's average density: the cell's probability divided by its area
+        on the scale drawn. The panel in row r and column c has plotted
+        variable c on its horizontal axis and plotted variable r on its
+        vertical axis. A diagonal panel holds the variable's own density,
+        cumulative or survival curve: its marginal's on the ``DATA`` scale, and
+        the copula's one-variable margin on the ``COPULA`` scale.
+
+        One color bar serves every pair panel of a figure. On the ``COPULA``
+        scale equal colors are equal values in every panel. In a ``PDF`` figure
+        on the ``DATA`` scale a density is per unit of one variable times per
+        unit of the other, so equal colors in two panels compare numbers whose
+        units differ by pair. A cell's probability is a difference of
+        cumulative values and is set to 0 when that difference comes out below
+        0, so a density cell shown as 0 has a probability below the view's
+        accuracy, not no probability.
+
+        For the empirical beta family the plotted probabilities are within an
+        absolute 1e-10 of the pair's exact values. Its panels are built from
+        the fitted data's ranks, so its density panels follow the sample,
+        clusters and gaps included, and look grainier at small row counts. For
+        the Student-t family the plotted probabilities are within an absolute
+        1e-9 for degrees of freedom from 1 to 50 and pair correlations from
+        -0.999 to 0.999. Outside that range they are best-effort: every plotted
+        value stays valid (a density is finite and not negative, and a
+        probability lies in [0, 1] and doesn't fall, or for ``SF`` rise, along
+        either axis), with no stated accuracy. An error of about 1e-8 was
+        measured at 0.5 degrees of freedom.
+
+        ``DEPENDENCE`` shows Kendall's tau of every pair of plotted variables,
+        at least 2 and with no upper limit, with 1 on the diagonal. For the
+        Student-t family a value is the Kendall's tau the model implies: (2 /
+        pi) arcsin of the pair's stored correlation. For the empirical beta
+        family it is the tau-b of the two columns of the fitted data's ranks: a
+        statistic of the sample, which the model's own Kendall's tau approaches
+        as the row count grows. Kendall's tau doesn't depend on the scale, so
+        the figure is the same for either ``scale`` and its title names none.
+
+        The first figure of a kind compiles its computations, and a later one
+        reuses them. A new seed, new variable IDs, new labels, another model's
+        values (its ranks, correlations or degrees of freedom), another
+        selection of as many variables, or a model whose row count falls in the
+        same power-of-two band as one already drawn compiles nothing anew. A
+        new plot type, scale, number of plotted variables, resolution, sample
+        size or type of ``prng_params`` may, and so may a model with another
+        number of variables, another family, marginals with other settings
+        (also when a new selection brings them in), or a row count in another
+        band.
+
+        Overlaid data follows the same rule as the model's own rows. On the
+        ``COPULA`` scale the first figure drawn with ``data`` may compile its
+        rank step, and so may data whose row count falls in a new power-of-two
+        band. New data values, or a new row count in a band already drawn,
+        compile nothing. On the ``DATA`` scale the data is drawn as given and
+        compiles nothing.
+
+        Plotting is a host-side operation on one concrete model: it can't run
+        inside ``jax.jit``, ``jax.vmap`` or ``jax.grad``, and it takes one
+        model of a batch of fits, not the batch. Every argument is checked
+        before anything is computed for the figure, and a rejected call
+        displays nothing and returns no figure. When a call breaks several
+        rules, which one the error names isn't promised. The plotting module,
+        ``metalog_jax.copula.plot``, is imported by the first call, not with
+        the package.
+
+        Args:
+            plot_option: The plot type, a member of ``CopulaPlotOptions`` or
+                of ``MetalogPlotOptions``. A bare value equal to a member's
+                isn't one.
+            scale: The scale the figure is drawn on: ``DATA``, the variables'
+                own scales, or ``COPULA``, the copula's uniforms.
+            variables: The column positions to plot, distinct and from 0 to
+                d - 1; None for every column, in column order.
+            labels: One label per plotted variable; None for
+                ``column {position} (ID {variable_id})``.
+            rv_params: The sampling settings, for ``SAMPLES`` only; None for
+                the seed ``_PlotSampling.SEED`` (0) of the JAX random source
+                and ``_PlotSampling.SAMPLE_SIZE`` (2,000) samples.
+            resolution: The cells along each axis of a pair panel, for
+                ``PDF``, ``CDF`` and ``SF`` only: an integer from 8 to 128;
+                None for ``_PlotResolution.RESOLUTION`` (32).
+            data: (n, d) finite data on the variables' own scales to overlay,
+                for ``SAMPLES`` only: at least one row, and any number of them;
+                None for no overlay.
+
+        Returns:
+            go.Figure: The figure, after ``fig.show()``.
+
+        Raises:
+            NotFittedError: If a marginal isn't fitted.
+            ValueError: If a leaf of the model, or ``data``, is a JAX tracer;
+                ``plot_option`` isn't a member of either plot-type enum, or
+                ``scale`` of ``CopulaPlotScale``; the model is a batch of
+                fits (the error says to plot one model of the batch);
+                ``variables`` is empty, repeats a position, or holds anything
+                but integers from 0 to d - 1; a pair grid would show fewer
+                than 2 or more than ``_PlotPairGrid.MAX_PAIR_VARIABLES``
+                variables, by default or by selection (the error states the
+                limit, how to choose variables, and that ``DEPENDENCE`` shows
+                every variable); ``DEPENDENCE`` has fewer than 2 variables;
+                ``labels`` isn't one string per plotted variable;
+                ``resolution`` isn't an integer from
+                ``_PlotResolution.MIN_RESOLUTION`` to ``MAX_RESOLUTION``, or
+                is given with ``SAMPLES`` or ``DEPENDENCE``; ``rv_params``
+                isn't a ``MetalogRandomVariableParameters``, is given with a
+                plot type other than ``SAMPLES``, or holds settings the
+                model's own sampling operation rejects (the error carries
+                that operation's message); ``data`` isn't (n, d) with at
+                least one row, holds a NaN or an infinity, or is given with a
+                plot type other than ``SAMPLES``.
+            checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+
+        Example:
+            >>> import numpy as np
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.copula import CopulaPlotOptions
+            >>> from metalog_jax.copula.fit import fit_copula
+            >>> rng = np.random.default_rng(0)
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.Feasible,
+            ...     lower_bound=0.0, upper_bound=0.0, num_terms=5
+            ... )
+            >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
+            >>> fig = model.plot(CopulaPlotOptions.SAMPLES)
+            >>> type(fig).__name__, len(fig.data)
+            ('Figure', 5)
+            >>> fig.data[2].x.shape
+            (2000,)
+            >>> fig = model.plot(CopulaPlotOptions.SAMPLES, data=[[0.3, -1.2]])
+            >>> [trace.name for trace in fig.data]
+            ['data', 'density', 'model', 'data', 'data', 'density']
+            >>> fig = model.plot(CopulaPlotOptions.PDF)
+            >>> type(fig.data[1]).__name__, fig.data[1].z.shape
+            ('Heatmap', (32, 32))
+            >>> fig = model.plot(CopulaPlotOptions.DEPENDENCE)
+            >>> fig.data[0].z.shape
+            (2, 2)
+            >>> model.plot(CopulaPlotOptions.CDF.value)
+            Traceback (most recent call last):
+                ...
+            ValueError: plot_option must be a member of CopulaPlotOptions or \
+MetalogPlotOptions, got 2
+
+        See Also:
+            metalog_jax.copula.plot.plot_model: The function this calls.
+            metalog_jax.base.core.MetalogBase.plot: One variable's plot.
+        """  # noqa: DOC502 -- plot_model raises these
+        # Imported here so that importing the copula doesn't load its plotting
+        from metalog_jax.copula import plot as copula_plot
+
+        return copula_plot.plot_model(
+            self,
+            plot_option,
+            scale=scale,
+            variables=variables,
+            labels=labels,
+            rv_params=rv_params,
+            resolution=resolution,
+            data=data,
+        )
+
     # Saving and loading
 
     def dumps(self) -> str:
@@ -2709,6 +2971,9 @@ class ConditionalMetalogCopula:
     - ``_conditional_sample_logits``: the sampling parameters to (size, d)
       copula-scale logits.
 
+    A fifth, ``_conditional_marginal_logpdf_logits``, gives each variable's own
+    conditional log density for plotting; no evaluator calls it.
+
     Around them the base class converts values to logits and back, masks the
     conditioned support, sets the ``EQUAL`` columns (a step at the value in
     ``cdf``, the value itself in ``ppf`` and ``rvs``, ignored in ``logpdf``),
@@ -2870,6 +3135,35 @@ class ConditionalMetalogCopula:
             NotImplementedError: Always, in the base class.
         """
         raise NotImplementedError(f"{type(self).__name__} has no sampling kernel")
+
+    def _conditional_marginal_logpdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return each variable's own conditional log density, on the copula scale.
+
+        Every family overrides this kernel. It is private and used by plotting,
+        which draws each variable's density given the conditions; it is not one
+        of the evaluators, and no query tiling or masking surrounds it. Column
+        k is the log density of the uniform U_k given every condition, with
+        respect to u, at sigmoid(t[:, k]); it reads no other column of ``t``.
+        An ``INTERVAL`` variable's density is 0 outside its interval, so its log
+        density is -inf there, as it is at an infinite logit. An ``EQUAL``
+        variable has no conditional density, since its value is known exactly,
+        so its column is exactly 0, whatever its logits: a finite placeholder
+        the caller ignores, as the other kernels' ``EQUAL`` columns are. The
+        marginal log density is added by the caller for the variables' own
+        scales.
+
+        Args:
+            t: The (T, d) copula-scale logits; any may be infinite.
+
+        Returns:
+            jax.Array: The (T, d) conditional log densities.
+
+        Raises:
+            NotImplementedError: Always, in the base class.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} has no conditional marginal density kernel"
+        )
 
     def _interval_logits(self) -> tuple[jax.Array, jax.Array]:
         """Return the ends of the conditions as copula-scale logits.
@@ -3112,6 +3406,180 @@ class ConditionalMetalogCopula:
         """  # noqa: DOC502 -- the parent's helper raises these
         self.parent._assert_marginals_fitted()
         return _conditional_sample_values(self, rv_params)
+
+    # Plotting
+
+    def plot(
+        self,
+        plot_option: CopulaPlotOptions | MetalogPlotOptions,
+        *,
+        variables: Sequence[int] | None = None,
+        labels: Sequence[str] | None = None,
+        scenario_labels: Sequence[str] | None = None,
+        rv_params: MetalogRandomVariableParameters | None = None,
+        scale: CopulaPlotScale = CopulaPlotScale.DATA,
+        data: None = None,
+        resolution: None = None,
+    ) -> "go.Figure":
+        """Plot the scenario as an interactive Plotly figure.
+
+        The call is ``Metalog.plot``'s: the plot type comes first and is
+        positional, the figure is displayed with ``fig.show()``, through
+        Plotly's configured renderer, and then returned, and a scenario whose
+        parent has an unfitted marginal raises ``NotFittedError``. ``PDF``,
+        ``CDF`` and ``SF`` have the same names and integer values in
+        ``CopulaPlotOptions`` and ``MetalogPlotOptions``, and a member of
+        either enum is accepted, so ``scenario.plot(MetalogPlotOptions.CDF)``
+        works as it does on a ``Metalog``. No file is written.
+
+        Three things differ from ``Metalog.plot``:
+
+        - a value that isn't a plot type raises ``ValueError``, where
+          ``Metalog.plot`` returns an empty figure;
+        - each variable's window ends at its 0.999 quantile, where
+          ``Metalog.plot``'s curve ends at 0.9999;
+        - there are further arguments, each optional and keyword-only.
+
+        ``PDF``, ``CDF`` and ``SF`` give one panel per plotted variable, in
+        the order of ``variables``, with no limit on their number. Each panel
+        holds the marginal's curve, solid gray, from its 0.001 quantile to
+        its 0.999 quantile, and then the scenario's content, by the
+        variable's mode:
+
+        - ``FREE``: the conditional curve.
+        - ``INTERVAL``: the conditional curve, and a vertical mark at each
+          finite end of the interval.
+        - ``EQUAL``: a vertical mark at the value and no curve; the panel's
+          range includes the value.
+
+        A conditional curve is drawn at the scenario's quantiles of 201
+        probabilities from 0.001 to 0.999, the values of ``ppf``. ``CDF``
+        draws those probabilities, ``SF`` one minus them, and ``PDF`` the
+        variable's own density given every condition. The plotted cumulative
+        probabilities are within an absolute 1e-10 of ``cdf`` at the plotted
+        values, and the densities within a relative 1e-6 of the exact
+        conditional density. For an interval whose probability is below
+        1e-12, where conditioning itself is best-effort, the curves are still
+        drawn and stay valid, but those accuracies aren't promised.
+
+        A batch of scenarios of one model (from ``condition`` with (K, d)
+        arrays) is drawn in one figure for ``PDF``, ``CDF`` and ``SF``, at
+        most 8 scenarios (``_PlotScenarios.MAX_SCENARIOS``). Each scenario is
+        drawn exactly as it is alone, with its own color, dash style and
+        legend entry, named by ``scenario_labels`` or ``scenario 0`` onwards;
+        a single scenario is named ``conditional``.
+
+        ``SAMPLES`` gives a pair grid of the plotted variables that aren't
+        ``EQUAL``, from the scenario's own ``rvs(rv_params)``, with each
+        variable's conditional density over its histogram. At most 8 such
+        variables are drawn, and one gives a single panel. The title states
+        every ``EQUAL`` variable of the scenario, plotted or not, in column
+        order, as ``label = value`` with the value to 6 significant digits,
+        for example ``column 0 (ID 101) = 14``.
+
+        A scenario has no ``DEPENDENCE`` view, and is drawn on the
+        variables' own scales only. The first figure of a kind compiles its
+        computations: a batch of another number of scenarios, new condition
+        values or another pattern of modes then compiles nothing anew (for
+        ``SAMPLES``, another pattern with as many plotted variables that
+        aren't ``EQUAL``).
+
+        ``scale``, ``data`` and ``resolution`` are accepted so that giving
+        them raises the ``ValueError`` below and not Python's
+        unknown-argument error.
+
+        Plotting is a host-side operation on a concrete scenario: it can't
+        run inside ``jax.jit``, ``jax.vmap`` or ``jax.grad``, and it takes a
+        scenario of one model, not of a batch of fits. Every argument is
+        checked before anything is computed for the figure, and a rejected
+        call displays nothing and returns no figure. When a call breaks
+        several rules, which one the error names isn't promised. The plotting
+        module, ``metalog_jax.copula.plot``, is imported by the first call,
+        not with the package.
+
+        Args:
+            plot_option: The plot type, a member of ``CopulaPlotOptions`` or
+                of ``MetalogPlotOptions``. A bare value equal to a member's
+                isn't one.
+            variables: The column positions to plot, one or more, distinct
+                and from 0 to d - 1; None for every column, in column order.
+            labels: One label per plotted variable; None for
+                ``column {position} (ID {variable_id})``.
+            scenario_labels: One name per scenario of a batch; None for
+                ``scenario {position}``, counted from 0.
+            rv_params: The sampling settings, for ``SAMPLES`` only; None for
+                the seed ``_PlotSampling.SEED`` and
+                ``_PlotSampling.SAMPLE_SIZE`` samples.
+            scale: ``CopulaPlotScale.DATA``, the only scale a scenario has.
+            data: Not supported: anything but None is rejected.
+            resolution: Not supported: anything but None is rejected.
+
+        Returns:
+            go.Figure: The figure, after ``fig.show()``.
+
+        Raises:
+            NotFittedError: If a marginal of the parent model isn't fitted.
+            ValueError: If a leaf of the scenario, or ``data``, is a JAX
+                tracer; ``plot_option`` isn't a member of either plot-type
+                enum, or ``scale`` of ``CopulaPlotScale``; it is a scenario
+                of a batch of fits (the error says to plot one model of the
+                batch); a batch has more than
+                ``_PlotScenarios.MAX_SCENARIOS`` scenarios, or is given with
+                ``SAMPLES``; ``variables`` is empty, repeats a position, or
+                holds anything but integers from 0 to d - 1; with
+                ``SAMPLES``, every plotted variable is ``EQUAL``, or more
+                than ``_PlotPairGrid.MAX_PAIR_VARIABLES`` aren't; ``labels``
+                isn't one string per plotted variable; ``scenario_labels``
+                isn't one string per scenario of a batch, or is given for a
+                single scenario; ``resolution`` or ``data`` is given;
+                ``rv_params`` isn't a ``MetalogRandomVariableParameters``, is
+                given with a plot type other than ``SAMPLES``, or holds
+                settings the scenario's own sampling operation rejects (the
+                error carries that operation's message); ``scale`` is
+                ``COPULA``; or the plot type is ``DEPENDENCE``.
+            checkify.JaxRuntimeError: If a marginal's fit is infeasible.
+
+        Example:
+            >>> import numpy as np
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.copula.fit import fit_copula
+            >>> rng = np.random.default_rng(0)
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.Feasible,
+            ...     lower_bound=0.0, upper_bound=0.0, num_terms=5
+            ... )
+            >>> model = fit_copula(rng.standard_normal((200, 2)), params, (101, 205))
+            >>> modes = (ConditionMode.EQUAL.value, ConditionMode.FREE.value)
+            >>> scenario = model.condition(modes, (0.3, 0.0), (0.0, 0.0))
+            >>> figure = scenario.plot(CopulaPlotOptions.PDF)
+            >>> [trace.name for trace in figure.data]
+            ['marginal', 'conditional', 'marginal', 'conditional']
+            >>> scenario.plot(CopulaPlotOptions.DEPENDENCE)
+            Traceback (most recent call last):
+                ...
+            ValueError: A scenario has no CopulaPlotOptions.DEPENDENCE view: plot \
+the dependence of its parent model
+
+        See Also:
+            metalog_jax.copula.plot.plot_scenario: The function this calls.
+            metalog_jax.base.core.MetalogBase.plot: One variable's plot.
+        """  # noqa: DOC502 -- plot_scenario raises these
+        # Imported here so that importing the copula doesn't load its plotting
+        from metalog_jax.copula import plot as copula_plot
+
+        return copula_plot.plot_scenario(
+            self,
+            plot_option,
+            variables=variables,
+            labels=labels,
+            scenario_labels=scenario_labels,
+            rv_params=rv_params,
+            scale=scale,
+            data=data,
+            resolution=resolution,
+        )
 
     # Saving and loading
 

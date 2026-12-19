@@ -71,6 +71,9 @@ Functions:
     _narrow: Move a bracket's end to an iterate, by the Illinois rule (private).
     _false_position: The false-position point of a bracket (private).
     _newton_quantile_logits: The bracketed Newton solve of G_k(t) = p (private).
+    _lattice_log_coefficients: Each variable's log mixture coefficients (private).
+    _column_log_densities: One variable's beta mixture log density at a tile (private).
+    _conditional_marginal_log_densities: Each variable's conditional log density (private).
 
 See Also:
     metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
@@ -113,6 +116,7 @@ from metalog_jax.copula.base import (
     _check_json_keys,
     _is_json_int,
     _is_json_number,
+    _map_query_tiles,
     _stream_uniforms,
     _validate_stream_ids,
 )
@@ -1710,6 +1714,142 @@ def _newton_quantile_logits(
     return t
 
 
+def _lattice_log_coefficients(
+    scenario: "EmpiricalBetaConditionalMetalogCopula",
+) -> jax.Array:
+    """Return each variable's log mixture coefficients on its rank lattice.
+
+    Entry (k, j) is log W_kj - betaln(a_j, n + 1 - a_j), with a_j = 1 + j/2
+    and W_kj the scenario's conditional weight at lattice point j, the
+    difference of the stored cumulative weights. The log beta function is the
+    model's ``lattice_log_norm`` less log a_j, which keeps its accuracy at
+    ranks near 1e5. A lattice point with no weight, or past a = n, is -inf.
+
+    Args:
+        scenario: The empirical beta scenario.
+
+    Returns:
+        jax.Array: The (d, 2 n_pad) log coefficients.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+        >>> from metalog_jax.base import MetalogParameters
+        >>> from metalog_jax.metalog import Metalog
+        >>> params = MetalogParameters(
+        ...     boundedness=MetalogBoundedness.UNBOUNDED,
+        ...     method=MetalogFitMethod.OLS,
+        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+        ... )
+        >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+        >>> model = EmpiricalBetaMetalogCopula.from_ranks(
+        ...     ranks=jnp.array([[1.0, 2.0], [2.0, 1.0]]),
+        ...     marginals=(logistic, logistic),
+        ...     variable_ids=[101, 205],
+        ...     row_stream_id=206,
+        ... )
+        >>> scenario = model.condition([ConditionMode.FREE] * 2, [0.0] * 2, [0.0] * 2)
+        >>> # Weights 1/2 on Beta(1, 2) and Beta(2, 1), each with betaln = -log 2
+        >>> jnp.round(jnp.exp(_lattice_log_coefficients(scenario)[:, :3]), 12).tolist()
+        [[1.0, 0.0, 1.0], [1.0, 0.0, 1.0]]
+    """
+    parent = scenario.parent
+    log_norm = parent.lattice_log_norm
+    a = 1.0 + 0.5 * jnp.arange(log_norm.shape[0], dtype=jnp.float64)
+    weights = jnp.diff(scenario.lattice_weights, axis=-1)
+    live = (weights > 0.0) & (a <= parent.num_rows)
+    log_weights = jnp.log(jnp.where(live, weights, 1.0))
+    return jnp.where(live, log_weights + jnp.log(a) - log_norm, -jnp.inf)
+
+
+def _column_log_densities(
+    coefficients: jax.Array, num_rows: jax.Array, t: jax.Array
+) -> jax.Array:
+    """Return one variable's beta mixture log density at a tile of logits.
+
+    The mixture is sum_j W_j u^(a_j - 1) (1 - u)^(n - a_j) / B(a_j,
+    n + 1 - a_j) over the rank lattice, at u = sigmoid(t), taken as a
+    logsumexp of the coefficients plus (a_j - 1) log u + (n - a_j) log(1 - u),
+    with log u and log(1 - u) exact in both tails.
+
+    Args:
+        coefficients: The variable's (2 n_pad,) log coefficients, from
+            ``_lattice_log_coefficients``.
+        num_rows: The true row count n.
+        t: The (tile,) finite logits.
+
+    Returns:
+        jax.Array: The (tile,) log densities with respect to u.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> # Beta(1, 2) and Beta(2, 1) with weight 1/2 each: density 1
+        >>> coefficients = jnp.array([0.0, -jnp.inf, 0.0, -jnp.inf])
+        >>> t = jnp.array([-2.0, 0.0, 3.0])
+        >>> jnp.round(jnp.exp(_column_log_densities(coefficients, 2, t)), 12).tolist()
+        [1.0, 1.0, 1.0]
+    """
+    n = jnp.asarray(num_rows, dtype=jnp.float64)
+    a = 1.0 + 0.5 * jnp.arange(coefficients.shape[0], dtype=jnp.float64)
+    log_u = jax.nn.log_sigmoid(t)[:, None]
+    log_v = jax.nn.log_sigmoid(-t)[:, None]
+    exponents = coefficients + (a - 1.0) * log_u + (n - a) * log_v
+    return logsumexp(exponents, axis=-1)
+
+
+@jax.jit
+def _conditional_marginal_log_densities(
+    scenario: "EmpiricalBetaConditionalMetalogCopula", t: jax.Array
+) -> jax.Array:
+    """Return each variable's conditional log density, compiled.
+
+    Column k is the beta mixture of ``_column_log_densities`` over k's
+    conditional lattice weights, at the logits t[:, k]: -inf at an infinite
+    logit and, for an ``INTERVAL`` variable, outside (lower, upper]; exactly 0
+    for an ``EQUAL`` variable, whose mixture isn't computed. The variables go
+    through ``lax.map`` one at a time, and each variable's logits through
+    query tiles of at most ``_Blocks.QUERY`` points that hold about
+    ``_Blocks.MIXTURE_TERMS`` mixture terms, so the working memory grows with
+    neither T nor d. The function is compiled once per shape, so an eager call
+    and a call under ``jax.jit`` run the same code.
+
+    Args:
+        scenario: The empirical beta scenario.
+        t: The (T, d) copula-scale logits; any may be infinite.
+
+    Returns:
+        jax.Array: The (T, d) conditional log densities with respect to u.
+    """
+    coefficients = _lattice_log_coefficients(scenario)
+    num_rows = scenario.parent.num_rows
+    lattice_size = coefficients.shape[-1]
+    tile = max(1, min(_Blocks.QUERY.value, _Blocks.MIXTURE_TERMS.value // lattice_size))
+    equal = scenario.modes == ConditionMode.EQUAL
+    infinite = jnp.isinf(t)
+    finite_t = jnp.where(infinite, 0.0, t)
+
+    def column(arguments: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
+        is_equal, column_coefficients, logits = arguments
+        return lax.cond(
+            is_equal,
+            jnp.zeros_like,
+            lambda points: _map_query_tiles(
+                lambda block: _column_log_densities(
+                    column_coefficients, num_rows, block
+                ),
+                points,
+                tile,
+            ),
+            logits,
+        )
+
+    log_density = lax.map(column, (equal, coefficients, finite_t.T)).T
+    interval = scenario.modes == ConditionMode.INTERVAL
+    inside = (t > scenario.lower_logit) & (t <= scenario.upper_logit)
+    supported = ~infinite & (inside | ~interval)
+    return jnp.where(equal, 0.0, jnp.where(supported, log_density, -jnp.inf))
+
+
 @struct.dataclass
 class EmpiricalBetaMetalogCopula(MetalogCopula):
     """Metalog marginals joined by the empirical beta copula.
@@ -2493,6 +2633,71 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
             )
 
         return lax.map(column_ppf, jnp.arange(p.shape[-1])).T
+
+    def _conditional_marginal_logpdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return each variable's own conditional log density, on the copula scale.
+
+        Variable k's density given every condition is the derivative of its
+        conditional CDF: the mixture sum_j W_kj f_j(u) over k's rank lattice,
+        with f_j the density of Beta(a_j, n + 1 - a_j), a_j = 1 + j/2, and W_kj
+        the weight at lattice point j, the difference of the cached
+        ``lattice_weights`` (Segers, Sibuya & Tsukahara 2017, eq. 2.4, with the
+        conditional row weights). For an ``INTERVAL`` variable the weights
+        leave out k's own interval mass and are scaled so that, times the
+        rows' masses on the interval, they sum to 1, so the mixture restricted
+        to (lower, upper] is already the truncated density, with no further
+        division. The sum runs over the whole lattice as a logsumexp, so a
+        weight far from u still counts, however large. A logit at or below an
+        ``INTERVAL`` variable's lower end, above its upper end, or infinite
+        gives -inf; an ``EQUAL`` variable's column is exactly 0, a finite
+        placeholder the caller ignores, since its value is known exactly.
+
+        The work runs in ``_conditional_marginal_log_densities``, compiled, a
+        variable at a time and in query tiles of about
+        ``_Blocks.MIXTURE_TERMS`` terms. Plotting calls it for a scenario's
+        density curves and adds each marginal's log density.
+
+        Args:
+            t: The (T, d) copula-scale logits; any may be infinite.
+
+        Returns:
+            jax.Array: The (T, d) conditional log densities with respect to u.
+
+        Example:
+            >>> import jax.numpy as jnp
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.metalog import Metalog
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.OLS,
+            ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+            ... )
+            >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+            >>> model = EmpiricalBetaMetalogCopula.from_ranks(
+            ...     ranks=jnp.array([[1.0, 2.0], [2.0, 1.0]]),
+            ...     marginals=(logistic, logistic),
+            ...     variable_ids=[101, 205],
+            ...     row_stream_id=206,
+            ... )
+            >>> scenario = model.condition(
+            ...     [ConditionMode.INTERVAL, ConditionMode.EQUAL],
+            ...     [0.0, 0.0],
+            ...     [jnp.inf, 0.0],
+            ... )
+            >>> # Above the median: weight 1 on Beta(1, 2) and Beta(2, 1), 2(1 - u) + 2u
+            >>> t = jnp.array([[-1.0, 5.0], [0.5, jnp.nan], [2.0, -jnp.inf]])
+            >>> jnp.round(
+            ...     jnp.exp(scenario._conditional_marginal_logpdf_logits(t)), 12
+            ... ).tolist()
+            [[0.0, 1.0], [2.0, 1.0], [2.0, 1.0]]
+
+        References:
+            Segers, J., Sibuya, M., & Tsukahara, H. (2017). The empirical beta
+            copula. Journal of Multivariate Analysis, 155, 35-51, eq. (2.4).
+            https://doi.org/10.1016/j.jmva.2016.11.010
+        """
+        return _conditional_marginal_log_densities(self, t)
 
     def _conditional_sample_logits(
         self, rv_params: MetalogRandomVariableParameters

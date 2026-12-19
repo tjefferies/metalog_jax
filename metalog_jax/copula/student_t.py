@@ -56,6 +56,7 @@ Functions:
     _cdf_with_error: The CDF and its error estimate at (..., d) points (private).
     _sequential_t_variates: The t variates z of the sequential construction (private).
     _conditional_t: The t law of the free variables given the EQUAL ones (private).
+    _conditional_marginal_log_densities: Each variable's conditional copula log density (private).
     _reject_intervals: Reject every INTERVAL mode, at condition and at load (private).
     _check_saved_correlation: Check a saved correlation's shape (private).
     _check_saved_scalars: Check a saved df, df_method and projected's types (private).
@@ -798,6 +799,46 @@ def _conditional_t(
         scale_cholesky=jnp.linalg.cholesky(scale),
         df=conditional_df,
     )
+
+
+@jax.jit
+def _conditional_marginal_log_densities(
+    scenario: "StudentTConditionalMetalogCopula", t: jax.Array
+) -> jax.Array:
+    """Return each variable's conditional copula log density at (T, d) logits.
+
+    Each logit goes to its t quantile q = t_nu^-1(sigmoid(t)) through
+    ``t_ppf_logit``, on the logit scale, so neither tail rounds and q stays
+    finite up to the logit cap. A free variable k given the ``EQUAL`` ones is
+    the univariate t with the scenario's nu + k degrees of freedom, location
+    ``location[k]`` and scale ``_scales()[k]`` (Kotz & Nadarajah 2004,
+    section 1.11); its copula-scale log density is that law's at q minus the
+    t_nu log density at q, the Jacobian of q = t_nu^-1(u). An infinite logit
+    lies outside (0, 1), so its log density is -inf. ``EQUAL`` columns are
+    exactly 0, selected, not multiplied by a mask, so an infinite logit can't
+    leave a nan. Compiled, so an eager call and one under ``jax.jit`` run the
+    same program.
+
+    Args:
+        scenario: The Student-t scenario.
+        t: The (T, d) copula-scale logits; any may be infinite.
+
+    Returns:
+        jax.Array: The (T, d) log densities, 0 in the ``EQUAL`` columns.
+
+    References:
+        Kotz, S., & Nadarajah, S. (2004). Multivariate t Distributions and
+        Their Applications, section 1.11. Cambridge University Press.
+        https://doi.org/10.1017/CBO9780511550683
+    """
+    parent_df = scenario.parent.df
+    quantiles = t_ppf_logit(parent_df, t)
+    conditional = jax.scipy.stats.t.logpdf(
+        quantiles, scenario.df, scenario.location, scenario._scales()
+    )
+    margins = jax.scipy.stats.t.logpdf(quantiles, parent_df)
+    log_densities = jnp.where(jnp.isinf(t), -jnp.inf, conditional - margins)
+    return jnp.where(scenario._free(), log_densities, 0.0)
 
 
 def _reject_intervals(modes: jax.Array) -> None:
@@ -1863,6 +1904,66 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
         """
         quantiles = self.location + self._scales() * t_ppf(self.df, p)
         return t_cdf_logit(self.parent.df, quantiles)
+
+    def _conditional_marginal_logpdf_logits(self, t: jax.Array) -> jax.Array:
+        """Return each variable's own conditional log density, on the copula scale.
+
+        A free variable k given the ``EQUAL`` ones is, on the t scale
+        q = t_nu^-1(sigmoid(t)), the univariate t with nu + k degrees of
+        freedom, location ``location[k]`` and scale ``_scales()[k]``, the norm
+        of row k of ``scale_cholesky`` (Kotz & Nadarajah 2004, section 1.11).
+        Column k is that law's log density at q minus the t_nu log density at
+        q, the Jacobian of q = t_nu^-1(u). q comes from the logit itself, so
+        every column is finite up to the logit cap; an infinite logit gives
+        -inf. An ``EQUAL`` column is exactly 0 whatever its logits: an
+        exact-valued variable has no conditional density, and the caller
+        ignores the placeholder. Private, used by plotting, which adds the
+        marginal log density. It runs compiled, through
+        ``_conditional_marginal_log_densities``, so it is bit for bit the same
+        eager and under ``jax.jit``.
+
+        Args:
+            t: The (T, d) copula-scale logits; any may be infinite.
+
+        Returns:
+            jax.Array: The (T, d) conditional log densities.
+
+        Example:
+            >>> import jax.numpy as jnp
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.copula.enums import ConditionMode
+            >>> from metalog_jax.metalog import Metalog
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.OLS,
+            ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
+            ... )
+            >>> logistic = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
+            >>> model = StudentTMetalogCopula.from_correlation(
+            ...     correlation=jnp.array([[1.0, 0.6], [0.6, 1.0]]),
+            ...     df=4.0,
+            ...     df_method=DegreesOfFreedomMethod.FIXED,
+            ...     projected=False,
+            ...     marginals=(logistic, logistic),
+            ...     variable_ids=[101, 205],
+            ... )
+            >>> scenario = model.condition(
+            ...     [ConditionMode.EQUAL, ConditionMode.FREE], [0.0, 0.0], [0.0, 0.0]
+            ... )
+            >>> # At the median: t_5 with scale sqrt(0.512) over t_4, both at 0
+            >>> log_density = scenario._conditional_marginal_logpdf_logits(
+            ...     jnp.zeros((1, 2))
+            ... )
+            >>> log_density.round(12).tolist()
+            [[0.0, 0.346924990928]]
+
+        References:
+            Kotz, S., & Nadarajah, S. (2004). Multivariate t Distributions and
+            Their Applications, section 1.11. Cambridge University Press.
+            https://doi.org/10.1017/CBO9780511550683
+        """
+        return _conditional_marginal_log_densities(self, t)
 
     def _conditional_sample_logits(
         self, rv_params: MetalogRandomVariableParameters

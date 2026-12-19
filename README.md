@@ -704,9 +704,34 @@ restored = MetalogCopula.load(Path("copula.json"))  # an EmpiricalBetaMetalogCop
 `condition` returns a scenario with its own `rvs`, `ppf`, `cdf` and `logpdf`, and
 `ConditionMode.INTERVAL` conditions the empirical beta copula on a range. Each column
 takes its own `MetalogParameters`, `SPTMetalogParameters` or an already fitted
-metalog. A (B, n, d) array fits B datasets in one call. The
+metalog. A (B, n, d) array fits B datasets in one call.
+
+`plot` draws a model or a scenario as an interactive Plotly figure, displays it with
+`fig.show()` and returns it:
+
+```python
+import plotly.io as pio
+from metalog_jax.copula import CopulaPlotOptions, CopulaPlotScale
+
+labels = ["first", "second"]
+model.plot(CopulaPlotOptions.SAMPLES, labels=labels, data=data)  # samples and data
+model.plot(CopulaPlotOptions.PDF, scale=CopulaPlotScale.COPULA, resolution=64)
+t_model.plot(CopulaPlotOptions.DEPENDENCE, labels=labels)  # Kendall's tau matrix
+scenario.plot(CopulaPlotOptions.CDF, labels=labels)  # conditional curves
+
+pio.renderers.default = None  # display nothing, as in tests and on servers
+figure = model.plot(CopulaPlotOptions.CDF)
+figure.write_image("copula_cdf.png")  # needs the kaleido package
+```
+
+Each variable is drawn from its 0.001 to its 0.999 quantile. A pair grid shows 2 to 8
+variables (choose them with `variables`), and a figure at most 8 scenarios. The
+samples view draws 2,000 samples by default and every one of them, and every data
+row you pass: a figure drawn with data contains that data.
+
+The
 [copulas tutorial](https://github.com/tjefferies/metalog_jax/blob/main/docs/source/copulas.ipynb)
-walks through all of it.
+walks through all of it, every figure included.
 
 ## Features
 
