@@ -916,3 +916,146 @@ def copula_plot_sampling(draw):
         seed = draw(st.integers(0, MAX_PLOT_SEED))
         prng_params = JaxUniformDistributionParameters(seed=seed)
     return MetalogRandomVariableParameters(prng_params=prng_params, size=size)
+
+
+# The term counts an edge-zero property may ask for: 6 to 9 at the full example
+# count, 4, 5 and 16 at the reduced count, 20 and 30 in the local validation run
+# (spec SC-001)
+EDGE_ZERO_TERM_COUNTS = (4, 5, 6, 7, 8, 9, 16, 20, 30)
+# Vectors per example: 50 examples of 40 give SC-001's 2,000
+EDGE_ZERO_BATCH_SIZE = 40
+# Coefficients are integers in [-EDGE_ZERO_NUMERATOR_MAX, EDGE_ZERO_NUMERATOR_MAX]
+# over EDGE_ZERO_DENOMINATOR, so in [-1, 1] on a 1/64 grid. Times (+-1/2)^p for p up
+# to 14 (30 terms), every product and partial sum is a multiple of 2^-20 below 2^5
+# in size, which float64 holds exactly, so s(edge) is computed without rounding.
+EDGE_ZERO_NUMERATOR_MAX = 64
+EDGE_ZERO_DENOMINATOR = 64
+# The largest seed of the generator that draws a batch's coefficients: the 32-bit
+# range samples() and copula_datasets() seed from
+MAX_EDGE_ZERO_SEED = 2**32 - 1
+
+
+class EdgeZeroBatch(NamedTuple):
+    """One draw of edge_zero_coefficients(): coefficient vectors with an edge zero.
+
+    Every vector's scale polynomial s, the polynomial that multiplies logit(y), is
+    zero at the same edge: exactly, or moved from 0 by one rounding step of the
+    vector's size (its largest absolute coefficient). The step is
+    ``np.spacing(size)``, 2^-52 to 2^-53 times the size, far inside the 1e-12 band
+    of an edge zero (spec Terms); its sign is drawn for each vector. Evaluated in
+    float64 in another order, such an edge value may round to 0 or to a few steps,
+    which is the case the certificate must also get right. Each vector's logit part
+    is nonzero, and the batch is drawn broadly: some vectors are feasible and some
+    not.
+
+    Attributes:
+        coefficients: Shape (EDGE_ZERO_BATCH_SIZE, num_terms) float64 coefficients.
+        num_terms: Number of terms k, one of the strategy's term counts.
+        term_order: The TermOrder the coefficients are written in.
+        edge: The probability at which s is zero, 0 or 1.
+        exact: Whether s(edge) is exactly 0 (else it is zero to within rounding).
+    """
+
+    coefficients: np.ndarray
+    num_terms: int
+    term_order: TermOrder
+    edge: int
+    exact: bool
+
+
+def logit_powers(num_terms, order):
+    """Coefficient positions of the scale polynomial s, indexed by power of y - 0.5.
+
+    Args:
+        num_terms: Number of metalog terms k.
+        order: The TermOrder.
+
+    Returns:
+        list[int]: The 0-based position in the coefficient vector of the
+            coefficient of (y - 0.5)^p logit(y), for p = 0, 1, ...
+    """
+    positions = {}
+    for j in range(1, num_terms + 1):
+        power, with_logit = term_power(j, order)
+        if with_logit:
+            positions[power] = j - 1
+    return [positions[p] for p in range(len(positions))]
+
+
+def force_edge_zero(numerators, order, edge):
+    """Dyadic coefficients from integer numerators, with s(edge) exactly 0.
+
+    The coefficient of logit(y) itself (power 0) is solved for: at the edge,
+    y - 0.5 is -1/2 or 1/2, so it is minus the other s coefficients times
+    (-+1/2)^p. Every number involved is dyadic and small, so the sum is exact.
+
+    Args:
+        numerators: Shape (n, k) integer numerators over EDGE_ZERO_DENOMINATOR.
+        order: The TermOrder.
+        edge: The probability, 0 or 1, at which s is to be zero.
+
+    Returns:
+        Shape (n, k) float64 coefficients.
+    """
+    a = numerators / EDGE_ZERO_DENOMINATOR
+    positions = logit_powers(a.shape[1], order)
+    x = edge - 0.5
+    higher = sum(a[:, ix] * x**p for p, ix in enumerate(positions) if p > 0)
+    a[:, positions[0]] = -higher
+    return a
+
+
+@st.composite
+def _edge_zero_batches(draw, term_counts):
+    """EdgeZeroBatch draws with a term count from term_counts (see the wrapper)."""
+    num_terms = draw(st.sampled_from(term_counts))
+    order = draw(st.sampled_from(TERM_ORDERS))
+    edge = draw(st.sampled_from((0, 1)))
+    exact = draw(st.booleans())
+    rng = np.random.default_rng(draw(st.integers(0, MAX_EDGE_ZERO_SEED)))
+    shape = (EDGE_ZERO_BATCH_SIZE, num_terms)
+    numerators = rng.integers(
+        -EDGE_ZERO_NUMERATOR_MAX, EDGE_ZERO_NUMERATOR_MAX, size=shape, endpoint=True
+    )
+    # A nonzero coefficient of (y - 0.5) logit(y) keeps s from vanishing everywhere
+    positions = logit_powers(num_terms, order)
+    magnitude = rng.integers(1, EDGE_ZERO_NUMERATOR_MAX, size=shape[0], endpoint=True)
+    numerators[:, positions[1]] = magnitude * rng.choice((-1, 1), size=shape[0])
+    a = force_edge_zero(numerators, order, edge)
+    if not exact:
+        step = np.spacing(np.max(np.abs(a), axis=1))
+        a[:, positions[0]] += rng.choice((-1, 1), size=shape[0]) * step
+    return EdgeZeroBatch(
+        coefficients=a, num_terms=num_terms, term_order=order, edge=edge, exact=exact
+    )
+
+
+def edge_zero_coefficients(term_counts):
+    """Batches of coefficient vectors whose scale polynomial is zero at an edge.
+
+    Draws the term count from term_counts, the term order from TERM_ORDERS, the
+    edge (probability 0 or 1), and whether the edge value is exactly zero or zero
+    to within rounding; see EdgeZeroBatch. The coefficients come from a seeded
+    generator, so a batch of 40 vectors costs a handful of Hypothesis draws, and
+    each term count is one array shape.
+
+    Args:
+        term_counts: The term counts to draw from, each in EDGE_ZERO_TERM_COUNTS;
+            a property passes only the counts it states.
+
+    Returns:
+        A strategy of EdgeZeroBatch.
+
+    Raises:
+        ValueError: If term_counts is empty or holds a count outside
+            EDGE_ZERO_TERM_COUNTS.
+    """
+    term_counts = tuple(term_counts)
+    unknown = sorted(set(term_counts) - set(EDGE_ZERO_TERM_COUNTS))
+    if not term_counts or unknown:
+        msg = (
+            f"term_counts must be a nonempty selection of {EDGE_ZERO_TERM_COUNTS}; "
+            f"got {term_counts}"
+        )
+        raise ValueError(msg)
+    return _edge_zero_batches(term_counts)
