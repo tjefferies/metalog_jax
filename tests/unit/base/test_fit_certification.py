@@ -21,8 +21,10 @@ same samples. It found one for every combination. ``FIRST_CASE`` is the one the
 joint-model, grid-search and saved-text regression tests reuse.
 """
 
+import functools
 from typing import NamedTuple
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
@@ -36,7 +38,7 @@ from metalog_jax.base import (
 )
 from metalog_jax.feasibility import TermOrder
 from metalog_jax.metalog import Metalog, fit
-from metalog_jax.utils import DEFAULT_Y
+from metalog_jax.utils import DEFAULT_Y, NotFittedError
 from tests.property import strategies
 from tests.property.monotonicity import Verdict, monotonicity_verdict
 
@@ -199,6 +201,97 @@ class SingleFitCertificationTest(parameterized.TestCase):
         """The remedy works: a Feasible fit of the samples returns, certified."""
         metalog = fit(case.data(), case.params(method))
         self.assertTrue(strategies.is_certified(np.asarray(metalog.a), case.term_order))
+
+
+# Seeds of Student-t samples whose least-squares fits, at FIRST_CASE's
+# settings, the certificate accepts
+ACCEPTED_SEEDS = (1, 4)
+
+
+@functools.cache
+def _accepted_coefficients():
+    """Certified coefficients at FIRST_CASE's settings, one row per seed.
+
+    Returns:
+        jax.Array: The least-squares coefficients of each of ACCEPTED_SEEDS.
+    """
+    rows = []
+    for seed in ACCEPTED_SEEDS:
+        case = FIRST_CASE._replace(seed=seed)
+        rows.append(fit(case.data(), case.params(FIRST_CASE_METHOD)).a)
+    return jnp.stack(rows)
+
+
+def _assert_certified_each(a):
+    """Certify each row of a as a metalog with FIRST_CASE's settings, batched."""
+    params = FIRST_CASE.params(FIRST_CASE_METHOD)
+    return jax.vmap(lambda row: Metalog(params, row).assert_certified())(a)
+
+
+def _assert_certified_compiled(a):
+    """Certify a as a metalog with FIRST_CASE's settings, compiled."""
+    return Metalog(FIRST_CASE.params(FIRST_CASE_METHOD), a).assert_certified()
+
+
+class CertifyOnRequestTest(absltest.TestCase):
+    """assert_certified certifies any metalog, compiled and batched (FR-002c)."""
+
+    def setUp(self):
+        """Fit the accepted coefficients and check the certificate accepts them."""
+        super().setUp()
+        self.accepted = _accepted_coefficients()
+        for row in np.asarray(self.accepted):
+            self.assertTrue(strategies.is_certified(row, FIRST_CASE.term_order))
+
+    def assert_infeasibility_error(self, err):
+        """Throwing a checkify error raises the infeasibility error."""
+        with self.assertRaises(checkify.JaxRuntimeError) as raised:
+            err.throw()
+        message = str(raised.exception)
+        self.assertIn(CERTIFICATE_MESSAGE, message)
+        self.assertIn(REMEDY_MESSAGE, message)
+
+    def test_metalog_without_coefficients_raises_not_fitted(self):
+        """A metalog with no coefficients isn't fitted, so it can't be certified."""
+        metalog = Metalog(
+            FIRST_CASE.params(FIRST_CASE_METHOD), jnp.zeros((0,), dtype=jnp.float64)
+        )
+        with self.assertRaises(NotFittedError):
+            metalog.assert_certified()
+
+    def test_rejected_metalog_raises_the_infeasibility_error(self):
+        """Called directly, it refuses the first case's coefficients."""
+        with self.assertRaises(checkify.JaxRuntimeError) as raised:
+            first_case_metalog().assert_certified()
+        self.assertIn(CERTIFICATE_MESSAGE, str(raised.exception))
+
+    def test_accepted_metalog_returns_nothing(self):
+        """Called directly, it returns None for certified coefficients."""
+        params = FIRST_CASE.params(FIRST_CASE_METHOD)
+        self.assertIsNone(Metalog(params, self.accepted[0]).assert_certified())
+
+    def test_compiled_call_raises_for_rejected_coefficients(self):
+        """Under jax.jit, a rejected metalog gives the infeasibility error."""
+        certify = checkify.checkify(jax.jit(_assert_certified_compiled))
+        err, _ = certify(first_case_metalog().a)
+        self.assert_infeasibility_error(err)
+
+    def test_compiled_call_returns_for_accepted_coefficients(self):
+        """Under jax.jit, an accepted metalog gives no error."""
+        certify = checkify.checkify(jax.jit(_assert_certified_compiled))
+        err, _ = certify(self.accepted[0])
+        self.assertIsNone(err.get())
+
+    def test_batched_call_raises_when_one_member_is_rejected(self):
+        """Under jax.vmap, one rejected member gives the infeasibility error."""
+        batch = jnp.stack([self.accepted[0], first_case_metalog().a])
+        err, _ = checkify.checkify(_assert_certified_each)(batch)
+        self.assert_infeasibility_error(err)
+
+    def test_batched_call_returns_when_every_member_is_accepted(self):
+        """Under jax.vmap, a batch of accepted members gives no error."""
+        err, _ = checkify.checkify(_assert_certified_each)(self.accepted)
+        self.assertIsNone(err.get())
 
 
 if __name__ == "__main__":
