@@ -14,9 +14,6 @@ valid:
   breaks several rules gets isn't promised. It asserts the error's type, a
   short fragment of its message that names the problem (compared without
   regard to case), and that nothing was displayed;
-- a view that isn't built yet raises ``NotImplementedError`` naming it. Each
-  view has its own case, so the case can be replaced by the view's own tests
-  when the view is built;
 - the default labels and the default scenario names are read from the figure,
   so those two cases are skipped while their view isn't built.
 
@@ -66,8 +63,21 @@ draws each of their figures once too. The scenario class conditions each of
 those models once, the conditioned columns moving from model to model so they
 meet every boundedness type with either term order, and draws each scenario's
 four views once; its batches, limits and edge cases use the small models.
+
+The overlay class checks the user's data drawn over a joint model's samples.
+It finds the data in a pair panel as the second series of points, after the
+model's samples and under a legend name of its own, and in a diagonal panel
+as the one histogram. On the variables' own scales the data are drawn as given, and on
+the copula scale as each value's average rank in its column divided by one
+more than the number of rows. It also checks what any figure may hold: one
+drawn without data holds no marginal's coefficient and, for the empirical
+beta family, no run of the model's stored ranks, while one drawn with data
+holds the data, which shows that the two checks find what they look for.
+Plotly writes a figure's arrays as base64 bytes, which the checks decode
+before they look for numbers.
 """
 
+import base64
 import contextlib
 import functools
 import itertools
@@ -83,7 +93,7 @@ import jax.numpy as jnp
 import numpy as np
 import plotly.graph_objects as go
 from absl.testing import absltest, parameterized
-from scipy import special
+from scipy import special, stats
 
 from metalog_jax.base import (
     MetalogBoundedness,
@@ -2155,6 +2165,381 @@ def _fixed_statement(label: str, text: str) -> str:
     return re.escape(f"{label} = {text}") + r"(?![\d.eE])"
 
 
+# The data overlay: the user's data drawn over a joint model's samples.
+# A pair panel of a figure with data holds two series of points: the model's
+# samples first and the data second, each with its own legend name.
+_SERIES_PER_PAIR_PANEL = 2
+# The median, at which an unbounded metalog's quantile is its first
+# coefficient.
+_MEDIAN = 0.5
+_OVERLAY_SEED = 20261219
+_OTHER_OVERLAY_SEED = 20261220
+# Row counts of the data: one row, a few, and more than a pair grid draws with
+# Plotly's SVG scatter, none of them the model's 200.
+_OVERLAY_ROW_COUNTS = (1, 7, 5_000)
+_FEW_ROWS = 7
+_ONE_ROW = 1
+# The copula-scale value of the only row: its average rank 1 divided by 2.
+_MIDDLE = 0.5
+# A value on the copula scale against scipy's average rank divided by n + 1:
+# absolute 1e-15. An average rank is a whole number or a half, exact in
+# float64, and both sides divide it by n + 1 once, each correctly rounded, so
+# they agree to a few units in the last place of a number below 1, while an
+# ordinal rank of a tie is off by 0.5 / (n + 1) and a division by n instead of
+# n + 1 by at least 1 / (n (n + 1)), about 4e-8 at 5,000 rows.
+_OVERLAY_RANK_ATOL = 1e-15
+# The shortest run of stored ranks looked for in a figure's arrays. A figure
+# legitimately holds whole numbers, such as the positions 0 to k - 1 of a
+# dependence view's ticks and its unit diagonal, but no three of them are
+# three neighboring entries of a column of ranks, which run from 1 to n with
+# no 0 and no two 1s.
+_RANK_RUN = 3
+_BOUNDED = MetalogBoundedness.BOUNDED.name
+
+# The figures a figure without data is checked in, by name: each plot type a
+# joint model takes on each scale it takes (``DEPENDENCE`` has none), and each
+# plot type a scenario takes.
+_JOINT = "joint"
+_SCENARIO_SUBJECT = "scenario"
+_UNOVERLAID_FIGURES = (
+    *(
+        (f"{_JOINT}_{view}_{scale_name}".lower(), _JOINT, view, scale)
+        for view in (_SAMPLES, *_CURVE_VIEWS)
+        for scale, scale_name in _SCALE_NAMES
+    ),
+    (f"{_JOINT}_{_DEPENDENCE}".lower(), _JOINT, _DEPENDENCE, _DATA_SCALE),
+    *(
+        (f"{_SCENARIO_SUBJECT}_{view}".lower(), _SCENARIO_SUBJECT, view, _DATA_SCALE)
+        for view in _SCENARIO_VIEWS
+    ),
+)
+
+
+def _overlay_data(
+    num_rows: int, *, seed: int = _OVERLAY_SEED, tied: bool = True
+) -> np.ndarray:
+    """Data to overlay on a 3-variable model.
+
+    Args:
+        num_rows: The number of rows n.
+        seed: The seed of the standard normal values.
+        tied: Whether to round the values to multiples of 1/4 and repeat the
+            first row as the second, so that from 2 rows on every column has
+            ties. Otherwise the values are continuous, and no two are equal.
+
+    Returns:
+        np.ndarray: The (n, 3) float64 data. Roughly half of each column is
+        negative, outside the support of a BOUNDED or STRICTLY_LOWER_BOUND
+        marginal.
+    """
+    values = np.random.default_rng(seed).standard_normal((num_rows, _DIM))
+    if not tied:
+        return values
+    values = np.round(values * _TIE_GRID) / _TIE_GRID
+    values[1:2] = values[:1]
+    return values
+
+
+def _expected_overlay(data: np.ndarray, scale: str) -> np.ndarray:
+    """What the data overlay must draw on a scale, for every variable.
+
+    Args:
+        data: The (n, d) data.
+        scale: The name of the scale.
+
+    Returns:
+        np.ndarray: The data themselves on the variables' own scales, and on
+        the copula scale each value's average rank in its column, as
+        ``scipy.stats.rankdata`` gives it, divided by n + 1.
+    """
+    if scale == _DATA_SCALE:
+        return data
+    return stats.rankdata(data, axis=0, method="average") / (data.shape[0] + 1)
+
+
+def _plot_overlay(
+    model: MetalogCopula,
+    scale: str,
+    data: np.ndarray,
+    variables: Sequence[int] | None = None,
+) -> go.Figure:
+    """Draw a model's samples view with the data overlaid.
+
+    Args:
+        model: The model.
+        scale: The name of the scale.
+        data: The (n, d) data.
+        variables: The selection, or None for every variable.
+
+    Returns:
+        go.Figure: The figure ``plot`` returned, with the default sampling
+        settings.
+    """
+    return model.plot(
+        _plot_option(_SAMPLES),
+        scale=_plot_scale(scale),
+        variables=None if variables is None else list(variables),
+        data=data,
+    )
+
+
+@functools.cache
+def _overlay_figure(
+    fit: _Fit,
+    scale: str,
+    num_rows: int,
+    variables: tuple[int, ...] | None = None,
+    *,
+    tied: bool = True,
+) -> go.Figure:
+    """A described model's samples view with ``_overlay_data`` overlaid, drawn once.
+
+    Args:
+        fit: The description of a 3-variable model.
+        scale: The name of the scale.
+        num_rows: The data's number of rows.
+        variables: The selection, or None for every variable.
+        tied: Whether the data have ties, as ``_overlay_data`` takes it.
+
+    Returns:
+        go.Figure: The figure ``plot`` returned.
+    """
+    data = _overlay_data(num_rows, tied=tied)
+    return _plot_overlay(_samples_model(fit), scale, data, variables)
+
+
+def _bounded_fit(family: str) -> _Fit:
+    """The 3-variable model of a family with BOUNDED marginals.
+
+    Args:
+        family: The name of the ``CopulaFamily`` member.
+
+    Returns:
+        _Fit: The first model of ``_ALL_FITS`` of the family with 3 variables,
+        one of whose columns is BOUNDED to (0, 1).
+    """
+    return next(
+        fit
+        for fit in _ALL_FITS
+        if fit.family == family
+        and fit.dim == _DIM
+        and any(boundedness == _BOUNDED for boundedness, _ in fit.marginals)
+    )
+
+
+def _overlay_cases() -> tuple[tuple[str, _Fit, str, int, tuple[int, ...] | None], ...]:
+    """Name the overlay's cases: a model, a scale, a row count and a selection.
+
+    Returns:
+        tuple[tuple[str, _Fit, str, int, tuple[int, ...] | None], ...]: Each
+        family's model with unbounded marginals on both scales with every row
+        count of ``_OVERLAY_ROW_COUNTS``; its model with BOUNDED marginals on
+        both scales; and the reordered selection of the unbounded model on
+        both scales. Only the reordered cases have a selection; the others
+        draw every variable.
+    """
+    cases = []
+    for family in _FAMILIES:
+        plain = _plain_fit(family, _DIM)
+        bounded = _bounded_fit(family)
+        for scale, scale_name in _SCALE_NAMES:
+            name = f"{family}_{scale_name}".lower()
+            cases.extend(
+                (f"{name}_{rows}_rows", plain, scale, rows, None)
+                for rows in _OVERLAY_ROW_COUNTS
+            )
+            cases.append((f"{name}_bounded", bounded, scale, _FEW_ROWS, None))
+            cases.append((f"{name}_reordered", plain, scale, _FEW_ROWS, _REORDERED))
+    return tuple(cases)
+
+
+_OVERLAY_CASES = _overlay_cases()
+_OWN_SCALE_OVERLAY_CASES = tuple(c for c in _OVERLAY_CASES if c[2] == _DATA_SCALE)
+_COPULA_SCALE_OVERLAY_CASES = tuple(c for c in _OVERLAY_CASES if c[2] == _COPULA_SCALE)
+_FAMILY_SCALE_CASES = tuple(
+    (f"{family}_{scale_name}".lower(), family, scale)
+    for family in _FAMILIES
+    for scale, scale_name in _SCALE_NAMES
+)
+
+
+def _unoverlaid(
+    family: str, subject: str, view: str, scale: str
+) -> tuple[go.Figure, MetalogCopula]:
+    """A figure drawn without data, and the model it is drawn from.
+
+    Args:
+        family: The name of the ``CopulaFamily`` member.
+        subject: ``_JOINT`` for the family's 3-variable model with unbounded
+            marginals, or ``_SCENARIO_SUBJECT`` for the scenario of the
+            family's first 3-variable model of the scenario class.
+        view: The name of the plot type.
+        scale: The name of the scale.
+
+    Returns:
+        tuple[go.Figure, MetalogCopula]: The figure, drawn once, and the joint
+        model it is drawn from (a scenario's parent).
+    """
+    if subject == _SCENARIO_SUBJECT:
+        case = next(c for _, c in _SCENARIO_3D_CASES if c.fit.family == family)
+        return _scenario_drawing(case).figures[view], _samples_model(case.fit)
+    fit = _plain_fit(family, _DIM)
+    if view == _SAMPLES:
+        return _drawing(fit, scale).figure, _samples_model(fit)
+    return _view_figure(fit, scale, view), _samples_model(fit)
+
+
+def _decoded(tree: Any) -> Any:
+    """Turn a figure's dictionary into plain lists, numbers and strings.
+
+    Plotly writes a NumPy array in ``to_dict()`` as a typed array: its bytes in
+    base64 under ``bdata``, with its ``dtype`` and, past one axis, its
+    ``shape``. Those bytes don't show the numbers, so each typed array is
+    decoded into nested lists of numbers.
+
+    Args:
+        tree: ``fig.to_dict()``, or a part of it.
+
+    Returns:
+        Any: The same tree with every typed array and NumPy array as nested
+        lists.
+    """
+    if isinstance(tree, dict) and "bdata" in tree and "dtype" in tree:
+        values = np.frombuffer(base64.b64decode(tree["bdata"]), dtype=tree["dtype"])
+        shape = [int(size) for size in str(tree.get("shape", "")).split(",") if size]
+        return values.reshape(shape or values.shape).tolist()
+    if isinstance(tree, dict):
+        return {key: _decoded(value) for key, value in tree.items()}
+    if isinstance(tree, list | tuple):
+        return [_decoded(value) for value in tree]
+    if isinstance(tree, np.ndarray):
+        return tree.tolist()
+    return tree
+
+
+def _figure_json(figure: go.Figure) -> str:
+    """Everything a figure holds, as JSON text with every number written out.
+
+    Args:
+        figure: The figure.
+
+    Returns:
+        str: ``json.dumps`` of ``fig.to_dict()`` with its typed arrays decoded.
+    """
+    return json.dumps(_decoded(figure.to_dict()))
+
+
+def _holds_number(text: str, value: float) -> bool:
+    """Say whether JSON text holds a number, of either sign.
+
+    Args:
+        text: The JSON text.
+        value: The number.
+
+    Returns:
+        bool: True when the shortest text of the number's magnitude that reads
+        back as it, as ``json.dumps`` writes it, stands alone in the text, not
+        inside a longer number.
+    """
+    written = re.escape(repr(abs(float(value))))
+    return re.search(rf"(?<![\d.]){written}(?![\d])", text) is not None
+
+
+def _numeric_lines(tree: Any) -> Iterator[np.ndarray]:
+    """Every line of every numeric array in a decoded figure.
+
+    Args:
+        tree: A decoded figure's dictionary, or a part of it.
+
+    Yields:
+        np.ndarray: Each float64 line of each array of numbers along each of
+        its axes: an array itself when it has one axis, and its rows and its
+        columns when it has two.
+    """
+    if isinstance(tree, dict):
+        for value in tree.values():
+            yield from _numeric_lines(value)
+        return
+    if not isinstance(tree, list):
+        return
+    try:
+        array = np.asarray(tree, dtype=np.float64)
+    except (TypeError, ValueError):
+        for value in tree:
+            yield from _numeric_lines(value)
+        return
+    for axis in range(array.ndim):
+        yield from np.moveaxis(array, axis, -1).reshape(-1, array.shape[axis])
+
+
+def _runs(values: np.ndarray) -> set[tuple[float, ...]]:
+    """Every run of ``_RANK_RUN`` neighboring entries of a line.
+
+    Args:
+        values: A line of numbers.
+
+    Returns:
+        set[tuple[float, ...]]: The runs, none when the line is shorter.
+    """
+    if values.size < _RANK_RUN:
+        return set()
+    windows = np.lib.stride_tricks.sliding_window_view(values, _RANK_RUN)
+    return set(map(tuple, windows.tolist()))
+
+
+def _holds_a_run(figure: go.Figure, column: np.ndarray) -> bool:
+    """Say whether any of a figure's arrays holds a run of a column's entries.
+
+    Each array is compared on its own, so a number that a figure legitimately
+    holds, such as a unit diagonal's 1, doesn't count unless it sits in a run
+    of ``_RANK_RUN`` of the column's neighboring entries, in their order.
+
+    Args:
+        figure: The figure.
+        column: The column, such as one column of a model's stored ranks.
+
+    Returns:
+        bool: True when a line of some array of the figure holds a run.
+    """
+    wanted = _runs(np.asarray(column, dtype=np.float64))
+    lines = _numeric_lines(_decoded(figure.to_dict()))
+    return any(not wanted.isdisjoint(_runs(line)) for line in lines)
+
+
+def _stored_rank_columns(model: Any) -> np.ndarray:
+    """An empirical beta model's stored ranks of its real rows, by column.
+
+    Args:
+        model: A fitted empirical beta model.
+
+    Returns:
+        np.ndarray: The (d, n) ranks, without the padded rows.
+    """
+    return np.asarray(model.ranks)[: int(model.num_rows)].T
+
+
+def _coefficients(model: MetalogCopula) -> list[float]:
+    """The coefficients of a model's marginals that no figure may hold.
+
+    A figure may hold a marginal's quantiles, and an unbounded metalog's
+    quantile at the median is exactly its first coefficient: the default grid
+    of 32 steps has a line at 0.5. So a coefficient equal to its marginal's
+    own median is left out, and every other is kept.
+
+    Args:
+        model: A fitted model.
+
+    Returns:
+        list[float]: The coefficients, marginal after marginal.
+    """
+    kept = []
+    for marginal in model.marginals:
+        median = float(np.asarray(marginal.ppf(np.asarray([_MEDIAN])))[0])
+        coefficients = np.asarray(marginal.a, dtype=np.float64).tolist()
+        kept.extend(a for a in coefficients if a != median)
+    return kept
+
+
 class PlotValidationTest(parameterized.TestCase):
     """Every rejected plot request, and what a valid request gives."""
 
@@ -2181,21 +2566,6 @@ class PlotValidationTest(parameterized.TestCase):
         for fragment in fragments:
             self.assertIn(fragment.lower(), message)
         show.assert_not_called()
-
-    def _assert_view_not_built(
-        self, subject: Any, option: str, *fragments: str, **arguments: object
-    ) -> None:
-        """Assert a valid request raises ``NotImplementedError`` naming its view.
-
-        Args:
-            subject: The model or the scenario.
-            option: The name of the ``CopulaPlotOptions`` member.
-            *fragments: Text the message must contain; the view's name when
-                none is given.
-            **arguments: The request's keyword arguments.
-        """
-        with self._assert_rejected(NotImplementedError, *(fragments or (option,))):
-            subject.plot(_plot_option(option), **arguments)
 
     # A model that can't be plotted at all.
 
@@ -2640,15 +3010,6 @@ class PlotValidationTest(parameterized.TestCase):
         shared = _plot_outcome(subject, MetalogPlotOptions[option])
 
         self.assertEqual(shared, _plot_outcome(subject, _plot_option(option)))
-
-    # Valid requests: views that aren't built yet. Each view's own tests
-    # replace its case here when the view is built.
-
-    def test_data_overlay_is_not_built_yet(self) -> None:
-        """Valid data given with a joint model's samples names the overlay."""
-        self._assert_view_not_built(
-            _subject(_BETA_MODEL), "SAMPLES", "data", data=_valid_data()
-        )
 
 
 class JointSamplesViewTest(parameterized.TestCase):
@@ -4516,6 +4877,316 @@ class ScenarioViewsTest(parameterized.TestCase):
         drawn = [v for v in selection if _TITLE_MODES[v] != _EQUAL]
         samples = np.asarray(scenario.rvs(_sampling_settings(_DEFAULT_SETTINGS)))
         self._samples_curves(figure, samples[:, drawn], [named[v] for v in drawn])
+
+
+class DataOverlayTest(parameterized.TestCase):
+    """The user's data over a joint model's samples, and what a figure may hold."""
+
+    def _assert_overlay(
+        self,
+        figure: go.Figure,
+        expected: np.ndarray,
+        samples: np.ndarray,
+        atol: float | None,
+    ) -> None:
+        """Assert a samples figure draws every row of the data beside the samples.
+
+        Pair panel (r, c) must hold two series of points with different
+        names: the model's samples first, bit for bit, and then the data, with
+        column c of the data on its horizontal axis and column r on its
+        vertical axis. Diagonal panel i must hold one histogram, of column i
+        of the data.
+
+        Args:
+            figure: A samples figure drawn with data.
+            expected: The (n, k) values the data must be drawn at, in plotted
+                order.
+            samples: The (size, k) plotted columns of the model's samples.
+            atol: How far a drawn value may be from its expected value, or
+                None when they must be identical.
+        """
+        count = expected.shape[1]
+        panels = _panels(figure)
+        self.assertCountEqual(
+            panels, [(row, column) for row in range(count) for column in range(row + 1)]
+        )
+        for (row, column), traces in panels.items():
+            panel = f"panel ({row}, {column})"
+            if row == column:
+                histograms = [t for t in traces if isinstance(t, go.Histogram)]
+                self.assertLen(histograms, 1, panel)
+                self._assert_drawn_at(histograms[0].x, expected[:, row], atol, panel)
+                continue
+            model, data = self._pair_series(traces, panel)
+            self._assert_drawn_at(data.x, expected[:, column], atol, panel)
+            self._assert_drawn_at(data.y, expected[:, row], atol, panel)
+            np.testing.assert_array_equal(model.x, samples[:, column], panel)
+            np.testing.assert_array_equal(model.y, samples[:, row], panel)
+
+    def _pair_series(self, traces: Sequence[Any], panel: str) -> tuple[Any, Any]:
+        """Split a pair panel of a figure with data into its two series.
+
+        Args:
+            traces: The panel's traces.
+            panel: Which panel it is, for a failure's message.
+
+        Returns:
+            tuple[Any, Any]: The model's samples and the data: the first and
+            the second scatter of points, which must have different names.
+        """
+        points = [t for t in traces if getattr(t, "mode", None) == "markers"]
+        self.assertLen(points, _SERIES_PER_PAIR_PANEL, panel)
+        model, data = points
+        self.assertNotEqual(model.name, data.name, panel)
+        return model, data
+
+    def _assert_drawn_at(
+        self, drawn: Any, expected: np.ndarray, atol: float | None, label: str
+    ) -> None:
+        """Assert a trace's values are the expected ones, in order.
+
+        Args:
+            drawn: A trace's ``x`` or ``y``.
+            expected: The values it must hold.
+            atol: The absolute tolerance, or None for identical values.
+            label: What the values are, for a failure's message.
+        """
+        if atol is None:
+            np.testing.assert_array_equal(drawn, expected, err_msg=label)
+            return
+        np.testing.assert_allclose(
+            _numbers(drawn), expected, rtol=0.0, atol=atol, err_msg=label
+        )
+
+    # The data drawn.
+
+    @parameterized.named_parameters(*_OWN_SCALE_OVERLAY_CASES)
+    def test_own_scale_overlay_is_every_row_of_the_data_as_given(
+        self,
+        fit: _Fit,
+        scale: str,
+        num_rows: int,
+        variables: tuple[int, ...] | None,
+    ) -> None:
+        """On the variables' own scales the data's plotted columns are drawn, bit for bit.
+
+        The data's row count isn't the model's 200, and that is accepted.
+
+        Args:
+            fit: The description of a 3-variable model.
+            scale: The name of the variables' own scales.
+            num_rows: The data's number of rows.
+            variables: The selection, or None for every variable.
+        """
+        figure = _overlay_figure(fit, scale, num_rows, variables)
+
+        plotted = list(range(_DIM) if variables is None else variables)
+        expected = _overlay_data(num_rows)[:, plotted]
+        samples = _drawing(fit, scale).samples[:, plotted]
+        self._assert_overlay(figure, expected, samples, atol=None)
+
+    @parameterized.named_parameters(*_COPULA_SCALE_OVERLAY_CASES)
+    def test_copula_scale_overlay_is_every_rows_average_rank(
+        self,
+        fit: _Fit,
+        scale: str,
+        num_rows: int,
+        variables: tuple[int, ...] | None,
+    ) -> None:
+        """On the copula scale each value is drawn at its average rank over n + 1.
+
+        The ranks are those of each whole column, whatever is selected, and
+        from 2 rows on every column has ties, which share their mean rank.
+
+        Args:
+            fit: The description of a 3-variable model.
+            scale: The name of the copula scale.
+            num_rows: The data's number of rows.
+            variables: The selection, or None for every variable.
+        """
+        figure = _overlay_figure(fit, scale, num_rows, variables)
+
+        plotted = list(range(_DIM) if variables is None else variables)
+        data = _overlay_data(num_rows)
+        distinct = [np.unique(column).size for column in data.T]
+        self.assertEqual(distinct < [num_rows] * _DIM, num_rows > _ONE_ROW)
+        expected = _expected_overlay(data, scale)
+        samples = _drawing(fit, scale).samples[:, plotted]
+        # 1e-15: see _OVERLAY_RANK_ATOL.
+        self._assert_overlay(
+            figure, expected[:, plotted], samples, atol=_OVERLAY_RANK_ATOL
+        )
+
+    @parameterized.named_parameters((family.lower(), family) for family in _FAMILIES)
+    def test_one_row_sits_at_the_middle_of_the_copula_scale(self, family: str) -> None:
+        """Data of one row is drawn at 0.5 on every axis of the copula scale.
+
+        Args:
+            family: The name of the copula family.
+        """
+        figure = _overlay_figure(_plain_fit(family, _DIM), _COPULA_SCALE, _ONE_ROW)
+
+        drawn = []
+        for (row, column), traces in _panels(figure).items():
+            panel = f"panel ({row}, {column})"
+            if row == column:
+                histograms = [t for t in traces if isinstance(t, go.Histogram)]
+                self.assertLen(histograms, 1, panel)
+                drawn.append(_numbers(histograms[0].x))
+                continue
+            data = self._pair_series(traces, panel)[1]
+            drawn.extend([_numbers(data.x), _numbers(data.y)])
+        self.assertLen(drawn, _DIM * _DIM)
+        np.testing.assert_array_equal(np.concatenate(drawn), _MIDDLE)
+
+    @parameterized.named_parameters((family.lower(), family) for family in _FAMILIES)
+    def test_values_outside_a_bounded_support_are_drawn_as_given(
+        self, family: str
+    ) -> None:
+        """A value outside a BOUNDED marginal's (0, 1) is drawn where it lies.
+
+        Args:
+            family: The name of the copula family.
+        """
+        fit = _bounded_fit(family)
+        bounded = [
+            column
+            for column, (boundedness, _) in enumerate(fit.marginals)
+            if boundedness == _BOUNDED
+        ]
+        data = _overlay_data(_FEW_ROWS)
+        outside = (data[:, bounded] < 0.0) | (data[:, bounded] > _BOUNDED_UPPER)
+        self.assertTrue(np.all(np.any(outside, axis=0)))
+
+        figure = _overlay_figure(fit, _DATA_SCALE, _FEW_ROWS)
+
+        samples = _drawing(fit, _DATA_SCALE).samples
+        self._assert_overlay(figure, data, samples, atol=None)
+
+    # What a figure may hold.
+
+    @parameterized.named_parameters(
+        (f"{family}_{name}".lower(), family, subject, view, scale)
+        for family in _FAMILIES
+        for name, subject, view, scale in _UNOVERLAID_FIGURES
+    )
+    def test_figure_without_data_holds_no_marginal_coefficient(
+        self, family: str, subject: str, view: str, scale: str
+    ) -> None:
+        """No coefficient of any marginal is written anywhere in the figure.
+
+        Args:
+            family: The name of the copula family.
+            subject: ``_JOINT`` or ``_SCENARIO_SUBJECT``.
+            view: The name of the plot type.
+            scale: The name of the scale.
+        """
+        figure, model = _unoverlaid(family, subject, view, scale)
+
+        text = _figure_json(figure)
+        found = [a for a in _coefficients(model) if _holds_number(text, a)]
+        self.assertEmpty(found)
+
+    @parameterized.named_parameters(
+        (name, subject, view, scale)
+        for name, subject, view, scale in _UNOVERLAID_FIGURES
+    )
+    def test_empirical_beta_figure_without_data_holds_no_run_of_stored_ranks(
+        self, subject: str, view: str, scale: str
+    ) -> None:
+        """No array of the figure holds three neighboring stored ranks of a column.
+
+        Args:
+            subject: ``_JOINT`` or ``_SCENARIO_SUBJECT``.
+            view: The name of the plot type.
+            scale: The name of the scale.
+        """
+        figure, model = _unoverlaid(_EMPIRICAL_BETA, subject, view, scale)
+
+        columns = _stored_rank_columns(model)
+        found = [i for i, column in enumerate(columns) if _holds_a_run(figure, column)]
+        self.assertEmpty(found)
+
+    @parameterized.named_parameters((family.lower(), family) for family in _FAMILIES)
+    def test_figure_with_data_holds_every_data_value(self, family: str) -> None:
+        """The check for coefficients finds every value of the data drawn.
+
+        Args:
+            family: The name of the copula family.
+        """
+        fit = _plain_fit(family, _DIM)
+        figure = _overlay_figure(fit, _DATA_SCALE, _FEW_ROWS, tied=False)
+
+        text = _figure_json(figure)
+        data = _overlay_data(_FEW_ROWS, tied=False)
+        missing = [value for value in data.ravel() if not _holds_number(text, value)]
+        self.assertEmpty(missing)
+
+    @parameterized.named_parameters((family.lower(), family) for family in _FAMILIES)
+    def test_figure_with_data_holds_every_data_column(self, family: str) -> None:
+        """The check for runs of stored ranks finds each column of the data drawn.
+
+        Args:
+            family: The name of the copula family.
+        """
+        fit = _plain_fit(family, _DIM)
+        figure = _overlay_figure(fit, _DATA_SCALE, _FEW_ROWS, tied=False)
+
+        data = _overlay_data(_FEW_ROWS, tied=False)
+        missing = [j for j in range(_DIM) if not _holds_a_run(figure, data[:, j])]
+        self.assertEmpty(missing)
+
+    # Determinism and compilation.
+
+    @parameterized.named_parameters(*_FAMILY_SCALE_CASES)
+    def test_second_call_with_data_gives_an_equal_figure(
+        self, family: str, scale: str
+    ) -> None:
+        """Two calls with the same model, data and arguments give one ``to_dict()``.
+
+        Args:
+            family: The name of the copula family.
+            scale: The name of the scale.
+        """
+        fit = _plain_fit(family, _DIM)
+        first = _overlay_figure(fit, scale, _FEW_ROWS)
+
+        second = _plot_overlay(_samples_model(fit), scale, _overlay_data(_FEW_ROWS))
+
+        self.assertIsNot(second, first)
+        np.testing.assert_equal(second.to_dict(), first.to_dict())
+
+    @parameterized.named_parameters(*_FAMILY_SCALE_CASES)
+    def test_new_data_in_the_same_band_compiles_nothing(
+        self, family: str, scale: str
+    ) -> None:
+        """New values, or 230 rows after 200, reuse what the first figure compiled.
+
+        Both row counts are in the power-of-two band of 129 to 256 rows. Data
+        in a new band may compile anew, so it isn't checked. The test clears
+        JAX's compiled functions and then draws the first figure, so what the
+        later figures reuse is what that figure compiled, whichever tests ran
+        before.
+
+        Args:
+            family: The name of the copula family.
+            scale: The name of the scale.
+        """
+        model = _samples_model(_plain_fit(family, _DIM))
+        seconds = {
+            "new row count in the band": _overlay_data(_SAME_BAND_NUM_ROWS),
+            "new values": _overlay_data(_NUM_ROWS, seed=_OTHER_OVERLAY_SEED),
+        }
+        jax.clear_caches()
+        _plot_overlay(model, scale, _overlay_data(_NUM_ROWS))
+
+        compiled = {}
+        for change, data in seconds.items():
+            with _compilations() as messages:
+                _plot_overlay(model, scale, data)
+            compiled[change] = messages
+
+        self.assertEqual(compiled, {change: [] for change in seconds})
 
 
 if __name__ == "__main__":
