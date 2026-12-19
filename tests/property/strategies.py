@@ -9,6 +9,7 @@ a compilation.
 
 import functools
 import operator
+import re
 from itertools import pairwise
 from typing import NamedTuple
 
@@ -40,7 +41,9 @@ from metalog_jax.feasibility import (
     get_engine,
     highest_mode,
 )
-from metalog_jax.metalog import THETA_3, Metalog, fit
+from metalog_jax.feasibility.a_star import NOT_CERTIFIED_MESSAGE
+from metalog_jax.metalog import THETA_3, Metalog, _fit_regression, fit
+from metalog_jax.regression.base import RANK_DEFICIENT_MESSAGE
 from metalog_jax.utils import (
     DEFAULT_Y,
     HDRPRNGParameters,
@@ -269,6 +272,67 @@ def fit_certified(data, params):
             return m
         params = params.replace(method=MetalogFitMethod.Feasible)
     return fit(data, params)
+
+
+# The certifying steps' error says the model failed the feasibility certificate
+# (spec FR-002b)
+INFEASIBILITY_MESSAGE = "feasibility certificate"
+# A fit raises these for a reason other than infeasibility: a rank-deficient
+# basis, a Lasso solve that isn't finite or didn't converge, or a Feasible fit
+# whose exchange method stopped. The certification properties are about
+# refusals for infeasibility, so they skip them (spec FR-002: certifying adds no
+# other reason to refuse a fit).
+OTHER_FIT_ERRORS = re.compile(
+    "|".join(
+        re.escape(message)
+        for message in (
+            RANK_DEFICIENT_MESSAGE,
+            "The Lasso coefficients aren't finite",
+            "Lasso stopped after",
+            NOT_CERTIFIED_MESSAGE,
+        )
+    )
+)
+
+
+class FitOutcome(NamedTuple):
+    """What one fit did: returned, refused as infeasible, or raised otherwise.
+
+    Attributes:
+        kind: "returned", "refused" (raised as infeasible) or "other" (raised
+            one of OTHER_FIT_ERRORS).
+        a: The coefficients the fit computed: the returned model's, or for a
+            refusal those it computed before it refused; None for "other".
+        message: The error's message, or "" when the fit returned.
+    """
+
+    kind: str
+    a: np.ndarray | None
+    message: str
+
+
+def fit_outcome(data, params):
+    """Fit, and say whether the fit returned, was refused or raised otherwise.
+
+    A refused fit returns no model, so its coefficients come from
+    ``_fit_regression``, the step of ``fit`` that computes them before any
+    check; that is the only way to read what a refusal refused.
+
+    Args:
+        data: The fit's MetalogInputData.
+        params: The fit's MetalogParameters.
+
+    Returns:
+        FitOutcome: What the fit did, with its coefficients.
+    """
+    try:
+        metalog = fit(data, params)
+    except checkify.JaxRuntimeError as exc:
+        if OTHER_FIT_ERRORS.search(str(exc)):
+            return FitOutcome("other", None, str(exc))
+        refused, _ = _fit_regression(data, params)
+        return FitOutcome("refused", np.asarray(refused.a), str(exc))
+    return FitOutcome("returned", np.asarray(metalog.a), "")
 
 
 @st.composite

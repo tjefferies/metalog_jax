@@ -32,8 +32,6 @@ tests/feasibility or tests/unit.
 # Copyright: Travis Jefferies 2026
 
 import collections
-import re
-from typing import NamedTuple
 
 import jax.numpy as jnp
 import numpy as np
@@ -50,16 +48,12 @@ from metalog_jax.base import (
 )
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import TermOrder
-from metalog_jax.feasibility.a_star import NOT_CERTIFIED_MESSAGE
 from metalog_jax.grid_search import fit_grid
 from metalog_jax.metalog import (
     THETA_3,
     Metalog,
-    _fit_regression,
-    fit,
     fit_spt_metalog,
 )
-from metalog_jax.regression.base import RANK_DEFICIENT_MESSAGE
 from metalog_jax.utils import DEFAULT_Y
 from tests.property import strategies
 from tests.property.certificate_agreement import agreement_failure
@@ -199,21 +193,6 @@ class ClosedFormCertificatePropertiesTest(parameterized.TestCase):
         )
 
 
-# A fit raises these for a reason other than infeasibility: a rank-deficient
-# basis, a Lasso solve that isn't finite or didn't converge, or a Feasible fit
-# whose exchange method stopped. P-F5 is about refusals for infeasibility, so it
-# skips them (spec FR-002: certifying adds no other reason to refuse a fit).
-_OTHER_FIT_ERRORS = re.compile(
-    "|".join(
-        re.escape(message)
-        for message in (
-            RANK_DEFICIENT_MESSAGE,
-            "The Lasso coefficients aren't finite",
-            "Lasso stopped after",
-            NOT_CERTIFIED_MESSAGE,
-        )
-    )
-)
 # P-F5's shrunk counterexample: a 12-term OLS fit, in the Keelin (2016) term
 # order, of a Student-t sample (seed 0) returned before every fit was certified,
 # though it fails the certificate and decreases on the monotonicity check's grid.
@@ -238,46 +217,6 @@ _REGRESSION = "OLS or Lasso"
 _FEASIBLE = "Feasible"
 
 
-class _Outcome(NamedTuple):
-    """What one fit did, for P-F5.
-
-    Attributes:
-        kind: "returned", "refused" (raised as infeasible) or "other" (raised
-            one of _OTHER_FIT_ERRORS).
-        a: The coefficients the fit computed: the returned model's, or for a
-            refusal those it computed before it refused; None for "other".
-        message: The error's message, or "" when the fit returned.
-    """
-
-    kind: str
-    a: np.ndarray | None
-    message: str
-
-
-def _fit_outcome(data, params):
-    """Fit, and say whether the fit returned, was refused or raised otherwise.
-
-    A refused fit returns no model, so its coefficients come from
-    ``_fit_regression``, the step of ``fit`` that computes them before any
-    check; that is the only way to read what a refusal refused.
-
-    Args:
-        data: The fit's MetalogInputData.
-        params: The fit's MetalogParameters.
-
-    Returns:
-        _Outcome: What the fit did, with its coefficients.
-    """
-    try:
-        metalog = fit(data, params)
-    except checkify.JaxRuntimeError as exc:
-        if _OTHER_FIT_ERRORS.search(str(exc)):
-            return _Outcome("other", None, str(exc))
-        refused, _ = _fit_regression(data, params)
-        return _Outcome("refused", np.asarray(refused.a), str(exc))
-    return _Outcome("returned", np.asarray(metalog.a), "")
-
-
 def _describe_fit(draw, row, params, outcome):
     """Return the failure text for one fit: enough to fix it as a regression case.
 
@@ -285,7 +224,7 @@ def _describe_fit(draw, row, params, outcome):
         draw: The HeavyTailedSamples the dataset comes from.
         row: The dataset's position in the draw.
         params: The fit's MetalogParameters.
-        outcome: The fit's _Outcome.
+        outcome: The fit's FitOutcome.
 
     Returns:
         str: The dataset's family, seed and shape, the fit settings, the outcome
@@ -339,7 +278,7 @@ class FitCertificationPropertiesTest(parameterized.TestCase):
                     _FEASIBLE if method == MetalogFitMethod.Feasible else _REGRESSION
                 )
                 for row, (data, params) in enumerate(draw.fit_inputs(method)):
-                    outcome = _fit_outcome(data, params)
+                    outcome = strategies.fit_outcome(data, params)
                     event(f"{method.name} {outcome.kind}")
                     self.assert_fit_is_valid(draw, row, params, outcome)
                     tally[group, outcome.kind] += 1
@@ -430,7 +369,7 @@ class GridMarkPropertiesTest(parameterized.TestCase):
                 draw.samples, DEFAULT_Y, params, precomputed_quantiles=False
             )
         except checkify.JaxRuntimeError as exc:
-            if not _OTHER_FIT_ERRORS.search(str(exc)):
+            if not strategies.OTHER_FIT_ERRORS.search(str(exc)):
                 raise
             event("the grid raised another error")
             return
@@ -439,7 +378,7 @@ class GridMarkPropertiesTest(parameterized.TestCase):
             data = MetalogInputData.from_values(
                 jnp.asarray(x), DEFAULT_Y, precomputed_quantiles=False
             )
-            outcome = _fit_outcome(data, params)
+            outcome = strategies.fit_outcome(data, params)
             if outcome.kind == "other":
                 event(f"{method.name} raised another error")
                 continue
@@ -469,9 +408,6 @@ GRID_PASSING_REJECTED_A = (
     7025.986585383568,
     818.3970614983152,
 )
-# The certifying steps' error says the model failed the feasibility certificate
-# (spec FR-002b)
-INFEASIBILITY_MESSAGE = "feasibility certificate"
 # Two columns for fit_copula, from a fixed seed: an unbounded marginal's support
 # holds any data, and two columns are the fewest fit_copula takes
 _COPULA_ROWS = 200
@@ -514,7 +450,7 @@ class HandBuiltMetalogPropertiesTest(parameterized.TestCase):
             step()
             return
         with self.assertRaisesRegex(
-            checkify.JaxRuntimeError, INFEASIBILITY_MESSAGE, msg=where
+            checkify.JaxRuntimeError, strategies.INFEASIBILITY_MESSAGE, msg=where
         ):
             step()
 
