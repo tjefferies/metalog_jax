@@ -28,6 +28,7 @@ References:
 
 from enum import IntEnum, auto
 from functools import cache
+from typing import NamedTuple
 
 import chex
 import jax
@@ -294,14 +295,33 @@ class Engine:
     def tail_sign(
         self, j: int, mu: chex.Array, s: chex.Array, at_one: bool
     ) -> chex.Numeric:
-        """Lemma 2: sign of ``lim M^(j)`` as y -> 0 (``at_one=False``) or y -> 1."""
+        """Lemma 2: sign of ``lim M^(j)`` as y -> 0 (``at_one=False``) or y -> 1.
+
+        The first of ``s(edge), s'(edge), ..., s^(j)(edge)`` that is not zero sets
+        the sign, and ``mu^(j)(edge)`` sets it when all of them are. ``s(edge)``
+        counts as zero only within its own rounding error, the test the tail
+        verdict of Proposition 5 makes (``analysis.tail_feasibility``), so the
+        cascade and the tail verdict agree on whether ``s`` vanishes at the edge.
+        The other terms count as zero within the rounding of all the coefficients.
+
+        Args:
+            j: Derivative order of the level ``(y(1-y))^j M^(j)``.
+            mu: Ascending coefficients of the location polynomial.
+            s: Ascending coefficients of the scale polynomial.
+            at_one: True for the limit y -> 1, False for y -> 0.
+
+        Returns:
+            1.0 or -1.0, or 0.0 when every term is zero.
+        """
         pt = 0.5 if at_one else -0.5
-        tol = 64 * EPS * (jnp.sum(jnp.abs(s)) + jnp.sum(jnp.abs(mu)) + TINY)
+        width = 64 * EPS
+        tol = width * (jnp.sum(jnp.abs(s)) + jnp.sum(jnp.abs(mu)) + TINY)
+        edge_tol = width * _horner_abs(s, pt)  # s(edge)'s own rounding error
         sign, found = 0.0, False
         for m in range(0, j + 1):  # first non-vanishing s^(m) at the edge dominates
             v = _horner(_poly_der(s, m), pt)
             fac = 1.0 if at_one else (-1.0) ** (j + 1 - m)
-            nz = jnp.abs(v) > tol
+            nz = jnp.abs(v) > (edge_tol if m == 0 else tol)
             sign = jnp.where(found | ~nz, sign, jnp.sign(fac * v))
             found = found | nz
         muj = _horner(_poly_der(mu, j), pt)
@@ -408,21 +428,209 @@ class _PolyLevel:
         return jnp.where(jnp.any(nz), jnp.sign(c[jnp.argmax(nz)]), 0.0)
 
 
-def _bisect(lv, j, mu, s, lo, hi, sign_lo):
-    """Bisection in logit space on a sign-changing bracket (exact up to rounding)."""
+# A level of the cascade: one of the scaled derivatives G_j, or a top polynomial level
+_Level = Engine | _PolyLevel
+
+
+class _Edges(NamedTuple):
+    """How one cascade level brackets its two edge intervals.
+
+    Attributes:
+        sign_zero: The level's sign for the bracket end at y = 0.
+        sign_one: The level's sign for the bracket end at y = 1.
+        open_zero: The level's own value at y = 0 is zero up to rounding, so its
+            sign is unresolved on a stretch next to that edge.
+        open_one: The same at y = 1.
+    """
+
+    sign_zero: chex.Numeric
+    sign_one: chex.Numeric
+    open_zero: chex.Array
+    open_one: chex.Array
+
+
+def _limit_edges(lv: _Level, j: int | None, mu: chex.Array, s: chex.Array) -> _Edges:
+    """Lemma 2 limit signs at both edges, for a level resolved up to each edge.
+
+    Args:
+        lv: The level: an :class:`Engine` or a :class:`_PolyLevel`.
+        j: The level's derivative order, passed through to ``lv``.
+        mu: Ascending coefficients of the location polynomial.
+        s: Ascending coefficients of the scale polynomial.
+
+    Returns:
+        The two limit signs, with neither edge open.
+    """
+    closed = jnp.array(False)
+    return _Edges(
+        lv.tail_sign(j, mu, s, False), lv.tail_sign(j, mu, s, True), closed, closed
+    )
+
+
+def _level_edges(engine: Engine, j: int, mu: chex.Array, s: chex.Array) -> _Edges:
+    """Edge signs of the level ``G_j``, which may be unresolved next to an edge.
+
+    ``G_j`` at an edge is ``+-(j-1)! s(edge)``. Where ``s(edge)`` is zero (an edge
+    zero) or within rounding of it, the rounding bound of ``G_j`` does not shrink
+    as ``G_j`` does, so its sign is unresolved on a stretch next to the edge,
+    reaching logit -40 in the six-term example. Each edge's sign is then the
+    level's own value at the edge when that is resolved, which keeps the bracket
+    consistent with every value the level resolves, and otherwise the limit sign
+    of Lemma 2, with the edge marked open for :func:`_bisect`.
+
+    Args:
+        engine: Engine for the coefficient layout.
+        j: Derivative order of the level.
+        mu: Ascending coefficients of the location polynomial.
+        s: Ascending coefficients of the scale polynomial.
+
+    Returns:
+        The level's signs at both edges, and which edges are open.
+    """
+    own_zero = engine.level_sign(j, mu, s, -UMAX)
+    own_one = engine.level_sign(j, mu, s, UMAX)
+    limits = _limit_edges(engine, j, mu, s)
+    return _Edges(
+        jnp.where(own_zero != 0, own_zero, limits.sign_zero),
+        jnp.where(own_one != 0, own_one, limits.sign_one),
+        own_zero == 0,
+        own_one == 0,
+    )
+
+
+def _poly_edges(
+    engine: Engine, poly: _PolyLevel, mu: chex.Array, s: chex.Array
+) -> _Edges:
+    """Edge signs of a top polynomial level ``p^(m)``, with neither edge open.
+
+    The polynomial itself (``m = 0``) is the level ``G_i`` (Lemma 4), whose value
+    at an edge is ``+-(i-1)! s(edge)``. Its edge signs are those of
+    :func:`_level_edges` for ``G_i``, so that it agrees with the lower levels and
+    the tail verdict on whether ``s(edge)`` is zero; the coefficient tests of
+    :meth:`_PolyLevel.tail_sign` don't see the rounding of ``s(edge)``. The
+    derivatives (``m >= 1``) keep their Lemma 2 limit signs. The polynomial's own
+    sign test has no unresolved stretch at an edge, so neither edge is open.
+
+    Args:
+        engine: Engine for the coefficient layout.
+        poly: The polynomial level.
+        mu: Ascending coefficients of the location polynomial.
+        s: Ascending coefficients of the scale polynomial.
+
+    Returns:
+        The level's signs at both edges, with neither edge open.
+    """
+    limits = _limit_edges(poly, None, mu, s)
+    if poly.m > 0:
+        return limits
+    top = _level_edges(engine, engine.istar, mu, s)
+    return limits._replace(sign_zero=top.sign_zero, sign_one=top.sign_one)
+
+
+def _bisect(
+    lv: _Level,
+    j: int | None,
+    mu: chex.Array,
+    s: chex.Array,
+    lo: chex.Numeric,
+    hi: chex.Numeric,
+    sign_lo: chex.Numeric,
+    split: chex.Numeric,
+) -> chex.Numeric:
+    """Bisection in logit space on a sign-changing bracket (exact up to rounding).
+
+    A midpoint whose sign is resolved goes to the end with the same sign. One whose
+    sign is unresolved goes to the upper end, unless it lies below ``split``: then
+    it belongs to an open edge's unresolved stretch and goes to the lower end (see
+    :func:`_cascade_step`).
+
+    Args:
+        lv: The level: an :class:`Engine` or a :class:`_PolyLevel`.
+        j: The level's derivative order, passed through to ``lv``.
+        mu: Ascending coefficients of the location polynomial.
+        s: Ascending coefficients of the scale polynomial.
+        lo: Lower end of the bracket, in logit.
+        hi: Upper end of the bracket, in logit.
+        sign_lo: The level's sign at the lower end.
+        split: Logit below which an unresolved midpoint goes to the lower end;
+            ``-inf`` for none.
+
+    Returns:
+        The root, in logit.
+    """
 
     def body(_, st):
         a, b = st
         mid = 0.5 * (a + b)
-        right = lv.level_sign(j, mu, s, mid) == sign_lo
+        sign = lv.level_sign(j, mu, s, mid)
+        right = (sign == sign_lo) | ((sign == 0.0) & (mid < split))
         return jnp.where(right, mid, a), jnp.where(right, b, mid)
 
     a, b = jax.lax.fori_loop(0, BISECTION_STEPS, body, (lo, hi))
     return 0.5 * (a + b)
 
 
-def _cascade_step(lv, j, mu, s, prev_u, prev_mask):
-    """Roots of level j from the sorted roots of level j+1 (paper, Algorithm 1 lines 5-12)."""
+def _zero_splits(
+    edges: _Edges, lo: chex.Array, hi: chex.Array, last: chex.Array
+) -> chex.Array:
+    """Each interval's ``split`` for :func:`_bisect`: where an open edge's stretch ends.
+
+    Without repair, bisection counts an unresolved midpoint as past the root. Next
+    to an open edge at y = 0 that is wrong: the search walks into the edge's
+    unresolved stretch and converges on the edge itself (logit -UMAX) instead of
+    the root. So in the interval at y = 0, an unresolved midpoint counts on the
+    edge's side when that edge is open. In effect the bracket's edge end moves
+    inward across the stretch to the first resolved value; when that value has the
+    edge's sign, the search ends at the root, and when it already has the other
+    sign, the sign changes where rounding cannot tell, and the root is placed at
+    the stretch's inner end, the last point where the level is resolved. The
+    interval at y = 1 needs no split, because there an unresolved midpoint already
+    counts on the edge's side. When one interval spans both edges and both are
+    open, the stretches are split at its midpoint.
+
+    Args:
+        edges: The level's edge signs and open edges.
+        lo: Lower ends of the intervals, in logit.
+        hi: Upper ends of the intervals, in logit.
+        last: Index of the interval that ends at y = 1.
+
+    Returns:
+        One split per interval: ``-inf`` for an interval that needs none.
+    """
+    idx = jnp.arange(lo.shape[0])
+    both_open = (idx == last) & edges.open_one
+    split = jnp.where(both_open, 0.5 * (lo + hi), jnp.inf)
+    return jnp.where((idx == 0) & edges.open_zero, split, -jnp.inf)
+
+
+def _cascade_step(
+    lv: _Level,
+    j: int | None,
+    mu: chex.Array,
+    s: chex.Array,
+    prev_u: chex.Array,
+    prev_mask: chex.Array,
+    edges: _Edges,
+) -> tuple[chex.Array, chex.Array]:
+    """Roots of level j from the sorted roots of level j+1 (paper, Algorithm 1 lines 5-12).
+
+    Between consecutive roots of level j+1, level j changes sign at most once, so
+    each interval whose ends have opposite signs holds one root, found by
+    :func:`_bisect`. The two edge intervals take their edge end's sign from
+    ``edges``.
+
+    Args:
+        lv: The level: an :class:`Engine` or a :class:`_PolyLevel`.
+        j: The level's derivative order, passed through to ``lv``.
+        mu: Ascending coefficients of the location polynomial.
+        s: Ascending coefficients of the scale polynomial.
+        prev_u: Sorted roots of level j+1, in logit, padded with ``UMAX``.
+        prev_mask: Which entries of ``prev_u`` are roots.
+        edges: The level's signs at the edges, and which edges are open.
+
+    Returns:
+        ``(u, mask)``: the roots of level j, sorted and padded, and their mask.
+    """
     R = prev_u.shape[0]
     pts = jnp.concatenate(
         [jnp.array([-UMAX]), jnp.where(prev_mask, prev_u, UMAX), jnp.array([UMAX])]
@@ -430,9 +638,9 @@ def _cascade_step(lv, j, mu, s, prev_u, prev_mask):
     sg = jax.vmap(lambda uu: lv.level_sign(j, mu, s, uu))(pts[1:-1])
     sg = jnp.concatenate(
         [
-            lv.tail_sign(j, mu, s, False)[None],
+            edges.sign_zero[None],
             jnp.where(prev_mask, sg, 0.0),
-            lv.tail_sign(j, mu, s, True)[None],
+            edges.sign_one[None],
         ]
     )
     last = jnp.sum(prev_mask)  # the interval ending at the y = 1 edge
@@ -441,8 +649,9 @@ def _cascade_step(lv, j, mu, s, prev_u, prev_mask):
     hi_s = jnp.where(idx == last, sg[-1], sg[1:])
     hi_u = jnp.where(idx == last, UMAX, pts[1:])
     has = (lo_s * hi_s < 0) & (idx <= last)
-    roots = jax.vmap(lambda a, b, sl: _bisect(lv, j, mu, s, a, b, sl))(
-        pts[:-1], hi_u, lo_s
+    splits = _zero_splits(edges, pts[:-1], hi_u, last)
+    roots = jax.vmap(lambda a, b, sl, sp: _bisect(lv, j, mu, s, a, b, sl, sp))(
+        pts[:-1], hi_u, lo_s, splits
     )
     hits = (
         sg[1:-1] == 0.0
@@ -462,6 +671,13 @@ def inflection_points(engine: Engine, a: chex.Array) -> tuple[chex.Array, chex.A
     (Lemma 4). Its roots are bracketed by running the same cascade over its own
     polynomial derivatives, so no eigenvalue solver is needed, and the roots are
     then carried down one level at a time to ``M''`` using Lemma 2 edge signs.
+
+    Where the scale polynomial is zero at an edge (or within rounding of it), the
+    levels' signs are unresolved on a stretch next to that edge. The bracket of the
+    edge interval then moves its edge end inward across the stretch (see
+    :func:`_zero_splits`), so a root is never placed on the edge itself, and every
+    level takes its edge sign from the same test of ``s(edge)`` as the tail
+    verdict (see :func:`_level_edges` and :func:`_poly_edges`).
 
     Args:
         engine: Engine for the coefficient layout.
@@ -484,7 +700,8 @@ def inflection_points(engine: Engine, a: chex.Array) -> tuple[chex.Array, chex.A
     cy, cz = (s @ rows_y)[:i], (s @ rows_z)[:i]  # Lemma 4: degree <= i-1
     u, m = jnp.zeros((0,)), jnp.zeros((0,), bool)
     for mm in range(i - 2, -1, -1):
-        u, m = _cascade_step(_PolyLevel(cy, cz, mm), None, mu, s, u, m)
+        poly = _PolyLevel(cy, cz, mm)
+        u, m = _cascade_step(poly, None, mu, s, u, m, _poly_edges(engine, poly, mu, s))
     for j in range(i - 1, 1, -1):
-        u, m = _cascade_step(engine, j, mu, s, u, m)
+        u, m = _cascade_step(engine, j, mu, s, u, m, _level_edges(engine, j, mu, s))
     return u, m
