@@ -31,7 +31,8 @@ def _(mo):
     | `CopulaFamily.STUDENT_T` | Parametric: a correlation matrix and degrees of freedom $\nu$ (Demarta and McNeil, 2005). A small $\nu$ makes extremes occur together. | You have less data, want a compact model you can read, or want dependence that extends past the data. It conditions on exact values only. |
 
     This notebook fits both families to one dataset, then samples, evaluates,
-    conditions, saves and reloads them, and ends with a batch of fits in one call.
+    conditions, saves and reloads them, fits a batch in one call, and ends by
+    plotting the models and their scenarios.
     Everything here is in `metalog_jax.copula`, which `import metalog_jax` doesn't
     load: import it explicitly.
     """)
@@ -690,6 +691,302 @@ def _(mo):
 def _(mo):
     mo.md(r"""
     ---
+    ## Plotting
+
+    `plot` draws a model or a scenario as an interactive Plotly figure. As with a
+    single metalog's `plot`, the plot type comes first, a member of
+    `CopulaPlotOptions`: `PDF`, `CDF` and `SF` (the same three a `Metalog` has),
+    plus `SAMPLES` and `DEPENDENCE`. Every other argument is optional and given by
+    name; `scale` takes a `CopulaPlotScale`, `DATA` (the variables' own scales, the
+    default) or `COPULA` (the copula's uniforms), and `labels` names the plotted
+    variables.
+
+    `plot` displays the figure with `fig.show()` and then returns it. In marimo,
+    `fig.show()` draws the figure under its cell, so the cells below keep the
+    returned figure in a variable instead of ending with it, which would draw it a
+    second time. Run as a script (`python examples/copulas.py`), Plotly's default
+    renderer would open a browser tab for every figure. Setting
+    `plotly.io.renderers.default = None` makes `fig.show()` display nothing, and
+    `plot` still returns the figure: use it for scripts, tests and servers without
+    a display.
+    """)
+    return
+
+
+@app.cell
+def _():
+    import plotly.io as pio
+
+    from metalog_jax.copula import CopulaPlotOptions, CopulaPlotScale
+
+    # Display nothing when this runs as a script; marimo draws figures itself.
+    pio.renderers.default = None
+    return CopulaPlotOptions, CopulaPlotScale
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Samples
+
+    `SAMPLES` draws a pair grid: a scatter of the model's samples for each pair of
+    variables below the diagonal, and each variable's histogram under its density
+    on the diagonal. Without `rv_params` it draws 2,000 samples from the JAX random
+    source with seed 0, so two calls give the same figure; pass `rv_params` for
+    another seed, size or source. A pair grid holds up to 8 variables; `variables`
+    picks which columns to plot.
+
+    On the copula scale the same grid shows the copula samples, uniforms in
+    $(0, 1)$: the dependence with the marginals taken out.
+    """)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, beta_model, names):
+    _figure = beta_model.plot(CopulaPlotOptions.SAMPLES, labels=names)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, CopulaPlotScale, beta_model, names):
+    _figure = beta_model.plot(
+        CopulaPlotOptions.SAMPLES, scale=CopulaPlotScale.COPULA, labels=names
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Density, cumulative and survival
+
+    `PDF`, `CDF` and `SF` draw each pair's own joint distribution, with the other
+    variables unrestricted, on a grid; each diagonal panel holds the variable's own
+    curve. Each variable runs over its window, from its 0.001 quantile to its 0.999
+    quantile, and `resolution` sets the cells along each axis: 32 by default, any
+    whole number from 8 to 128.
+
+    `PDF` shows each cell's average density. One color bar serves every pair panel.
+    On the copula scale equal colors are equal values in every panel. On the
+    variables' own scales a density is per unit of one variable times per unit of
+    the other, so equal colors in two panels compare numbers whose units differ by
+    pair: here, per million dollars per unit of share in one panel and per unit of
+    share per unit of growth in another. A cell shown as 0 has a probability below
+    the view's accuracy, not no probability.
+
+    The empirical beta copula is built from the fitted data's ranks, so its density
+    panels follow the sample, clusters and gaps included, and look grainier when
+    the data has few rows. Its plotted probabilities are within 1e-10 of the exact
+    values.
+    """)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, beta_model, names):
+    _figure = beta_model.plot(CopulaPlotOptions.PDF, labels=names)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, CopulaPlotScale, beta_model, names):
+    _figure = beta_model.plot(
+        CopulaPlotOptions.PDF, scale=CopulaPlotScale.COPULA, labels=names
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    `CDF` shows, as contours, the probability that both variables of a pair are at
+    or below the plotted values, and `SF` the probability that both exceed them.
+    """)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, beta_model, names):
+    _figure = beta_model.plot(CopulaPlotOptions.CDF, labels=names)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, beta_model, names):
+    _figure = beta_model.plot(CopulaPlotOptions.SF, labels=names)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Dependence
+
+    `DEPENDENCE` shows Kendall's $\tau$ of every pair of plotted variables in one
+    matrix, with 1 on the diagonal and no limit on the number of variables. It
+    doesn't depend on the scale, so either `scale` gives the same figure.
+
+    For the empirical beta copula the values describe the fitted data: each is the
+    $\tau$ of two columns of the data's ranks, a statistic of the sample, which the
+    model's own Kendall's $\tau$ approaches as the row count grows. The title says
+    so. For the Student-t copula each value is the $\tau$ the model implies,
+    $(2/\pi) \arcsin \rho$ of the pair's correlation $\rho$.
+    """)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, beta_model, names):
+    _figure = beta_model.plot(CopulaPlotOptions.DEPENDENCE, labels=names)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### The Student-t copula
+
+    The Student-t copula draws the same views. Its plotted probabilities are within
+    1e-9 of the exact values for $\nu$ from 1 to 50 and pair correlations from
+    -0.999 to 0.999, which covers the model fitted here. Outside that range its
+    panels are best-effort: every plotted value stays valid, with no stated
+    accuracy.
+    """)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, names, t_model):
+    _figure = t_model.plot(CopulaPlotOptions.SAMPLES, labels=names)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, CopulaPlotScale, names, t_model):
+    _figure = t_model.plot(
+        CopulaPlotOptions.PDF, scale=CopulaPlotScale.COPULA, labels=names
+    )
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, names, t_model):
+    _figure = t_model.plot(CopulaPlotOptions.CDF, labels=names)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, names, t_model):
+    _figure = t_model.plot(CopulaPlotOptions.DEPENDENCE, labels=names)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Scenarios
+
+    A scenario's `PDF`, `CDF` and `SF` draw one panel per variable: the marginal's
+    curve in gray, then the scenario's. A free variable gets its conditional curve,
+    an interval variable its conditional curve with a mark at each finite end of
+    the interval, and an exact value a mark at the value. A curve runs through 201
+    points, from the variable's 0.001 to its 0.999 conditional quantile. Here, from the scenario
+    above, cost is marked at 25, share's curve starts at its 90th percentile, and
+    growth's curve is its distribution given both.
+
+    The plotted cumulative probabilities are within 1e-10 of the scenario's `cdf`.
+    The curves are best-effort where conditioning itself is: given an interval
+    whose probability is below 1e-12, they are still drawn and stay valid, with no
+    stated accuracy.
+    """)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, names, scenario):
+    _figure = scenario.plot(CopulaPlotOptions.CDF, labels=names)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    `condition` with (K, d) arrays gives a batch of K scenarios of one model, and
+    `PDF`, `CDF` and `SF` draw the batch in one figure, up to 8 scenarios. Each is
+    drawn as it would be alone, with its own color, dash style and legend entry,
+    named by `scenario_labels`, or `scenario 0` onwards without them. Here cost is
+    fixed at three values and the other two variables are free.
+    """)
+    return
+
+
+@app.cell
+def _(ConditionMode, CopulaPlotOptions, beta_model, jnp, names):
+    _costs = [15.0, 20.0, 30.0]
+    _free = ConditionMode.FREE
+    _cost_scenarios = beta_model.condition(
+        modes=[[ConditionMode.EQUAL, _free, _free]] * len(_costs),
+        lower=[[_cost, -jnp.inf, -jnp.inf] for _cost in _costs],
+        upper=[[jnp.inf, jnp.inf, jnp.inf]] * len(_costs),
+    )
+    _figure = _cost_scenarios.plot(
+        CopulaPlotOptions.PDF,
+        labels=names,
+        scenario_labels=[f"cost {_cost:g}" for _cost in _costs],
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    `SAMPLES` on a single scenario draws a pair grid of the variables that aren't
+    fixed, from the scenario's own `rvs`; the title states the fixed values.
+    """)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, names, scenario):
+    _figure = scenario.plot(CopulaPlotOptions.SAMPLES, labels=names)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Checking the model against the data
+
+    `data` overlays a table on a joint model's `SAMPLES` view: every pair panel
+    shows the samples and then every data row, in its own color and marker, and
+    each diagonal panel shows the data's histogram under the model's density. On
+    the copula scale each value is drawn as its rank in its column divided by
+    n + 1. Here the model's samples and the 1,500 rows it was fitted to overlap.
+
+    A figure drawn with `data` contains that data, its values or its ranks, in its
+    arrays and hover text: don't share it where the data must stay private. A
+    figure drawn without `data` holds no data value.
+
+    Every sample and every data row is drawn, none thinned, so the figure grows
+    with both. Past 20,000 points in the pair panels it switches to WebGL to stay
+    responsive: 8 variables with 2,000 samples and 5,000 data rows make about 6 MB
+    of figure and stay usable. For much larger data, plot fewer variables or a
+    subset of the rows, and keep the sample size in the thousands.
+    """)
+    return
+
+
+@app.cell
+def _(CopulaPlotOptions, beta_model, data, names):
+    _figure = beta_model.plot(CopulaPlotOptions.SAMPLES, labels=names, data=data)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ---
     ## Summary
 
     - `fit_copula(data, marginals, variable_ids)` fits a metalog to each column and
@@ -705,6 +1002,9 @@ def _(mo):
     - `dumps`/`loads` and `save`/`load` round-trip models and scenarios exactly,
       without the data.
     - A $(B, n, d)$ array fits $B$ datasets in one call.
+    - `plot` draws a model's samples, density, cumulative, survival and
+      dependence views on either scale, a scenario's curves or samples, and the
+      data over the model's samples.
     """)
     return
 
