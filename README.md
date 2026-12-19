@@ -711,7 +711,7 @@ metalog. A (B, n, d) array fits B datasets in one call.
 
 ```python
 import plotly.io as pio
-from metalog_jax.copula.enums import CopulaPlotOptions, CopulaPlotScale
+from metalog_jax.copula import CopulaPlotOptions, CopulaPlotScale
 
 labels = ["first", "second"]
 model.plot(CopulaPlotOptions.SAMPLES, labels=labels, data=data)  # samples and data
