@@ -186,7 +186,7 @@ Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` 
   - SPT triplets, probability grids and HDR streams
 
   They draw term counts from a short list and probabilities as fixed-size grids, because each new shape or combination of static fields makes JAX compile again.
-- **Profiles** are registered in `tests/property/conftest.py`. Choose one with `HYPOTHESIS_PROFILE`:
+- **Profiles** are registered in `tests/conftest.py`, so they govern every property-based test. Choose one with `HYPOTHESIS_PROFILE`:
 
   | Profile | Examples per property | Use |
   |---|---|---|

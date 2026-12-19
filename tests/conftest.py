@@ -20,6 +20,14 @@ test or as
 ``pytestmark = pytest.mark.release_validation`` in its module, and is skipped
 unless pytest is given ``--release-validation``, as in
 ``uv run pytest tests/validation --release-validation -q``.
+
+The Hypothesis profiles are registered here, so that they govern every
+property-based test, in tests/property and elsewhere, such as the benchmark
+harness's in tests/gpu_benchmark. Choose a profile with the
+``HYPOTHESIS_PROFILE`` environment variable. CI uses the default, ``ci``; the
+Property Tests workflow runs tests/property with it, as ``make test-property``
+does locally. The first call of each shape spends seconds compiling, so no
+profile has a deadline, and strategies that fit metalogs are slow by design.
 """
 # Copyright: Travis Jefferies 2026
 
@@ -31,6 +39,7 @@ from pathlib import Path
 
 import jax
 import pytest
+from hypothesis import HealthCheck, settings
 
 # Where JAX keeps its persistent compilation cache, when it is on
 _CACHE_DIR_VARIABLE = "JAX_COMPILATION_CACHE_DIR"
@@ -48,6 +57,22 @@ _RELEASE_VALIDATION_OPTION = "--release-validation"
 _RELEASE_VALIDATION_MARKER = "release_validation"
 _RELEASE_VALIDATION_SKIP_REASON = (
     f"needs {_RELEASE_VALIDATION_OPTION}; local validation only, never in CI"
+)
+
+# Settings every Hypothesis profile shares
+_HYPOTHESIS_COMMON = {"deadline": None, "suppress_health_check": [HealthCheck.too_slow]}
+# The variable that chooses a profile, and the profile CI uses
+_HYPOTHESIS_PROFILE_VARIABLE = "HYPOTHESIS_PROFILE"
+_DEFAULT_HYPOTHESIS_PROFILE = "ci"
+
+# Reproducible: the same examples on every run (derandomize implies no database)
+settings.register_profile(
+    _DEFAULT_HYPOTHESIS_PROFILE, max_examples=50, derandomize=True, **_HYPOTHESIS_COMMON
+)
+settings.register_profile("dev", max_examples=20, **_HYPOTHESIS_COMMON)
+settings.register_profile("nightly", max_examples=500, **_HYPOTHESIS_COMMON)
+settings.load_profile(
+    os.environ.get(_HYPOTHESIS_PROFILE_VARIABLE, _DEFAULT_HYPOTHESIS_PROFILE)
 )
 
 # Numbers the tests this process has finished, from 1

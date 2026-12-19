@@ -1776,3 +1776,128 @@ def saved_file_mutations(draw, names=None):
     path = draw(_mutation_paths(document, _ELIGIBLE[operation]))
     value = draw(_MUTATION_VALUES[operation](_node_at(document, path)))
     return SavedFileMutation(name, operation, path, value)
+
+
+# The benchmark harness's download names (P-X11). A name is one to four parts
+# joined by "/", each part a fixed one (a plain name, ".", "..", a hidden name, a
+# subfolder, the empty part, or DOWNLOAD_LINK_NAME) or a short text that may hold
+# a dot, a backslash, a tilde, a space or a NUL. At most four parent steps, so a
+# test whose results folder is five folders inside its own temporary folder keeps
+# even a wrongly accepted name inside that folder. An absolute name starts with
+# DOWNLOAD_MISSING_ROOT, a folder that doesn't exist, so that writing to it fails
+# rather than reaching a real file.
+DOWNLOAD_LINK_NAME = "link"
+DOWNLOAD_MISSING_ROOT = "/metalog-jax-no-such-folder"
+DOWNLOAD_NAME_PARTS = (
+    "results.jsonl",
+    "manifest.json",
+    ".",
+    "..",
+    ".hidden",
+    "sub",
+    "",
+    DOWNLOAD_LINK_NAME,
+)
+DOWNLOAD_NAME_ALPHABET = "abz019._-~ \\\x00"
+DOWNLOAD_NAME_MAX_PARTS = 4
+DOWNLOAD_PART_MAX_SIZE = 8
+
+
+@st.composite
+def download_names(draw):
+    """File names a pod's status.json could list, plain or not.
+
+    Returns:
+        A strategy of names: a plain file name, or one that is absolute, holds a
+        separator or a parent step, is "." or "..", or starts with a dot.
+    """
+    part = st.one_of(
+        st.sampled_from(DOWNLOAD_NAME_PARTS),
+        st.text(DOWNLOAD_NAME_ALPHABET, min_size=1, max_size=DOWNLOAD_PART_MAX_SIZE),
+    )
+    parts = draw(st.lists(part, min_size=1, max_size=DOWNLOAD_NAME_MAX_PARTS))
+    name = "/".join(parts)
+    if draw(st.booleans()):
+        return f"{DOWNLOAD_MISSING_ROOT}/{name}"
+    return name
+
+
+class HomeText(NamedTuple):
+    """One draw of home_directory_texts(): text with paths in and near a home.
+
+    Attributes:
+        home: The home directory, made up: /home/<user> or /Users/<user>.
+        text: Paths and words joined by delimiters. Some paths are in the home
+            directory; others only resemble it, with a longer user name or under
+            another root.
+        redacted: The text with each path in the home directory starting ``~``
+            and every other part unchanged.
+    """
+
+    home: str
+    text: str
+    redacted: str
+
+
+# Text around the home directory (P-X12). A path follows a prefix: none, a
+# compiler flag or file://. The home directory's parent folders, and the other
+# roots a look-alike path sits under, which never equal the home directory.
+HOME_PARENTS = ("/home", "/Users")
+HOME_USER_ALPHABET = "abcdefgh"
+HOME_USER_MAX_SIZE = 8
+HOME_PATH_PREFIXES = ("", "-I", "-L", "file://")
+HOME_PATH_TAILS = ("", "/x", "/a/b.txt", "/")
+HOME_LOOK_ALIKE_SUFFIXES = ("s", "2", "_old", ".bak")
+HOME_OTHER_ROOTS = ("/data", "/mnt/backup", "/srv")
+# The delimiters a path may follow and be followed by
+HOME_DELIMITERS = (" ", "\t", "\n", ",", ";", ":", "=", "'", '"', "(", ")")
+HOME_BRACKETS = ("[", "]", "{", "}")
+HOME_WORD_ALPHABET = "abcxyz-_."
+HOME_WORD_MAX_SIZE = 6
+HOME_TEXT_MAX_PARTS = 6
+
+
+@st.composite
+def _home_text_part(draw, home):
+    """One part of a home_directory_texts() text and its redacted form.
+
+    Args:
+        draw: Hypothesis's draw function.
+        home: The home directory.
+
+    Returns:
+        tuple[str, str]: The part, and the part as home_as_tilde must write it.
+    """
+    kind = draw(st.sampled_from(("home", "longer", "other_root", "word")))
+    if kind == "word":
+        word = draw(st.text(HOME_WORD_ALPHABET, max_size=HOME_WORD_MAX_SIZE))
+        return word, word
+    prefix = draw(st.sampled_from(HOME_PATH_PREFIXES))
+    tail = draw(st.sampled_from(HOME_PATH_TAILS))
+    if kind == "home":
+        return prefix + home + tail, prefix + "~" + tail
+    if kind == "longer":
+        look_alike = home + draw(st.sampled_from(HOME_LOOK_ALIKE_SUFFIXES))
+    else:
+        look_alike = draw(st.sampled_from(HOME_OTHER_ROOTS)) + home
+    return prefix + look_alike + tail, prefix + look_alike + tail
+
+
+@st.composite
+def home_directory_texts(draw):
+    """Text with paths in a made-up home directory and paths that resemble it.
+
+    Returns:
+        A strategy of HomeText.
+    """
+    user = draw(st.text(HOME_USER_ALPHABET, min_size=1, max_size=HOME_USER_MAX_SIZE))
+    home = f"{draw(st.sampled_from(HOME_PARENTS))}/{user}"
+    parts = draw(
+        st.lists(_home_text_part(home), min_size=1, max_size=HOME_TEXT_MAX_PARTS)
+    )
+    delimiters = st.sampled_from(HOME_DELIMITERS + HOME_BRACKETS)
+    text, redacted = "", ""
+    for raw, expected in parts:
+        delimiter = draw(delimiters)
+        text, redacted = text + raw + delimiter, redacted + expected + delimiter
+    return HomeText(home=home, text=text, redacted=redacted)

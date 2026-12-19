@@ -53,8 +53,8 @@ from tests.property.joint_derivative_checks import (
 
 pytestmark = pytest.mark.release_validation
 
-# Examples per test, explicit because Hypothesis loads no profile in this folder:
-# few, since a test's time goes into compiling its shape, not into its examples
+# Examples per test, the same under every profile: few, since a test's time goes
+# into compiling its shape, not into its examples
 CHECKED = settings(
     max_examples=3,
     derandomize=True,
