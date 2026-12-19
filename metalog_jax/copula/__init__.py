@@ -30,6 +30,8 @@ Classes:
     DependenceEstimator: Dependence estimators (EMPIRICAL_RANKS, KENDALL_TAU_B).
     DegreesOfFreedomMethod: Student-t degrees of freedom (FIXED, PROFILE_LIKELIHOOD).
     ConditionMode: How a variable is conditioned (FREE, EQUAL, INTERVAL).
+    CopulaPlotOptions: Plot types (PDF, CDF, SF, SAMPLES, DEPENDENCE).
+    CopulaPlotScale: Plot scales (DATA, COPULA).
 
 Functions:
     fit_copula: Fit metalog marginals and a copula to a sample or a batch of samples.
@@ -78,6 +80,8 @@ from metalog_jax.copula.empirical_beta import (
 from metalog_jax.copula.enums import (
     ConditionMode,
     CopulaFamily,
+    CopulaPlotOptions,
+    CopulaPlotScale,
     DegreesOfFreedomMethod,
     DependenceEstimator,
 )
@@ -91,6 +95,8 @@ __all__ = [
     "ConditionMode",
     "ConditionalMetalogCopula",
     "CopulaFamily",
+    "CopulaPlotOptions",
+    "CopulaPlotScale",
     "DegreesOfFreedomMethod",
     "DependenceEstimator",
     "EmpiricalBetaConditionalMetalogCopula",

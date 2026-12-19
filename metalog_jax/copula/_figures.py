@@ -709,7 +709,8 @@ def samples_pair_grid(
     Example:
         >>> import numpy as np
         >>> from metalog_jax.copula import _figures
-        >>> from metalog_jax.copula.enums import CopulaFamily, CopulaPlotScale
+        >>> from metalog_jax.copula import CopulaPlotScale
+        >>> from metalog_jax.copula.enums import CopulaFamily
         >>> figure = _figures.samples_pair_grid(
         ...     samples=np.array([[0.2, 0.9], [0.5, 0.4], [0.7, 0.1]]),
         ...     curve_x=np.array([[0.0, 1.0], [0.0, 1.0]]),
@@ -832,11 +833,8 @@ def exact_pair_grid(
     Example:
         >>> import numpy as np
         >>> from metalog_jax.copula import _figures
-        >>> from metalog_jax.copula.enums import (
-        ...     CopulaFamily,
-        ...     CopulaPlotOptions,
-        ...     CopulaPlotScale,
-        ... )
+        >>> from metalog_jax.copula import CopulaPlotOptions, CopulaPlotScale
+        >>> from metalog_jax.copula.enums import CopulaFamily
         >>> figure = _figures.exact_pair_grid(
         ...     view=CopulaPlotOptions.PDF,
         ...     lines=np.array([[0.0, 0.5, 1.0], [0.0, 0.5, 1.0]]),
@@ -1140,11 +1138,8 @@ def scenario_curves(
     Example:
         >>> import numpy as np
         >>> from metalog_jax.copula import _figures
-        >>> from metalog_jax.copula.enums import (
-        ...     ConditionMode,
-        ...     CopulaFamily,
-        ...     CopulaPlotOptions,
-        ... )
+        >>> from metalog_jax.copula import CopulaPlotOptions
+        >>> from metalog_jax.copula.enums import ConditionMode, CopulaFamily
         >>> free, equal = ConditionMode.FREE.value, ConditionMode.EQUAL.value
         >>> figure = _figures.scenario_curves(
         ...     view=CopulaPlotOptions.CDF,

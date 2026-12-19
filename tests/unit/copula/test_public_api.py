@@ -65,6 +65,8 @@ _EXPECTED_EXPORTS = (
     "ConditionMode",
     "ConditionalMetalogCopula",
     "CopulaFamily",
+    "CopulaPlotOptions",
+    "CopulaPlotScale",
     "DegreesOfFreedomMethod",
     "DependenceEstimator",
     "EmpiricalBetaConditionalMetalogCopula",

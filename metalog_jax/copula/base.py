@@ -2732,7 +2732,7 @@ class MetalogCopula:
             >>> import numpy as np
             >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
             >>> from metalog_jax.base import MetalogParameters
-            >>> from metalog_jax.copula.enums import CopulaPlotOptions
+            >>> from metalog_jax.copula import CopulaPlotOptions
             >>> from metalog_jax.copula.fit import fit_copula
             >>> rng = np.random.default_rng(0)
             >>> params = MetalogParameters(
