@@ -20,8 +20,10 @@ fitted or moved away from a fit (FR-008a), and at values strictly inside the
 support with a cumulative probability between 0.001 and 0.999.
 """
 
+import contextlib
 import dataclasses
 import enum
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -30,7 +32,9 @@ from absl.testing import absltest, parameterized
 from hypothesis import assume, given
 from hypothesis import strategies as st
 
+from metalog_jax import metalog as metalog_module
 from metalog_jax.base import MetalogFitMethod
+from metalog_jax.base import core as base_core
 from metalog_jax.feasibility import check_feasibility, get_engine
 from metalog_jax.metalog import fit, fit_spt_metalog
 from tests.property import strategies
@@ -170,6 +174,93 @@ def _coefficient_differences(function, coefficients, step):
     return np.stack(columns, axis=-1)
 
 
+def _pointwise(derivative, values):
+    """derivative(value) for each value alone, batched with jax.vmap.
+
+    Each value's derivative is its own computation, so a NaN at one value
+    can't reach another's, as it can through a Jacobian's shared reverse pass.
+    """
+    return jax.vmap(derivative)(values)
+
+
+def _assert_edge_outcomes(derivative, nan, what):
+    """Assert FR-008b's outcomes: NaN at a NaN value, and 0 everywhere else.
+
+    Args:
+        derivative: A derivative, one row per value.
+        nan: Which values are NaN.
+        what: What is checked, for the failure message.
+    """
+    derivative, nan = np.asarray(derivative), np.asarray(nan)
+    if not (np.all(np.isnan(derivative[nan])) and np.all(derivative[~nan] == 0)):
+        raise AssertionError(
+            f"{what}: expected NaN where the value is NaN and 0 elsewhere, got\n"
+            f"{derivative}\nwhere the values that are NaN are {nan}"
+        )
+
+
+# The library modules whose derivative rules P-D8 removes. A rule is a
+# module-level jax.custom_jvp of one of them; it is replaced by the function it
+# wraps, and every function those modules compile is compiled again, before and
+# after, so that no compiled copy keeps or loses the rule.
+_RULE_MODULES = (base_core, metalog_module)
+
+
+def _derivative_rules():
+    """The library's derivative rules: (module, name, rule) for each.
+
+    Only rules a module defines count: one it imports, such as JAX's own rule
+    for logit, isn't the library's.
+    """
+    return [
+        (module, name, value)
+        for module in _RULE_MODULES
+        for name, value in vars(module).items()
+        if isinstance(value, jax.custom_jvp)
+        and getattr(value, "__module__", None) == module.__name__
+    ]
+
+
+def _compiled_functions():
+    """The functions of _RULE_MODULES compiled by jax.jit, their classes' included."""
+    found = []
+    for module in _RULE_MODULES:
+        for value in vars(module).values():
+            members = vars(value).values() if isinstance(value, type) else ()
+            for member in (value, *members):
+                # A static or class method holds its function in __func__
+                function = getattr(member, "__func__", member)
+                if callable(getattr(function, "clear_cache", None)):
+                    found.append(function)
+    return found
+
+
+def _clear_compiled_functions():
+    """Drop the compiled copies of _compiled_functions(), so they trace again."""
+    for function in _compiled_functions():
+        function.clear_cache()
+
+
+@contextlib.contextmanager
+def _derivative_rules_removed():
+    """Evaluate the library with each derivative rule replaced by its function.
+
+    Yields:
+        None, inside the context.
+    """
+    rules = _derivative_rules()
+    with contextlib.ExitStack() as patches:
+        for module, name, rule in rules:
+            patches.enter_context(mock.patch.object(module, name, rule.fun))
+        if rules:
+            _clear_compiled_functions()
+        try:
+            yield
+        finally:
+            if rules:
+                _clear_compiled_functions()
+
+
 def _in_values(function, model):
     """function(model, values) as a function of the values."""
     return lambda values: function(model, values)
@@ -269,6 +360,11 @@ _METALOG_FUNCTIONS = {
     "logsf": lambda m, x: m.logsf(x),
     "density": lambda m, x: m.d(x),
 }
+
+# The functions FR-008b gives zero outcomes: those constant at an edge point
+_CONSTANT_AT_EDGES = ("cdf", "sf")
+# How far outside the support an edge value lies
+_DISTANCES = st.floats(1e-3, 1e3)
 
 # Seven terms, the fewest for which the two term orders span different
 # functions; one count bounds compilation
@@ -391,6 +487,39 @@ def _metalog_steps(m, x, size):
     return _Steps(values=size / m.d(x), coefficients=size * _size(m))
 
 
+def _edge_values(m, distance):
+    """FR-008b's edge values for m: infinite, NaN, and on and beyond each bound.
+
+    An unbounded metalog has no bound, so only infinite values and NaN.
+    """
+    values = [-jnp.inf, jnp.inf, jnp.nan]
+    if strategies.uses_lower(m.boundedness):
+        values += [m.lower_bound, m.lower_bound - distance]
+    if strategies.uses_upper(m.boundedness):
+        values += [m.upper_bound, m.upper_bound + distance]
+    return jnp.asarray(values, dtype=jnp.float64)
+
+
+def _pointwise_derivatives(function, m, x, mode):
+    """The derivatives of function at each value of x alone, in one mode.
+
+    Returns:
+        dict: "in the value", one per value, and "in the coefficients", one row
+        per value.
+    """
+    return {
+        "in the value": _pointwise(
+            lambda v: _value_derivative(_in_values(function, m), v, mode), x
+        ),
+        "in the coefficients": _pointwise(
+            lambda v: _coefficient_derivative(
+                _in_coefficients(function, m, v), m.a, mode
+            ),
+            x,
+        ),
+    }
+
+
 def _probabilities():
     """Probabilities for _interior_values, one number of them for every draw."""
     return strategies.probabilities(_NUM_VALUES)
@@ -440,6 +569,42 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
             _assert_first_derivatives_match(name, function, m, x, first)
             for inner in _Mode:
                 _assert_second_derivatives_match(name, function, m, x, second, inner)
+
+    @FEW
+    @given(m=_metalogs(), y=_probabilities(), distance=_DISTANCES)
+    def test_values_are_those_without_the_derivative_rule(self, m, y, distance):
+        """P-D8: values are identical with the derivative rule removed (FR-010).
+
+        Inside the support and at the edge values of FR-008b alike.
+        """
+        x = jnp.concatenate([_interior_values(m, y), _edge_values(m, distance)])
+        expected = {name: f(m, x) for name, f in _METALOG_FUNCTIONS.items()}
+        with _derivative_rules_removed():
+            without = {name: f(m, x) for name, f in _METALOG_FUNCTIONS.items()}
+        for name, values in expected.items():
+            np.testing.assert_array_equal(values, without[name], err_msg=name)
+
+    @given(m=_metalogs(), distance=_DISTANCES)
+    def test_edge_points_have_their_outcomes(self, m, distance):
+        """P-D9: at FR-008b's edge points cdf and sf have the outcomes it gives.
+
+        Outside the support, on a bound and at an infinite value, for an
+        unbounded metalog too, their derivatives in the value and in the
+        coefficients are 0; at a NaN value they are NaN. The derivatives of
+        logsf and of the density there aren't promised, but asking for them
+        doesn't raise. Each in both modes, each value alone (FR-008b).
+        """
+        x = _edge_values(m, distance)
+        nan = jnp.isnan(x)
+        for name, function in _METALOG_FUNCTIONS.items():
+            for mode in _Mode:
+                derivatives = _pointwise_derivatives(function, m, x, mode)
+                if name not in _CONSTANT_AT_EDGES:
+                    continue
+                for of, derivative in derivatives.items():
+                    _assert_edge_outcomes(
+                        derivative, nan, f"{name}, {mode.value} mode, {of}"
+                    )
 
 
 if __name__ == "__main__":
