@@ -222,7 +222,7 @@ class MetalogParametersValidationTest(parameterized.TestCase):
     def test_rejects_fewer_than_two_terms(self, num_terms):
         """num_terms below 2 raises; a 1-term metalog is a constant."""
         with self.assertRaisesRegex(
-            ValueError, f"num_terms must be an integer of at least 2, got {num_terms}"
+            ValueError, f"num_terms must be an integer from 2 to 30, got {num_terms}"
         ):
             self._params(num_terms=num_terms)
 
