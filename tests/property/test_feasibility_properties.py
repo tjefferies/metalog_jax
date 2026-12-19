@@ -14,6 +14,9 @@ written apart from it:
   passes the certificate and isn't one the monotonicity check decides
   infeasible, and every fit refused as infeasible is one the certificate
   rejects (constitution II).
+- P-F7: a grid search's feasible mark is true exactly when a single fit of the
+  same data and settings returns, and false exactly when it is refused as
+  infeasible (constitution II).
 
 The property names follow contracts/property-catalogue.md, section F, of the
 property-contracts spec. A failure shrinks to a minimal counterexample; pin it
@@ -26,17 +29,25 @@ import collections
 import re
 from typing import NamedTuple
 
+import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
 from hypothesis import assume, event, example, given
 from hypothesis import strategies as st
 from jax.experimental import checkify
 
-from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+from metalog_jax.base import (
+    MetalogBoundedness,
+    MetalogFitMethod,
+    MetalogInputData,
+    MetalogParameters,
+)
 from metalog_jax.feasibility import TermOrder
 from metalog_jax.feasibility.a_star import NOT_CERTIFIED_MESSAGE
+from metalog_jax.grid_search import fit_grid
 from metalog_jax.metalog import THETA_3, _fit_regression, fit
 from metalog_jax.regression.base import RANK_DEFICIENT_MESSAGE
+from metalog_jax.utils import DEFAULT_Y
 from tests.property import strategies
 from tests.property.certificate_agreement import agreement_failure
 from tests.property.copula_helpers import FEW
@@ -336,6 +347,68 @@ class FitCertificationPropertiesTest(parameterized.TestCase):
             f"no fit was refused, so the run never reached the failing region: "
             f"{dict(tally)}",
         )
+
+
+def _shared_params(draw, method):
+    """Parameters whose bounds contain every dataset of a draw, for one grid.
+
+    A grid shares one set of parameters across its datasets, so the bounds are
+    the widest of the draw's: the least lower bound and the greatest upper one.
+
+    Args:
+        draw: A HeavyTailedSamples.
+        method: The MetalogFitMethod of the grid and the single fits.
+
+    Returns:
+        MetalogParameters: The draw's static fields with the shared bounds.
+    """
+    return MetalogParameters(
+        boundedness=draw.boundedness,
+        method=method,
+        lower_bound=min(draw.lower_bounds),
+        upper_bound=max(draw.upper_bounds),
+        num_terms=draw.num_terms,
+        term_order=draw.term_order,
+    )
+
+
+class GridMarkPropertiesTest(parameterized.TestCase):
+    """P-F7: a grid search's feasible mark agrees with the single fit."""
+
+    @FEW
+    @given(
+        draw=strategies.heavy_tailed_samples(),
+        method=st.sampled_from(strategies.HEAVY_TAILED_METHODS),
+    )
+    @example(draw=SHRUNK_HEAVY_TAILED_DRAW, method=MetalogFitMethod.OLS)
+    def test_grid_mark_is_true_exactly_when_the_single_fit_returns(self, draw, method):
+        """The mark is true when fit returns and false when it is refused (FR-004)."""
+        params = _shared_params(draw, method)
+        try:
+            result = fit_grid(
+                draw.samples, DEFAULT_Y, params, precomputed_quantiles=False
+            )
+        except checkify.JaxRuntimeError as exc:
+            if not _OTHER_FIT_ERRORS.search(str(exc)):
+                raise
+            event("the grid raised another error")
+            return
+        marks = np.asarray(result.feasible)
+        for row, x in enumerate(draw.samples):
+            data = MetalogInputData.from_values(
+                jnp.asarray(x), DEFAULT_Y, precomputed_quantiles=False
+            )
+            outcome = _fit_outcome(data, params)
+            if outcome.kind == "other":
+                event(f"{method.name} raised another error")
+                continue
+            event(f"mark {bool(marks[row])}, fit {outcome.kind}")
+            self.assertEqual(
+                bool(marks[row]),
+                outcome.kind == "returned",
+                f"the grid marks the fit {bool(marks[row])}, but the single fit "
+                f"{outcome.kind}:\n{_describe_fit(draw, row, params, outcome)}",
+            )
 
 
 if __name__ == "__main__":
