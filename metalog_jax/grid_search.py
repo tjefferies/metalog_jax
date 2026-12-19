@@ -40,6 +40,7 @@ from metalog_jax.base import (
     MetalogParameters,
 )
 from metalog_jax.base.enums import MetalogFitMethod
+from metalog_jax.base.parameters import _TermCount
 from metalog_jax.feasibility import Engine, check_feasibility, get_engine
 from metalog_jax.feasibility.a_star import (
     DEFAULT_CHUNK_SIZE,
@@ -54,10 +55,11 @@ from metalog_jax.regression.lasso import DEFAULT_LASSO_PARAMETERS, fit_lasso
 from metalog_jax.regression.ols import fit_ordinary_least_squares
 from metalog_jax.utils import ks_distance
 
-# Maximum number of terms supported for dynamic num_terms in vectorized operations.
-# Pre-allocating to this size allows num_terms to be traced (non-static) for vmap.
-# It limits the OLS and Lasso grids; Feasible fits each term count separately.
-MAX_TERMS = 30
+# The most terms a metalog may have, an alias of the limit MetalogParameters checks,
+# so the grid search and the parameters share one value. Every grid, whatever its
+# fit method, fits at most this many terms. The OLS and Lasso grids pre-allocate this
+# many columns, which lets num_terms be traced (non-static) under vmap.
+MAX_TERMS = _TermCount.MAX.value
 
 # What fit_grid does when a fit is infeasible
 OnInfeasible = Literal["raise", "flag"]
@@ -532,21 +534,20 @@ def _grid_method(
     return params.method
 
 
-def _check_max_terms(terms: list[int], method: MetalogFitMethod) -> None:
-    """Raise if an OLS or Lasso grid has more terms than its masked design holds.
+def _check_max_terms(terms: list[int]) -> None:
+    """Raise if a grid has more terms than a metalog may have.
 
     Args:
         terms: The term counts.
-        method: The method the fits use.
 
     Raises:
-        ValueError: If ``method`` isn't Feasible and a term count is more than
-            MAX_TERMS.
+        ValueError: If a term count is more than MAX_TERMS, whatever the fit
+            method.
     """
-    if method != MetalogFitMethod.Feasible and max(terms) > MAX_TERMS:
+    if max(terms) > MAX_TERMS:
         raise ValueError(
-            f"OLS and Lasso grids fit at most {MAX_TERMS} terms, not {max(terms)}; "
-            "MetalogFitMethod.Feasible fits any number."
+            f"Grids fit at most {MAX_TERMS} terms, not {max(terms)}: a metalog has "
+            f"from 2 to {MAX_TERMS} terms, whatever its fit method."
         )
 
 
@@ -871,10 +872,11 @@ def fit_grid(
     example, (n_datasets, n_terms) for datasets x num_terms.
 
     Every fit uses ``params.method``, and Lasso when ``l1_penalties`` is given; the
-    fits' ``method`` says which. OLS and Lasso grids fit every configuration in one
-    vmapped call, with up to MAX_TERMS terms. When every dataset has the same
-    probability levels, as usual, an OLS grid factors each term count's design matrix
-    once and solves every dataset with it. MetalogFitMethod.Feasible needs the
+    fits' ``method`` says which. Every grid fits at most MAX_TERMS terms, the most a
+    metalog may have, whatever its method. OLS and Lasso grids fit every
+    configuration in one vmapped call. When every dataset has the same probability
+    levels, as usual, an OLS grid factors each term count's design matrix once and
+    solves every dataset with it. MetalogFitMethod.Feasible needs the
     number of terms fixed when it compiles, so it fits each term count in its own
     batch. Its datasets whose OLS fit is already feasible keep that fit, and the
     others run the exchange method in rounds, so a fit costs about its own
@@ -924,10 +926,10 @@ def fit_grid(
         fills in ``iterations``, each fit's number of exchange iterations.
 
     Raises:
-        ValueError: If ``on_infeasible`` isn't "raise" or "flag", an OLS or Lasso
-            grid has more than MAX_TERMS terms, or x and y's shapes don't match: a
-            2-D y needs a 2-D x with as many rows, and quantiles need one per level;
-            or a Feasible grid's ``chunk_size`` isn't a power of two.
+        ValueError: If ``on_infeasible`` isn't "raise" or "flag", a grid of any
+            fit method has more than MAX_TERMS terms, or x and y's shapes don't
+            match: a 2-D y needs a 2-D x with as many rows, and quantiles need one
+            per level; or a Feasible grid's ``chunk_size`` isn't a power of two.
         TypeError: If ``l1_penalties`` is given with MetalogFitMethod.Feasible, or
             ``lasso_params`` for a grid that doesn't fit with Lasso.
         checkify.JaxRuntimeError: For OLS and Feasible, if a configuration's basis
@@ -939,7 +941,7 @@ def fit_grid(
     params = params.replace(method=method)
     has_num_terms = num_terms is not None
     terms = [int(k) for k in num_terms] if has_num_terms else [params.num_terms]
-    _check_max_terms(terms, method)
+    _check_max_terms(terms)
     x, y = jnp.asarray(x), jnp.asarray(y)
     _check_shapes(x, y, precomputed_quantiles)
     x = _as_quantiles(x, y, precomputed_quantiles)
