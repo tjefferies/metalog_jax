@@ -213,15 +213,39 @@ A scenario in which every variable is ``EQUAL`` draws each marginal's curve
 with a mark at its value for ``PDF``, ``CDF`` and ``SF``, and its samples view
 fails saying every variable is fixed.
 
+Two more cover the model check and the calls every plot rejects, each for
+both families:
+
+19. **Model check.** ``plot(SAMPLES, data=data)`` on scenario 1's model with
+    its 5,000 rows, on both scales: every pair panel draws two series of
+    points, the samples and then the data, each named once in the legend
+    and with its own marker symbol. On the variables' own scales the data
+    series is the data as given, bit for bit, and on the copula scale it is
+    ``scipy.stats.rankdata(data, axis=0) / (n + 1)`` within 1e-15. Data with
+    2 columns, with a NaN or with no rows fails with a ``ValueError`` and
+    displays nothing; one row is drawn, at 0.5 on the copula scale. No
+    number in the JSON of a figure drawn without the data is a data value,
+    while the figure drawn with them holds every one.
+20. **Rejections.** ``plot("pdf")``, ``plot(7)``, ``plot(2)``,
+    ``plot(SAMPLES, resolution=32)``, ``plot(PDF, rv_params=...)`` and
+    ``plot(DEPENDENCE, variables=[0])`` on the model,
+    ``plot(CDF, resolution=32)`` and ``plot(CDF, scenario_labels=["a"])`` on a
+    single scenario, a plot of a model fitted to a (4, 1000, 3) batch, and
+    ``plot(PDF)`` inside ``jax.jit`` each fail with a ``ValueError`` naming
+    the problem and display nothing. A model with a marginal that has no
+    coefficients fails with ``NotFittedError``.
+
 A panel is found in a figure by where its axes sit: the columns are the
 horizontal axes' domains from left to right and the rows the vertical axes'
 domains from top to bottom, so panel (r, c) is the one in row r and column c.
-A pair panel's points are its one ``Scatter`` or ``Scattergl`` trace. In the
+A pair panel's points are its one ``Scatter`` or ``Scattergl`` trace, or with
+data its two: the samples' and then the data's. In the
 exact views a pair panel's one trace has the column variable's grid lines as
 ``x``, the row variable's as ``y``, and ``z[a][b]`` the value at ``y[a]`` and
 ``x[b]``; a heat map's ``z`` holds one value per cell between the lines.
 """
 
+import base64
 import collections
 import contextlib
 import functools
@@ -275,6 +299,7 @@ from metalog_jax.utils import (
     DEFAULT_Y,
     HDRPRNGParameters,
     JaxUniformDistributionParameters,
+    NotFittedError,
     hdrprng,
 )
 from tests.unit.copula import reference
@@ -4950,6 +4975,393 @@ class EveryVariableFixedScenarioTest(parameterized.TestCase):
         )
 
         self.assertIn("every variable in variables is fixed", message)
+
+
+# The model check: scenario 1's model with the 5,000 rows it was fitted to.
+# Each case is a family and a scale; its figure is drawn once.
+_OVERLAY_CASES = tuple(
+    (f"{family_name}_{scale_name}", family, scale)
+    for family_name, family in _FAMILIES
+    for scale_name, scale, _ in _PLOT_SCALES
+)
+_ONE_ROW = 1
+
+# The data series against the data: on the variables' own scales the data as
+# given, bit for bit. On the copula scale each value is its average rank, a
+# whole or half number, divided by n + 1; both are exact in float64, so only
+# the division rounds, and 1e-15 allows a few units in the last place of a
+# number in [0, 1] (one is 1.1e-16 at 1) for a library that divides another way.
+_DATA_SERIES_ATOL = {CopulaPlotScale.DATA: 0.0, CopulaPlotScale.COPULA: 1e-15}
+
+# The calls every plot rejects, with the name of the problem the error states.
+# A bare integer isn't a plot type even when it equals a member's value
+# (2 is CDF's), and 7 is no member's.
+_EXPLICIT_RESOLUTION = 32
+_MODEL_REJECTIONS = (
+    ("string", "pdf", {}, "plot_option"),
+    ("not_a_members_value", 7, {}, "plot_option"),
+    ("bare_integer_of_a_member", 2, {}, "plot_option"),
+    (
+        "samples_with_a_resolution",
+        _SAMPLES,
+        {"resolution": _EXPLICIT_RESOLUTION},
+        "resolution",
+    ),
+    (
+        "density_with_sampling_settings",
+        CopulaPlotOptions.PDF,
+        {"rv_params": _default_plot_settings()},
+        "rv_params",
+    ),
+    (
+        "dependence_of_one_variable",
+        CopulaPlotOptions.DEPENDENCE,
+        {"variables": [0]},
+        "variables",
+    ),
+)
+_MODEL_REJECTION_CASES = tuple(
+    (f"{family_name}_{name}", family, plot_option, arguments, problem)
+    for family_name, family in _FAMILIES
+    for name, plot_option, arguments, problem in _MODEL_REJECTIONS
+)
+_SCENARIO_ARGUMENT_REJECTIONS = (
+    ("resolution", {"resolution": _EXPLICIT_RESOLUTION}, "resolution"),
+    ("scenario_labels", {"scenario_labels": ["a"]}, "scenario_labels"),
+)
+_SCENARIO_ARGUMENT_REJECTION_CASES = tuple(
+    (f"{family_name}_{name}", family, arguments, problem)
+    for family_name, family in _FAMILIES
+    for name, arguments, problem in _SCENARIO_ARGUMENT_REJECTIONS
+)
+_NUM_BATCHED_FITS = 4
+
+
+def _with_a_nan(data):
+    """Return a copy of the data with one value replaced by NaN.
+
+    Args:
+        data: The (n, 3) data, left unchanged.
+
+    Returns:
+        np.ndarray: The copy, NaN in its last column at row 17.
+    """
+    copy = np.array(data, dtype=np.float64)
+    copy[_NAN_ROW, -1] = np.nan
+    return copy
+
+
+def _two_columns(data):
+    """Return the data's first two columns, one fewer than the model has.
+
+    Args:
+        data: The (n, 3) data.
+
+    Returns:
+        np.ndarray: The (n, 2) data.
+    """
+    return data[:, :2]
+
+
+def _no_rows(data):
+    """Return the data with every row left out.
+
+    Args:
+        data: The (n, 3) data.
+
+    Returns:
+        np.ndarray: The (0, 3) data.
+    """
+    return data[:0]
+
+
+_BAD_DATA_CASES = tuple(
+    (f"{family_name}_{name}", family, spoil)
+    for family_name, family in _FAMILIES
+    for name, spoil in (
+        ("two_columns", _two_columns),
+        ("a_nan", _with_a_nan),
+        ("no_rows", _no_rows),
+    )
+)
+
+
+@functools.cache
+def _overlay_figure(family, scale, num_rows=_NUM_ROWS):
+    """Plot scenario 1's model with its data, once per case.
+
+    Args:
+        family: The copula family.
+        scale: The scale the figure is drawn on.
+        num_rows: How many of the data's rows, from the first, to pass.
+
+    Returns:
+        go.Figure: The figure ``plot`` returned.
+    """
+    data = _scenario_data()[:num_rows]
+    return _scenario_model(family).plot(_SAMPLES, scale=scale, data=data)
+
+
+def _expected_data_series(data, scale):
+    """Return what the data series of a figure holds, column for column.
+
+    Args:
+        data: The (n, 3) data passed to ``plot``.
+        scale: The scale the figure is drawn on.
+
+    Returns:
+        np.ndarray: The data as given on the variables' own scales; on the
+            copula scale each value's average rank in its column over n + 1.
+    """
+    if scale == CopulaPlotScale.COPULA:
+        return stats.rankdata(data, axis=0, method="average") / (len(data) + 1)
+    return np.asarray(data, dtype=np.float64)
+
+
+def _overlay_series(test_case, figure):
+    """Return the two series of points of each pair panel of a figure with data.
+
+    Args:
+        test_case: The running test case.
+        figure: A samples figure of the 3-variable model, drawn with data.
+
+    Returns:
+        dict: The samples' trace and then the data's trace of each pair panel,
+            by (row, column).
+    """
+    pair_panels = _pair_panels(figure)
+    test_case.assertCountEqual(pair_panels, _below_diagonal(len(_IDS)))
+    series = {}
+    for place, traces in pair_panels.items():
+        points = [trace for trace in traces if isinstance(trace, _POINT_TRACES)]
+        test_case.assertLen(points, 2, f"panel {place}")
+        series[place] = points
+    return series
+
+
+def _assert_data_series_is(test_case, figure, data, scale):
+    """Assert each pair panel's data series is the data, or its ranks.
+
+    Args:
+        test_case: The running test case.
+        figure: A samples figure of the 3-variable model, drawn with data.
+        data: The (n, 3) data passed to ``plot``.
+        scale: The scale the figure is drawn on.
+    """
+    expected = _expected_data_series(data, scale)
+    for (row, column), (_, drawn) in _overlay_series(test_case, figure).items():
+        panel = f"panel ({row}, {column})"
+        for plotted, position in ((drawn.x, column), (drawn.y, row)):
+            np.testing.assert_allclose(
+                np.asarray(plotted, dtype=np.float64),
+                expected[:, position],
+                rtol=0.0,
+                atol=_DATA_SERIES_ATOL[scale],
+                err_msg=panel,
+            )
+
+
+def _figure_numbers(node):
+    """Yield every number a figure's parsed JSON holds, at any depth.
+
+    Plotly writes a NumPy array as a typed array, ``{"dtype": "f8", "bdata":
+    <base64 bytes>}``, so each such array is decoded and its every element
+    yielded as well as the plain numbers.
+
+    Args:
+        node: A value ``json.loads(figure.to_json())`` returned.
+
+    Yields:
+        float: Each number, as a float.
+    """
+    if isinstance(node, dict) and "bdata" in node:
+        values = np.frombuffer(base64.b64decode(node["bdata"]), dtype=node["dtype"])
+        yield from values.astype(np.float64).tolist()
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _figure_numbers(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _figure_numbers(value)
+    elif isinstance(node, (int, float)) and not isinstance(node, bool):
+        yield float(node)
+
+
+def _numbers_in(figure):
+    """Return the set of numbers in a figure's JSON.
+
+    Args:
+        figure: The figure.
+
+    Returns:
+        set[float]: Every number ``figure.to_json()`` holds.
+    """
+    return set(_figure_numbers(json.loads(figure.to_json())))
+
+
+@functools.cache
+def _batched_plot_model(family):
+    """Fit the first 4 of scenario 8's datasets in one call, once per family.
+
+    Args:
+        family: The copula family.
+
+    Returns:
+        MetalogCopula: The batched model of 4 fits of 1,000 rows and 3 columns.
+    """
+    return _fit_scenario_entries(_batch_data()[:_NUM_BATCHED_FITS], family)
+
+
+def _without_coefficients(model):
+    """Return the model with its first marginal's coefficients taken away.
+
+    Args:
+        model: The fitted 3-variable model.
+
+    Returns:
+        MetalogCopula: The same model whose first marginal has no coefficients,
+            so it isn't fitted.
+    """
+    unfitted = model.marginals[0].replace(a=jnp.zeros((0,)))
+    return model.replace(marginals=(unfitted, *model.marginals[1:]))
+
+
+class ModelCheckScenarioTest(parameterized.TestCase):
+    """Scenario 19: the samples of scenario 1's model with the data it was fitted to."""
+
+    @parameterized.named_parameters(*_OVERLAY_CASES)
+    def test_every_pair_panel_draws_the_samples_then_the_data(self, family, scale):
+        """The first series is the model's samples, the second the data or its ranks."""
+        figure = _overlay_figure(family, scale)
+
+        samples = _sampled(_scenario_model(family), scale, _DEFAULT_SETTINGS)
+        for (row, column), (drawn, _) in _overlay_series(self, figure).items():
+            panel = f"panel ({row}, {column})"
+            np.testing.assert_array_equal(drawn.x, samples[:, column], err_msg=panel)
+            np.testing.assert_array_equal(drawn.y, samples[:, row], err_msg=panel)
+        _assert_data_series_is(self, figure, _scenario_data(), scale)
+
+    @parameterized.named_parameters(*_OVERLAY_CASES)
+    def test_legend_names_each_series_once_and_their_markers_differ(
+        self, family, scale
+    ):
+        """The samples and the data have one legend entry each and their own symbols."""
+        figure = _overlay_figure(family, scale)
+
+        legend = [trace.name for trace in figure.data if trace.showlegend is not False]
+        series = _overlay_series(self, figure)
+        names = {(samples.name, data.name) for samples, data in series.values()}
+        self.assertLen(names, 1)
+        ((samples_name, data_name),) = names
+        self.assertTrue(samples_name)
+        self.assertTrue(data_name)
+        self.assertNotEqual(samples_name, data_name)
+        self.assertEqual(legend.count(samples_name), 1)
+        self.assertEqual(legend.count(data_name), 1)
+        for place, (samples, data) in series.items():
+            self.assertNotEqual(
+                samples.marker.symbol, data.marker.symbol, f"panel {place}"
+            )
+
+    @parameterized.named_parameters(*_OVERLAY_CASES)
+    def test_one_row_is_drawn_at_one_half_on_the_copula_scale(self, family, scale):
+        """A single row is drawn as given, or as rank 1 over 2."""
+        figure = _overlay_figure(family, scale, _ONE_ROW)
+
+        data = _scenario_data()[:_ONE_ROW]
+        _assert_data_series_is(self, figure, data, scale)
+        if scale == CopulaPlotScale.COPULA:
+            for place, (_, drawn) in _overlay_series(self, figure).items():
+                np.testing.assert_array_equal(drawn.x, [0.5], err_msg=f"{place}")
+                np.testing.assert_array_equal(drawn.y, [0.5], err_msg=f"{place}")
+
+    @parameterized.named_parameters(*_BAD_DATA_CASES)
+    def test_data_not_finite_or_not_n_by_3_fails_and_displays_nothing(
+        self, family, spoil
+    ):
+        """2 columns, a NaN or no rows: a ValueError that names the data."""
+        model = _scenario_model(family)
+        data = spoil(_scenario_data())
+
+        message = _assert_fails_displaying_nothing(
+            self, lambda: model.plot(_SAMPLES, data=data)
+        )
+
+        self.assertIn("data", message)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_only_a_figure_drawn_with_the_data_holds_its_values(self, family):
+        """No number of a figure drawn without the data is a data value."""
+        data_values = set(_scenario_data().ravel().tolist())
+
+        without_data = _scenario_model(family).plot(_SAMPLES)
+
+        self.assertEmpty(data_values.intersection(_numbers_in(without_data)))
+        with_data = _overlay_figure(family, CopulaPlotScale.DATA)
+        self.assertEmpty(data_values.difference(_numbers_in(with_data)))
+
+
+class RejectionsScenarioTest(parameterized.TestCase):
+    """Scenario 20: calls every plot rejects before drawing anything."""
+
+    @parameterized.named_parameters(*_MODEL_REJECTION_CASES)
+    def test_model_call_fails_naming_the_problem(
+        self, family, plot_option, arguments, problem
+    ):
+        """A ValueError that names the argument at fault, and nothing displayed."""
+        model = _scenario_model(family)
+
+        message = _assert_fails_displaying_nothing(
+            self, lambda: model.plot(plot_option, **arguments)
+        )
+
+        self.assertIn(problem, message)
+
+    @parameterized.named_parameters(*_SCENARIO_ARGUMENT_REJECTION_CASES)
+    def test_single_scenario_call_fails_naming_the_argument(
+        self, family, arguments, problem
+    ):
+        """A scenario takes no resolution, and one scenario takes no labels."""
+        scenario = _plotted_scenario(family)
+
+        message = _assert_fails_displaying_nothing(
+            self, lambda: scenario.plot(_CDF, **arguments)
+        )
+
+        self.assertIn(problem, message)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_batched_model_fails_saying_to_plot_one_model(self, family):
+        """A model of 4 fits says to plot one model of the batch."""
+        batched = _batched_plot_model(family)
+
+        message = _assert_fails_displaying_nothing(self, lambda: batched.plot(_CDF))
+
+        self.assertIn("one model of the batch", message)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_call_inside_jax_jit_fails_saying_it_needs_concrete_values(self, family):
+        """Inside ``jax.jit`` every leaf of the model is a tracer."""
+        model = _scenario_model(family)
+        jitted = jax.jit(lambda m: m.plot(CopulaPlotOptions.PDF))
+
+        message = _assert_fails_displaying_nothing(self, lambda: jitted(model))
+
+        self.assertIn("jax.jit", message)
+
+    @parameterized.named_parameters(*_FAMILIES)
+    def test_marginal_without_coefficients_fails_as_not_fitted(self, family):
+        """The marginal's own check raises ``NotFittedError``, and nothing is shown."""
+        model = _without_coefficients(_scenario_model(family))
+
+        with (
+            mock.patch.object(go.Figure, "show", autospec=True) as show,
+            self.assertRaises(NotFittedError) as caught,
+        ):
+            model.plot(_SAMPLES)
+
+        self.assertIn("fit", str(caught.exception))
+        show.assert_not_called()
 
 
 if __name__ == "__main__":
