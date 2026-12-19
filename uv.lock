@@ -3125,7 +3125,7 @@ wheels = [
 
 [[package]]
 name = "orbax-checkpoint"
-version = "0.12.12"
+version = "0.12.13"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "absl-py" },
@@ -3145,9 +3145,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "uvloop", marker = "sys_platform != 'win32'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/69/5c/707c6c56d0ac2517edb312f626ddba46ddbaf2b5d4a8206e107c311b4d55/orbax_checkpoint-0.12.12.tar.gz", hash = "sha256:ab81b455ec03d3a89eff88b35d4b0cc4d5d3a65ceef311a37ba9f752510555bb", size = 822485, upload-time = "2026-11-19T15:34:27.055Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/19/fe/d0c3210479913989e37c06f15450b6eec9f99f149897408acf1a57293ede/orbax_checkpoint-0.12.13.tar.gz", hash = "sha256:82cb943f0ccf900baa6cdd5c9d4bcdb5734ee8bc8da8c853df9e815b86cde81b", size = 837301, upload-time = "2026-11-30T21:51:58.84Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/86/d7/f396d46ba0d19cc41f086a6f2b86d4fde4f8ae78c2c275a22c26e6d2ae96/orbax_checkpoint-0.12.12-py3-none-any.whl", hash = "sha256:422b0beef1108503b779c10525cb47442f2a258cd685e6d05ecb59b7b681f663", size = 1462679, upload-time = "2026-11-19T15:34:25.616Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/33/cbbcfccfc42f28d7ab118ceaee9f0986b9116b61d49e684429c561d21685/orbax_checkpoint-0.12.13-py3-none-any.whl", hash = "sha256:4be4c377fe5849bb6ac15101d63e0dfe16675604d607a6efb491713ede5d3f22", size = 1479922, upload-time = "2026-11-30T21:51:57.237Z" },
 ]
 
 [[package]]
