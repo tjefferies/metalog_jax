@@ -14,6 +14,8 @@ written apart from it:
   passes the certificate and isn't one the monotonicity check decides
   infeasible, and every fit refused as infeasible is one the certificate
   rejects (constitution II).
+- P-F6: a three-quantile fit that is accepted passes the certificate and isn't
+  one the monotonicity check decides infeasible (Keelin 2016, Propositions 1-4).
 - P-F7: a grid search's feasible mark is true exactly when a single fit of the
   same data and settings returns, and false exactly when it is refused as
   infeasible (constitution II).
@@ -45,7 +47,7 @@ from metalog_jax.base import (
 from metalog_jax.feasibility import TermOrder
 from metalog_jax.feasibility.a_star import NOT_CERTIFIED_MESSAGE
 from metalog_jax.grid_search import fit_grid
-from metalog_jax.metalog import THETA_3, _fit_regression, fit
+from metalog_jax.metalog import THETA_3, _fit_regression, fit, fit_spt_metalog
 from metalog_jax.regression.base import RANK_DEFICIENT_MESSAGE
 from metalog_jax.utils import DEFAULT_Y
 from tests.property import strategies
@@ -346,6 +348,34 @@ class FitCertificationPropertiesTest(parameterized.TestCase):
             0,
             f"no fit was refused, so the run never reached the failing region: "
             f"{dict(tally)}",
+        )
+
+
+class ThreeQuantileFitPropertiesTest(parameterized.TestCase):
+    """P-F6: an accepted three-quantile fit passes the certificate."""
+
+    @given(triplet=strategies.spt_triplets())
+    def test_accepted_three_quantile_fit_is_certified(self, triplet):
+        """A triplet fit that returns is certified (Keelin 2016, Props. 1-4)."""
+        q, params = triplet
+        try:
+            m = fit_spt_metalog(jnp.asarray(q), params, precomputed_quantiles=True)
+        except (AssertionError, checkify.JaxRuntimeError):
+            # An infeasible triplet: its closed-form test, or the certificate,
+            # refused it
+            event("refused")
+            return
+        event("accepted")
+        a = np.asarray(m.a)
+        where = f"quantiles={np.asarray(q).tolist()}, params={params!r}, a={a.tolist()}"
+        self.assertTrue(
+            strategies.is_certified(a, m.term_order),
+            f"an accepted fit fails the certificate: {where}",
+        )
+        self.assertIsNot(
+            monotonicity_verdict(a, order=m.term_order),
+            Verdict.INFEASIBLE,
+            f"an accepted fit decreases on the check's grid: {where}",
         )
 
 
