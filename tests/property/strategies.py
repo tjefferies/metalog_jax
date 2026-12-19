@@ -1085,3 +1085,174 @@ SIGNED_BOUNDARY_DISTANCES = st.one_of(
 SIGNED_A2 = st.one_of(
     st.floats(*A2_SIZE_RANGE), st.floats(*A2_SIZE_RANGE).map(operator.neg)
 )
+
+
+# Heavy-tailed samples (data-model.md, Generated input families): data whose
+# least-squares and Lasso fits can pass the grid check on DEFAULT_Y and still
+# decrease beyond it, the fits defect D2 of the property-contracts spec returned.
+# One sample size, so every fit compiles one shape; 200 rows put the empirical
+# quantiles at 0.001 and 0.999 on the extreme draws. On the code before every fit
+# was certified, a search of these families at shape 0, seeds 0 to 4, every
+# boundedness type, term order and term count here, found 64 of the 516 OLS and
+# Lasso fits that returned not certified.
+HEAVY_TAILED_FAMILIES = ("student_t", "lognormal", "mixture")
+HEAVY_TAILED_SAMPLE_SIZE = 200
+# Datasets per example, each fitted by OLS and by Lasso: 8 fits per example, so
+# the reduced count's 10 examples give SC-002's 80
+HEAVY_TAILED_DATASETS = 4
+HEAVY_TAILED_TERMS = (6, 8, 10, 12)
+HEAVY_TAILED_METHODS = (MetalogFitMethod.OLS, MetalogFitMethod.Lasso)
+# Student-t with 2 degrees of freedom: infinite variance (research.md, R10)
+HEAVY_TAILED_DF = 2.0
+# A drawn shape in [0, 1] sets each family's other parameters: the lognormal's
+# sigma from 1 to 2, and the mixture's wide component, a centred normal of scale
+# 5 to 20 drawn with probability 0.05 to 0.2, beside a standard normal
+LOGNORMAL_SIGMA_RANGE = (1.0, 2.0)
+MIXTURE_WEIGHT_RANGE = (0.05, 0.2)
+MIXTURE_SCALE_RANGE = (5.0, 20.0)
+# The largest seed of the generator that draws a dataset: the 32-bit range
+# samples() and copula_datasets() seed from
+MAX_HEAVY_TAILED_SEED = 2**32 - 1
+
+
+def _in_range(bounds, shape):
+    """The point a fraction shape of the way from bounds[0] to bounds[1]."""
+    low, high = bounds
+    return low + shape * (high - low)
+
+
+def heavy_tailed_values(family, seed, shape, size=HEAVY_TAILED_SAMPLE_SIZE):
+    """Seeded heavy-tailed draws: the data heavy_tailed_samples() fits.
+
+    A fixed case names its data by these arguments, so a regression test holds
+    the same values the property drew.
+
+    Args:
+        family: One of HEAVY_TAILED_FAMILIES.
+        seed: The NumPy generator's seed.
+        shape: In [0, 1]; sets the lognormal's sigma and the mixture's weight
+            and scale (ignored for the Student-t).
+        size: Number of draws.
+
+    Returns:
+        np.ndarray: size float64 draws.
+
+    Raises:
+        ValueError: If family isn't one of HEAVY_TAILED_FAMILIES.
+    """
+    rng = np.random.default_rng(seed)
+    if family == "student_t":
+        return rng.standard_t(HEAVY_TAILED_DF, size=size)
+    if family == "lognormal":
+        return rng.lognormal(sigma=_in_range(LOGNORMAL_SIGMA_RANGE, shape), size=size)
+    if family == "mixture":
+        wide = rng.random(size) < _in_range(MIXTURE_WEIGHT_RANGE, shape)
+        scale = _in_range(MIXTURE_SCALE_RANGE, shape)
+        return np.where(wide, scale * rng.normal(size=size), rng.normal(size=size))
+    msg = f"family must be one of {HEAVY_TAILED_FAMILIES}; got {family!r}"
+    raise ValueError(msg)
+
+
+class HeavyTailedSamples(NamedTuple):
+    """One draw of heavy_tailed_samples(): datasets with shared fit settings.
+
+    The static fields (boundedness, number of terms, term order) are shared, so
+    the datasets' fits by one method compile once; each dataset has its own
+    family, data and bounds, which are traced.
+
+    Attributes:
+        samples: Shape (HEAVY_TAILED_DATASETS, HEAVY_TAILED_SAMPLE_SIZE) draws.
+        families: Each dataset's family, from HEAVY_TAILED_FAMILIES.
+        seeds: Each dataset's seed, as heavy_tailed_values() takes it.
+        shapes: Each dataset's shape, as heavy_tailed_values() takes it.
+        boundedness: The MetalogBoundedness of every fit.
+        lower_bounds: Each dataset's lower bound; 0 where the type doesn't use it.
+        upper_bounds: Each dataset's upper bound; 0 where the type doesn't use it.
+        num_terms: The number of terms of every fit, from HEAVY_TAILED_TERMS.
+        term_order: The TermOrder of every fit.
+    """
+
+    samples: np.ndarray
+    families: tuple[str, ...]
+    seeds: tuple[int, ...]
+    shapes: tuple[float, ...]
+    boundedness: MetalogBoundedness
+    lower_bounds: tuple[float, ...]
+    upper_bounds: tuple[float, ...]
+    num_terms: int
+    term_order: TermOrder
+
+    def fit_inputs(self, method):
+        """Each dataset's fit input, as fit() takes it, for one fit method.
+
+        Args:
+            method: The MetalogFitMethod of every fit.
+
+        Returns:
+            list[tuple[MetalogInputData, MetalogParameters]]: One (data, params)
+                pair per dataset, the data being its samples at DEFAULT_Y.
+        """
+        inputs = []
+        for x, lower, upper in zip(
+            self.samples, self.lower_bounds, self.upper_bounds, strict=True
+        ):
+            params = MetalogParameters(
+                boundedness=self.boundedness,
+                method=method,
+                lower_bound=lower,
+                upper_bound=upper,
+                num_terms=self.num_terms,
+                term_order=self.term_order,
+            )
+            data = MetalogInputData.from_values(
+                jnp.asarray(x), DEFAULT_Y, precomputed_quantiles=False
+            )
+            inputs.append((data, params))
+        return inputs
+
+
+@st.composite
+def heavy_tailed_samples(draw):
+    """Heavy-tailed datasets for the certification properties (FR-047).
+
+    Draws the boundedness from BOUNDEDNESS, the number of terms from
+    HEAVY_TAILED_TERMS and the term order from TERM_ORDERS, all shared, then
+    HEAVY_TAILED_DATASETS datasets, each with its own family, shape, seed and
+    bounds that contain it (bounds_around). The draws come from
+    heavy_tailed_values(), so a dataset costs a handful of Hypothesis draws.
+
+    Args:
+        draw: Hypothesis's draw function.
+
+    Returns:
+        HeavyTailedSamples: The datasets and their fit settings.
+    """
+    boundedness = draw(st.sampled_from(BOUNDEDNESS))
+    num_terms = draw(st.sampled_from(HEAVY_TAILED_TERMS))
+    term_order = draw(st.sampled_from(TERM_ORDERS))
+    families, seeds, shapes, samples, lower_bounds, upper_bounds = (
+        [] for _ in range(6)
+    )
+    for _ in range(HEAVY_TAILED_DATASETS):
+        family = draw(st.sampled_from(HEAVY_TAILED_FAMILIES))
+        shape = draw(st.floats(0, 1))
+        seed = draw(st.integers(0, MAX_HEAVY_TAILED_SEED))
+        x = heavy_tailed_values(family, seed, shape)
+        lower, upper = draw(bounds_around(boundedness, x))
+        families.append(family)
+        seeds.append(seed)
+        shapes.append(shape)
+        samples.append(x)
+        lower_bounds.append(lower)
+        upper_bounds.append(upper)
+    return HeavyTailedSamples(
+        samples=np.stack(samples),
+        families=tuple(families),
+        seeds=tuple(seeds),
+        shapes=tuple(shapes),
+        boundedness=boundedness,
+        lower_bounds=tuple(lower_bounds),
+        upper_bounds=tuple(upper_bounds),
+        num_terms=num_terms,
+        term_order=term_order,
+    )
