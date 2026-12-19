@@ -19,6 +19,10 @@ written apart from it:
 - P-F7: a grid search's feasible mark is true exactly when a single fit of the
   same data and settings returns, and false exactly when it is refused as
   infeasible (constitution II).
+- P-F13: a metalog built by hand from coefficients is not certified. It
+  evaluates as today, with only the grid check, and each certifying step
+  (``assert_certified()``, ``fit_copula`` and ``loads(dumps())``) raises the
+  infeasibility error exactly when the certificate rejects the coefficients.
 
 The property names follow contracts/property-catalogue.md, section F, of the
 property-contracts spec. A failure shrinks to a minimal counterexample; pin it
@@ -44,10 +48,17 @@ from metalog_jax.base import (
     MetalogInputData,
     MetalogParameters,
 )
+from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import TermOrder
 from metalog_jax.feasibility.a_star import NOT_CERTIFIED_MESSAGE
 from metalog_jax.grid_search import fit_grid
-from metalog_jax.metalog import THETA_3, _fit_regression, fit, fit_spt_metalog
+from metalog_jax.metalog import (
+    THETA_3,
+    Metalog,
+    _fit_regression,
+    fit,
+    fit_spt_metalog,
+)
 from metalog_jax.regression.base import RANK_DEFICIENT_MESSAGE
 from metalog_jax.utils import DEFAULT_Y
 from tests.property import strategies
@@ -438,6 +449,118 @@ class GridMarkPropertiesTest(parameterized.TestCase):
                 outcome.kind == "returned",
                 f"the grid marks the fit {bool(marks[row])}, but the single fit "
                 f"{outcome.kind}:\n{_describe_fit(draw, row, params, outcome)}",
+            )
+
+
+# P-F13's fixed rejected case: the coefficients of P-F5's shrunk counterexample,
+# a 12-term OLS fit in the Keelin (2016) order that passes the grid check on
+# DEFAULT_Y and fails the certificate, recorded before every fit was certified
+GRID_PASSING_REJECTED_A = (
+    -0.15583227156499346,
+    -365.78453033348416,
+    171.21934581575547,
+    1466.9453029642439,
+    -678.8117180572679,
+    2347.031374243102,
+    -7490.770304904724,
+    -874.0955355455928,
+    2447.476703106102,
+    -3535.1679412264753,
+    7025.986585383568,
+    818.3970614983152,
+)
+# The certifying steps' error says the model failed the feasibility certificate
+# (spec FR-002b)
+INFEASIBILITY_MESSAGE = "feasibility certificate"
+# Two columns for fit_copula, from a fixed seed: an unbounded marginal's support
+# holds any data, and two columns are the fewest fit_copula takes
+_COPULA_ROWS = 200
+_COPULA_SEED = 20261219
+
+
+def _quantile_slopes(a, order, y):
+    """M'(y) of the unbounded metalog, built in NumPy from the papers' basis.
+
+    Term j is (y - 1/2)^p logit(y)^l (Keelin 2016, Definition 1; Baucells et al.
+    2025, Section 2), whose derivative is p (y - 1/2)^(p - 1) logit(y)^l, plus
+    (y - 1/2)^p / (y (1 - y)) when l = 1.
+
+    Args:
+        a: Coefficients, shape (num_terms,).
+        order: The TermOrder they are written in.
+        y: Probabilities in (0, 1).
+
+    Returns:
+        np.ndarray: M'(y) at each probability.
+    """
+    y = np.asarray(y, dtype=np.float64)
+    x, logit = y - 0.5, np.log(y / (1 - y))
+    slopes = np.zeros_like(y)
+    for j, coefficient in enumerate(a, start=1):
+        power, with_logit = strategies.term_power(j, order)
+        term = power * x ** max(power - 1, 0) * (logit if with_logit else 1.0)
+        if with_logit:
+            term = term + x**power / (y * (1 - y))
+        slopes += coefficient * term
+    return slopes
+
+
+class HandBuiltMetalogPropertiesTest(parameterized.TestCase):
+    """P-F13: a hand-built metalog is certified only at a certifying step."""
+
+    def assert_refused_exactly_when_rejected(self, step, *, certified, where):
+        """Run step; it must raise the infeasibility error exactly when rejected."""
+        if certified:
+            step()
+            return
+        with self.assertRaisesRegex(
+            checkify.JaxRuntimeError, INFEASIBILITY_MESSAGE, msg=where
+        ):
+            step()
+
+    @FEW
+    @given(
+        a=strategies.coefficient_vectors(),
+        order=st.sampled_from(strategies.TERM_ORDERS),
+    )
+    @example(a=np.array(GRID_PASSING_REJECTED_A), order=TermOrder.KEELIN_2016)
+    def test_certifying_steps_raise_exactly_for_rejected_coefficients(self, a, order):
+        """Evaluation keeps the grid check; certifying steps run the certificate."""
+        params = MetalogParameters(
+            boundedness=MetalogBoundedness.UNBOUNDED,
+            method=MetalogFitMethod.OLS,
+            lower_bound=0.0,
+            upper_bound=0.0,
+            num_terms=len(a),
+            term_order=order,
+        )
+        m = Metalog(params, jnp.asarray(a, dtype=jnp.float64))
+        slopes = _quantile_slopes(a, order, DEFAULT_Y)
+        # Rounding can decide a slope within float64 error of 0 either way
+        assume(np.min(np.abs(slopes)) > 1e-9 * np.max(np.abs(a)))
+        grid_passes = bool(np.all(slopes > 0))
+        certified = strategies.is_certified(a, order)
+        verdict = monotonicity_verdict(a, order=order)
+        event(f"grid check passes: {grid_passes}, certified: {certified}")
+        where = f"a={np.asarray(a).tolist()}, term_order={order!r}"
+        self.assertFalse(
+            certified and verdict is Verdict.INFEASIBLE,
+            f"the certificate accepts a decreasing metalog: {where}",
+        )
+        # Evaluation runs the grid check alone, as before (FR-002a)
+        if grid_passes:
+            self.assertTrue(np.all(np.isfinite(m.ppf(DEFAULT_Y))), where)
+        else:
+            with self.assertRaises(checkify.JaxRuntimeError, msg=where):
+                m.ppf(DEFAULT_Y)
+        data = np.random.default_rng(_COPULA_SEED).normal(size=(_COPULA_ROWS, 2))
+        for step in (
+            m.assert_certified,
+            lambda: fit_copula(jnp.asarray(data), [m, m], [0, 1]),
+            lambda: Metalog.loads(m.dumps()),
+        ):
+            self.assert_refused_exactly_when_rejected(
+                step, certified=certified, where=where
             )
 
 
