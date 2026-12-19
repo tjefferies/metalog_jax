@@ -2577,6 +2577,35 @@ class MetalogCopula:
         and none is thinned: the figure holds them all, so a large sample
         makes a heavy figure that is slow to display.
 
+        ``data`` overlays an (n, d) table, one column per variable of the
+        model, on ``SAMPLES``. Every pair panel shows the samples and then
+        every data row, as a second series with its own color and marker
+        symbol, and each diagonal panel shows the data's histogram, scaled as
+        a density, in place of the samples', under the same curve. On the
+        ``DATA`` scale the data is drawn as given, values outside a marginal's
+        support included. On the ``COPULA`` scale each value is drawn as its
+        average rank within its column (tied values share the mean of the
+        ranks they span) divided by n + 1, so a single row sits at 0.5. The
+        data's row count needn't match the model's, and one row is enough.
+
+        A figure drawn with ``data`` contains that data: its values on the
+        ``DATA`` scale and its ranks on the ``COPULA`` scale, in the figure's
+        arrays and its hover text. Don't share such a figure where the data
+        must stay private. A figure drawn without ``data`` holds no data
+        value, and nothing of the model's stored ranks or its marginals'
+        coefficients.
+
+        Every data row is drawn, as every sample is, and none is thinned. When
+        the pair panels hold more than 20,000 points together
+        (``_PlotPairGrid.WEBGL_POINTS``), counted as the sample size plus the
+        data's row count, times the k(k - 1)/2 pair panels, every scatter is
+        drawn with WebGL (``go.Scattergl``) so that the figure stays
+        responsive to pan and zoom. The figure still grows with every row: 8
+        variables with 2,000 samples and 5,000 data rows make 196,000 points
+        and about 6 MB of figure JSON, which builds in well under a second
+        once compiled and stays usable. For much larger data, plot fewer
+        variables or a subset of the rows.
+
         ``PDF``, ``CDF`` and ``SF`` draw each pair's own joint distribution,
         with every other variable unrestricted, on a grid. Each plotted
         variable runs from its 0.001 quantile to its 0.999 quantile
@@ -2636,6 +2665,13 @@ class MetalogCopula:
         (also when a new selection brings them in), or a row count in another
         band.
 
+        Overlaid data follows the same rule as the model's own rows. On the
+        ``COPULA`` scale the first figure drawn with ``data`` may compile its
+        rank step, and so may data whose row count falls in a new power-of-two
+        band. New data values, or a new row count in a band already drawn,
+        compile nothing. On the ``DATA`` scale the data is drawn as given and
+        compiles nothing.
+
         Plotting is a host-side operation on one concrete model: it can't run
         inside ``jax.jit``, ``jax.vmap`` or ``jax.grad``, and it takes one
         model of a batch of fits, not the batch. Every argument is checked
@@ -2662,7 +2698,8 @@ class MetalogCopula:
                 ``PDF``, ``CDF`` and ``SF`` only: an integer from 8 to 128;
                 None for ``_PlotResolution.RESOLUTION`` (32).
             data: (n, d) finite data on the variables' own scales to overlay,
-                for ``SAMPLES`` only.
+                for ``SAMPLES`` only: at least one row, and any number of them;
+                None for no overlay.
 
         Returns:
             go.Figure: The figure, after ``fig.show()``.
@@ -2689,8 +2726,6 @@ class MetalogCopula:
                 that operation's message); ``data`` isn't (n, d) with at
                 least one row, holds a NaN or an infinity, or is given with a
                 plot type other than ``SAMPLES``.
-            NotImplementedError: If the request is valid and gives ``data``:
-                the data overlay isn't built yet.
             checkify.JaxRuntimeError: If a marginal's fit is infeasible.
 
         Example:
@@ -2711,6 +2746,9 @@ class MetalogCopula:
             ('Figure', 5)
             >>> fig.data[2].x.shape
             (2000,)
+            >>> fig = model.plot(CopulaPlotOptions.SAMPLES, data=[[0.3, -1.2]])
+            >>> [trace.name for trace in fig.data]
+            ['data', 'density', 'model', 'data', 'data', 'density']
             >>> fig = model.plot(CopulaPlotOptions.PDF)
             >>> type(fig.data[1]).__name__, fig.data[1].z.shape
             ('Heatmap', (32, 32))

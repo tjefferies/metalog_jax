@@ -222,8 +222,10 @@ _DEPENDENCE_VALUES_PHRASES: Final = {
 
 # Presentation values, not numerical tuning. The colors are from the
 # Okabe-Ito palette, chosen for color-vision deficiency, and its neutral gray.
-# The model's samples: blue circles.
+# The model's samples: blue circles. The user's data, overlaid on them:
+# vermilion crosses, so the two differ by symbol as well as by color.
 _MODEL_SERIES: Final = _MarkerStyle(name="model", color="#0072B2", symbol="circle")
+_DATA_SERIES: Final = _MarkerStyle(name="data", color="#D55E00", symbol="x")
 # A variable's own curve, over its histogram or alone in its diagonal panel:
 # a solid gray line, named by the number it plots.
 _CURVE_COLOR: Final = "#7F7F7F"
@@ -668,16 +670,21 @@ def samples_pair_grid(
     family: CopulaFamily,
     scale: CopulaPlotScale,
     fixed: Sequence[tuple[str, float]] = (),
+    data: np.ndarray | None = None,
 ) -> go.Figure:
     """Build the samples view of k variables as a pair grid.
 
     Each pair panel is a scatter of every sample. Each diagonal panel is a
     histogram of that variable's samples, normalized to a density, under the
-    variable's density curve. Every scatter and curve is a ``go.Scattergl``
-    when the pair panels hold more than ``_PlotPairGrid.WEBGL_POINTS`` points
-    together (n times the k(k - 1)/2 pair panels), and a ``go.Scatter``
-    otherwise. One variable is a single panel: its histogram under its curve.
-    The figure has no color bar, and it isn't displayed.
+    variable's density curve. With ``data``, each pair panel also scatters
+    every data row, after the samples, as a second series with its own name,
+    color and marker symbol; each diagonal panel then shows the data's
+    histogram in place of the samples', under the same curve. Every scatter
+    and curve is a ``go.Scattergl`` when the pair panels hold more than
+    ``_PlotPairGrid.WEBGL_POINTS`` points together ((n + m) times the
+    k(k - 1)/2 pair panels, for n samples and m data rows), and a
+    ``go.Scatter`` otherwise. One variable is a single panel: its histogram
+    under its curve. The figure has no color bar, and it isn't displayed.
 
     Args:
         samples: The samples, shape (n, k) and float64: one row per sample
@@ -691,6 +698,8 @@ def samples_pair_grid(
         fixed: A scenario's fixed variables, which the grid doesn't show, as
             (label, value) pairs. They change only the title. Empty for a
             joint model.
+        data: The user's data to overlay, shape (m, k) and float64, on the
+            scale drawn, with any number of rows; None for none.
 
     Returns:
         A new figure whose title holds the fixed phrases of the samples view,
@@ -725,28 +734,47 @@ def samples_pair_grid(
         ...     fixed=[("weeks", 14.0)],
         ... ).layout.title.text
         "Samples: Student-t copula, variables' own scales; weeks = 14"
+        >>> figure = _figures.samples_pair_grid(
+        ...     samples=np.array([[0.2, 0.9], [0.5, 0.4], [0.7, 0.1]]),
+        ...     curve_x=np.array([[0.0, 1.0], [0.0, 1.0]]),
+        ...     curve_density=np.ones((2, 2)),
+        ...     labels=["cost", "weeks"],
+        ...     family=CopulaFamily.STUDENT_T,
+        ...     scale=CopulaPlotScale.COPULA,
+        ...     data=np.array([[0.25, 0.75]]),
+        ... )
+        >>> [trace.name for trace in figure.data]
+        ['data', 'density', 'model', 'data', 'data', 'density']
+        >>> [type(trace).__name__ for trace in figure.data]
+        ['Histogram', 'Scatter', 'Scatter', 'Scatter', 'Histogram', 'Scatter']
     """
-    num_samples, num_variables = samples.shape
+    series = [(samples, _MODEL_SERIES)]
+    if data is not None:
+        series.append((data, _DATA_SERIES))
+    # The diagonal's histogram is the data's when there is data.
+    histogram_values, histogram_series = series[-1]
+    num_variables = samples.shape[1]
     num_pairs = num_variables * (num_variables - 1) // 2
-    scatter_type = _scatter_type(num_samples * num_pairs)
+    num_points = sum(len(values) for values, _ in series)
+    scatter_type = _scatter_type(num_points * num_pairs)
     title = _title(CopulaPlotOptions.SAMPLES, family, scale) + _fixed_statement(fixed)
     figure = _pair_grid(labels, title)
     _title_diagonal_axes(figure, num_variables, _DENSITY_AXIS_TITLE)
     for row, column in _panels(num_variables):
-        x = samples[:, column]
         if column < row:
             traces = [
                 _points(
                     scatter_type,
-                    x,
-                    samples[:, row],
+                    values[:, column],
+                    values[:, row],
                     labels=(labels[column], labels[row]),
-                    series=_MODEL_SERIES,
+                    series=style,
                 )
+                for values, style in series
             ]
         else:
             traces = [
-                _histogram(x, _MODEL_SERIES),
+                _histogram(histogram_values[:, column], histogram_series),
                 _curve(
                     scatter_type,
                     curve_x[row],

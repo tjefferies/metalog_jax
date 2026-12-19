@@ -46,6 +46,10 @@ across ``_PlotCurve.WINDOW``. On the copula scale it is the copula's
 one-variable margin, which ``_COPULA_MARGIN_CURVES`` holds by family: the
 Student-t copula's is uniform, and the empirical beta copula's follows its
 ranks, so it is drawn as the average density over each step between grid lines.
+Data overlaid on a joint model's samples view is drawn as given on the
+variables' own scales, and on the copula scale as its average ranks within
+each column divided by one more than its row count, from the copula's own rank
+code.
 
 The density, cumulative and survival views share one builder. Every pair's
 probabilities are computed once, on the copula scale, at grid lines equally
@@ -104,7 +108,6 @@ Functions:
     _check_applies: Reject an argument its view doesn't take (private).
     _check_not_taken: Reject an argument a scenario's plot doesn't take (private).
     _check_scenario_view: Reject the views a scenario doesn't have (private).
-    _check_overlay_built: Reject the data overlay while it isn't built (private).
     _curve_probabilities: The probabilities along a curve (private).
     _grid_lines: The grid lines of a resolution, on the copula scale (private).
     _columns: The plotted variables' columns of an array, on the host (private).
@@ -112,6 +115,8 @@ Functions:
     _uniform_margin_curves: The uniform margin's density curve (private).
     _empirical_beta_margin_curves: The rank margin's step curve (private).
     _diagonal_curves: The diagonal panels' curves on a scale (private).
+    _copula_scale_data: The data's average ranks over n + 1 (private).
+    _overlay: The data to overlay, on the scale drawn (private).
     _samples_view: The samples view of a joint model (private).
     _scaled_lines: Each variable's grid lines on the scale drawn (private).
     _empirical_beta_pair_grid: Every pair's grid from the ranks (private).
@@ -178,6 +183,7 @@ from metalog_jax.copula._plot_kernels import (
     empirical_beta_pair_grid,
     student_t_dependence,
 )
+from metalog_jax.copula._ranks import average_ranks, padded_row_count
 from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
@@ -1010,21 +1016,6 @@ scale must be CopulaPlotScale.DATA, got CopulaPlotScale.COPULA
         )
 
 
-def _check_overlay_built(request: PlotRequest) -> None:
-    """Reject a valid request for the data overlay while it isn't built.
-
-    Args:
-        request: The validated request.
-
-    Raises:
-        NotImplementedError: If the request holds data.
-    """
-    if request.data is not None:
-        raise NotImplementedError(
-            "The data overlay of the SAMPLES view isn't built yet"
-        )
-
-
 class _Curves(NamedTuple):
     """One curve per plotted variable, for the variables' own panels.
 
@@ -1186,6 +1177,56 @@ def _diagonal_curves(model: MetalogCopula, request: PlotRequest) -> _Curves:
     return _COPULA_MARGIN_CURVES[model.family](model, request)
 
 
+def _copula_scale_data(data: np.ndarray) -> np.ndarray:
+    """Return the data on the copula scale: average ranks over n + 1.
+
+    Each column is ranked by the copula's own rank code, ties sharing the mean
+    of the ranks they span. The rows are padded with zeros on the host to the
+    padded row count of their power-of-two band, and the row count is passed
+    as a value, so a new row count in the same band compiles nothing. The
+    padded rows are dropped on the host.
+
+    Args:
+        data: The (n, d) finite data, on the variables' own scales.
+
+    Returns:
+        np.ndarray: The (n, d) average ranks within each column divided by
+        n + 1, strictly between 0 and 1.
+
+    Example:
+        >>> _copula_scale_data(np.array([[3.0, 1.0], [1.0, 1.0], [2.0, 5.0]]))
+        array([[0.75 , 0.375],
+               [0.25 , 0.375],
+               [0.5  , 0.75 ]])
+        >>> _copula_scale_data(np.array([[7.0]]))
+        array([[0.5]])
+    """
+    num_rows = data.shape[0]
+    padded = np.pad(data, ((0, padded_row_count(num_rows) - num_rows), (0, 0)))
+    ranks = np.asarray(average_ranks(padded, num_rows))[:num_rows]
+    return ranks / (num_rows + 1)
+
+
+def _overlay(request: PlotRequest) -> np.ndarray | None:
+    """Return the request's data to overlay, on the scale drawn.
+
+    Args:
+        request: The validated request.
+
+    Returns:
+        np.ndarray | None: The plotted variables' (n, k) columns of the data,
+        in the order of the selection: as given on the variables' own scales,
+        and on the copula scale of ``_copula_scale_data`` of all d columns.
+        None when the request has no data.
+    """
+    if request.data is None:
+        return None
+    data = request.data
+    if request.scale is CopulaPlotScale.COPULA:
+        data = _copula_scale_data(data)
+    return _columns(data, request.variables)
+
+
 def _samples_view(model: MetalogCopula, request: PlotRequest) -> go.Figure:
     """Build the samples view of a joint model: a pair grid of its samples.
 
@@ -1194,6 +1235,8 @@ def _samples_view(model: MetalogCopula, request: PlotRequest) -> go.Figure:
     columns are taken from its result, so the points are the model's samples
     whatever the selection. Every sample is drawn, in a scatter of each pair
     and in each variable's histogram, under the curve of ``_diagonal_curves``.
+    With data, every data row is drawn too, as ``_overlay`` gives it, after
+    the samples in each pair, and the diagonal's histograms are the data's.
 
     Args:
         model: One concrete, fitted model.
@@ -1241,6 +1284,7 @@ def _samples_view(model: MetalogCopula, request: PlotRequest) -> go.Figure:
         labels=request.labels,
         family=model.family,
         scale=request.scale,
+        data=_overlay(request),
     )
 
 
@@ -2103,6 +2147,33 @@ def plot_model(
     holds them all, so a large sample makes a heavy figure that is slow to
     display.
 
+    ``data`` overlays an (n, d) table, one column per variable of the model,
+    on ``SAMPLES``. Every pair panel shows the samples and then every data
+    row, as a second series with its own color and marker symbol, and each
+    diagonal panel shows the data's histogram, scaled as a density, in place
+    of the samples', under the same curve. On the ``DATA`` scale the data is
+    drawn as given, values outside a marginal's support included. On the
+    ``COPULA`` scale each value is drawn as its average rank within its column
+    (tied values share the mean of the ranks they span) divided by n + 1, so
+    a single row sits at 0.5. The data's row count needn't match the model's,
+    and one row is enough.
+
+    A figure drawn with ``data`` contains that data: its values on the
+    ``DATA`` scale and its ranks on the ``COPULA`` scale, in the figure's
+    arrays and its hover text. Don't share such a figure where the data must
+    stay private. A figure drawn without ``data`` holds no data value, and
+    nothing of the model's stored ranks or its marginals' coefficients.
+
+    Every data row is drawn, as every sample is, and none is thinned. When the
+    pair panels hold more than 20,000 points together
+    (``_PlotPairGrid.WEBGL_POINTS``), counted as the sample size plus the
+    data's row count, times the k(k - 1)/2 pair panels, every scatter is drawn
+    with WebGL (``go.Scattergl``) so that the figure stays responsive to pan
+    and zoom. The figure still grows with every row: 8 variables with 2,000
+    samples and 5,000 data rows make 196,000 points and about 6 MB of figure
+    JSON, which builds in well under a second once compiled and stays usable.
+    For much larger data, plot fewer variables or a subset of the rows.
+
     ``PDF``, ``CDF`` and ``SF`` draw each pair's own joint distribution, with
     every other variable unrestricted, on a grid. Each plotted variable runs
     from its 0.001 quantile to its 0.999 quantile (``_PlotCurve.WINDOW``), with
@@ -2159,6 +2230,13 @@ def plot_model(
     variables, another family, marginals with other settings (also when a new
     selection brings them in), or a row count in another band.
 
+    Overlaid data follows the same rule as the model's own rows. On the
+    ``COPULA`` scale the first figure drawn with ``data`` may compile its rank
+    step, and so may data whose row count falls in a new power-of-two band.
+    New data values, or a new row count in a band already drawn, compile
+    nothing. On the ``DATA`` scale the data is drawn as given and compiles
+    nothing.
+
     Args:
         model: One concrete, fitted model.
         option: The plot type, a member of ``CopulaPlotOptions`` or of
@@ -2175,7 +2253,8 @@ def plot_model(
             ``CDF`` and ``SF`` only: an integer from 8 to 128; None for
             ``_PlotResolution.RESOLUTION`` (32).
         data: (n, d) finite data on the variables' own scales to overlay, for
-            ``SAMPLES`` only.
+            ``SAMPLES`` only: at least one row, and any number of them; None
+            for no overlay.
 
     Returns:
         go.Figure: The figure, after ``fig.show()``.
@@ -2203,8 +2282,6 @@ def plot_model(
             is chained from its error); ``data`` isn't (n, d) with at least
             one row, holds a NaN or an infinity, or is given with a plot type
             other than ``SAMPLES``.
-        NotImplementedError: If the request is valid and gives ``data``: the
-            data overlay isn't built yet.
         checkify.JaxRuntimeError: If a marginal's fit is infeasible.
 
     Example:
@@ -2222,6 +2299,16 @@ def plot_model(
         >>> figure = plot_model(model, CopulaPlotOptions.SAMPLES)
         >>> type(figure).__name__, len(figure.data)
         ('Figure', 5)
+        >>> figure = plot_model(
+        ...     model,
+        ...     CopulaPlotOptions.SAMPLES,
+        ...     scale=CopulaPlotScale.COPULA,
+        ...     data=[[0.3, -1.2]],
+        ... )
+        >>> [trace.name for trace in figure.data]
+        ['data', 'density', 'model', 'data', 'data', 'density']
+        >>> figure.data[3].x, figure.data[3].y
+        (array([0.5]), array([0.5]))
         >>> figure = plot_model(model, CopulaPlotOptions.CDF, resolution=8)
         >>> [type(trace).__name__ for trace in figure.data]
         ['Scatter', 'Contour', 'Scatter']
@@ -2256,7 +2343,6 @@ def plot_model(
     _check_applies("resolution", resolution, plot_type, _GRID_VIEWS)
     _check_applies("rv_params", rv_params, plot_type, _SAMPLE_VIEWS)
     _check_applies("data", data, plot_type, _SAMPLE_VIEWS)
-    _check_overlay_built(request)
     return _show_view(_MODEL_VIEWS, _MODEL_KIND, model, request)
 
 
