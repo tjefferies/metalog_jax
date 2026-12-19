@@ -189,6 +189,15 @@ def check_feasibility(
     up to rounding (see :func:`zero_test_width`), so the verdict does not depend on
     the scale of ``a``.
 
+    The verdict also holds at an edge zero, where the scale polynomial ``s`` is zero
+    at y = 0 or y = 1, exactly or within rounding. No root of ``M''`` is placed at
+    the edge itself, and the roots and both tail verdicts take the same rounding
+    test of ``s(edge)``, so they agree on whether ``s`` vanishes there. A root may
+    then be reported at the edge of what float64 resolves (a logit of about 30 to
+    37 in absolute value) when the sign change of ``M''`` lies deeper in the tail,
+    and ``interior_feasible`` can be False through a decrease found next to a root
+    whose ``M'`` reads as zero.
+
     Args:
         engine: Engine for the coefficient layout.
         a: Coefficients, shape (k,).
@@ -197,6 +206,23 @@ def check_feasibility(
 
     Returns:
         FeasibilityReport.
+
+    Example:
+        This scale polynomial is zero at y = 0. Both tails pass, but ``M'`` is
+        negative at the root of ``M''`` near y = 0.40, so the metalog decreases:
+
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.feasibility import check_feasibility, get_engine
+        >>> a = jnp.array(
+        ...     [-0.671875, -0.2890625, 0.828125, 0.65625, -0.65625, 2.8125]
+        ... )
+        >>> report = check_feasibility(get_engine(6), a)
+        >>> bool(report.feasible), bool(report.interior_feasible)
+        (False, False)
+        >>> bool(report.tail_feasible_zero), bool(report.tail_feasible_one)
+        (True, True)
+        >>> round(float(report.roots[0]), 2), round(float(report.slopes[0]), 2)
+        (0.4, -0.75)
 
     References:
         Baucells, M., Chrisman, L., Keelin, T. W., & Xu, Z. S. (2025). On the
