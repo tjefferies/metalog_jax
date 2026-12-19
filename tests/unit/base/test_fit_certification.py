@@ -19,9 +19,16 @@ the Lasso fit both returned, the certificate rejected the fit, the independent
 monotonicity check decided it infeasible, and the Feasible method fitted the
 same samples. It found one for every combination. ``FIRST_CASE`` is the one the
 joint-model, grid-search and saved-text regression tests reuse.
+
+The file also tests ``assert_certified``, the call that certifies any metalog
+on request (FR-002c), and that a second fit or a load at the same number of
+terms and term order compiles nothing for the certificate (FR-006b).
 """
 
+import contextlib
 import functools
+import logging
+import re
 from typing import NamedTuple
 
 import jax
@@ -60,6 +67,7 @@ class HeavyTailedCase(NamedTuple):
         boundedness: The MetalogBoundedness of the fit.
         term_order: The TermOrder of the fit.
         num_terms: The number of terms of the fit.
+        size: The number of samples heavy_tailed_values() draws.
     """
 
     family: str
@@ -68,10 +76,13 @@ class HeavyTailedCase(NamedTuple):
     boundedness: MetalogBoundedness
     term_order: TermOrder
     num_terms: int
+    size: int = strategies.HEAVY_TAILED_SAMPLE_SIZE
 
     def values(self):
         """The case's samples, from heavy_tailed_values()."""
-        return strategies.heavy_tailed_values(self.family, self.seed, self.shape)
+        return strategies.heavy_tailed_values(
+            self.family, self.seed, self.shape, size=self.size
+        )
 
     def data(self):
         """The fit input: the samples at DEFAULT_Y.
@@ -292,6 +303,106 @@ class CertifyOnRequestTest(absltest.TestCase):
         """Under jax.vmap, a batch of accepted members gives no error."""
         err, _ = checkify.checkify(_assert_certified_each)(self.accepted)
         self.assertIsNone(err.get())
+
+
+# What jax.log_compiles logs at each compilation, before the function's name
+COMPILE_MESSAGE = "Compiling "
+# A compilation of the certificate, by the name of the function compiled
+CERTIFICATE_COMPILATION = re.compile(r"\b(?:check_feasibility|assert_certified)\b")
+# Two bounded cases the certificate accepts by least squares, at the same number
+# of terms and term order, with other data values, sample counts and bounds
+FIRST_CERTIFIED_FIT = HeavyTailedCase(
+    "student_t", 1, 0.0, MetalogBoundedness.BOUNDED, TermOrder.METALOG_2, 12
+)
+SECOND_CERTIFIED_FIT = FIRST_CERTIFIED_FIT._replace(seed=4, size=150)
+
+
+@contextlib.contextmanager
+def _compilations():
+    """Record what JAX compiles inside the block, from ``jax.log_compiles``.
+
+    Yields:
+        list[str]: The log message of each compilation, which names the
+        compiled function and its argument shapes; filled as the block runs.
+    """
+    messages = []
+    handler = logging.Handler()
+    handler.emit = lambda record: messages.append(record.getMessage())
+    logger = logging.getLogger("jax")
+    logger.addHandler(handler)
+    try:
+        with jax.log_compiles():
+            yield messages
+    finally:
+        logger.removeHandler(handler)
+        messages[:] = [m for m in messages if m.startswith(COMPILE_MESSAGE)]
+
+
+class _CertificateCompilations(NamedTuple):
+    """The certificate's compilations at each step.
+
+    Attributes:
+        first_fit: The first certified fit, after JAX's caches are cleared.
+        second_fit: A fit of SECOND_CERTIFIED_FIT.
+        load: A load of the first fit's saved text.
+    """
+
+    first_fit: tuple[str, ...]
+    second_fit: tuple[str, ...]
+    load: tuple[str, ...]
+
+
+@functools.cache
+def _certificate_compilations():
+    """Fit, fit again and load, recording what compiles for the certificate.
+
+    JAX's caches are cleared first, so the record doesn't depend on which tests
+    ran before.
+
+    Returns:
+        _CertificateCompilations: The certificate's compilations at each step.
+    """
+    method = MetalogFitMethod.OLS
+    jax.clear_caches()
+    with _compilations() as first_fit:
+        text = fit(
+            FIRST_CERTIFIED_FIT.data(), FIRST_CERTIFIED_FIT.params(method)
+        ).dumps()
+    with _compilations() as second_fit:
+        fit(SECOND_CERTIFIED_FIT.data(), SECOND_CERTIFIED_FIT.params(method))
+    with _compilations() as load:
+        Metalog.loads(text)
+    return _CertificateCompilations(
+        *(
+            tuple(m for m in step if CERTIFICATE_COMPILATION.search(m))
+            for step in (first_fit, second_fit, load)
+        )
+    )
+
+
+class CertificateCompilationTest(absltest.TestCase):
+    """The certificate compiles once per number of terms and term order."""
+
+    def assert_first_fit_compiles_the_certificate(self):
+        """The first fit compiles the certificate, so the steps after it can reuse it."""
+        self.assertNotEmpty(
+            _certificate_compilations().first_fit,
+            "the first certified fit compiled no certificate",
+        )
+
+    def test_first_fit_compiles_the_certificate(self):
+        """With JAX's caches cleared, a certified fit compiles the certificate."""
+        self.assert_first_fit_compiles_the_certificate()
+
+    def test_second_fit_compiles_no_certificate(self):
+        """Other data values, samples and bounds reuse the compiled certificate."""
+        self.assert_first_fit_compiles_the_certificate()
+        self.assertEqual(_certificate_compilations().second_fit, ())
+
+    def test_load_compiles_no_certificate(self):
+        """Loading a model at the same terms and order reuses it too."""
+        self.assert_first_fit_compiles_the_certificate()
+        self.assertEqual(_certificate_compilations().load, ())
 
 
 if __name__ == "__main__":
