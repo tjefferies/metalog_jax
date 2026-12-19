@@ -13,7 +13,8 @@ r on its vertical axis. No panel is drawn above the diagonal. Every axis that
 shows a variable follows the horizontal axis of that variable's diagonal
 panel, so a variable has one range in the whole figure, and zooming one panel
 moves the others with it. A diagonal panel's vertical axis shows the number its
-curve plots and follows nothing.
+curve plots, follows nothing and reaches down to 0, so a curve that is flat up
+to rounding draws flat.
 
 The density, cumulative and survival views color their pair panels on one
 color axis with one color bar, so equal colors mean equal numbers in every
@@ -60,7 +61,7 @@ Functions:
     _panels: The panels of a pair grid, in drawing order (private).
     _horizontal_axis_id: The ID of a panel's horizontal axis (private).
     _pair_grid: An empty pair grid with matched, labelled axes (private).
-    _title_diagonal_axes: Title the diagonal panels' vertical axes (private).
+    _diagonal_axes: Title the diagonal panels' vertical axes, from 0 (private).
     _scatter_type: The scatter trace type for a number of points (private).
     _points: The scatter of one series in a pair panel (private).
     _histogram: The histogram of one series in a diagonal panel (private).
@@ -286,6 +287,14 @@ _HISTOGRAM_OPACITY: Final = 0.5
 _DENSITY_NORMALIZATION: Final = "probability density"
 # The title of a diagonal panel's vertical axis.
 _DENSITY_AXIS_TITLE: Final = "density"
+# Plotly's name for an automatic range that always reaches down to 0, which a
+# diagonal panel's vertical axis takes: its density or probability is never
+# negative, and a flat curve isn't stretched to fill the panel.
+_FROM_ZERO: Final = "tozero"
+# Pixels between a vertical axis' tick labels and its title. An inner panel's
+# vertical axis title sits in the narrow gap between two columns of panels;
+# set right against the tick labels, it stays out of the panel to its left.
+_TITLE_AGAINST_TICKS: Final = 0
 # A scenario's samples view states each fixed variable after the view's own
 # phrases, as ``label = value``, the value to 6 significant digits with
 # trailing zeros dropped.
@@ -432,7 +441,8 @@ def _pair_grid(labels: Sequence[str], title: str) -> go.Figure:
 
     Each axis that shows a variable is titled with the variable's label, the
     inner panels' axes too, and follows the horizontal axis of the variable's
-    diagonal panel.
+    diagonal panel. Every vertical axis' title sits right against its tick
+    labels, so an inner one doesn't lie over the panel to its left.
 
     Args:
         labels: The variables' labels, one per variable, in grid order.
@@ -460,12 +470,18 @@ def _pair_grid(labels: Sequence[str], title: str) -> go.Figure:
         if column < row:
             figure.update_xaxes(matches=followed[column], **cell)
             figure.update_yaxes(title_text=labels[row], matches=followed[row], **cell)
+    figure.update_yaxes(title_standoff=_TITLE_AGAINST_TICKS)
     figure.update_layout(title_text=title)
     return figure
 
 
-def _title_diagonal_axes(figure: go.Figure, num_variables: int, title: str) -> None:
-    """Title the vertical axis of every diagonal panel.
+def _diagonal_axes(figure: go.Figure, num_variables: int, title: str) -> None:
+    """Title the vertical axis of every diagonal panel and draw it from 0.
+
+    Plotly still chooses each axis' range from its traces, but the range
+    reaches down to 0. A curve that is flat up to rounding, such as a uniform
+    margin's density of 1 give or take 1e-12, then draws as a flat line with
+    plain ticks, not as noise stretched over the whole panel.
 
     Args:
         figure: A pair grid.
@@ -473,7 +489,9 @@ def _title_diagonal_axes(figure: go.Figure, num_variables: int, title: str) -> N
         title: The name of the number the diagonal panels plot.
     """
     for i in range(num_variables):
-        figure.update_yaxes(title_text=title, row=i + 1, col=i + 1)
+        figure.update_yaxes(
+            title_text=title, rangemode=_FROM_ZERO, row=i + 1, col=i + 1
+        )
 
 
 def _scatter_type(num_points: int) -> type[go.Scatter] | type[go.Scattergl]:
@@ -760,7 +778,7 @@ def samples_pair_grid(
     scatter_type = _scatter_type(num_points * num_pairs)
     title = _title(CopulaPlotOptions.SAMPLES, family, scale) + _fixed_statement(fixed)
     figure = _pair_grid(labels, title)
-    _title_diagonal_axes(figure, num_variables, _DENSITY_AXIS_TITLE)
+    _diagonal_axes(figure, num_variables, _DENSITY_AXIS_TITLE)
     for row, column in _panels(num_variables):
         if column < row:
             traces = [
@@ -855,7 +873,7 @@ def exact_pair_grid(
     num_variables = len(labels)
     style = _SURFACE_STYLES[view]
     figure = _pair_grid(labels, _title(view, family, scale))
-    _title_diagonal_axes(figure, num_variables, style.curve.name)
+    _diagonal_axes(figure, num_variables, style.curve.name)
     for row, column in _panels(num_variables):
         if column < row:
             trace = _surface(

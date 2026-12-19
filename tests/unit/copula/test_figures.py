@@ -2159,5 +2159,67 @@ class SamplesDataOverlayTest(parameterized.TestCase):
             self.assertIsNone(trace.uid, msg="a generated ID differs by call")
 
 
+class PairGridVerticalAxisTest(parameterized.TestCase):
+    """A pair grid's vertical axes: diagonals from 0, titles against the ticks."""
+
+    def _assert_every_diagonal_axis_reaches_zero(
+        self, figure: go.Figure, num_variables: int
+    ) -> None:
+        """Check each diagonal's vertical axis is autoranged and includes 0.
+
+        Args:
+            figure: A pair grid.
+            num_variables: The number of variables k.
+        """
+        panels = _panels(figure)
+        for variable in range(num_variables):
+            traces = panels[variable, variable]
+            axis = _layout_axis(figure, _axis_id(traces[-1], "y"))
+            self.assertIsNone(axis.range, msg=f"variable {variable}")
+            self.assertIn(axis.autorange, (None, True), msg=f"variable {variable}")
+            self.assertEqual(axis.rangemode, "tozero", msg=f"variable {variable}")
+
+    @parameterized.named_parameters(*_GRID_SIZES)
+    def test_samples_diagonal_axis_reaches_zero(self, num_variables):
+        """A density of 1 give or take rounding draws flat, not as noise."""
+        arrays = _arrays(num_variables, _NUM_SAMPLES)
+        # A uniform margin's density as computed: 1 give or take 1e-12, the
+        # size of the rounding seen on the copula scale.
+        noise = 1e-12 * (-1.0) ** np.arange(_CURVE_POINTS)
+        arrays["curve_density"] = np.ones((num_variables, _CURVE_POINTS)) + noise
+        figure = _figures().samples_pair_grid(
+            **arrays, family=CopulaFamily.EMPIRICAL_BETA, scale=CopulaPlotScale.COPULA
+        )
+
+        self._assert_every_diagonal_axis_reaches_zero(figure, num_variables)
+
+    @parameterized.named_parameters(*_EXACT_VIEWS_AND_SIZES)
+    def test_exact_diagonal_axis_reaches_zero(self, view, num_variables):
+        """Each exact view's diagonal curve is drawn from 0, flat or not."""
+        arrays = _exact_arrays(view, num_variables)
+        # A uniform margin's density as computed: 1 give or take 1e-12.
+        noise = 1e-12 * (-1.0) ** np.arange(_CURVE_POINTS)
+        arrays["curve_y"] = np.ones((num_variables, _CURVE_POINTS)) + noise
+        figure = _figures().exact_pair_grid(
+            view=view,
+            **arrays,
+            family=CopulaFamily.EMPIRICAL_BETA,
+            scale=CopulaPlotScale.COPULA,
+        )
+
+        self._assert_every_diagonal_axis_reaches_zero(figure, num_variables)
+
+    @parameterized.named_parameters(*_EXACT_VIEWS_AND_SIZES)
+    def test_vertical_axis_title_sits_against_its_ticks(self, view, num_variables):
+        """An inner panel's vertical title stays out of the panel to its left."""
+        figure, _ = _exact_figure(view, num_variables)
+
+        panels = _panels(figure)
+
+        for panel, traces in panels.items():
+            axis = _layout_axis(figure, _axis_id(traces[0], "y"))
+            self.assertEqual(axis.title.standoff, 0, msg=f"panel {panel}")
+
+
 if __name__ == "__main__":
     absltest.main()
