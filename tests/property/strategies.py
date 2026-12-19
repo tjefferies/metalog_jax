@@ -1901,3 +1901,109 @@ def home_directory_texts(draw):
         delimiter = draw(delimiters)
         text, redacted = text + raw + delimiter, redacted + expected + delimiter
     return HomeText(home=home, text=text, redacted=redacted)
+
+
+# Bimodal 5-term metalogs (Baucells et al. 2025, Section 4.3 and Proposition 8).
+# With 5 terms both term orders give the same basis, so the default order is used.
+BIMODAL_NUM_TERMS = 5
+# |a5| / a2 is drawn with each decade as often from this range. M'' has three roots
+# in (0, 1) only when |a5| > 3 sqrt(3) a2, about 5.2 a2: the slope of
+# (y (1 - y))^2 is at most 1 / (6 sqrt(3)) in size.
+BIMODAL_CURVATURE_RATIOS = (6.0, 1000.0)
+# s(1) / a2 is this fraction of a2 / (2 |a5|), about the size below which M'' has
+# three roots: never so small that the tail at 1 is an edge zero to rounding, nor
+# so close to the limit that the anti-mode and the second mode merge
+BIMODAL_TAIL_FRACTIONS = (0.05, 0.95)
+# A drawn metalog sits this fraction of the way from its feasible starting point
+# to the feasible boundary along its direction (research.md R10): from halfway to
+# just inside the boundary, where the density's peaks are sharpest
+BIMODAL_BOUNDARY_FRACTIONS = (0.5, 0.999)
+# Roots of M'' closer than this in probability are not taken as distinct, so a
+# drawn metalog never rests on np.roots separating a near-double root
+BIMODAL_ROOT_SEPARATION = 1e-6
+
+
+def five_term_inflections(a):
+    """The roots of M'' of a 5-term metalog in (0, 1), and which of them are modes.
+
+    y^2 (1 - y)^2 M''(y) = 2 a5 (y (1 - y))^2 + a2 (2 y - 1) + a3 / 2 (Baucells et
+    al. 2025, proof of Proposition 8). With v = y - 1/2, so y (1 - y) = 1/4 - v^2,
+    it is the quartic 2 a5 v^4 - a5 v^2 + 2 a2 v + a5 / 8 + a3 / 2. A root where the
+    quartic rises is a mode: M' has a minimum there, so the density a maximum.
+    Written in NumPy apart from the library's root cascade.
+
+    Args:
+        a: The 5 coefficients, a5 nonzero.
+
+    Returns:
+        tuple: The roots as probabilities, increasing, and a boolean array that is
+            true where the root is a mode.
+    """
+    _, a2, a3, _, a5 = np.asarray(a, dtype=np.float64)
+    quartic = np.polynomial.Polynomial([a5 / 8 + a3 / 2, 2 * a2, -a5, 0.0, 2 * a5])
+    roots = quartic.roots()
+    v = np.sort(roots[roots.imag == 0].real)
+    v = v[np.abs(v) < 0.5]
+    return v + 0.5, quartic.deriv()(v) > 0
+
+
+def five_term_slope(a, y):
+    """M'(y) of a 5-term metalog, from its derivative term by term, in NumPy.
+
+    Args:
+        a: The 5 coefficients.
+        y: Probabilities in (0, 1).
+
+    Returns:
+        M' at each probability.
+    """
+    _, a2, a3, a4, a5 = np.asarray(a, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    v, w = y - 0.5, y * (1 - y)
+    return a2 / w + a3 * (np.log(y / (1 - y)) + v / w) + a4 + 2 * a5 * v
+
+
+@st.composite
+def bimodal_five_term_metalogs(draw):
+    """Unbounded 5-term metalogs whose density has two modes.
+
+    The start is the uniform metalog a = (a1, 0, 0, 1, 0), which is feasible. The
+    direction is d = (0, 1, a3, 0, |a5| / a2) with the ratio from
+    BIMODAL_CURVATURE_RATIOS, and with the tail at probability 1 almost closed:
+    s(1) = 1 + a3 / 2 is a drawn fraction of a2^2 / (2 |a5|), about the size below
+    which M'' has three roots, from BIMODAL_TAIL_FRACTIONS. Along a + t d, M' at the modes of d falls in
+    proportion to t, while M'' keeps the roots of d, so the feasible boundary is at
+    t = -1 / min M'_d over the modes of d. The drawn metalog sits at a fraction of
+    that distance from BIMODAL_BOUNDARY_FRACTIONS, is scaled by a size from
+    A2_SIZE_RANGE, and in half the draws is mirrored, which puts the second mode
+    near probability 0 instead of 1. A draw is kept when M'' has two modes, from
+    the closed form of five_term_inflections.
+
+    Args:
+        draw: Hypothesis's draw function.
+
+    Returns:
+        A Metalog with BIMODAL_NUM_TERMS terms, unbounded.
+    """
+    exponents = np.log10(BIMODAL_CURVATURE_RATIOS)
+    ratio = 10 ** draw(st.floats(*exponents))
+    near_tail = draw(st.floats(*BIMODAL_TAIL_FRACTIONS)) / (2 * ratio)
+    direction = np.array([0.0, 1.0, 2 * (near_tail - 1), 0.0, ratio])
+    roots, is_mode = five_term_inflections(direction)
+    assume(np.count_nonzero(is_mode) == 2)
+    assume(np.min(np.diff(roots)) > BIMODAL_ROOT_SEPARATION)
+    least_slope = float(np.min(five_term_slope(direction, roots[is_mode])))
+    assume(least_slope < 0)  # else every point of the ray is feasible
+    distance = draw(st.floats(*BIMODAL_BOUNDARY_FRACTIONS)) / -least_slope
+    start = np.array([draw(st.floats(*A1_RANGE)), 0.0, 0.0, 1.0, 0.0])
+    a = draw(st.floats(*A2_SIZE_RANGE)) * (start + distance * direction)
+    if draw(st.booleans()):
+        a = mirror_coefficients(a)
+    params = MetalogParameters(
+        boundedness=MetalogBoundedness.UNBOUNDED,
+        method=MetalogFitMethod.OLS,
+        lower_bound=0.0,
+        upper_bound=0.0,
+        num_terms=BIMODAL_NUM_TERMS,
+    )
+    return Metalog(params, jnp.asarray(a, dtype=jnp.float64))
