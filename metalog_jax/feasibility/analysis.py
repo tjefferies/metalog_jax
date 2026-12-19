@@ -12,6 +12,7 @@ References:
     Paper No. 5279416. https://doi.org/10.2139/ssrn.5279416
 """
 
+from enum import Enum, unique
 from functools import partial
 from math import comb
 
@@ -23,6 +24,7 @@ from flax import struct
 from metalog_jax.feasibility._exact import i_matrix
 from metalog_jax.feasibility.engine import (
     EPS,
+    UMAX,
     Engine,
     _horner,
     _horner_abs,
@@ -37,7 +39,8 @@ class FeasibilityReport:
 
     Attributes:
         feasible: ``M'(y) >= 0`` on (0, 1) (interior and both tails).
-        interior_feasible: ``M' >= 0`` at every root of ``M''``.
+        interior_feasible: ``M' >= 0`` at every root of ``M''``, and no decrease
+            beyond rounding next to a root where the sign of ``M'`` is unresolved.
         tail_feasible_zero: Proposition 5 condition at y -> 0.
         tail_feasible_one: Proposition 5 condition at y -> 1.
         roots: Roots of ``M''`` as probabilities, NaN-padded.
@@ -108,6 +111,71 @@ def tail_feasibility(
     return out[0], out[1]
 
 
+@unique
+class _DecreaseSearch(Enum):
+    """Settings of the search for a decrease next to a root of ``M''``.
+
+    ``@unique`` stops two members with equal values from becoming aliases.
+
+    Attributes:
+        STEPS: Halvings of the piece searched. After 64, a piece as wide as the
+            whole logit bracket [-UMAX, UMAX] is narrower than 1e-16; the search
+            only has to land one midpoint where ``M'`` is resolved and negative.
+    """
+
+    STEPS = 64
+
+
+def _decrease_next_to_roots(
+    engine: Engine, mu: chex.Array, s: chex.Array, u: chex.Array, width: chex.Numeric
+) -> chex.Array:
+    """Whether ``M'`` is negative beyond rounding next to each root of ``M''``.
+
+    The verdict reads the sign of ``G_1 = y(1-y) M'`` at the roots of ``M''``,
+    where ``M'`` has its extremes. Near an edge where the scale polynomial is zero
+    or within rounding of it, a root can lie where that sign is unresolved: the
+    rounding bound of ``G_1`` keeps the size of the terms of ``s(edge)`` while
+    ``G_1`` shrinks with ``y(1-y)``, so the sign reads 0 where ``M'`` is clearly
+    negative. ``M'`` is monotone between consecutive roots of ``M''``, so a
+    decrease at such a root reaches into the piece on the median's side of it,
+    where ``G_1`` is larger and resolved. This searches that piece by halving it
+    toward the root: a midpoint where ``G_1`` is negative beyond rounding is a
+    decrease, and the search keeps it as the end next to the root; any other
+    midpoint becomes the far end. A point found is a decrease of ``M``, so the search never
+    reports one that isn't there.
+
+    Args:
+        engine: Engine for the coefficient layout.
+        mu: Ascending coefficients of the location polynomial.
+        s: Ascending coefficients of the scale polynomial.
+        u: Sorted roots of ``M''`` in logit, padded with ``UMAX``.
+        width: Zero-test width of the sign of ``G_1`` (see :func:`zero_test_width`).
+
+    Returns:
+        One boolean per entry of ``u``: True where the search found ``M' < 0``
+        beyond rounding.
+    """
+    following = jnp.concatenate([u[1:], jnp.array([UMAX])])
+    preceding = jnp.concatenate([jnp.array([-UMAX]), u[:-1]])
+    far_end = jnp.where(u < 0, following, preceding)
+
+    def falls(v):
+        return engine.level_sign(1, mu, s, v, width) < 0
+
+    def search(root, end):
+        def body(_, ends):
+            near, far = ends
+            mid = 0.5 * (near + far)
+            found = falls(mid)
+            return jnp.where(found, mid, near), jnp.where(found, far, mid)
+
+        steps = _DecreaseSearch.STEPS.value
+        near, _ = jax.lax.fori_loop(0, steps, body, (root, end))
+        return falls(near)
+
+    return jax.vmap(search)(u, far_end)
+
+
 @partial(jax.jit, static_argnames=("engine",))
 def check_feasibility(
     engine: Engine, a: chex.Array, tol: float = 0.0
@@ -115,9 +183,11 @@ def check_feasibility(
     """Air-tight feasibility test (Proposition 5 with Algorithm 1).
 
     Unlike a grid test this cannot miss a negative-density region: ``M'`` is checked
-    at every root of ``M''`` (its local extrema) plus both tails. Every sign is
-    decided exactly up to rounding (see :func:`zero_test_width`), so the verdict does
-    not depend on the scale of ``a``.
+    at every root of ``M''`` (its local extrema) plus both tails. Where the sign of
+    ``M'`` at a root is unresolved, the piece next to it is searched for a resolved
+    decrease (see :func:`_decrease_next_to_roots`). Every sign is decided exactly
+    up to rounding (see :func:`zero_test_width`), so the verdict does not depend on
+    the scale of ``a``.
 
     Args:
         engine: Engine for the coefficient layout.
@@ -142,7 +212,9 @@ def check_feasibility(
     g_sign = jax.vmap(lambda uu: engine.level_sign(1, mu, s, uu, width))(u)
     w = jax.nn.sigmoid(u) * jax.nn.sigmoid(-u)
     m3 = jax.vmap(lambda uu: engine.level_sign(3, mu, s, uu))(u)
-    interior = jnp.all(jnp.where(m, g_sign >= 0, True))
+    unresolved = m & (g_sign == 0)
+    decrease = unresolved & _decrease_next_to_roots(engine, mu, s, u, width)
+    interior = jnp.all(jnp.where(m, g_sign >= 0, True)) & ~jnp.any(decrease)
     t0, t1 = tail_feasibility(engine, an, tol)
     nan = jnp.nan
     return FeasibilityReport(
