@@ -94,6 +94,21 @@ are not fixed, with one more keyword argument::
 Each pair is written into the title as ``label = value``, in the order given,
 the value to 6 significant digits with trailing zeros dropped.
 
+The user's data is overlaid on a joint model's samples by one more keyword
+argument of ``samples_pair_grid``::
+
+    data=...,  # (m, k) float64 on the scale drawn, or None (the default)
+
+Row ``j`` of ``data`` is one observation and column ``i`` is variable ``i``,
+already on the scale the samples are drawn on (the caller ranks it for the
+copula scale). Its row count m needn't equal the samples' and may be 1. Each
+pair panel then holds two scatters, the samples' and then the data's, every
+row of each as given; the two series differ in name ("model" and "data"),
+marker symbol and color. Each diagonal panel holds the data's histogram in
+place of the samples', and then the variable's curve as before. ``data=None``
+gives the figure drawn without it. The data's points count toward the WebGL
+limit as the samples' do: (n + m) times the number of pair panels.
+
 Panels are found by where their axes sit, never by axis number: a trace's
 panel is the pair (row, column) of its vertical axis' domain counted from the
 top and its horizontal axis' domain counted from the left. Panel (i, i) is
@@ -312,6 +327,33 @@ _MARK_STEP = 0.1
 _PER_SCENARIO = ("conditional_x", "conditional_y", "modes", "lower", "upper")
 # What a trace's ``visible`` is when Plotly does not draw it.
 _NOT_DRAWN = (False, "legendonly")
+
+# The data overlaid on a samples view comes from its own random stream, half a
+# unit to the right of the samples and twice as spread, so no data value
+# equals a sample and a panel that draws one series as the other is told apart.
+_DATA_SEED = 20261219
+_DATA_SHIFT = 0.5
+_DATA_SPREAD = 2.0
+# How far right of every sample the data sits in the case that checks data
+# outside the samples is still shown: 100 is beyond the samples' spread of a
+# few units around each center.
+_DATA_FAR_AWAY = 100.0
+# The legend names of the samples, of the overlaid data and of a variable's
+# density curve.
+_MODEL_NAME = "model"
+_DATA_NAME = "data"
+_DENSITY_NAME = "density"
+# Data row counts: one row, fewer rows than the samples, and more rows.
+_DATA_ROW_COUNTS = (
+    ("one_row", 1),
+    ("fewer_rows_than_samples", 7),
+    ("more_rows_than_samples", 3 * _NUM_SAMPLES),
+)
+_GRID_SIZES_AND_ROW_COUNTS = tuple(
+    (f"{size_name}_{rows_name}", num_variables, num_rows)
+    for size_name, num_variables in _GRID_SIZES
+    for rows_name, num_rows in _DATA_ROW_COUNTS
+)
 
 
 def _figures() -> ModuleType:
@@ -858,6 +900,67 @@ def _extent(traces: list[Any], letter: str) -> tuple[float, float]:
         [np.asarray(trace[letter], dtype=np.float64) for trace in traces]
     )
     return float(values.min()), float(values.max())
+
+
+def _data_rows(
+    num_variables: int, num_rows: int, *, offset: float = _DATA_SHIFT
+) -> np.ndarray:
+    """Make the data overlaid on a samples pair grid.
+
+    Args:
+        num_variables: The number of variables k.
+        num_rows: The number of data rows m.
+        offset: How far right of each variable's center its data is centered.
+
+    Returns:
+        np.ndarray: Float64 of shape (m, k), the same values on every call.
+    """
+    centers = _VARIABLE_SPACING * np.arange(num_variables, dtype=np.float64)
+    rng = np.random.default_rng(_DATA_SEED)
+    spread = _DATA_SPREAD * rng.standard_normal((num_rows, num_variables))
+    return centers + offset + spread
+
+
+def _overlay_figure(
+    num_variables: int,
+    num_rows: int,
+    num_samples: int = _NUM_SAMPLES,
+    *,
+    offset: float = _DATA_SHIFT,
+) -> tuple[go.Figure, dict[str, Any], np.ndarray]:
+    """Build a samples pair grid with data overlaid, from arrays made here.
+
+    Args:
+        num_variables: The number of variables k.
+        num_rows: The number of data rows m.
+        num_samples: The number of samples n.
+        offset: How far right of each variable's center its data is centered.
+
+    Returns:
+        tuple[go.Figure, dict[str, Any], np.ndarray]: The figure, the arrays
+        and labels of the samples, and the data.
+    """
+    arrays = _arrays(num_variables, num_samples)
+    data = _data_rows(num_variables, num_rows, offset=offset)
+    figure = _figures().samples_pair_grid(
+        **arrays,
+        family=CopulaFamily.EMPIRICAL_BETA,
+        scale=CopulaPlotScale.DATA,
+        data=data,
+    )
+    return figure, arrays, data
+
+
+def _marker(trace: Any) -> tuple[str, str]:
+    """Read a scatter's marker.
+
+    Args:
+        trace: A scatter of points.
+
+    Returns:
+        tuple[str, str]: Its marker's symbol and color.
+    """
+    return trace.marker.symbol, trace.marker.color
 
 
 class SamplesPairGridTest(parameterized.TestCase):
@@ -1841,6 +1944,219 @@ class FixedVariablesTitleTest(parameterized.TestCase):
         np.testing.assert_array_equal(curve.x, arrays["curve_x"][0])
         np.testing.assert_array_equal(curve.y, arrays["curve_density"][0])
         self.assertIn("weeks = 14", figure.layout.title.text)
+
+
+class SamplesDataOverlayTest(parameterized.TestCase):
+    """``samples_pair_grid`` overlays the user's data on a model's samples."""
+
+    @parameterized.named_parameters(*_GRID_SIZES_AND_ROW_COUNTS)
+    def test_pair_panel_holds_the_samples_and_then_every_data_row(
+        self, num_variables, num_rows
+    ):
+        """Panel (r, c) plots every sample, then every data row, as given."""
+        figure, arrays, data = _overlay_figure(num_variables, num_rows)
+
+        panels = _panels(figure)
+
+        for row, column in _pair_positions(num_variables):
+            samples, observed = panels[row, column]
+            for scatter in (samples, observed):
+                self.assertIs(type(scatter), go.Scatter)
+                self.assertEqual(scatter.mode, "markers")
+            np.testing.assert_array_equal(samples.x, arrays["samples"][:, column])
+            np.testing.assert_array_equal(samples.y, arrays["samples"][:, row])
+            np.testing.assert_array_equal(observed.x, data[:, column])
+            np.testing.assert_array_equal(observed.y, data[:, row])
+
+    @parameterized.named_parameters(*_GRID_SIZES_AND_ROW_COUNTS)
+    def test_diagonal_panel_is_the_datas_histogram_under_the_curve(
+        self, num_variables, num_rows
+    ):
+        """The data's histogram takes the samples' place; the curve stays."""
+        figure, arrays, data = _overlay_figure(num_variables, num_rows)
+
+        panels = _panels(figure)
+
+        for variable in range(num_variables):
+            histogram, curve = panels[variable, variable]
+            self.assertIsInstance(histogram, go.Histogram)
+            self.assertEqual(histogram.histnorm, "probability density")
+            np.testing.assert_array_equal(histogram.x, data[:, variable])
+            self.assertIsNone(histogram.y)
+            self.assertIsInstance(curve, (go.Scatter, go.Scattergl))
+            self.assertEqual(curve.mode, "lines")
+            np.testing.assert_array_equal(curve.x, arrays["curve_x"][variable])
+            np.testing.assert_array_equal(curve.y, arrays["curve_density"][variable])
+
+    @parameterized.named_parameters(*_GRID_SIZES)
+    def test_series_differ_by_marker_symbol_and_by_color(self, num_variables):
+        """Each series has one marker throughout, and the two share neither part."""
+        figure, _, _ = _overlay_figure(num_variables, 7)
+
+        panels = _panels(figure)
+
+        pairs = [panels[position] for position in _pair_positions(num_variables)]
+        sample_markers = {_marker(samples) for samples, _ in pairs}
+        data_markers = {_marker(observed) for _, observed in pairs}
+        self.assertLen(sample_markers, 1, msg=sample_markers)
+        self.assertLen(data_markers, 1, msg=data_markers)
+        ((sample_symbol, sample_color),) = sample_markers
+        ((data_symbol, data_color),) = data_markers
+        for part in (sample_symbol, sample_color, data_symbol, data_color):
+            self.assertTrue(part, msg="every marker sets its symbol and its color")
+        self.assertNotEqual(data_symbol, sample_symbol)
+        self.assertNotEqual(data_color, sample_color)
+
+    @parameterized.named_parameters(*_GRID_SIZES)
+    def test_legend_names_the_curve_the_samples_and_the_data_once_each(
+        self, num_variables
+    ):
+        """One legend entry per series and curve, however many panels show it."""
+        figure, _, _ = _overlay_figure(num_variables, 7)
+
+        panels = _panels(figure)
+
+        self.assertCountEqual(
+            _legend_names(figure), [_DENSITY_NAME, _MODEL_NAME, _DATA_NAME]
+        )
+        pairs = [panels[position] for position in _pair_positions(num_variables)]
+        self.assertEqual({samples.name for samples, _ in pairs}, {_MODEL_NAME})
+        self.assertEqual({observed.name for _, observed in pairs}, {_DATA_NAME})
+        sample_groups = {samples.legendgroup for samples, _ in pairs}
+        data_groups = {observed.legendgroup for _, observed in pairs}
+        self.assertLen(sample_groups, 1, msg=sample_groups)
+        self.assertLen(data_groups, 1, msg=data_groups)
+        self.assertNotEqual(data_groups, sample_groups)
+        self.assertNotIn(None, data_groups | sample_groups)
+
+    def test_diagonal_histogram_is_shown_and_hidden_with_the_data(self):
+        """A histogram has the data's color and legend group and no entry."""
+        figure, _, _ = _overlay_figure(3, 7)
+
+        panels = _panels(figure)
+
+        _, observed = panels[1, 0]
+        for variable in range(3):
+            histogram, _ = panels[variable, variable]
+            self.assertIs(histogram.showlegend, False)
+            self.assertEqual(histogram.legendgroup, observed.legendgroup)
+            self.assertEqual(histogram.marker.color, observed.marker.color)
+
+    def test_data_hover_gives_both_labels_both_values_and_the_series(self):
+        """A data point's hover names its two variables, their values and "data"."""
+        figure, arrays, _ = _overlay_figure(3, 7)
+        labels = arrays["labels"]
+
+        panels = _panels(figure)
+
+        for row, column in _pair_positions(3):
+            _, observed = panels[row, column]
+            hover = observed.hovertemplate
+            self.assertIn(labels[column], hover)
+            self.assertIn(labels[row], hover)
+            self.assertRegex(hover, r"%\{x[:}]")
+            self.assertRegex(hover, r"%\{y[:}]")
+            self.assertIn(_DATA_NAME, hover)
+
+    @parameterized.named_parameters(
+        # (k, data rows, samples beyond the limit's share, trace type). The
+        # samples are the limit's share per pair panel less the data rows,
+        # plus 0 or 1: 15,000 + 5,000 = 20,000 and 15,001 + 5,000 = 20,001
+        # points in one pair; 20,000 samples alone are at the limit, and one
+        # data row takes them over it; three pairs hold 3 * (6,000 + 666) =
+        # 19,998 and 3 * (6,001 + 666) = 20,001.
+        ("one_pair_at_the_limit", 2, 5_000, 0, go.Scatter),
+        ("one_pair_one_sample_above", 2, 5_000, 1, go.Scattergl),
+        ("one_pair_one_data_row_above", 2, 1, 1, go.Scattergl),
+        ("three_pairs_within", 3, 666, 0, go.Scatter),
+        ("three_pairs_one_sample_above", 3, 666, 1, go.Scattergl),
+    )
+    def test_scatters_switch_to_webgl_counting_the_data_rows(
+        self, num_variables, num_rows, extra_samples, trace_type
+    ):
+        """The data's points count toward the limit, and no figure mixes types."""
+        num_pairs = num_variables * (num_variables - 1) // 2
+        limit = _PlotPairGrid.WEBGL_POINTS.value
+        num_samples = limit // num_pairs - num_rows + extra_samples
+        num_points = (num_samples + num_rows) * num_pairs
+        self.assertEqual(num_points > limit, trace_type is go.Scattergl)
+        figure, arrays, data = _overlay_figure(num_variables, num_rows, num_samples)
+
+        panels = _panels(figure)
+
+        for trace in figure.data:
+            if not isinstance(trace, go.Histogram):
+                self.assertIs(type(trace), trace_type)
+        for row, column in _pair_positions(num_variables):
+            samples, observed = panels[row, column]
+            np.testing.assert_array_equal(samples.x, arrays["samples"][:, column])
+            np.testing.assert_array_equal(observed.y, data[:, row])
+
+    def test_data_outside_the_samples_is_drawn_where_it_lies(self):
+        """No axis range of a variable cuts off its data or its samples."""
+        figure, arrays, data = _overlay_figure(3, 7, offset=_DATA_FAR_AWAY)
+
+        panels = _panels(figure)
+
+        for variable in range(3):
+            sources = {
+                _range_source(figure, axis_id)
+                for axis_id in _variable_axes(panels, variable)
+            }
+            self.assertLen(sources, 1, msg=f"variable {variable}: {sources}")
+            (source,) = sources
+            if isinstance(source, tuple):
+                low, high = source
+                shown = np.concatenate(
+                    [arrays["samples"][:, variable], data[:, variable]]
+                )
+                self.assertLessEqual(low, shown.min())
+                self.assertGreaterEqual(high, shown.max())
+        _, observed = panels[2, 1]
+        np.testing.assert_array_equal(observed.x, data[:, 1])
+        np.testing.assert_array_equal(observed.y, data[:, 2])
+
+    @parameterized.named_parameters(*_GRID_SIZES)
+    def test_no_data_gives_the_figure_drawn_without_it(self, num_variables):
+        """``data=None`` is the default: the figure holds the samples alone."""
+        arrays = _arrays(num_variables, _NUM_SAMPLES)
+        settings = {"family": CopulaFamily.STUDENT_T, "scale": CopulaPlotScale.COPULA}
+        plain = _figures().samples_pair_grid(**arrays, **settings)
+
+        figure = _figures().samples_pair_grid(**arrays, **settings, data=None)
+
+        np.testing.assert_equal(figure.to_dict(), plain.to_dict())
+        panels = _panels(figure)
+        for row, column in _pair_positions(num_variables):
+            (samples,) = panels[row, column]
+            self.assertEqual(samples.name, _MODEL_NAME)
+        for variable in range(num_variables):
+            histogram, _ = panels[variable, variable]
+            np.testing.assert_array_equal(histogram.x, arrays["samples"][:, variable])
+        self.assertCountEqual(_legend_names(figure), [_DENSITY_NAME, _MODEL_NAME])
+
+    def test_figure_has_no_color_bar(self):
+        """The data adds nothing color-mapped, so no color bar is drawn."""
+        figure, _, _ = _overlay_figure(3, 7)
+
+        self.assertNotIn("coloraxis", figure.to_dict()["layout"])
+        for trace in figure.data:
+            self.assertIsNone(trace.marker.showscale)
+            self.assertIsNone(trace.marker.coloraxis)
+
+    @parameterized.named_parameters(
+        ("svg_scatters", _NUM_SAMPLES),
+        ("webgl_scatters", _PlotPairGrid.WEBGL_POINTS.value),
+    )
+    def test_equal_inputs_give_equal_figures(self, num_samples):
+        """Two calls with equal arrays and data give one ``to_dict()``."""
+        first, _, _ = _overlay_figure(3, 7, num_samples)
+        second, _, _ = _overlay_figure(3, 7, num_samples)
+
+        self.assertIsNot(first, second)
+        np.testing.assert_equal(second.to_dict(), first.to_dict())
+        for trace in first.data:
+            self.assertIsNone(trace.uid, msg="a generated ID differs by call")
 
 
 if __name__ == "__main__":
