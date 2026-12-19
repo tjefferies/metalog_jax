@@ -214,8 +214,12 @@ class MetalogParameters(MetalogParametersBase):
         method: Regression method used for fitting. Static. One of:
             - MetalogFitMethod.OLS: metalog_jax.regression.ols
             - MetalogFitMethod.Lasso: metalog_jax.regression.lasso
-        num_terms: Number of terms in the metalog series expansion: an integer of
-            at least 2. Static.
+        num_terms: Number of terms in the metalog series expansion: an integer
+            from 2 to 30. Static. Creating parameters, fitting, every grid search
+            and loading a saved file all refuse another count with ValueError, so
+            every metalog that can be made can be saved and loaded again. Near
+            30 terms a least-squares or Feasible fit may be rank deficient; a
+            Lasso fit is regularized and can reach 30.
         term_order: The order of the basis terms, and so of the coefficients a.
             Static. TermOrder.METALOG_2, the default, is 1, L, xL, x, x^2, x^2 L,
             x^3 L, x^3, x^4, ..., with x = y - 0.5 and L = ln(y/(1-y)) (Baucells

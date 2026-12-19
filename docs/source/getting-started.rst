@@ -271,8 +271,9 @@ Boundedness options, with the quantile function each one prints:
 
 ``MetalogParameters`` raises a ``ValueError`` for a bound the type uses that's
 infinite or NaN, for a ``BOUNDED`` ``lower_bound`` that isn't below
-``upper_bound``, and for ``num_terms`` below 2. A type ignores the bounds it
-doesn't use.
+``upper_bound``, and for ``num_terms`` outside 2 to 30. A metalog has from 2 to
+30 terms wherever one is made, so fitting, every grid search and loading a saved
+file refuse other counts too. A type ignores the bounds it doesn't use.
 
 Fit Methods
 -----------

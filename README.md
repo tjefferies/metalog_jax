@@ -869,10 +869,11 @@ assert spt_metalog == loaded_spt == SPTMetalog.loads(spt_metalog.dumps())
 
 `fit_grid` is the one grid function. It searches any combination of datasets, L1
 penalties and term counts, detecting the axes from its inputs, and fits with any fit
-method. OLS and LASSO grids fit every configuration in one vmapped call, with up to 30
-terms. When the datasets share their probability levels, an OLS grid factors each term
-count's design matrix once and solves every dataset with it. `Feasible` fits each term
-count in its own call (see
+method. Every grid fits at most 30 terms, the most a metalog may have, whatever its fit
+method. OLS and LASSO grids fit every configuration in one vmapped call. When the
+datasets share their probability levels, an OLS grid factors each term count's design
+matrix once and solves every dataset with it. `Feasible` fits each term count in its
+own call (see
 [Fitting Many Datasets with `Feasible`](#fitting-many-datasets-with-feasible)).
 Everything after `params` is keyword-only. With a batch of datasets, `y` is either
 one row per dataset, or a single 1-D `y` that every dataset shares, such as `DEFAULT_Y`,
@@ -1100,13 +1101,18 @@ medians = jax.vmap(lambda m: m.ppf(jnp.array([0.5])))(models)
 
 ## Choosing the Number of Terms
 
+A metalog has from 2 to 30 terms. `MetalogParameters` raises `ValueError` for any other
+count, so fitting, every grid search and loading a saved file refuse it too. Near 30
+terms a least-squares or `Feasible` fit may be rank deficient; a `Lasso` fit is
+regularized and can reach 30.
+
 | Terms | Use Case | Data Requirements |
 |-------|----------|-------------------|
 | 2 | Simple symmetric distributions | 6+ observations |
 | 3-4 | Moderate skewness | 9-12+ observations |
 | 5-6 | Heavy tails, asymmetry | 15-18+ observations |
 | 7-10 | Complex multimodal shapes | 21-30+ observations |
-| 10+ | Highly irregular distributions | 30+ observations |
+| 10-30 | Highly irregular distributions | 30+ observations |
 
 **Rule of thumb**: Use at least 3x observations per term.
 

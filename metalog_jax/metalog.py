@@ -296,13 +296,12 @@ class Metalog(MetalogBase):
 
     Metalog is the full-featured metalog implementation that extends `MetalogBase`
     and uses ordinary least squares (OLS) or LASSO regression to fit metalog
-    distributions with arbitrary numbers of terms (typically 2-30). This approach
-    provides maximum flexibility and accuracy for modeling complex distributions
-    from larger datasets.
+    distributions with 2 to 30 terms. This approach provides maximum flexibility
+    and accuracy for modeling complex distributions from larger datasets.
 
     Unlike `SPTMetalog` which uses exactly 3 terms with closed-form coefficient
     formulas, the standard `Metalog` class:
-    - Supports any number of terms (configurable via `num_terms` parameter)
+    - Supports 2 to 30 terms (configurable via `num_terms` parameter)
     - Uses regression-based fitting (OLS or LASSO methods)
     - Can model more complex distribution shapes with higher-order terms
     - Requires more data for reliable fitting (recommended minimum: 3 x num_terms)
