@@ -81,9 +81,12 @@ likelihood) has its own parts:
 - **Scenario 2, densities.** Scenario 1's data fitted with the t family:
   ``logpdf`` finite and ``pdf`` positive at the 100 interior points, and
   ``logpdf`` and ``copula_logpdf`` within an absolute 1e-8 of
-  ``scipy.stats.multivariate_t`` over its t marginals. The t ``cdf``,
-  ``copula_cdf`` and ``cdf_with_error`` checks of scenario 2 are left out
-  until the multivariate t CDF exists.
+  ``scipy.stats.multivariate_t`` over its t marginals. ``cdf`` and
+  ``copula_cdf`` lie in [0, 1] and don't decrease as a coordinate grows (within
+  the integration's 2e-4); ``cdf_with_error`` estimates at most 1e-4 and its
+  probabilities are ``cdf``'s bits; a point alone gives its batch value; and a
+  25-variable model, past the 1e-4 promise, gives a repeatable ``cdf`` in
+  [0, 1] with an error estimate.
 - **Scenario 4.** The t model and an ``EQUAL`` scenario on it, reloaded both
   ways, give identical outputs (the scenario's per-variable ``cdf`` included,
   the model's joint ``cdf`` left out); the model's parameters hold exactly
@@ -354,7 +357,7 @@ _FREE = ConditionMode.FREE.value
 _EQUAL = ConditionMode.EQUAL.value
 _INTERVAL = ConditionMode.INTERVAL.value
 
-# Quickstart.md scenario 5: column 0 EQUAL at 14, column 1 an INTERVAL above its
+# Scenario 5: column 0 EQUAL at 14, column 1 an INTERVAL above its
 # marginal's 0.9 quantile (q90), column 2 FREE.
 _SCENARIO_EQUAL_VALUE = 14.0
 _INTERVAL_LEVEL = 0.9
@@ -387,7 +390,7 @@ _BATCH_CONDITIONS = (
     ((_FREE, 0.0, 1.0),) * 3,
 )
 
-# Quickstart.md scenario 6: an interval starting below column 0's bound 0, and
+# Scenario 6: an interval starting below column 0's bound 0, and
 # its upper end
 _BELOW_SUPPORT = -0.2
 _INTERVAL_TOP = 5.0
@@ -441,7 +444,7 @@ _TO_SUPPORT = {
     MetalogBoundedness.BOUNDED: special.expit,
 }
 
-# Quickstart.md scenario 1's columns: exp, logistic and identity
+# Scenario 1's columns: exp, logistic and identity
 _SCENARIO_BOUNDEDNESS = (
     MetalogBoundedness.STRICTLY_LOWER_BOUND,
     MetalogBoundedness.BOUNDED,
@@ -513,7 +516,18 @@ _STUDENT_T_TAU_TOLERANCE = 0.075
 # against scipy.stats.multivariate_t with t marginals.
 _STUDENT_T_LOGPDF_ATOL = 1e-8
 
-# Quickstart.md scenario 7. HDR draws start at trial 1, with the entity, time
+# The t cdf is integrated numerically within an absolute 1e-4 for 2 <= d <= 20,
+# and cdf_with_error's estimate is held to the same bound.
+_STUDENT_T_CDF_ERROR = 1e-4
+# Two t cdf values each within 1e-4 of the truth can be out of order by up to
+# 2e-4, so a decrease smaller than that as a coordinate grows is integration
+# error, not a decreasing CDF.
+_STUDENT_T_CDF_MONOTONE_ATOL = 2 * _STUDENT_T_CDF_ERROR
+# Above d = 20 the 1e-4 isn't promised; 25 variables check what is.
+_STUDENT_T_WIDE_DIM = 25
+_STUDENT_T_WIDE_ROWS = 500
+
+# Scenario 7. HDR draws start at trial 1, with the entity, time
 # and agent coordinates at their defaults. Each comparison is bit-for-bit or
 # against a stream, where a wrong stream moves every draw, so 1,000 draws, and
 # 64 per seed of the batch, are enough.
@@ -547,7 +561,7 @@ _REORDERED_SAMPLERS = tuple(
 # ID differs by about 1/3 on average.
 _STREAM_ATOL = 1e-10
 
-# Quickstart.md scenario 8: 8 datasets of 1,000 rows of scenario 1's kind, and
+# Scenario 8: 8 datasets of 1,000 rows of scenario 1's kind, and
 # 8 more of 1,010 rows, a row count in the same power-of-two band (513 to 1,024
 # rows pad to 1,024). One dataset of a batch is the one made to fail; 0.25 is
 # inside column 1's support (0, 1), so only its being constant is wrong.
@@ -758,7 +772,7 @@ def _assert_trees_identical(actual, expected):
 
 
 class FitAndSampleScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 1: fit 3 mapped t columns, then sample."""
+    """Scenario 1: fit 3 mapped t columns, then sample."""
 
     @classmethod
     def setUpClass(cls):
@@ -807,7 +821,7 @@ class FitAndSampleScenarioTest(parameterized.TestCase):
 
 
 class DensityAndCdfScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 2, empirical beta: densities and CDFs inside."""
+    """Scenario 2, empirical beta: densities and CDFs inside."""
 
     @classmethod
     def setUpClass(cls):
@@ -878,7 +892,7 @@ class DensityAndCdfScenarioTest(parameterized.TestCase):
 
 
 class PrefittedMarginalScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 3: column 0's metalog fitted on a long history."""
+    """Scenario 3: column 0's metalog fitted on a long history."""
 
     @classmethod
     def setUpClass(cls):
@@ -932,7 +946,7 @@ def _json_numbers(node):
 
 
 class SaveAndReloadScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 4, model part: dumps then loads, save then load."""
+    """Scenario 4, model part: dumps then loads, save then load."""
 
     @classmethod
     def setUpClass(cls):
@@ -1142,7 +1156,7 @@ def _assert_samples_satisfy(test_case, samples, modes, lower, upper):
 
 
 class ConditionedSaveAndReloadScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 4, scenario part: a conditioned scenario reloaded."""
+    """Scenario 4, scenario part: a conditioned scenario reloaded."""
 
     @classmethod
     def setUpClass(cls):
@@ -1205,7 +1219,7 @@ class ConditionedSaveAndReloadScenarioTest(parameterized.TestCase):
 
 
 class ConditioningScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 5, empirical beta: EQUAL, INTERVAL and FREE at once."""
+    """Scenario 5, empirical beta: EQUAL, INTERVAL and FREE at once."""
 
     @classmethod
     def setUpClass(cls):
@@ -1263,7 +1277,7 @@ class ConditioningScenarioTest(parameterized.TestCase):
 
 
 class ConditioningEdgesScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 6: the edges of conditioning, empirical beta."""
+    """Scenario 6: the edges of conditioning, empirical beta."""
 
     @classmethod
     def setUpClass(cls):
@@ -1938,10 +1952,7 @@ def _scenario_equal_condition():
 
 
 class StudentTDensityScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 2, Student-t: densities at interior points.
-
-    The CDF expectations of the scenario wait for the multivariate t CDF.
-    """
+    """Scenario 2, Student-t: densities and CDFs at interior points."""
 
     @classmethod
     def setUpClass(cls):
@@ -1992,9 +2003,65 @@ class StudentTDensityScenarioTest(parameterized.TestCase):
             atol=_STUDENT_T_LOGPDF_ATOL,
         )
 
+    @parameterized.named_parameters(("cdf", "cdf"), ("copula_cdf", "copula_cdf"))
+    def test_cdf_lies_in_the_unit_interval(self, method):
+        """The joint and copula CDFs are in [0, 1] at every interior point."""
+        points = self.uniforms if method == "copula_cdf" else self.points
+        values = np.asarray(getattr(self.model, method)(points))
+        self.assertEqual(values.shape, (_NUM_POINTS,))
+        self.assertTrue(np.all((values >= 0.0) & (values <= 1.0)))
+
+    @parameterized.named_parameters(
+        ("exp", 0),
+        ("logistic", 1),
+        ("identity", 2),
+    )
+    def test_cdf_does_not_decrease_as_a_coordinate_grows(self, column):
+        """Stepping one coordinate up never lowers the joint cdf."""
+        stepped_uniforms = self.uniforms.copy()
+        stepped_uniforms[:, column] += _PROBABILITY_STEP
+        stepped = _to_variable_scale(self.model, stepped_uniforms)
+        before = np.asarray(self.model.cdf(self.points))
+        after = np.asarray(self.model.cdf(stepped))
+        self.assertTrue(np.all(after >= before - _STUDENT_T_CDF_MONOTONE_ATOL))
+
+    def test_cdf_with_error_bounds_its_error_and_gives_the_cdf(self):
+        """cdf_with_error's estimate is at most 1e-4 and its p is cdf's bits."""
+        probabilities, error = self.model.cdf_with_error(self.points)
+        self.assertTrue(np.all(np.asarray(error) <= _STUDENT_T_CDF_ERROR))
+        np.testing.assert_array_equal(
+            np.asarray(probabilities), np.asarray(self.model.cdf(self.points))
+        )
+
+    def test_a_point_alone_gives_its_batch_cdf(self):
+        """One point evaluated alone gives the identical t cdf."""
+        batch = np.asarray(self.model.cdf(self.points))
+        alone = np.asarray(self.model.cdf(self.points[:1]))
+        np.testing.assert_array_equal(alone, batch[:1])
+
+    def test_cdf_above_twenty_variables_is_a_repeatable_probability(self):
+        """At d = 25 the cdf is in [0, 1], repeats, and has an error estimate."""
+        rng = np.random.default_rng(_STUDENT_T_DATA_SEED)
+        shared = rng.standard_normal((_STUDENT_T_WIDE_ROWS, 1))
+        data = shared + rng.standard_normal((_STUDENT_T_WIDE_ROWS, _STUDENT_T_WIDE_DIM))
+        model = fit_copula(
+            data,
+            _SCENARIO_ENTRIES[-1],
+            list(range(1, _STUDENT_T_WIDE_DIM + 1)),
+            family=_STUDENT_T,
+        )
+        points = data[:_NUM_POINTS]
+        first = np.asarray(model.cdf(points))
+        probabilities, error = model.cdf_with_error(points)
+        self.assertTrue(np.all((first >= 0.0) & (first <= 1.0)))
+        np.testing.assert_array_equal(np.asarray(model.cdf(points)), first)
+        np.testing.assert_array_equal(np.asarray(probabilities), first)
+        self.assertEqual(np.asarray(error).shape, (_NUM_POINTS,))
+        self.assertTrue(np.all(np.isfinite(np.asarray(error))))
+
 
 class StudentTSaveAndReloadScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 4, Student-t model: dumps then loads, save then load."""
+    """Scenario 4, Student-t model: dumps then loads, save then load."""
 
     @classmethod
     def setUpClass(cls):
@@ -2063,7 +2130,7 @@ class StudentTSaveAndReloadScenarioTest(parameterized.TestCase):
 
 
 class StudentTConditionedSaveAndReloadScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 4, Student-t scenario: an EQUAL scenario reloaded."""
+    """Scenario 4, Student-t scenario: an EQUAL scenario reloaded."""
 
     @classmethod
     def setUpClass(cls):
@@ -2127,7 +2194,7 @@ class StudentTConditionedSaveAndReloadScenarioTest(parameterized.TestCase):
 
 
 class StudentTConditioningScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 5, Student-t: INTERVAL rejected, EQUAL exact."""
+    """Scenario 5, Student-t: INTERVAL rejected, EQUAL exact."""
 
     @classmethod
     def setUpClass(cls):
@@ -2563,7 +2630,7 @@ def _with_negative_row_stream_id(saved):
 
 
 class StreamsScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 7, empirical beta: reproducible HDR streams."""
+    """Scenario 7, empirical beta: reproducible HDR streams."""
 
     @classmethod
     def setUpClass(cls):
@@ -2639,7 +2706,7 @@ class StreamsScenarioTest(parameterized.TestCase):
 
 
 class StudentTStreamsScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 7, Student-t: reproducible HDR streams.
+    """Scenario 7, Student-t: reproducible HDR streams.
 
     The t sampler's first variable is the t quantile of its uniform, mapped
     back by the t CDF, so the first copula-scale column of a model is its first
@@ -2913,7 +2980,7 @@ def _per_fit_conditions(family, batched):
 
 
 class BatchingScenarioTest(parameterized.TestCase):
-    """Quickstart.md scenario 8: 8 datasets fitted in one call, both families."""
+    """Scenario 8: 8 datasets fitted in one call, both families."""
 
     @parameterized.named_parameters(*_FAMILIES)
     def test_each_slice_has_the_copula_parameters_of_its_own_fit(self, family):
