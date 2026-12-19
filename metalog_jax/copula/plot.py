@@ -38,7 +38,7 @@ builder raises ``NotImplementedError`` naming the view, after the request has
 passed every check.
 
 A builder computes with the model's own operations and the kernels of
-``metalog_jax.copula._plot_kernels``, and hands NumPy arrays to
+``metalog_jax.copula._plot_kernels`` and ``metalog_jax.copula._bivariate_t``, and hands NumPy arrays to
 ``metalog_jax.copula._figures``, which draws them. The curve of a variable's
 diagonal panel depends on the scale. On the variables' own scales it is the
 marginal's quantile and density at ``_PlotCurve.CURVE_POINTS`` probabilities
@@ -158,6 +158,7 @@ Example:
 See Also:
     metalog_jax.copula._figures: Draws the arrays the builders compute.
     metalog_jax.copula._plot_kernels: The pair grids, margins and dependence values.
+    metalog_jax.copula._bivariate_t: A Student-t pair's grid.
     metalog_jax.copula.base: The models whose ``plot`` methods call this module.
     metalog_jax.copula.enums: The plot enums, with every limit and default used.
     metalog_jax.utils: assert_condition, which the value checks go through.
@@ -176,8 +177,8 @@ from jax.typing import ArrayLike
 from metalog_jax.base.enums import MetalogPlotOptions
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula import _figures
+from metalog_jax.copula._bivariate_t import bivariate_t_grid
 from metalog_jax.copula._plot_kernels import (
-    bivariate_t_grid,
     empirical_beta_dependence,
     empirical_beta_margin,
     empirical_beta_pair_grid,

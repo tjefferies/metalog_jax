@@ -220,6 +220,14 @@ Plot Kernels
    :no-undoc-members:
    :show-inheritance:
 
+Student-t Pair Grid
+~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._bivariate_t
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 Figure Assembly
 ~~~~~~~~~~~~~~~
 

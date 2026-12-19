@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""Tests for the plot kernels in metalog_jax.copula._plot_kernels.
+"""Tests for the plot kernels in metalog_jax.copula._plot_kernels and _bivariate_t.
 
 The kernels under test:
 
@@ -741,9 +741,9 @@ def _t_kernel() -> Callable[..., Any]:
     """Return the bivariate t grid kernel, importing its module on first use.
 
     Returns:
-        Callable[..., Any]: ``_plot_kernels.bivariate_t_grid``.
+        Callable[..., Any]: ``_bivariate_t.bivariate_t_grid``.
     """
-    module = importlib.import_module("metalog_jax.copula._plot_kernels")
+    module = importlib.import_module("metalog_jax.copula._bivariate_t")
     return module.bivariate_t_grid
 
 

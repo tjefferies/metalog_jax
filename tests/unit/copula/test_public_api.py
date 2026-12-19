@@ -18,6 +18,7 @@ import metalog_jax.copula
 _PLOTTING_MODULES = (
     "metalog_jax.copula.plot",
     "metalog_jax.copula._plot_kernels",
+    "metalog_jax.copula._bivariate_t",
     "metalog_jax.copula._figures",
 )
 
