@@ -6,7 +6,8 @@ Proposition 5 and Algorithm 1). Each property here holds it to a reference
 written apart from it:
 
 - P-F1: on coefficient vectors whose scale polynomial is zero at an edge, the
-  independent monotonicity check (monotonicity.py) wherever that check decides.
+  independent monotonicity check (monotonicity.py) wherever that check decides,
+  compared as certificate_agreement.py does for every P-F1 test.
 - P-F2 and P-F3: for 3 and for 4 terms, the closed-form feasible sets of
   Baucells et al. (2025), Proposition 6, on both sides of their boundary.
 
@@ -17,29 +18,23 @@ tests/feasibility or tests/unit.
 """
 # Copyright: Travis Jefferies 2026
 
-import functools
-import operator
-
-import jax
-import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
 from hypothesis import assume, event, example, given
 from hypothesis import strategies as st
-from scipy.special import logit
 
-from metalog_jax.feasibility import TermOrder, check_feasibility, get_engine
-from metalog_jax.feasibility.analysis import FeasibilityReport
+from metalog_jax.feasibility import TermOrder
 from metalog_jax.metalog import THETA_3
 from tests.property import strategies
+from tests.property.certificate_agreement import agreement_failure
 from tests.property.copula_helpers import FEW
-from tests.property.monotonicity import (
-    LOGIT_LOWER,
-    LOGIT_UPPER,
-    Verdict,
-    monotonicity_verdicts,
+from tests.property.strategies import (
+    A1_RANGE,
+    FOUR_TERM_RATIO_RANGE,
+    SIGNED_A2,
+    SIGNED_BOUNDARY_DISTANCES,
+    EdgeZeroBatch,
 )
-from tests.property.strategies import EdgeZeroBatch
 
 # P-F1 runs 6 to 9 terms at the profile's full count, where 50 examples of 40
 # vectors give SC-001's 2,000, and 4, 5 and 16 terms at the reduced count (spec
@@ -74,118 +69,6 @@ SHRUNK_EDGE_ZERO_BATCH = EdgeZeroBatch(
 # (research.md, R12: exact agreement off this band, with 0 mismatches in the
 # review's draws)
 CLOSED_FORM_BOUNDARY_BAND = 1e-6
-# Both closed forms are scale-free in a2, so |a2| spans six decades, and a2 takes
-# either sign: a2 < 0 is never feasible. a1 is a shift, which feasibility
-# ignores. For 4 terms a3 / |a2| spans the tails' boundary |a3| = 2 a2 with
-# room on the far side.
-A1_RANGE = (-10.0, 10.0)
-A2_SIZE_RANGE = (1e-3, 1e3)
-FOUR_TERM_RATIO_RANGE = (-2.5, 2.5)
-# A drawn point sits 10**e times |a2| from the boundary, on a drawn side, with
-# each decade of that distance drawn as often: from near the band up to THETA_3,
-# so that a 3-term ratio |a3| / a2 spans 0 to 2 THETA_3
-BOUNDARY_DISTANCE_EXPONENTS = (-5.0, float(np.log10(THETA_3)))
-_BOUNDARY_DISTANCES = st.floats(*BOUNDARY_DISTANCE_EXPONENTS).map(
-    functools.partial(pow, 10.0)
-)
-SIGNED_BOUNDARY_DISTANCES = st.one_of(
-    _BOUNDARY_DISTANCES, _BOUNDARY_DISTANCES.map(operator.neg)
-)
-SIGNED_A2 = st.one_of(
-    st.floats(*A2_SIZE_RANGE), st.floats(*A2_SIZE_RANGE).map(operator.neg)
-)
-
-
-@functools.partial(jax.jit, static_argnames=("engine",))
-def _batch_reports(engine, batch):
-    """check_feasibility's report for each row of batch, compiled once per shape."""
-    return jax.vmap(lambda a: check_feasibility(engine, a))(batch)
-
-
-def _decrease_beyond_the_check(report):
-    """Whether the report places a decrease outside the check's logit range.
-
-    FR-001a (b) of the spec allows a rejection where the check decides feasible
-    when the report puts the decrease where the check doesn't look: a failing
-    tail verdict, or a root of M'' with a negative slope at a probability whose
-    logit is beyond the check's range of -20 to 20.
-
-    Args:
-        report: One vector's FeasibilityReport, with NumPy leaves.
-
-    Returns:
-        bool: True if the report places the decrease beyond the check's range.
-    """
-    if not (report.tail_feasible_zero and report.tail_feasible_one):
-        return True
-    root_logits = logit(report.roots)  # NaN padding stays NaN and compares False
-    beyond = (root_logits < LOGIT_LOWER) | (root_logits > LOGIT_UPPER)
-    return bool(np.any(beyond & (report.slopes < 0)))
-
-
-def _disagreement(verdict, report):
-    """How the certificate's report contradicts the check's verdict, or None.
-
-    Args:
-        verdict: The monotonicity check's Verdict for one vector.
-        report: The certificate's FeasibilityReport for it, with NumPy leaves.
-
-    Returns:
-        str | None: A description of the contradiction, or None if there is
-            none. An undecided verdict never contradicts the certificate.
-    """
-    if verdict is Verdict.INFEASIBLE and report.feasible:
-        return "false certificate: the certificate reports feasible"
-    if (
-        verdict is Verdict.FEASIBLE
-        and not report.feasible
-        and not _decrease_beyond_the_check(report)
-    ):
-        return "false rejection: the certificate reports infeasible"
-    return None
-
-
-def _describe(batch, row, verdict, report):
-    """The failure text for one vector: enough to pin it with ``@example``."""
-    fields = "\n".join(
-        f"  {name}={np.asarray(getattr(report, name)).tolist()}"
-        for name in FeasibilityReport.__dataclass_fields__
-    )
-    return (
-        f"row {row}: num_terms={batch.num_terms}, term_order={batch.term_order!r}, "
-        f"edge={batch.edge}, exact={batch.exact}\n"
-        f"  coefficients={batch.coefficients[row].tolist()}\n"
-        f"  check: {verdict}\n{fields}"
-    )
-
-
-def certificate_disagreements(batch):
-    """Every vector of an edge-zero batch on which the certificate and check disagree.
-
-    The certificate disagrees with the independent monotonicity check when it
-    certifies a vector the check decides infeasible (FR-001), or rejects a
-    vector the check decides feasible without placing the decrease beyond the
-    check's range (FR-001a (b)). Vectors the check cannot decide are skipped.
-
-    Args:
-        batch: An EdgeZeroBatch from ``strategies.edge_zero_coefficients``.
-
-    Returns:
-        list[str]: One description per disagreeing vector, with its
-            coefficients, settings, the check's verdict and the full report.
-    """
-    engine = get_engine(batch.num_terms, batch.term_order)
-    reports = jax.tree.map(
-        np.asarray, _batch_reports(engine, jnp.asarray(batch.coefficients))
-    )
-    verdicts = monotonicity_verdicts(batch.coefficients, order=batch.term_order)
-    found = []
-    for row, verdict in enumerate(verdicts):
-        report = jax.tree.map(lambda leaf, row=row: leaf[row], reports)
-        disagreement = _disagreement(verdict, report)
-        if disagreement is not None:
-            found.append(f"{disagreement}\n{_describe(batch, row, verdict, report)}")
-    return found
 
 
 class EdgeZeroCertificatePropertiesTest(parameterized.TestCase):
@@ -193,12 +76,9 @@ class EdgeZeroCertificatePropertiesTest(parameterized.TestCase):
 
     def assert_certificate_agrees(self, batch):
         """Fail with every vector of batch on which the two disagree."""
-        found = certificate_disagreements(batch)
-        if found:
-            self.fail(
-                f"{len(found)} of {len(batch.coefficients)} vectors disagree:\n\n"
-                + "\n\n".join(found)
-            )
+        failure = agreement_failure(batch)
+        if failure is not None:
+            self.fail(failure)
 
     @given(batch=strategies.edge_zero_coefficients(FULL_COUNT_TERMS))
     @example(batch=SHRUNK_EDGE_ZERO_BATCH)

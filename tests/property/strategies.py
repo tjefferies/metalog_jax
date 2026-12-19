@@ -7,6 +7,8 @@ a compilation.
 """
 # Copyright: Travis Jefferies 2026
 
+import functools
+import operator
 from itertools import pairwise
 from typing import NamedTuple
 
@@ -1059,3 +1061,27 @@ def edge_zero_coefficients(term_counts):
         )
         raise ValueError(msg)
     return _edge_zero_batches(term_counts)
+
+
+# The 3- and 4-term closed forms of P-F2 and P-F3 (Baucells et al. 2025,
+# Proposition 6). Both closed forms are scale-free in a2, so |a2| spans six
+# decades, and a2 takes either sign: a2 < 0 is never feasible. a1 is a shift,
+# which feasibility ignores. For 4 terms a3 / |a2| spans the tails' boundary
+# |a3| = 2 a2 with room on the far side.
+A1_RANGE = (-10.0, 10.0)
+A2_SIZE_RANGE = (1e-3, 1e3)
+FOUR_TERM_RATIO_RANGE = (-2.5, 2.5)
+# A drawn point sits 10**e times |a2| from the boundary, on a drawn side, with
+# each decade of that distance drawn as often: from near the properties' boundary
+# band (a relative width of 1e-6) up to THETA_3, so that a 3-term ratio |a3| / a2
+# spans 0 to 2 THETA_3
+BOUNDARY_DISTANCE_EXPONENTS = (-5.0, float(np.log10(THETA_3)))
+_BOUNDARY_DISTANCES = st.floats(*BOUNDARY_DISTANCE_EXPONENTS).map(
+    functools.partial(pow, 10.0)
+)
+SIGNED_BOUNDARY_DISTANCES = st.one_of(
+    _BOUNDARY_DISTANCES, _BOUNDARY_DISTANCES.map(operator.neg)
+)
+SIGNED_A2 = st.one_of(
+    st.floats(*A2_SIZE_RANGE), st.floats(*A2_SIZE_RANGE).map(operator.neg)
+)
