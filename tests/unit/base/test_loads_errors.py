@@ -14,9 +14,6 @@ from absl.testing import absltest, parameterized
 
 from tests.unit.base import saved_metalogs
 
-# The top-level fields of a saved metalog, as dumps writes them
-_TOP_LEVEL_FIELDS = ("a", "metalog_params")
-
 
 class MissingTopLevelFieldTest(parameterized.TestCase):
     """A metalog file without a top-level field raises KeyError."""
@@ -27,11 +24,12 @@ class MissingTopLevelFieldTest(parameterized.TestCase):
     def test_the_fields_are_those_dumps_writes(self, loader):
         """The listed fields are exactly the saved file's top-level fields."""
         document = json.loads(saved_metalogs.saved_text(loader))
-        self.assertCountEqual(document, _TOP_LEVEL_FIELDS)
+        self.assertCountEqual(document, saved_metalogs.TOP_LEVEL_FIELDS)
 
     @parameterized.named_parameters(
         saved_metalogs.named_cases(
-            loader=tuple(saved_metalogs.METALOG_LOADERS), field=_TOP_LEVEL_FIELDS
+            loader=tuple(saved_metalogs.METALOG_LOADERS),
+            field=saved_metalogs.TOP_LEVEL_FIELDS,
         )
     )
     def test_a_missing_field_raises_key_error(self, loader, field):

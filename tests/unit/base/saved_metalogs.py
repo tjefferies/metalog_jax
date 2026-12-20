@@ -83,6 +83,8 @@ def fitted_spt_metalog():
     return fit_spt_metalog(jnp.asarray(sample()[:, 0]), SPT_PARAMS)
 
 
+# The top-level fields of a saved metalog or three-quantile metalog
+TOP_LEVEL_FIELDS = ("a", "metalog_params")
 # Each metalog loader, by the name the tests give it
 METALOG_LOADERS = {"metalog": Metalog, "three_quantile": SPTMetalog}
 FITTED_METALOGS = {"metalog": fitted_metalog, "three_quantile": fitted_spt_metalog}
