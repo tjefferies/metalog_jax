@@ -1,18 +1,19 @@
-"""Property-based tests of robustness: special floats, unchanged inputs, determinism.
+"""Property-based tests of robustness: special floats, inputs, saves, determinism.
 
 Each property covers a metalog, and a joint model and a scenario of both copula
-families (FR-047a). P-X1 also covers dimensions 2 and 4, both term orders and the
-suite's three dependence cases, and its dimension-4 models have a marginal of
-each boundedness type. P-X2 covers a joint model and a scenario, over the same
-dimensions and types. The others hold one dimension and term order, which FR-047a
-does not ask them to vary:
+families (FR-047a). P-X1 also covers dimensions 2 and 4, both term orders and
+the suite's three dependence cases, and its dimension-4 models have a marginal
+of each boundedness type. P-X5 draws metalogs of every boundedness type and
+both term orders, and those dimension-4 models. P-X2 covers a joint model and a
+scenario, over the same dimensions and types. The others hold one dimension
+and term order, which FR-047a does not ask them to vary:
 
 - P-X1: evaluating a joint model's or a scenario's log density, density and
   cumulative probability, and a metalog's cumulative probability and survival
-  function, never raises for any float query: not-a-number,
-  the infinities, the largest finite number and the subnormal numbers included.
-  Every cumulative probability that reads no not-a-number coordinate lies in
-  [0, 1] (FR-040). What a not-a-number coordinate gives is P-X2's to state.
+  function, never raises for any float query: not-a-number, the infinities, the
+  largest finite number and the subnormal numbers included. Every cumulative
+  probability that reads no not-a-number coordinate lies in [0, 1] (FR-040).
+  What a not-a-number coordinate gives is P-X2's to state.
 - P-X2: a joint model's or a scenario's log density, density or cumulative
   probability is NaN exactly when a coordinate it reads is NaN, and every
   other cumulative probability lies in [0, 1] (FR-040). A joint result reads
@@ -22,6 +23,10 @@ does not ask them to vary:
 - P-X4: fitting, conditioning, evaluating and sampling leave their read-only
   array arguments and their list arguments unchanged, and leave the model's and
   the scenario's saved form unchanged (FR-042).
+- P-X5: saving, loading and saving again give the same text and identical
+  outputs, for metalogs of every boundedness type and both term orders,
+  three-quantile metalogs, joint models and scenarios, and the same after a
+  flatten and unflatten of the pytree (FR-043).
 - P-X6: a fit, a conditioning or an evaluation made twice gives identical
   results, and a point alone gives the same bits as that point in a batch
   (FR-045).
@@ -29,18 +34,22 @@ does not ask them to vary:
   results one thread gives, bit for bit (FR-045).
 - P-X8: two new processes with different hash seeds give identical results
   (FR-045).
+- P-X9: saving and loading change the named file and nothing else: no other
+  file in its folder, no temporary file, no open file or thread left behind,
+  and the working directory, environment, warning filters and shared random
+  states as they were (FR-046).
 
 "Identical" is bit for bit, on one backend, platform and set of library
-versions. The joint models of P-X1, P-X7 and P-X8 are fitted once per family,
-dimension, term order and dependence case, from fixed data, and the examples
-draw only the queries and conditions, so each evaluator compiles once per
-family, dimension and term order (research.md, R11). P-X1's joint-model and
+versions. The joint models of P-X1, P-X5 and P-X7 to P-X9 are fitted once per
+family, dimension, term order and dependence case, from fixed data, and the
+examples draw only the queries and conditions, so each evaluator compiles once
+per family, dimension and term order (research.md, R11). P-X1's joint-model and
 scenario property, whose Student-t cumulative probability at dimension 4 takes
 seconds a call, runs at the suite's reduced example count (FR-050). The
-property names follow
-contracts/property-catalogue.md, section X, of the property-contracts spec. A
-failure shrinks to a minimal counterexample; pin it with ``@example`` and, if
-it's a real bug, add a regression test in tests/unit or tests/integration.
+property names follow contracts/property-catalogue.md, section X, of the
+property-contracts spec. A failure shrinks to a minimal counterexample; pin it
+with ``@example`` and, if it's a real bug, add a regression test in tests/unit
+or tests/integration.
 """
 # Copyright: Travis Jefferies 2026
 
@@ -49,13 +58,18 @@ import hashlib
 import json
 import math
 import os
+import random
 import subprocess
 import sys
+import tempfile
 import threading
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Final
+from typing import Final, NamedTuple
+from unittest import mock
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
@@ -69,10 +83,11 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
+from metalog_jax.copula.base import ConditionalMetalogCopula, MetalogCopula
 from metalog_jax.copula.enums import ConditionMode, CopulaFamily
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import TermOrder
-from metalog_jax.metalog import fit
+from metalog_jax.metalog import Metalog, SPTMetalog, fit, fit_spt_metalog
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
 from tests.property import strategies
 from tests.property.copula_helpers import (
@@ -136,6 +151,12 @@ HASH_SEEDS: Final = ("1", "2718")
 # subjects' functions, under a minute on a loaded laptop
 PROCESS_TIMEOUT_SECONDS: Final = 600
 REPOSITORY_ROOT: Final = Path(__file__).resolve().parents[2]
+# Where the process's open file descriptors are listed, on macOS and Linux
+OPEN_DESCRIPTORS: Final = "/dev/fd"
+# The environment variables that name the temporary folder (tempfile.gettempdir)
+TEMPORARY_VARIABLES: Final = ("TMPDIR", "TEMP", "TMP")
+# File names P-X9 saves to: plain, with a space, non-ASCII, and with no suffix
+SAVED_FILE_NAMES: Final = ("model.json", "saved model.json", "modèle.json", "model")
 # What each new process of P-X8 runs: print the fixed subjects' digests as JSON
 DIGEST_SCRIPT: Final = (
     "import json\n"
@@ -274,6 +295,21 @@ def robustness_model(family):
     """
     return fixed_joint_model(
         family, ROBUSTNESS_DIM, ROBUSTNESS_ORDER, ROBUSTNESS_DEPENDENCE
+    )
+
+
+def all_types_models():
+    """A fixed dimension-4 model, with a marginal of each boundedness type.
+
+    Returns:
+        A strategy of MetalogCopula of a drawn family, term order and dependence.
+    """
+    return st.builds(
+        fixed_joint_model,
+        strategies.copula_families(),
+        st.just(ALL_TYPES_DIM),
+        st.sampled_from(strategies.TERM_ORDERS),
+        st.sampled_from(strategies.DEPENDENCE),
     )
 
 
@@ -846,6 +882,193 @@ class NewProcessTest(RobustnessTestCase):
 
         self.assertEqual(set(printed[0]), set(PROCESS_SUBJECTS))
         self.assertEqual(printed[0], printed[1])
+
+
+class RoundTripTest(RobustnessTestCase):
+    """P-X5: saving, loading and saving again give the same text and outputs."""
+
+    def assert_round_trip(self, subject, loader, outputs):
+        """The subject survives a save and a load, and a flatten and unflatten.
+
+        The unflattened subject saves the subject's text, so loading it is
+        loading the subject's text, which is checked once.
+
+        Args:
+            subject: A metalog, a joint model or a scenario.
+            loader: The class whose ``loads`` reads the subject's text.
+            outputs: Maps a subject of that kind to its list of outputs.
+        """
+        text = subject.dumps()
+        expected = outputs(subject)
+        leaves, treedef = jax.tree_util.tree_flatten(subject)
+        rebuilt = jax.tree_util.tree_unflatten(treedef, leaves)
+        loaded = loader.loads(text)
+
+        self.assertEqual(rebuilt.dumps(), text)
+        self.assert_all_identical(outputs(rebuilt), expected, "after unflatten")
+        self.assertEqual(loaded.dumps(), text)
+        self.assert_all_identical(outputs(loaded), expected, "after a load")
+
+    @FEW
+    @given(m=strategies.ordered_fitted_metalogs())
+    def test_metalog_round_trip(self, m):
+        """A fitted metalog of any boundedness and term order survives a round trip."""
+        values = np.asarray(m.ppf(jnp.asarray(QUERY_LEVELS)))
+
+        self.assert_round_trip(
+            m, Metalog, lambda s: metalog_outputs(s, values, QUERY_LEVELS)
+        )
+
+    @FEW
+    @given(triplet=strategies.spt_triplets(feasible=True))
+    def test_three_quantile_metalog_round_trip(self, triplet):
+        """A three-quantile metalog of any boundedness survives a round trip."""
+        q, params = triplet
+        m = fit_spt_metalog(jnp.asarray(q), params, precomputed_quantiles=True)
+        values = np.asarray(m.ppf(jnp.asarray(QUERY_LEVELS)))
+
+        self.assert_round_trip(
+            m, SPTMetalog, lambda s: metalog_outputs(s, values, QUERY_LEVELS)
+        )
+
+    @FEW
+    @given(model=all_types_models(), data=st.data())
+    def test_joint_model_and_scenario_round_trip(self, model, data):
+        """A joint model and a scenario of it survive a round trip."""
+        scenario = data.draw(scenarios(model))
+        points = interior_points(model)
+        probabilities = scenario_probabilities(model.dim)
+
+        self.assert_round_trip(model, MetalogCopula, lambda s: joint_outputs(s, points))
+        self.assert_round_trip(
+            scenario,
+            ConditionalMetalogCopula,
+            lambda s: scenario_outputs(s, points, probabilities),
+        )
+
+
+class ProcessState(NamedTuple):
+    """What a save or a load must leave as it was (FR-046).
+
+    Attributes:
+        files: Each file under the watched folder, by relative path, with its
+            bytes and modification time in nanoseconds.
+        temporary_entries: The entries of the redirected temporary folder.
+        descriptors: The process's open file descriptors.
+        threads: The identities of the process's threads.
+        working_directory: The working directory.
+        environment: The environment variables.
+        warning_filters: The warning filters, in order.
+        numpy_random_state: NumPy's global random state, as bytes.
+        random_state: The random module's global state.
+    """
+
+    files: dict
+    temporary_entries: tuple
+    descriptors: frozenset
+    threads: frozenset
+    working_directory: str
+    environment: dict
+    warning_filters: tuple
+    numpy_random_state: bytes
+    random_state: tuple
+
+
+def process_state(folder, temporary):
+    """Snapshot the state a save or a load must leave as it was.
+
+    Args:
+        folder: The folder whose files are watched, recursively.
+        temporary: The folder the process's temporary files would go to.
+
+    Returns:
+        ProcessState: The snapshot.
+    """
+    files = {
+        path.relative_to(folder).as_posix(): (
+            path.read_bytes(),
+            path.stat().st_mtime_ns,
+        )
+        for path in sorted(folder.rglob("*"))
+        if path.is_file()
+    }
+    name, keys, position, has_gauss, cached = np.random.get_state()
+    numpy_state = f"{name}{position}{has_gauss}{cached}".encode() + keys.tobytes()
+    return ProcessState(
+        files=files,
+        temporary_entries=tuple(sorted(os.listdir(temporary))),
+        descriptors=frozenset(os.listdir(OPEN_DESCRIPTORS)),
+        threads=frozenset(thread.ident for thread in threading.enumerate()),
+        working_directory=os.getcwd(),
+        environment=dict(os.environ),
+        warning_filters=tuple(warnings.filters),
+        numpy_random_state=numpy_state,
+        random_state=random.getstate(),
+    )
+
+
+def fixed_subject(name):
+    """A fixed subject of P-X7, and the class whose ``load`` reads it.
+
+    Args:
+        name: A key of FIXED_SUBJECTS.
+
+    Returns:
+        tuple: The metalog, joint model or scenario, and its loader class.
+    """
+    family = FIXED_SUBJECTS[name]
+    if family is None:
+        return fixed_metalog(), Metalog
+    if name.endswith("scenario"):
+        return fixed_scenario(family), ConditionalMetalogCopula
+    return fixed_joint_model(family, 2, TermOrder.METALOG_2, 0.8), MetalogCopula
+
+
+class SaveAndLoadSideEffectsTest(RobustnessTestCase):
+    """P-X9: saving and loading change the named file and nothing else."""
+
+    @FEW
+    @given(
+        name=st.sampled_from(tuple(FIXED_SUBJECTS)),
+        file_name=st.sampled_from(SAVED_FILE_NAMES),
+        overwrite=st.booleans(),
+    )
+    def test_save_and_load_change_only_the_named_file(self, name, file_name, overwrite):
+        """A save writes the named file, a load reads it, and nothing else changes."""
+        subject, loader = fixed_subject(name)
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            folder, temporary = root / "models", root / "temporary"
+            (folder / "nested").mkdir(parents=True)
+            temporary.mkdir()
+            (folder / "neighbour.json").write_text("{}", encoding="utf-8")
+            (folder / "nested" / "note.txt").write_text("kept", encoding="utf-8")
+            target = folder / file_name
+            if overwrite:
+                target.write_text("an older file", encoding="utf-8")
+            # A first save and load compiles, and starts any thread JAX keeps
+            subject.save(root / "warm-up.json")
+            loader.load(root / "warm-up.json")
+            redirected = {variable: str(temporary) for variable in TEMPORARY_VARIABLES}
+            with (
+                mock.patch.dict(os.environ, redirected),
+                mock.patch.object(tempfile, "tempdir", str(temporary)),
+            ):
+                before = process_state(folder, temporary)
+                subject.save(target)
+                saved = process_state(folder, temporary)
+                loaded = loader.load(target)
+                after = process_state(folder, temporary)
+
+        written, _ = saved.files[file_name]
+        self.assertEqual(written.decode("utf-8"), subject.dumps())
+        self.assertEqual(
+            saved.files, before.files | {file_name: saved.files[file_name]}
+        )
+        self.assertEqual(saved._replace(files=before.files), before)
+        self.assertEqual(after, saved)
+        self.assertEmpty(after.temporary_entries)
+        self.assertEqual(loaded.dumps(), subject.dumps())
 
 
 # P-X2's fixed marginal mixes: the four boundedness types at dimension 4, and
