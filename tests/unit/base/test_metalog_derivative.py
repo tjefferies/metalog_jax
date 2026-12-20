@@ -10,9 +10,12 @@ Neither raised. Each test runs a fitted metalog of every boundedness type in bot
 term orders, and a three-quantile metalog of every boundedness type.
 
 The oracles are the density (FR-007) and central differences of the functions
-themselves, with the step and tolerances of SC-006 (spec research R12).
+themselves, with the step and tolerances of SC-006 (spec research R12). Next to a
+bound, where the density is large, the oracle is the density computed from the
+value in high precision.
 """
 
+import decimal
 import functools
 
 import jax
@@ -28,7 +31,7 @@ from metalog_jax.base import (
     SPTMetalogParameters,
 )
 from metalog_jax.feasibility import TermOrder
-from metalog_jax.metalog import fit, fit_spt_metalog
+from metalog_jax.metalog import SPTMetalog, fit, fit_spt_metalog
 from metalog_jax.utils import DEFAULT_Y
 
 # Seven terms, the fewest for which the two term orders span different functions
@@ -167,6 +170,105 @@ class MetalogCdfDerivativeTest(parameterized.TestCase):
         _assert_matches_differences(
             jax.jacrev(density)(m.a), _coefficient_differences(density, m.a)
         )
+
+
+# A three-quantile metalog drawn by the nightly profile. BOUNDED on [0, 1], its
+# value at a probability of 0.947 lies 1.04e-11 below the upper bound, where the
+# density is 5.2e8 and d cdf/dx was off by a relative 1.07e-5: the rule took the
+# distance to the bound from the quantile's sigmoid, rounded to 1 - 1.04e-11.
+# Mirrored, a = (-a1, a2, -a3) at 1 - 0.947 puts the value as close to the lower
+# bound, so each boundedness type is tested next to each bound it has.
+_NEAR_ALPHA = 0.43
+_NEAR_A = (1.36871484, 5.32195802, 6.65422953)
+_NEAR_MIRRORED_A = (-_NEAR_A[0], _NEAR_A[1], -_NEAR_A[2])
+_NEAR_PROBABILITY = 0.947
+_NEAR_LOWER_BOUND = 0.0
+_NEAR_UPPER_BOUND = 1.0
+# The reference's decimal digits, and Newton's steps from cdf(x), whose
+# 16 digits each step about doubles
+_DIGITS = 50
+_NEWTON_STEPS = 8
+_HALF = decimal.Decimal("0.5")
+
+
+def _near_a_bound(boundedness, a):
+    """The three-quantile metalog of _NEAR_ALPHA with coefficients a."""
+    params = SPTMetalogParameters(
+        boundedness=boundedness,
+        alpha=_NEAR_ALPHA,
+        lower_bound=_NEAR_LOWER_BOUND,
+        upper_bound=_NEAR_UPPER_BOUND,
+    )
+    return SPTMetalog(metalog_params=params, a=jnp.asarray(a))
+
+
+# (test name, boundedness type, coefficients, probability of the value)
+_NEAR_CASES = [
+    (f"{boundedness.name.lower()}_{tail}_tail", boundedness, a, probability)
+    for boundedness in MetalogBoundedness
+    for tail, a, probability in (
+        ("upper", _NEAR_A, _NEAR_PROBABILITY),
+        ("lower", _NEAR_MIRRORED_A, 1 - _NEAR_PROBABILITY),
+    )
+]
+
+
+def _unbounded_and_slope(boundedness, x):
+    """The value x on the unbounded scale z, and dx/dz there, both exact from x."""
+    lower = decimal.Decimal(_NEAR_LOWER_BOUND)
+    upper = decimal.Decimal(_NEAR_UPPER_BOUND)
+    if boundedness is MetalogBoundedness.STRICTLY_LOWER_BOUND:
+        return (x - lower).ln(), x - lower
+    if boundedness is MetalogBoundedness.STRICTLY_UPPER_BOUND:
+        return -(upper - x).ln(), upper - x
+    if boundedness is MetalogBoundedness.BOUNDED:
+        width = upper - lower
+        return ((x - lower) / (upper - x)).ln(), (x - lower) * (upper - x) / width
+    return x, decimal.Decimal(1)
+
+
+def _reference_density(m, x):
+    """The density of the three-quantile metalog m at x, to _DIGITS digits.
+
+    Newton's method, from cdf(x), finds the probability y at which the
+    unbounded quantile a1 + a2 L + a3 (y - 0.5) L, with L = logit(y), equals x
+    on the unbounded scale. The density is 1 / (dx/dz M'(y)).
+    """
+    with decimal.localcontext() as context:
+        context.prec = _DIGITS
+        a1, a2, a3 = (decimal.Decimal(float(c)) for c in m.a)
+        z, dx_dz = _unbounded_and_slope(m.boundedness, decimal.Decimal(float(x)))
+        y = decimal.Decimal(float(m.cdf(x)))
+        for _ in range(_NEWTON_STEPS):
+            logit = (y / (1 - y)).ln()
+            centred = y - _HALF
+            slope = (a2 + a3 * centred) / (y * (1 - y)) + a3 * logit
+            y -= (a1 + (a2 + a3 * centred) * logit - z) / slope
+        return float(1 / (dx_dz * slope))
+
+
+class MetalogCdfDerivativeNearABoundTest(parameterized.TestCase):
+    """Regression test: d cdf/dx next to a bound is the density there."""
+
+    @parameterized.named_parameters(*_NEAR_CASES)
+    def test_derivative_of_cdf_in_the_value_is_the_density(self, boundedness, a, y):
+        """The derivative of cdf in the value next to a bound is the density (FR-007).
+
+        Next to a BOUNDED metalog's upper bound, where the density is 5.2e8, it
+        was off by a relative 1e-5.
+        """
+        m = _near_a_bound(boundedness, a)
+        x = m.ppf(jnp.asarray(y))
+        slopes = {
+            "reverse": jax.grad(m.cdf)(x),
+            "forward": jax.jvp(m.cdf, (x,), (jnp.ones_like(x),))[1],
+            "the density d": m.d(x),
+        }
+        reference = _reference_density(m, x)
+        for mode, slope in slopes.items():
+            np.testing.assert_allclose(
+                slope, reference, rtol=_DENSITY_RTOL, err_msg=mode
+            )
 
 
 if __name__ == "__main__":

@@ -842,23 +842,32 @@ def _cdf_logit_from_leaves_jvp(
 ) -> tuple[chex.Numeric, chex.Numeric]:
     """Differentiate ``_cdf_logit_from_leaves`` by the implicit function theorem.
 
-    The result t solves Q(t; leaves) = q, where Q is the quantile function at a
-    logit (``_ppf_logit``). Differentiating that equation gives
+    The result t solves M(t; leaves) = z(q; leaves), where M is the unbounded
+    quantile function at a logit (``_unbounded_ppf_at_logit``) and z is the
+    value on the unbounded scale (``quantile_transform``). Differentiating
+    that equation gives
 
-        t' = (q' - dQ/dleaves . leaves') / (dQ/dt),
+        t' = (z' - dM/dleaves . leaves') / (dM/dt),
 
-    which needs only derivatives of Q, a smooth function, and none of the
-    bisection. dQ/dt is positive for a feasible metalog. The rule takes t from
+    which needs only derivatives of M and z, smooth functions, and none of the
+    bisection. dM/dt is positive for a feasible metalog. The rule takes t from
     ``_cdf_logit_from_leaves`` itself, so JAX differentiates the rule again for
     a second derivative.
 
+    z' is taken from q and the bounds, not from the quantile at t. Next to the
+    upper bound of a BOUNDED metalog the quantile's derivative in M is
+    (U - L) y (1 - y) at y = sigmoid(M), and 1 - y, rounded from y, loses the
+    digits of the distance to the bound, while z' reads that distance as U - q,
+    which is exact.
+
     At or below the support, at or above it and at an infinite value, t is
     -inf or +inf and constant, and its tangent is 0, for every boundedness
-    type. There dQ/dt is 0 or infinite. Reverse mode sends a cotangent of 0 to
-    the branch not taken and multiplies it by that derivative, and 0 times
-    infinity is NaN, so the derivatives of Q are taken at the median, t = 0,
-    where they are finite. Where q is NaN, t is NaN and so is every derivative
-    of Q, which makes the tangent NaN in both modes.
+    type. There dM/dt is 0 or infinite, and so can be the derivative of z.
+    Reverse mode sends a cotangent of 0 to the branch not taken and multiplies
+    it by that derivative, and 0 times infinity is NaN, so the derivatives are
+    taken at the median, t = 0, and at the value there, where they are finite.
+    Where q is NaN, t is NaN and so is every derivative of z, which makes the
+    tangent NaN in both modes.
 
     Args:
         structure: The metalog's tree structure.
@@ -874,19 +883,29 @@ def _cdf_logit_from_leaves_jvp(
     t = _cdf_logit_from_leaves(structure, q, *leaves)
     constant = jnp.isinf(t)
     at_finite = jnp.where(constant, 0.0, t)
+    model = jax.tree.unflatten(structure, leaves)
+    inside = jnp.where(constant, model._ppf_logit(at_finite), q)
 
-    def quantile(at, *own):
-        return jax.tree.unflatten(structure, own)._ppf_logit(at)
+    def unbounded(at, *own):
+        _, mu, s = jax.tree.unflatten(structure, own)._logit_parts()
+        return _unbounded_ppf_at_logit(mu, s, at)
+
+    def transformed(value, *own):
+        own_model = jax.tree.unflatten(structure, own)
+        return own_model.quantile_transform(
+            value, own_model.boundedness, own_model.lower_bound, own_model.upper_bound
+        )
 
     _, slope = jax.jvp(
-        lambda at: quantile(at, *leaves), (at_finite,), (jnp.ones_like(t),)
+        lambda at: unbounded(at, *leaves), (at_finite,), (jnp.ones_like(t),)
     )
-    _, moved = jax.jvp(lambda *own: quantile(at_finite, *own), leaves, leaf_dots)
+    _, moved = jax.jvp(lambda *own: unbounded(at_finite, *own), leaves, leaf_dots)
+    _, z_dot = jax.jvp(transformed, (inside, *leaves), (q_dot, *leaf_dots))
     # Multiplying by 1 / slope, not dividing by slope, keeps a point's
     # derivative alone identical to its derivative in a batch. Under jax.jit a
     # batch of cotangents divided by slope is compiled as this multiplication,
     # and one cotangent alone as a division, and the two round differently.
-    return t, jnp.where(constant, 0.0, (q_dot - moved) * (1.0 / slope))
+    return t, jnp.where(constant, 0.0, (z_dot - moved) * (1.0 / slope))
 
 
 @struct.dataclass
