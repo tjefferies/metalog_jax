@@ -32,6 +32,7 @@ tests/feasibility or tests/unit.
 # Copyright: Travis Jefferies 2026
 
 import collections
+import operator
 
 import jax.numpy as jnp
 import numpy as np
@@ -498,6 +499,126 @@ class HandBuiltMetalogPropertiesTest(parameterized.TestCase):
             self.assert_refused_exactly_when_rejected(
                 step, certified=certified, where=where
             )
+
+
+# P-F8: a 3-term mode is at y = 1/2 - a3 / (4 a2), and |a3| < THETA_3 a2 bounds it
+# to [1/2 - THETA_3 / 4, 1/2 + THETA_3 / 4], about [0.0832, 0.9168] (Baucells et
+# al. 2025, Section 4.3)
+THREE_TERM_MODE_RANGE = (0.5 - THETA_3 / 4, 0.5 + THETA_3 / 4)
+# P-F10: the inflection points of (y (1 - y))^2, about 0.2113 and 0.7887. The
+# upper one lies between the two modes of a bimodal 5-term metalog when a5 > 0,
+# and the lower one when a5 < 0 (Baucells et al. 2025, Section 4.3, as the spec's
+# FR-034 corrects it)
+BIMODAL_SEPARATING_POINTS = ((3 - np.sqrt(3)) / 6, (3 + np.sqrt(3)) / 6)
+# The counterexample to P-F10's first statement, "exactly one mode has probability
+# in (0.2113, 0.7887)": a feasible metalog with a5 > 0 whose modes are at 0.1734
+# and 0.9931, neither in the interval. Its mirror image has a5 < 0 and modes at
+# 0.0069 and 0.8266.
+NO_MODE_IN_THE_MIDDLE = (0.0, 1.0, -1.98, 12.0, 40.0)
+# P-F10 reads only the coefficients of a drawn metalog
+BIMODAL_FIVE_TERM_COEFFICIENTS = strategies.bimodal_five_term_metalogs().map(
+    operator.attrgetter("a")
+)
+# P-F9: a tail is open when s at its end is positive beyond the 1e-12 band of an
+# edge zero, relative to the coefficients' size (spec Terms, "Edge zero")
+EDGE_ZERO_BAND = 1e-12
+
+
+def _report_modes_and_anti_modes(a):
+    """The certificate report's modes and anti-modes, as probabilities.
+
+    Args:
+        a: Coefficients.
+
+    Returns:
+        tuple: The roots of M'' that are modes, and those that are anti-modes.
+    """
+    report = strategies.feasibility_report(a)
+    roots = np.asarray(report.roots)
+    is_mode = np.asarray(report.is_mode)
+    found = ~np.isnan(roots)
+    return roots[found & is_mode], roots[found & ~is_mode]
+
+
+class FiveTermClosedFormCertificatePropertiesTest(parameterized.TestCase):
+    """P-F4: the certificate against the 5-term closed form with a2 = a3 = 0."""
+
+    @given(
+        a1=st.floats(*A1_RANGE),
+        a5=SIGNED_A2,  # a2's sizes and signs: this closed form is scale-free too
+        offset=SIGNED_BOUNDARY_DISTANCES,
+    )
+    def test_five_terms_without_logit_terms_are_certified_exactly_when_a4_wins(
+        self, a1, a5, offset
+    ):
+        """a2 = a3 = 0: certified exactly when a4 > |a5| (Proposition 8).
+
+        With no logit terms M'(y) = a4 + 2 a5 (y - 1/2), whose least value on
+        [0, 1] is a4 - |a5|.
+        """
+        a4 = (1 + offset) * abs(a5)
+        assume(abs(a4 - abs(a5)) > CLOSED_FORM_BOUNDARY_BAND * abs(a5))
+        closed_form = a4 > abs(a5)
+        event(f"closed form holds: {closed_form}")
+        a = np.array([a1, 0.0, 0.0, a4, a5])
+        self.assertEqual(
+            strategies.is_certified(a),
+            closed_form,
+            f"coefficients={a.tolist()}, closed form holds: {closed_form}",
+        )
+
+
+class ModePropertiesTest(parameterized.TestCase):
+    """P-F8, P-F9 and P-F10: how many modes there are, and where (Section 4.3)."""
+
+    @given(a=strategies.three_term_coefficients())
+    def test_three_terms_have_one_mode_within_the_bounds(self, a):
+        """3 terms: exactly one mode, at probability in [0.0832, 0.9168]."""
+        modes, anti_modes = _report_modes_and_anti_modes(a)
+        self.assertLen(modes, 1, f"coefficients={a}, modes={modes}")
+        self.assertEmpty(anti_modes, f"coefficients={a}")
+        low, high = THREE_TERM_MODE_RANGE
+        self.assertBetween(float(modes[0]), low, high, f"coefficients={a}")
+
+    @given(m=st.one_of(strategies.metalogs(), strategies.bimodal_five_term_metalogs()))
+    def test_with_both_tails_open_modes_outnumber_anti_modes_by_one(self, m):
+        """Both tails open: modes = anti-modes + 1 (Proposition 1)."""
+        a = np.asarray(m.a)
+        band = EDGE_ZERO_BAND * float(np.max(np.abs(a)))
+        assume(min(strategies.s_at_ends(a, m.term_order)) > band)
+        modes, anti_modes = _report_modes_and_anti_modes(a)
+        event(f"{m.num_terms} terms, {modes.size} modes")
+        self.assertLen(
+            modes,
+            anti_modes.size + 1,
+            f"coefficients={a.tolist()}, modes={modes}, anti-modes={anti_modes}",
+        )
+
+    @FEW
+    @given(a=BIMODAL_FIVE_TERM_COEFFICIENTS)
+    @example(a=NO_MODE_IN_THE_MIDDLE)
+    @example(a=strategies.mirror_coefficients(NO_MODE_IN_THE_MIDDLE))
+    def test_a_fixed_point_separates_the_modes_of_a_bimodal_five_term_metalog(self, a):
+        """Bimodal 5 terms: 0.7887 is between the modes if a5 > 0, else 0.2113.
+
+        So at most one mode has probability in (0.2113, 0.7887) (Section 4.3, as
+        FR-034 corrects it). With a5 > 0, q(y) = y^2 (1 - y)^2 M''(y) = 2 a5 (y (1
+        - y))^2 + a2 (2 y - 1) + a3 / 2 rises through 0 at each mode and falls
+        through 0 at the anti-mode between them. q' = 4 a5 y (1 - y) (1 - 2 y) + 2
+        a2 is negative only above 1/2, where it falls up to 0.7887 and rises after.
+        So q turns down at or below 0.7887 and up again at or above it, with the
+        first mode before the one turn and the second after the other. Mirroring
+        gives the case a5 < 0.
+        """
+        a = np.asarray(a)
+        modes, _ = _report_modes_and_anti_modes(a)
+        message = f"coefficients={a.tolist()}, modes={modes.tolist()}"
+        self.assertLen(modes, 2, message)
+        low, high = BIMODAL_SEPARATING_POINTS
+        event(f"a5 > 0: {a[4] > 0}")
+        separating_point = high if a[4] > 0 else low
+        self.assertLess(modes.min(), separating_point, message)
+        self.assertGreater(modes.max(), separating_point, message)
 
 
 if __name__ == "__main__":
