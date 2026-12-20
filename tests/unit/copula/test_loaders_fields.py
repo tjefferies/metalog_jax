@@ -14,7 +14,9 @@ model.variable_ids; Empirical beta.num_rows, ranks, row_stream_id; Student-t
 
 These rules were already checked on load when the tests were written, so the
 tests pass before the loaders' stricter validation and guard the rules as the
-checks move ahead of the certificate. Each case is also loaded with a
+checks move ahead of the certificate. One rule was added later: a row stream
+ID above 2**31 - 1, the largest ID a stream's draws are documented for, which
+a load accepted until then (FR-013, a value out of range). Each case is also loaded with a
 marginal the certificate rejects: the file is still the invalid-file error,
 since the infeasibility error is raised only for a file that passes every
 other check (FR-012a).
@@ -32,6 +34,9 @@ _UNKNOWN_MODE = 7
 _UNKNOWN_DF_METHOD = 99
 # A rank between two multiples of 1/2
 _OFF_LATTICE_RANK = 1.25
+# The largest stream ID a stream's draws are documented for, and one above it
+_LARGEST_STREAM_ID = 2**31 - 1
+_ABOVE_STREAM_RANGE = 2**31
 # Coefficients of a 5-term metalog whose quantile function decreases, which the
 # feasibility certificate rejects
 _INFEASIBLE_COEFFICIENTS = (0.0, -1.0, 0.0, 0.0, 0.0)
@@ -166,6 +171,10 @@ _JOINT_RULES = {
         (CopulaFamily.EMPIRICAL_BETA,),
         _row_stream_id_of_a_variable,
     ),
+    "row_stream_id_above_the_stream_range": (
+        (CopulaFamily.EMPIRICAL_BETA,),
+        _setting_parameter("row_stream_id", _ABOVE_STREAM_RANGE),
+    ),
     "asymmetric_correlation": ((CopulaFamily.STUDENT_T,), _asymmetric_correlation),
     "diagonal_other_than_one": ((CopulaFamily.STUDENT_T,), _diagonal_other_than_one),
     "not_positive_definite": ((CopulaFamily.STUDENT_T,), _not_positive_definite),
@@ -238,6 +247,24 @@ class JointModelFieldsTest(parameterized.TestCase):
         saved_metalogs.assert_invalid_file_error(
             self, saved_models.LOADERS[kind].loads, text
         )
+
+
+class RowStreamRangeTest(parameterized.TestCase):
+    """The largest stream ID, the end of the range a file may hold, loads."""
+
+    @parameterized.named_parameters(
+        saved_metalogs.named_cases(kind=tuple(saved_models.LOADERS))
+    )
+    def test_the_largest_stream_id_loads(self, kind):
+        """A row stream ID of 2**31 - 1 loads, and the model holds it."""
+        text = _joint_edited_text(
+            CopulaFamily.EMPIRICAL_BETA,
+            kind,
+            _setting_parameter("row_stream_id", _LARGEST_STREAM_ID),
+        )
+        loaded = saved_models.LOADERS[kind].loads(text)
+        joint = loaded if kind == "joint" else loaded.parent
+        self.assertEqual(int(joint.row_stream_id), _LARGEST_STREAM_ID)
 
 
 class ScenarioFieldsTest(parameterized.TestCase):

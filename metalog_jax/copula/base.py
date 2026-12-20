@@ -383,7 +383,7 @@ def _jax_stream_draws(
 
     Args:
         prng_params: The jax.random parameters. The seed is a leaf.
-        stream_ids: The (k,) integer stream IDs, each in [0, 2**31 - 1].
+        stream_ids: The (k,) integer stream IDs, each in [0, ``_StreamIds.MAX``].
         size: The number of draws per stream. Static.
 
     Returns:
@@ -445,7 +445,7 @@ def _stream_uniforms(
 
     Args:
         prng_params: The PRNG parameters, jax.random or HDR.
-        stream_ids: The (k,) integer stream IDs, each in [0, 2**31 - 1].
+        stream_ids: The (k,) integer stream IDs, each in [0, ``_StreamIds.MAX``].
         size: The number of draws per stream. Static.
         max_draws: The most draws allowed, ``rv_params.max_draws``. Static.
 

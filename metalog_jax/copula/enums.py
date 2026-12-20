@@ -12,8 +12,8 @@ The private tuning Enums hold every numerical setting of the copula code: block
 sizes, iteration counts, grids, floors and clamps. Each is ``@unique``, so two
 members with equal values can't become aliases of each other, and is read
 through ``.value``. Their values may change between releases, because saved
-files don't depend on them, except for the two floors in ``_Floors`` that load
-checks saved files against.
+files don't depend on them, except for the two floors in ``_Floors`` and the
+largest stream ID in ``_StreamIds``, which load checks saved files against.
 
 The plot settings are split over six tuning Enums, one per concern
 (``_PlotPairGrid``, ``_PlotScenarios``, ``_PlotResolution``, ``_PlotSampling``,
@@ -515,6 +515,24 @@ class _Floors(Enum):
 
     EIGENVALUE = 1e-10
     LOG_INTERVAL_PROBABILITY = math.log(1e-300)
+
+
+@unique
+class _StreamIds(Enum):
+    """The range of a stream ID, documented behavior and not a tuning constant.
+
+    A variable ID or a row stream ID names the uniform stream it draws from,
+    and the stream draws, jax.random's and HDR's, are documented for IDs from
+    0 to MAX. Load checks a saved row stream ID against MAX, so it can only go
+    up: lowering it could make a file an earlier release saved fail to load,
+    which is a breaking change.
+
+    Attributes:
+        MAX: The largest stream ID, 2**31 - 1, the largest int32. A saved
+            ``row_stream_id`` above it is refused on load.
+    """
+
+    MAX = 2**31 - 1
 
 
 @unique

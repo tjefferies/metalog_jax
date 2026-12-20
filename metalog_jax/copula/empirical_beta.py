@@ -132,6 +132,7 @@ from metalog_jax.copula.enums import (
     _Blocks,
     _ConditionalPpf,
     _Floors,
+    _StreamIds,
     _UniformClamp,
 )
 from metalog_jax.utils import assert_condition
@@ -220,6 +221,40 @@ def _check_saved_ranks_shape(
     # Every entry is a number now; reading each as a real refuses NaN and the
     # infinities
     return [_saved_reals("ranks", row) for row in ranks]
+
+
+def _saved_row_stream_id(value: object) -> int:
+    """Read a saved row stream ID: an integer no larger than the largest stream ID.
+
+    The row choice draws from the stream of this ID, and a stream's draws are
+    documented for IDs from 0 to ``_StreamIds.MAX``, so a larger ID is a value
+    out of range (FR-013). That it is non-negative and equal to no variable ID
+    is checked later by ``from_ranks``, as a fit checks it.
+
+    Args:
+        value: The parsed ``row_stream_id`` value of a saved file.
+
+    Returns:
+        int: The row stream ID.
+
+    Raises:
+        ValueError: If ``value`` isn't an integer, or is above
+            ``_StreamIds.MAX``.
+
+    Example:
+        >>> _saved_row_stream_id(206)
+        206
+        >>> _saved_row_stream_id(2**31)
+        Traceback (most recent call last):
+            ...
+        ValueError: row_stream_id must be at most 2147483647, got 2147483648
+    """
+    row_stream_id = _saved_whole("row_stream_id", value)
+    if row_stream_id > _StreamIds.MAX.value:
+        raise ValueError(
+            f"row_stream_id must be at most {_StreamIds.MAX.value}, got {row_stream_id}"
+        )
+    return row_stream_id
 
 
 def _validate_ranks(ranks: jax.Array, num_rows: int) -> None:
@@ -2175,7 +2210,8 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         The block must hold exactly ``num_rows``, ``ranks`` and
         ``row_stream_id``: ``num_rows`` a positive integer equal to the number
         of rank rows, compared before the ranks are read; ``ranks`` that many
-        rows of d finite numbers; ``row_stream_id`` an integer. The model is
+        rows of d finite numbers; ``row_stream_id`` an integer no larger than
+        ``_StreamIds.MAX``, the largest stream ID. The model is
         then built through ``from_ranks``, as a fit is, which checks that each
         rank is a multiple of 1/2 from 1 to ``num_rows`` and each column sums
         to n(n + 1)/2, that the row stream ID is non-negative and equal to no
@@ -2195,8 +2231,9 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         Raises:
             ValueError: If the block's keys are wrong, ``num_rows`` isn't a
                 positive integer, ``ranks`` has the wrong shape or a rank isn't
-                a finite number, ``row_stream_id`` isn't an integer, or a rank
-                or the row stream ID fails ``from_ranks``'s checks.
+                a finite number, ``row_stream_id`` isn't an integer or is above
+                ``_StreamIds.MAX``, or a rank or the row stream ID fails
+                ``from_ranks``'s checks.
         """  # noqa: DOC502 -- the helpers and from_ranks raise these
         parameters = _check_json_keys("parameters", parameters, _PARAMETER_KEYS)
         ranks = _check_saved_ranks_shape(
@@ -2206,7 +2243,7 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
             ranks=jnp.asarray(ranks, dtype=jnp.float64),
             marginals=marginals,
             variable_ids=variable_ids,
-            row_stream_id=_saved_whole("row_stream_id", parameters["row_stream_id"]),
+            row_stream_id=_saved_row_stream_id(parameters["row_stream_id"]),
         )
 
     def _copula_logpdf_logits(self, t: jax.Array) -> jax.Array:
