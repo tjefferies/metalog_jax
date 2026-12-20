@@ -2819,17 +2819,20 @@ class MetalogCopula:
         Each value goes to the copula as its marginal's CDF logit, and the
         marginal log densities are added on the logit scale: log f(x) = log
         c(u) + sum_j log f_j(x_j). A point with any coordinate at or outside
-        its marginal's support gives -inf, without raising. The conversions and
-        the kernel run through query tiles of ``_Blocks.QUERY`` points, so
-        working memory doesn't grow with the number of points. A new shape of x
-        compiles anew. The class docstring says how it can be differentiated.
+        its marginal's support gives -inf, without raising. The result reads
+        every coordinate, so a NaN coordinate makes it NaN, even where another
+        coordinate alone would give -inf. No float query raises. The
+        conversions and the kernel run through query tiles of ``_Blocks.QUERY``
+        points, so working memory doesn't grow with the number of points. A new
+        shape of x compiles anew. The class docstring says how it can be
+        differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
 
         Returns:
             jax.Array: The (...) log densities: finite inside the support, -inf
-            outside it, NaN where a value is NaN.
+            outside it, NaN exactly where a coordinate is NaN.
 
         Raises:
             ValueError: If the last axis of x isn't ``dim``.
@@ -2845,14 +2848,16 @@ class MetalogCopula:
     def pdf(self, x: ArrayLike) -> jax.Array:
         """Return the joint density at values x, ``exp(logpdf(x))``.
 
-        Computed tile by tile, as ``logpdf`` is. A new shape of x compiles
-        anew. The class docstring says how it can be differentiated.
+        Computed tile by tile, as ``logpdf`` is, so a NaN coordinate makes it
+        NaN, even where another coordinate alone would give 0. A new shape of x
+        compiles anew. The class docstring says how it can be differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
 
         Returns:
-            jax.Array: The (...) densities, 0 outside the support.
+            jax.Array: The (...) densities, 0 outside the support, NaN exactly
+            where a coordinate is NaN.
 
         Raises:
             ValueError: If the last axis of x isn't ``dim``.
@@ -2868,15 +2873,18 @@ class MetalogCopula:
 
         Each value goes to the copula as its marginal's CDF logit. Below a
         marginal's support its u is 0, so the CDF is 0; above it, u is 1. The
-        conversions and the kernel run through query tiles of
-        ``_Blocks.CDF_QUERY`` points. A new shape of x compiles anew. The class
-        docstring says how it can be differentiated.
+        CDF reads every coordinate, so a NaN coordinate makes it NaN, for every
+        family, even where another coordinate is below its support and alone
+        would make it 0. No float query raises. The conversions and the kernel
+        run through query tiles of ``_Blocks.CDF_QUERY`` points. A new shape of
+        x compiles anew. The class docstring says how it can be differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
 
         Returns:
-            jax.Array: The (...) CDF values, in [0, 1].
+            jax.Array: The (...) CDF values, in [0, 1]; NaN exactly where a
+            coordinate is NaN.
 
         Raises:
             ValueError: If the last axis of x isn't ``dim``.
@@ -2892,14 +2900,16 @@ class MetalogCopula:
 
         u is converted to logits at the edge, so its tail precision is that of
         the u given. A point with a coordinate at or off the edges of (0, 1)
-        gives -inf. Runs through query tiles of ``_Blocks.QUERY`` points. A new
-        shape of u compiles anew.
+        gives -inf, and one with a NaN coordinate NaN, which comes first. Runs
+        through query tiles of ``_Blocks.QUERY`` points. A new shape of u
+        compiles anew.
 
         Args:
             u: The (..., d) uniforms, in (0, 1).
 
         Returns:
-            jax.Array: The (...) copula log densities.
+            jax.Array: The (...) copula log densities; NaN exactly where a
+            uniform is NaN.
 
         Raises:
             ValueError: If the last axis of u isn't ``dim``.
@@ -2918,7 +2928,8 @@ class MetalogCopula:
             u: The (..., d) uniforms, in (0, 1).
 
         Returns:
-            jax.Array: The (...) copula densities, 0 off the open unit cube.
+            jax.Array: The (...) copula densities, 0 off the open unit cube;
+            NaN exactly where a uniform is NaN.
 
         Raises:
             ValueError: If the last axis of u isn't ``dim``.
@@ -2931,14 +2942,17 @@ class MetalogCopula:
         """Return the copula CDF at uniforms u.
 
         A coordinate at 1 (or above) drops out, and a coordinate at 0 (or below)
-        gives 0, as the CDF's definition says. Runs through query tiles of
-        ``_Blocks.CDF_QUERY`` points. A new shape of u compiles anew.
+        gives 0, as the CDF's definition says. A NaN coordinate makes the CDF
+        NaN, for every family, even with another coordinate at 0 or below. Runs
+        through query tiles of ``_Blocks.CDF_QUERY`` points. A new shape of u
+        compiles anew.
 
         Args:
             u: The (..., d) uniforms, in [0, 1].
 
         Returns:
-            jax.Array: The (...) copula CDF values, in [0, 1].
+            jax.Array: The (...) copula CDF values, in [0, 1]; NaN exactly
+            where a uniform is NaN.
 
         Raises:
             ValueError: If the last axis of u isn't ``dim``.
@@ -3722,7 +3736,9 @@ class ConditionalMetalogCopula:
     Around them the base class converts values to logits and back, masks the
     conditioned support, sets the ``EQUAL`` columns (a step at the value in
     ``cdf``, the value itself in ``ppf`` and ``rvs``, ignored in ``logpdf``),
-    and clamps each logit as ``_conditional_clamp`` says.
+    clamps each logit as ``_conditional_clamp`` says, and gives ``ppf`` its
+    one rule at probabilities outside (0, 1), so the families can't differ
+    there.
 
     ``rvs`` uses the model's streams, with jax.random or HDR parameters: each
     non-``EQUAL`` variable draws the stream of its ID, and no sample depends on
@@ -3864,14 +3880,16 @@ class ConditionalMetalogCopula:
         """Return each variable's conditional quantile, as a copula-scale logit.
 
         Every family overrides this kernel. ``ppf`` calls it on one query tile
-        of ``_Blocks.CDF_QUERY`` points at a time, then clamps each column as
-        ``_conditional_clamp`` says, maps it through the marginal's
+        of ``_Blocks.CDF_QUERY`` points at a time, with the probabilities
+        clipped into [0, 1], then clamps each column as ``_conditional_clamp``
+        says, gives every column at a probability outside (0, 1) its value
+        from ``_quantile_range_rule``, maps it through the marginal's
         ``_ppf_logit``, and replaces the ``EQUAL`` columns by their values, so
-        the kernel's ``EQUAL`` columns are ignored. It must work point by
-        point.
+        the kernel's results at 0 and 1 and its ``EQUAL`` columns are ignored.
+        It must work point by point.
 
         Args:
-            p: The (T, d) probabilities.
+            p: The (T, d) probabilities, in [0, 1].
 
         Returns:
             jax.Array: The (T, d) logits of the conditional quantiles.
@@ -4065,11 +4083,13 @@ class ConditionalMetalogCopula:
     def logpdf(self, x: ArrayLike) -> jax.Array:
         """Return the conditional log density of the non-``EQUAL`` variables.
 
-        The ``EQUAL`` columns of x are ignored. The result is finite inside the
-        conditioned support (each non-``EQUAL`` variable inside its marginal's
-        support, and inside its interval when it has one, the upper end
-        included) and -inf outside it, without raising; NaN where a used value
-        is NaN. It is 0 when every variable is ``EQUAL``, and the model's
+        The ``EQUAL`` columns of x are ignored, so a NaN there changes
+        nothing. The result is finite inside the conditioned support (each
+        non-``EQUAL`` variable inside its marginal's support, and inside its
+        interval when it has one, the upper end included) and -inf outside it,
+        without raising for any float query. It is NaN exactly where a
+        non-``EQUAL`` value is NaN, even where another value alone would give
+        -inf. It is 0 when every variable is ``EQUAL``, and the model's
         ``logpdf`` when every one is ``FREE``. Runs through query tiles of
         ``_Blocks.QUERY`` points. A new shape of x compiles anew. The class
         docstring says how it can be differentiated.
@@ -4078,7 +4098,8 @@ class ConditionalMetalogCopula:
             x: The (..., d) values, each column on its variable's scale.
 
         Returns:
-            jax.Array: The (...) conditional log densities.
+            jax.Array: The (...) conditional log densities; NaN exactly where
+            a non-``EQUAL`` value is NaN.
 
         Raises:
             ValueError: If the last axis of x isn't ``dim``.
@@ -4100,7 +4121,8 @@ class ConditionalMetalogCopula:
             x: The (..., d) values; the ``EQUAL`` columns are ignored.
 
         Returns:
-            jax.Array: The (...) densities, 0 outside the conditioned support.
+            jax.Array: The (...) densities, 0 outside the conditioned support;
+            NaN exactly where a non-``EQUAL`` value is NaN.
 
         Raises:
             ValueError: If the last axis of x isn't ``dim``.
@@ -4118,15 +4140,18 @@ class ConditionalMetalogCopula:
 
         Column j is variable j's CDF given the conditions: 0 at or below its
         interval or support, 1 at or above it, and a step at the value for an
-        ``EQUAL`` variable (1 from the value up). Runs through query tiles of
-        ``_Blocks.CDF_QUERY`` points. A new shape of x compiles anew. The class
-        docstring says how it can be differentiated.
+        ``EQUAL`` variable (1 from the value up). Column j reads ``x[..., j]``
+        alone, so it is NaN exactly where that value is NaN, and no float query
+        raises. Runs through query tiles of ``_Blocks.CDF_QUERY`` points. A new
+        shape of x compiles anew. The class docstring says how it can be
+        differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
 
         Returns:
-            jax.Array: The (..., d) CDFs, in [0, 1]; NaN where x is NaN.
+            jax.Array: The (..., d) CDFs, in [0, 1]; NaN exactly where x is
+            NaN.
 
         Raises:
             ValueError: If the last axis of x isn't ``dim``.
@@ -4143,16 +4168,34 @@ class ConditionalMetalogCopula:
         """Return each variable's conditional quantile, per dimension.
 
         Column j is variable j's quantile at ``p[..., j]`` given the
-        conditions; an ``EQUAL`` variable returns its value. The copula-scale
-        logit is clamped as ``_conditional_clamp`` says before the marginal's
-        quantile, so the result is finite. Runs through query tiles of
-        ``_Blocks.CDF_QUERY`` points. A new shape of p compiles anew.
+        conditions. One rule holds for every family:
+
+        - an ``EQUAL`` variable returns its value, at any probability, NaN
+          included;
+        - a free variable's quantile at p in (0, 1) has its copula-scale logit
+          clamped as ``_conditional_clamp`` says before the marginal's
+          quantile, so it is finite;
+        - at exactly 0 or 1 it is the lower or upper end of the variable's
+          range under the conditions: for a ``FREE`` variable, the marginal at
+          the copula-scale logit -+logit(1 - ``_UniformClamp.EPS``), its
+          quantile at about 2**-53 or 1 - 2**-53; for an ``INTERVAL`` one, the
+          bound of its interval, through its marginal's CDF logit and back, or
+          where that end is infinite or beyond the support the marginal at the
+          logit -+``_LogitScale.BOUND``;
+        - below 0, above 1 or NaN it is NaN, never an ordinary-looking number.
+
+        XLA reads a subnormal number as 0, so a subnormal probability, negative
+        or not, counts as exactly 0. A single metalog's ``ppf`` is stricter, and raises ``ValueError``
+        outside (0, 1). Runs through query tiles of ``_Blocks.CDF_QUERY``
+        points. A new shape of p compiles anew.
 
         Args:
-            p: The (..., d) probabilities, in (0, 1).
+            p: The (..., d) probabilities, any float; the rule above gives the
+                result outside (0, 1).
 
         Returns:
-            jax.Array: The (..., d) quantiles, column j on variable j's scale.
+            jax.Array: The (..., d) quantiles, column j on variable j's scale;
+            NaN in a free column where p is below 0, above 1 or NaN.
 
         Raises:
             ValueError: If the last axis of p isn't ``dim``.
