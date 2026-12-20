@@ -58,8 +58,8 @@ Functions:
     _conditional_t: The t law of the free variables given the EQUAL ones (private).
     _conditional_marginal_log_densities: Each variable's conditional copula log density (private).
     _reject_intervals: Reject every INTERVAL mode, at condition and at load (private).
-    _check_saved_correlation: Check a saved correlation's shape (private).
-    _check_saved_scalars: Check a saved df, df_method and projected's types (private).
+    _check_saved_correlation: Read a saved correlation: d x d finite numbers (private).
+    _check_saved_scalars: Read a saved df, df_method and projected by kind (private).
 
 See Also:
     metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
@@ -99,9 +99,11 @@ from jax.typing import ArrayLike
 from metalog_jax.base.core import (
     MetalogBase,
     _check_json_keys,
-    _is_number,
-    _is_whole,
     _LogitScale,
+    _saved_bool,
+    _saved_real,
+    _saved_reals,
+    _saved_whole,
 )
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula._special import (
@@ -873,69 +875,80 @@ def _reject_intervals(modes: jax.Array) -> None:
     _assert_columns(modes != ConditionMode.INTERVAL.value, _INTERVAL_UNSUPPORTED)
 
 
-def _check_saved_correlation(correlation: object, dim: int) -> None:
-    """Check that a saved correlation is ``dim`` lists of ``dim`` numbers.
+def _check_saved_correlation(correlation: object, dim: int) -> list[list[float]]:
+    """Check that a saved correlation is ``dim`` lists of ``dim`` finite numbers.
 
     ``loads`` runs this before ``jnp.asarray``, so a ragged, short or long
     matrix raises a clear ``ValueError`` and never becomes an array of the
-    wrong shape. The values are checked later by ``_is_valid_correlation``.
+    wrong shape, and each entry is a real-number field (FR-013). That the
+    matrix is symmetric, with a unit diagonal and positive definite, is
+    checked later by ``_is_valid_correlation``.
 
     Args:
         correlation: The parsed ``correlation`` value of a saved file.
         dim: The number of variables d, from the file's marginals.
 
+    Returns:
+        list[list[float]]: The correlation, as floats.
+
     Raises:
         ValueError: If ``correlation`` isn't a list of ``dim`` lists of ``dim``
-            numbers each.
+            entries each, or an entry isn't a finite number.
 
     Example:
-        >>> _check_saved_correlation([[1.0, 0.5], [0.5, 1.0]], 2)  # No error
+        >>> _check_saved_correlation([[1, 0.5], [0.5, 1.0]], 2)
+        [[1.0, 0.5], [0.5, 1.0]]
         >>> _check_saved_correlation([[1.0, 0.5], [0.5]], 2)
         Traceback (most recent call last):
             ...
         ValueError: correlation must be d = 2 lists of d = 2 numbers each
     """
-    rows_ok = isinstance(correlation, list) and len(correlation) == dim
-    if not rows_ok or not all(
-        isinstance(row, list)
-        and len(row) == dim
-        and all(_is_number(value) for value in row)
-        for row in correlation
+    if not (
+        isinstance(correlation, list)
+        and len(correlation) == dim
+        and all(isinstance(row, list) and len(row) == dim for row in correlation)
     ):
         raise ValueError(
             f"correlation must be d = {dim} lists of d = {dim} numbers each"
         )
+    return [_saved_reals("correlation", row) for row in correlation]
 
 
-def _check_saved_scalars(df: object, df_method: object, projected: object) -> None:
-    """Check the types of a saved ``df``, ``df_method`` and ``projected``.
+def _check_saved_scalars(
+    df: object, df_method: object, projected: object
+) -> tuple[float, DegreesOfFreedomMethod, bool]:
+    """Read a saved ``df``, ``df_method`` and ``projected`` by their kinds.
 
-    Only the JSON types are checked here: ``df`` a number, ``df_method`` an
-    integer (``true`` and ``false`` are neither) and ``projected`` a bool. The
-    values are checked later: ``df_method`` by ``DegreesOfFreedomMethod``, and
-    ``df`` through ``assert_condition`` by the loader and ``from_correlation``.
+    ``df`` is a real-number field, so a finite number (FR-013); that it is
+    above 0 is checked by ``from_correlation``. ``df_method`` is a JSON
+    integer and a ``DegreesOfFreedomMethod`` value, and ``projected`` is true
+    or false, never 0 or 1 (FR-012b).
 
     Args:
         df: The parsed ``df`` value of a saved file.
         df_method: The parsed ``df_method`` value.
         projected: The parsed ``projected`` value.
 
+    Returns:
+        tuple[float, DegreesOfFreedomMethod, bool]: The three values.
+
     Raises:
-        ValueError: If a value doesn't have its JSON type.
+        ValueError: If a value isn't of its kind, or ``df_method`` isn't a
+            ``DegreesOfFreedomMethod`` value.
 
     Example:
-        >>> _check_saved_scalars(4.0, 0, False)  # No error
+        >>> _check_saved_scalars(4, 0, False)
+        (4.0, <DegreesOfFreedomMethod.FIXED: 0>, False)
         >>> _check_saved_scalars(4.0, 0, 0)
         Traceback (most recent call last):
             ...
         ValueError: projected must be true or false, got 0
-    """
-    if not _is_number(df):
-        raise ValueError(f"df must be a number, got {df!r}")
-    if not _is_whole(df_method):
-        raise ValueError(f"df_method must be an integer, got {df_method!r}")
-    if not isinstance(projected, bool):
-        raise ValueError(f"projected must be true or false, got {projected!r}")
+    """  # noqa: DOC502 -- the helpers and from_value raise it
+    return (
+        _saved_real("df", df),
+        DegreesOfFreedomMethod.from_value(_saved_whole("df_method", df_method)),
+        _saved_bool("projected", projected),
+    )
 
 
 def _limits_from_logits(df: jax.Array, t: jax.Array) -> jax.Array:
@@ -1342,27 +1355,24 @@ class StudentTMetalogCopula(MetalogCopula):
             True
         """  # noqa: DOC502 -- the helpers and assert_condition raise these
         parameters = _check_json_keys("parameters", parameters, _PARAMETER_KEYS)
-        _check_saved_correlation(parameters["correlation"], len(marginals))
-        df = parameters["df"]
-        _check_saved_scalars(df, parameters["df_method"], parameters["projected"])
-        correlation = jnp.asarray(parameters["correlation"], dtype=jnp.float64)
+        correlation = jnp.asarray(
+            _check_saved_correlation(parameters["correlation"], len(marginals)),
+            dtype=jnp.float64,
+        )
+        df, df_method, projected = _check_saved_scalars(
+            parameters["df"], parameters["df_method"], parameters["projected"]
+        )
         assert_condition(
             _is_valid_correlation(correlation),
             _INVALID_CORRELATION,
             _Floors.EIGENVALUE.value,
             error=ValueError,
         )
-        assert_condition(
-            jnp.isfinite(jnp.asarray(df, dtype=jnp.float64)),
-            "df must be finite, got {}",
-            df,
-            error=ValueError,
-        )
         return cls.from_correlation(
             correlation=correlation,
             df=df,
-            df_method=DegreesOfFreedomMethod.from_value(parameters["df_method"]),
-            projected=parameters["projected"],
+            df_method=df_method,
+            projected=projected,
             marginals=marginals,
             variable_ids=variable_ids,
         )
