@@ -19,6 +19,8 @@ import math
 
 from absl.testing import absltest, parameterized
 
+from metalog_jax.feasibility.engine import TermOrder
+from metalog_jax.metalog import Metalog
 from tests.unit.base import saved_metalogs
 
 # Values a real-number field refuses, by label: the non-finite numbers, which a
@@ -210,6 +212,18 @@ class WholeFieldTest(parameterized.TestCase):
         saved_metalogs.assert_invalid_file_error(
             self, saved_metalogs.METALOG_LOADERS[loader].loads, text
         )
+
+    def test_a_stated_2016_term_order_is_refused(self):
+        """A file that states the order its missing term_order means is refused.
+
+        ``dumps`` writes ``term_order`` only for the Metalog 2.0 order, so such
+        a file would load and save again without the field (SC-004).
+        """
+        text = saved_metalogs.edited_text(
+            saved_metalogs.saved_text("metalog"),
+            _setting(("metalog_params", "term_order"), TermOrder.KEELIN_2016.value),
+        )
+        saved_metalogs.assert_invalid_file_error(self, Metalog.loads, text)
 
 
 class ObjectTest(parameterized.TestCase):

@@ -26,6 +26,7 @@ See Also:
 import json
 import math
 from collections import Counter
+from collections.abc import Callable
 from enum import Enum, unique
 from functools import partial
 from pathlib import Path
@@ -53,6 +54,7 @@ from metalog_jax.base.enums import (
     MetalogPlotOptions,
 )
 from metalog_jax.base.parameters import (
+    _UNSAVED_TERM_ORDER,
     MetalogParameters,
     MetalogRandomVariableParameters,
     SPTMetalogParameters,
@@ -374,6 +376,95 @@ def _check_json_keys(where: str, found: object, keys: tuple[str, ...]) -> dict:
             f"{where} expects the keys {list(keys)}, but got {sorted(found)}"
         )
     return found
+
+
+# The top-level fields of a saved metalog, as dumps writes them
+_SAVED_FIELDS = ("a", "metalog_params")
+
+
+def _saved_document(saved: object) -> dict:
+    """Check a parsed metalog file's top level: exactly ``a`` and ``metalog_params``.
+
+    A missing field raises ``KeyError``, as ``loads`` has always documented;
+    every other fault raises the invalid-file error (FR-012).
+
+    Args:
+        saved: The parsed file.
+
+    Returns:
+        dict: ``saved``, once checked.
+
+    Raises:
+        ValueError: If ``saved`` isn't an object, or holds another field.
+        KeyError: If ``a`` or ``metalog_params`` is missing.
+    """
+    if not isinstance(saved, dict):
+        raise ValueError(
+            f"A saved metalog is a JSON object with the keys {list(_SAVED_FIELDS)}, "
+            f"but got {type(saved).__name__}"
+        )
+    unknown = sorted(set(saved) - set(_SAVED_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"A saved metalog holds only the keys {list(_SAVED_FIELDS)}, but got "
+            f"{unknown} too"
+        )
+    for key in _SAVED_FIELDS:
+        if key not in saved:
+            raise KeyError(key)
+    return saved
+
+
+# The kind of each field a saved metalog_params may hold (FR-013). Which keys a
+# file may hold, and which it must, is the parameter class's own check.
+_PARAMETER_KINDS: dict[str, Callable[[str, object], float | int]] = {
+    "boundedness": _saved_whole,
+    "method": _saved_whole,
+    "num_terms": _saved_whole,
+    "term_order": _saved_whole,
+    "lower_bound": _saved_real,
+    "upper_bound": _saved_real,
+    "alpha": _saved_real,
+}
+
+
+def _saved_parameters(saved: object) -> dict:
+    """Check the kind of each field of a saved ``metalog_params``.
+
+    Each known field must be of its kind, so a non-finite or wrongly typed
+    bound is refused even where the boundedness doesn't read it, and an enum
+    value or a term count must be a JSON integer. An unknown field is passed
+    on for the parameter class to refuse, with the message that names the
+    loader for each kind of file. ``term_order`` is written only for an order
+    other than the one a file without it means, so a file that states that
+    order is refused: loading it and saving it again would drop the field.
+
+    Args:
+        saved: The file's ``metalog_params``, as parsed.
+
+    Returns:
+        dict: The fields, numbers as floats and whole numbers as ints, ready
+            for ``from_dict``.
+
+    Raises:
+        ValueError: If ``saved`` isn't an object, a field isn't of its kind,
+            or ``term_order`` states the order its absence means.
+    """
+    if not isinstance(saved, dict):
+        raise ValueError(
+            f"metalog_params must be a JSON object, got {type(saved).__name__}"
+        )
+    checked = {}
+    for key, value in saved.items():
+        kind = _PARAMETER_KINDS.get(key)
+        checked[key] = kind(f"metalog_params.{key}", value) if kind else value
+    if checked.get("term_order") == _UNSAVED_TERM_ORDER:
+        raise ValueError(
+            f"metalog_params.term_order is {_UNSAVED_TERM_ORDER.value} "
+            f"({_UNSAVED_TERM_ORDER.name}), which a saved file states by leaving "
+            "term_order out"
+        )
+    return checked
 
 
 def _assert_certificate_passed(feasible: chex.Array) -> None:
@@ -1930,58 +2021,58 @@ class MetalogBase:
 
         Raises:
             KeyError: If the JSON has no ``a`` or ``metalog_params``.
-            ValueError: If the text isn't JSON or repeats a field, the
-                parameters were saved by the other metalog class (for example,
-                an SPTMetalog's JSON loaded with Metalog.loads), hold an
-                unknown enum value or a term count outside 2 to 30, or
-                ``a`` isn't a list of as many coefficients as the metalog has
-                terms: ``num_terms``, or 3 for an SPTMetalog.
+            ValueError: If the text isn't JSON; an object holds an unknown or
+                repeated field, or isn't an object; the parameters were saved
+                by the other metalog class (for example, an SPTMetalog's JSON
+                loaded with Metalog.loads), or hold an unknown enum value or a
+                term count outside 2 to 30; a field holds a value of the wrong
+                kind (FR-013), such as a decimal where an integer belongs or
+                text, a boolean, null or a non-finite number where a number
+                belongs, in a field the model reads or not; or ``a`` isn't a
+                flat list of as many numbers as the metalog has terms:
+                ``num_terms``, or 3 for an SPTMetalog.
             checkify.JaxRuntimeError: If the text holds a metalog the feasibility
-                certificate rejects, with CERTIFICATE_FAILED_MESSAGE.
+                certificate rejects, with CERTIFICATE_FAILED_MESSAGE. Only a
+                text that passes every other check reaches the certificate.
         """  # noqa: DOC502
-        input_data = _parse_saved_json(json_string)
-        metalog_params = cls._params_type.from_dict(input_data["metalog_params"])
-        coefficients = input_data["a"]
-        cls._check_coefficient_count(metalog_params, coefficients)
-        metalog = cls(metalog_params=metalog_params, a=jnp.array(coefficients))
+        metalog = cls._from_saved(_parse_saved_json(json_string))
         metalog.assert_certified()
         return metalog
 
     @classmethod
-    def _check_coefficient_count(
-        cls,
-        metalog_params: MetalogParameters | SPTMetalogParameters,
-        coefficients: object,
-    ) -> None:
-        """Check that saved coefficients are a list of one per term.
+    def _from_saved(cls: type[T_MetalogBase], saved: object) -> T_MetalogBase:
+        """Build the metalog a parsed saved file holds, once every field is checked.
 
-        The count is compared before the coefficients become an array or the
-        certificate runs, so a file's stated count never sets how much work a
-        load does (FR-011b). The parameters have already checked that a
-        Metalog's ``num_terms`` is from 2 to 30; an SPTMetalog's file states
-        no count, and its model always has 3 terms.
+        These are steps 2 to 6 of a load, cheapest first: the top-level keys;
+        the parameters' keys, the kind of each of their fields (FR-013), the
+        enum values and the term count; then ``a``, whose length is compared
+        with the term count before any entry is read (FR-011b), and whose
+        entries must be finite numbers. A bound is a finite number whether or
+        not the boundedness reads it, and so is an SPTMetalog's ``alpha``. The
+        metalog returned is not certified: ``loads`` certifies it, and a
+        joint-model loader certifies each marginal once every other check of
+        its file has passed (FR-012a).
 
         Args:
-            metalog_params: The saved parameters, rebuilt.
-            coefficients: The file's ``a``, as parsed.
+            saved: The parsed file: what ``dumps`` wrote, or a marginal's
+                ``model`` in a joint-model file.
+
+        Returns:
+            T_MetalogBase: The metalog, its coefficients a float64 array.
 
         Raises:
-            ValueError: If ``coefficients`` isn't a list of as many entries as
-                the metalog has terms.
-        """
+            KeyError: If the file has no ``a`` or ``metalog_params``.
+            ValueError: If any other check fails.
+        """  # noqa: DOC502 -- the helpers and the parameter class raise them
+        document = _saved_document(saved)
+        metalog_params = cls._params_type.from_dict(
+            _saved_parameters(document["metalog_params"])
+        )
         # A metalog without coefficients is enough to ask how many terms its
         # parameters give it: num_terms reads the parameters, or is fixed
         num_terms = cls(metalog_params=metalog_params, a=None).num_terms
-        if not isinstance(coefficients, list) or len(coefficients) != num_terms:
-            found = (
-                f"{len(coefficients)} entries"
-                if isinstance(coefficients, list)
-                else type(coefficients).__name__
-            )
-            raise ValueError(
-                f"a must be a list of {num_terms} coefficients, one per term, "
-                f"got {found}"
-            )
+        a = _saved_reals("a", document["a"], num_terms)
+        return cls(metalog_params=metalog_params, a=jnp.asarray(a, dtype=jnp.float64))
 
     def q(self, x: chex.Numeric) -> chex.Numeric:
         """Quantile function alias for R metalog package compatibility.
