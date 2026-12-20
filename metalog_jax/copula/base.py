@@ -177,6 +177,8 @@ from metalog_jax.base.core import (
     _jax_uniforms,
     _LogitScale,
     _parse_saved_json,
+    _saved_list,
+    _saved_whole,
 )
 from metalog_jax.base.enums import MetalogBoundedness, MetalogPlotOptions
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
@@ -1424,12 +1426,15 @@ def _load_family(
         type[MetalogCopula]: The family's model class.
 
     Raises:
-        ValueError: If either value isn't one of its enum's, the estimator isn't
-            the family's, or the family's class isn't a subclass of ``base``.
+        ValueError: If either value isn't a JSON integer, or isn't one of its
+            enum's values, the estimator isn't the family's, or the family's
+            class isn't a subclass of ``base``.
         NotImplementedError: If the family has no loader yet.
     """
-    family = CopulaFamily.from_value(family_value)
-    estimator = DependenceEstimator.from_value(estimator_value)
+    family = CopulaFamily.from_value(_saved_whole("family", family_value))
+    estimator = DependenceEstimator.from_value(
+        _saved_whole("estimator", estimator_value)
+    )
     loader = _FAMILY_LOADERS.get(family)
     if loader is None:
         raise NotImplementedError(f"loads doesn't read {family.name} models yet")
@@ -1450,6 +1455,10 @@ def _load_family(
 def _load_variable_ids(saved: object) -> jax.Array:
     """Parse a file's variable IDs and check them as ``fit_copula`` does.
 
+    The IDs are whole numbers, at least ``_MIN_DIM`` of them, one per marginal
+    (the caller compares the marginals with their count), distinct and
+    non-negative (FR-012b).
+
     Args:
         saved: The file's ``variable_ids``.
 
@@ -1457,11 +1466,17 @@ def _load_variable_ids(saved: object) -> jax.Array:
         jax.Array: The (d,) int64 IDs.
 
     Raises:
-        ValueError: If ``saved`` isn't a list of integers, or the IDs fail
-            ``_validate_stream_ids``, with the fit's message.
+        ValueError: If ``saved`` isn't a list of integers, holds fewer than
+            ``_MIN_DIM``, or the IDs fail ``_validate_stream_ids``, with the
+            fit's message.
     """
     if not isinstance(saved, list) or not all(_is_whole(i) for i in saved):
         raise ValueError(f"variable_ids must be a list of integers, got {saved!r}")
+    if len(saved) < _MIN_DIM:
+        raise ValueError(
+            f"variable_ids must hold at least {_MIN_DIM} IDs, one per marginal, "
+            f"got {saved!r}"
+        )
     ids = jnp.asarray(saved, dtype=jnp.int64)
     _validate_stream_ids(ids)
     return ids
@@ -2768,8 +2783,9 @@ MetalogPlotOptions, got 2
            format ``"metalog_jax.copula"``, and the version 1 to 1.
         2. The family and estimator must be enum values, and the estimator the
            family's.
-        3. The variable IDs are checked by ``_validate_stream_ids``, which
-           ``fit_copula`` calls, so a bad ID gives the fit's ``ValueError``.
+        3. The variable IDs, at least two, are checked by
+           ``_validate_stream_ids``, which ``fit_copula`` calls, so a bad ID
+           gives the fit's ``ValueError``; there is one marginal per ID.
         4. Each marginal is rebuilt by ``Metalog.loads`` or ``SPTMetalog.loads``,
            as its type tag says, which certifies it with ``assert_certified``, as
            ``fit_copula`` certifies a supplied marginal.
@@ -2837,9 +2853,10 @@ MetalogPlotOptions, got 2
         _check_format(payload["format"], payload["format_version"])
         model_class = _load_family(payload["family"], payload["estimator"], cls)
         variable_ids = _load_variable_ids(payload["variable_ids"])
-        saved_marginals = payload["marginals"]
-        if not isinstance(saved_marginals, list):
-            raise ValueError(f"marginals must be a list, got {saved_marginals!r}")
+        # One marginal per variable ID, compared before any marginal is read
+        saved_marginals = _saved_list(
+            "marginals", payload["marginals"], len(variable_ids)
+        )
         marginals = tuple(
             _load_marginal(index, entry) for index, entry in enumerate(saved_marginals)
         )
