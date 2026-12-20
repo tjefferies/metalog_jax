@@ -1619,10 +1619,10 @@ class MetalogBase:
 
         Raises:
             KeyError: If the JSON has no ``a`` or ``metalog_params``.
-            ValueError: If the parameters were saved by the other metalog class
-                (for example, an SPTMetalog's JSON loaded with Metalog.load), or
-                hold an unknown enum value.
-            NotFittedError: If the file holds no coefficients.
+            ValueError: If the file fails a check of ``loads``: for example, the
+                parameters were saved by the other metalog class (an
+                SPTMetalog's JSON loaded with Metalog.load), or ``a`` doesn't
+                hold one coefficient per term.
             checkify.JaxRuntimeError: If the file holds a metalog the feasibility
                 certificate rejects.
         """  # noqa: DOC502
@@ -1651,17 +1651,56 @@ class MetalogBase:
         Raises:
             KeyError: If the JSON has no ``a`` or ``metalog_params``.
             ValueError: If the parameters were saved by the other metalog class
-                (for example, an SPTMetalog's JSON loaded with Metalog.loads), or
-                hold an unknown enum value.
-            NotFittedError: If the text holds no coefficients.
+                (for example, an SPTMetalog's JSON loaded with Metalog.loads),
+                hold an unknown enum value or a term count outside 2 to 30, or
+                ``a`` isn't a list of as many coefficients as the metalog has
+                terms: ``num_terms``, or 3 for an SPTMetalog.
             checkify.JaxRuntimeError: If the text holds a metalog the feasibility
                 certificate rejects, with CERTIFICATE_FAILED_MESSAGE.
         """  # noqa: DOC502
         input_data = json.loads(json_string)
         metalog_params = cls._params_type.from_dict(input_data["metalog_params"])
-        metalog = cls(metalog_params=metalog_params, a=jnp.array(input_data["a"]))
+        coefficients = input_data["a"]
+        cls._check_coefficient_count(metalog_params, coefficients)
+        metalog = cls(metalog_params=metalog_params, a=jnp.array(coefficients))
         metalog.assert_certified()
         return metalog
+
+    @classmethod
+    def _check_coefficient_count(
+        cls,
+        metalog_params: MetalogParameters | SPTMetalogParameters,
+        coefficients: object,
+    ) -> None:
+        """Check that saved coefficients are a list of one per term.
+
+        The count is compared before the coefficients become an array or the
+        certificate runs, so a file's stated count never sets how much work a
+        load does (FR-011b). The parameters have already checked that a
+        Metalog's ``num_terms`` is from 2 to 30; an SPTMetalog's file states
+        no count, and its model always has 3 terms.
+
+        Args:
+            metalog_params: The saved parameters, rebuilt.
+            coefficients: The file's ``a``, as parsed.
+
+        Raises:
+            ValueError: If ``coefficients`` isn't a list of as many entries as
+                the metalog has terms.
+        """
+        # A metalog without coefficients is enough to ask how many terms its
+        # parameters give it: num_terms reads the parameters, or is fixed
+        num_terms = cls(metalog_params=metalog_params, a=None).num_terms
+        if not isinstance(coefficients, list) or len(coefficients) != num_terms:
+            found = (
+                f"{len(coefficients)} entries"
+                if isinstance(coefficients, list)
+                else type(coefficients).__name__
+            )
+            raise ValueError(
+                f"a must be a list of {num_terms} coefficients, one per term, "
+                f"got {found}"
+            )
 
     def q(self, x: chex.Numeric) -> chex.Numeric:
         """Quantile function alias for R metalog package compatibility.
