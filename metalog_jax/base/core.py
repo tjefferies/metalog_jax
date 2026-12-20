@@ -85,6 +85,33 @@ T_MetalogBase = TypeVar("T_MetalogBase", bound="MetalogBase")
 # The smallest positive normal float64, the lower end of the uniform draws
 _TINY = float(np.finfo(np.float64).tiny)
 
+# What the infeasibility error says: the error a fit, a load, a joint-model fit
+# and assert_certified raise for a metalog the feasibility certificate rejects
+CERTIFICATE_FAILED_MESSAGE = (
+    "The metalog failed the feasibility certificate: its quantile function "
+    "decreases somewhere in (0, 1), so it isn't a valid distribution. Fit the data "
+    "with MetalogFitMethod.Feasible, which returns the best fit that is valid, or "
+    "use fewer terms."
+)
+
+
+def _assert_certificate_passed(feasible: chex.Array) -> None:
+    """Raise the infeasibility error unless the feasibility certificate passed.
+
+    The check goes through ``checkify``, as ``MetalogBase.assert_fit_valid``
+    does, so it raises on a direct call and under ``jax.vmap``, and under
+    ``jax.jit`` it surfaces through the caller's ``checkify.checkify``.
+
+    Args:
+        feasible: The certificate's verdict, ``check_feasibility(...).feasible``:
+            a scalar boolean.
+
+    Raises:
+        checkify.JaxRuntimeError: If ``feasible`` is false, with
+            CERTIFICATE_FAILED_MESSAGE.
+    """  # noqa: DOC502 -- checkify.check raises it
+    checkify.check(feasible, CERTIFICATE_FAILED_MESSAGE)
+
 
 # The rvs uniform draws are module level: defined inside rvs, each would be a new
 # function on every call, and jax.jit would recompile it every time.
