@@ -171,8 +171,8 @@ from jax.typing import ArrayLike
 from metalog_jax.base.core import (
     MetalogBase,
     _check_json_keys,
+    _finite_real,
     _hdr_uniforms,
-    _is_number,
     _is_whole,
     _jax_uniforms,
     _LogitScale,
@@ -1619,6 +1619,12 @@ def _load_conditions(
 def _load_bounds(where: str, saved: object, infinity: float) -> list[float]:
     """Parse one saved bound list, ``null`` as the given infinity.
 
+    A scenario's bounds are the one place a saved file may hold ``null`` for a
+    number: an open end, or an entry its mode doesn't read, as ``dumps``
+    writes them (FR-013a). Every number is finite, as in every other field: a
+    NaN or infinity token is refused, and so is an integer too large for a
+    float.
+
     Args:
         where: ``"lower"`` or ``"upper"``, for the message.
         saved: The file's list.
@@ -1628,13 +1634,25 @@ def _load_bounds(where: str, saved: object, infinity: float) -> list[float]:
         list[float]: The bounds.
 
     Raises:
-        ValueError: If ``saved`` isn't a list of numbers and nulls.
+        ValueError: If ``saved`` isn't a list of finite numbers and nulls.
+
+    Example:
+        >>> _load_bounds("upper", [1, None], float("inf"))
+        [1.0, inf]
+        >>> _load_bounds("upper", [float("nan"), None], float("inf"))
+        Traceback (most recent call last):
+            ...
+        ValueError: upper must be a list of numbers and nulls, each number finite, ...
     """
-    if not isinstance(saved, list) or not all(
-        value is None or _is_number(value) for value in saved
-    ):
-        raise ValueError(f"{where} must be a list of numbers and nulls, got {saved!r}")
-    return [infinity if value is None else float(value) for value in saved]
+    if isinstance(saved, list):
+        bounds = [infinity if value is None else _finite_real(value) for value in saved]
+        finite = [bound for bound in bounds if bound is not None]
+        if len(finite) == len(saved):
+            return finite
+    raise ValueError(
+        f"{where} must be a list of numbers and nulls, each number finite, "
+        f"got {saved!r}"
+    )
 
 
 @struct.dataclass
