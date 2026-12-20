@@ -2103,9 +2103,13 @@ class MetalogBase:
             path: File path where the JSON file will be written.
 
         Raises:
+            NotFittedError: If the metalog has no coefficients, before the path
+                is touched. Saving doesn't certify the metalog: loading does.
             OSError: If the file can't be written, the operating system's error
                 unchanged, such as ``FileNotFoundError`` for a missing folder.
-        """  # noqa: DOC502 -- _save_text raises it
+        """  # noqa: DOC502 -- the helpers raise them
+        # A metalog that can't be written is refused before the path is touched
+        self._assert_has_coefficients()
         _save_text(path, self.dumps())
 
     def dumps(self) -> str:

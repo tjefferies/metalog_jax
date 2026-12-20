@@ -2941,10 +2941,12 @@ MetalogPlotOptions, got 2
             path: The file to write, UTF-8.
 
         Raises:
-            ValueError: As ``dumps`` does.
+            ValueError: As ``dumps`` does, before the path is touched: for a
+                batched one, for example.
             OSError: If the file can't be written, the operating system's
                 error unchanged.
         """  # noqa: DOC502 -- dumps and _save_text raise them
+        # dumps runs first, so a model it refuses never touches the path
         _save_text(path, self.dumps())
 
     @classmethod
@@ -3763,10 +3765,12 @@ the dependence of its parent model
             path: The file to write, UTF-8.
 
         Raises:
-            ValueError: As ``dumps`` does.
+            ValueError: As ``dumps`` does, before the path is touched: for a
+                batched one, for example.
             OSError: If the file can't be written, the operating system's
                 error unchanged.
         """  # noqa: DOC502 -- dumps and _save_text raise them
+        # dumps runs first, so a model it refuses never touches the path
         _save_text(path, self.dumps())
 
     @classmethod
