@@ -53,6 +53,7 @@ from metalog_jax.grid_search import fit_grid
 from metalog_jax.metalog import (
     THETA_3,
     Metalog,
+    fit,
     fit_spt_metalog,
 )
 from metalog_jax.utils import DEFAULT_Y
@@ -619,6 +620,111 @@ class ModePropertiesTest(parameterized.TestCase):
         separating_point = high if a[4] > 0 else low
         self.assertLess(modes.min(), separating_point, message)
         self.assertGreater(modes.max(), separating_point, message)
+
+
+# P-F11: the Feasible solver keeps y (1 - y) M'(y) at least 1e-6 of the data's
+# spread above 0, so its fit sits that far inside the boundary. The spec allows a
+# relative 1e-3 for it (research.md, R12; the review measured 8e-6). Over 500
+# draws the fit was within 3.5e-5 of the boundary and of the ray's least squares.
+BEST_FEASIBLE_FIT_TOLERANCE = 1e-3
+# The direction in which a1 alone changes: a shift, which feasibility ignores
+SHIFT = (1.0, 0.0, 0.0)
+
+
+def _boundary_ray(side):
+    """The direction of the boundary ray a3 = side THETA_3 a2 (Proposition 6).
+
+    Args:
+        side: 1.0 or -1.0, the sign of a3 on the ray.
+
+    Returns:
+        tuple: A coefficient vector on the ray, with a1 = 0.
+    """
+    return (0.0, 1.0, side * THETA_3)
+
+
+def _boundary_ray_least_squares(basis, x, side):
+    """The least-squares fit among a = (a1, t, side THETA_3 t), with a1 and t free.
+
+    Proposition 7's explicit best feasible fit, as a least-squares problem in two
+    unknowns.
+
+    Args:
+        basis: The 3-term basis at the data's probabilities.
+        x: The data's quantiles.
+        side: 1.0 or -1.0, the sign of a3 on the ray.
+
+    Returns:
+        The 3 coefficients.
+    """
+    directions = np.array([SHIFT, _boundary_ray(side)])
+    (a1, t), *_ = np.linalg.lstsq(basis @ directions.T, x, rcond=None)
+    return a1 * directions[0] + t * directions[1]
+
+
+def _relative_gains(basis, x, a, directions):
+    """How fast the sum of squared errors falls from a along each direction.
+
+    The fall per unit step along d is 2 r . (Y d), for the residual r = x - Y a.
+    It is given as the cosine of the angle between r and Y d, its share of the
+    largest fall a direction could give.
+
+    Args:
+        basis: The basis Y at the data's probabilities.
+        x: The data's quantiles.
+        a: The coefficients to step from.
+        directions: Coefficient vectors, one per row.
+
+    Returns:
+        A cosine per direction: positive where a small step lowers the error.
+    """
+    residual = x - basis @ a
+    steps = basis @ np.asarray(directions).T
+    sizes = np.linalg.norm(residual) * np.linalg.norm(steps, axis=0)
+    return residual @ steps / sizes
+
+
+class BestFeasibleFitPropertiesTest(parameterized.TestCase):
+    """P-F11: the 3-term Feasible fit where the OLS fit is infeasible (Prop. 7)."""
+
+    @FEW
+    @given(inputs=strategies.skewed_three_term_fit_inputs())
+    def test_three_term_feasible_fit_is_optimal_on_the_boundary(self, inputs):
+        """OLS infeasible: the fit is on |a3| = THETA_3 a2 and no feasible fit beats it.
+
+        It is the least-squares fit on the boundary ray on the OLS fit's side.
+        Every feasible alternative is a shift of a1 plus a nonnegative combination
+        of the two rays. So the error falls towards none of them, to first order,
+        when it falls neither along the shift nor along the fit's own ray, in
+        either direction, nor along the other ray.
+        """
+        data, params = inputs
+        x = np.asarray(data.x)
+        basis = strategies.basis(np.asarray(data.y), params.num_terms)
+        ols, *_ = np.linalg.lstsq(basis, x, rcond=None)
+        # The OLS fit is infeasible (P-F2's closed form). With a2 > 0, as increasing
+        # quantiles give, the nearest ray is the one on the side of a3's sign.
+        assume(0 < THETA_3 * ols[1] < abs(ols[2]))
+        side = float(np.sign(ols[2]))
+        event(f"a3 = {side:+.0f} THETA_3 a2")
+        a = np.asarray(fit(data, params).a)
+        message = f"fit={a.tolist()}, OLS={ols.tolist()}"
+        expected = _boundary_ray_least_squares(basis, x, side)
+        # The tolerance is relative to the larger of a2 and a3; a1 is a shift
+        margin = BEST_FEASIBLE_FIT_TOLERANCE * THETA_3 * expected[1]
+        self.assertAlmostEqual(side * a[2], THETA_3 * a[1], delta=margin, msg=message)
+        np.testing.assert_allclose(a, expected, rtol=0, atol=margin, err_msg=message)
+        along_shift, along_ray, to_other_ray = _relative_gains(
+            basis, x, a, [SHIFT, _boundary_ray(side), _boundary_ray(-side)]
+        )
+        # A cosine is already relative, so the same tolerance bounds each gain
+        self.assertAlmostEqual(
+            along_shift, 0, delta=BEST_FEASIBLE_FIT_TOLERANCE, msg=message
+        )
+        self.assertAlmostEqual(
+            along_ray, 0, delta=BEST_FEASIBLE_FIT_TOLERANCE, msg=message
+        )
+        self.assertLessEqual(to_other_ray, BEST_FEASIBLE_FIT_TOLERANCE, message)
 
 
 if __name__ == "__main__":

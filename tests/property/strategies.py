@@ -2007,3 +2007,45 @@ def bimodal_five_term_metalogs(draw):
         num_terms=BIMODAL_NUM_TERMS,
     )
     return Metalog(params, jnp.asarray(a, dtype=jnp.float64))
+
+
+# 3-term Feasible fits whose OLS fit is infeasible (Baucells et al. 2025,
+# Proposition 7). The 3-term OLS fit of a lognormal sample has a3 > THETA_3 a2 in
+# 197 of 200 samples at sigma = 1.25 and in every one from 1.5 up. At 2.5 the
+# sample's spread is still under 41 times the best feasible a2, so the Feasible
+# solver's margin, 1e-6 of the spread, moves its fit by about 4e-5 of a2.
+SKEWED_SAMPLE_SIGMAS = (1.25, 2.5)
+
+
+@st.composite
+def skewed_three_term_fit_inputs(draw):
+    """Unbounded 3-term Feasible fit inputs whose OLS fit is nearly always infeasible.
+
+    A seeded lognormal sample with sigma from SKEWED_SAMPLE_SIGMAS, mirrored in half
+    the draws so that the OLS fit leaves the feasible set on either side (a3 above
+    THETA_3 a2, or below its negative). It is then scaled by a size from
+    A2_SIZE_RANGE and shifted by a value from A1_RANGE, which scales every
+    coefficient of a fit and shifts a1.
+
+    Args:
+        draw: Hypothesis's draw function.
+
+    Returns:
+        tuple: The input data, at the default probabilities, and the parameters.
+    """
+    rng = np.random.default_rng(draw(st.integers(0, 2**32 - 1)))
+    x = rng.lognormal(sigma=draw(st.floats(*SKEWED_SAMPLE_SIGMAS)), size=SAMPLE_SIZE)
+    if draw(st.booleans()):
+        x = -x
+    x = draw(st.floats(*A1_RANGE)) + draw(st.floats(*A2_SIZE_RANGE)) * x
+    params = MetalogParameters(
+        boundedness=MetalogBoundedness.UNBOUNDED,
+        method=MetalogFitMethod.Feasible,
+        lower_bound=0.0,
+        upper_bound=0.0,
+        num_terms=3,
+    )
+    data = MetalogInputData.from_values(
+        jnp.asarray(x), DEFAULT_Y, precomputed_quantiles=False
+    )
+    return data, params
