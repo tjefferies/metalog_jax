@@ -1671,6 +1671,13 @@ class MetalogBase:
         coefficients. A derivative rule may not close over traced values, so it
         is given the metalog's leaves as arguments.
 
+        The rule stays removable, so that the tests can check it changes no
+        value. This method reads ``_cdf_logit_from_leaves`` from the module each
+        time it is traced, and ``_cdf_logit_from_leaves.fun`` is the bisection
+        without the rule: a test that sets the module's name to it, and clears
+        the compiled copies of this module's functions, evaluates cdf, sf,
+        logsf and d with no derivative rule.
+
         Args:
             q: Quantile values, in the coefficients' float dtype.
 

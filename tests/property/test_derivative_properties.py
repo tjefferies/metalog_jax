@@ -36,7 +36,11 @@ from hypothesis import strategies as st
 from jax.experimental import checkify
 
 from metalog_jax import metalog as metalog_module
-from metalog_jax.base import MetalogFitMethod
+from metalog_jax.base import (
+    MetalogBoundedness,
+    MetalogFitMethod,
+    SPTMetalogParameters,
+)
 from metalog_jax.base import core as base_core
 from metalog_jax.feasibility import check_feasibility, get_engine
 from metalog_jax.metalog import fit, fit_spt_metalog
@@ -293,7 +297,8 @@ def _derivative_rules_removed():
     """Evaluate the library with each derivative rule replaced by its function.
 
     Yields:
-        None, inside the context.
+        list[str]: The names of the rules removed inside the context. A caller
+        asserts there is one, or it would compare the library with itself.
     """
     rules = _derivative_rules()
     with contextlib.ExitStack() as patches:
@@ -302,7 +307,7 @@ def _derivative_rules_removed():
         if rules:
             _clear_compiled_functions()
         try:
-            yield
+            yield [name for _, name, _ in rules]
         finally:
             if rules:
                 _clear_compiled_functions()
@@ -652,6 +657,17 @@ def _probabilities():
     return strategies.probabilities(_NUM_VALUES)
 
 
+# A fixed three-quantile metalog, for the test of P-D8's own tool: its 10th, 50th
+# and 90th percentiles
+_TRIPLET = (1.0, 1.6, 2.8)
+_TRIPLET_PARAMS = SPTMetalogParameters(
+    boundedness=MetalogBoundedness.UNBOUNDED,
+    alpha=0.1,
+    lower_bound=0.0,
+    upper_bound=0.0,
+)
+
+
 class MetalogDerivativePropertiesTest(parameterized.TestCase):
     """Derivatives of a metalog's cdf, sf, logsf and density at a value."""
 
@@ -763,10 +779,27 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
         """
         x = jnp.concatenate([_interior_values(m, y), _edge_values(m, distance)])
         expected = {name: f(m, x) for name, f in _METALOG_FUNCTIONS.items()}
-        with _derivative_rules_removed():
+        with _derivative_rules_removed() as removed:
             without = {name: f(m, x) for name, f in _METALOG_FUNCTIONS.items()}
+        self.assertNotEmpty(removed, "no derivative rule was found to remove")
         for name, values in expected.items():
             np.testing.assert_array_equal(values, without[name], err_msg=name)
+
+    def test_cdf_has_no_derivative_with_its_rule_removed(self):
+        """Removing the rule, as P-D8 does, removes the derivative of cdf.
+
+        The derivative in the value is the density with the rule and exactly 0
+        without it, as it was before the rule, so P-D8 compares the library with
+        and without its rule and not with itself.
+        """
+        m = fit_spt_metalog(
+            jnp.asarray(_TRIPLET), _TRIPLET_PARAMS, precomputed_quantiles=True
+        )
+        x = m.ppf(jnp.asarray(0.5))
+        with _derivative_rules_removed():
+            without = jax.grad(m.cdf)(x)
+        self.assertEqual(float(without), 0.0)
+        self.assertGreater(float(jax.grad(m.cdf)(x)), 0.0)
 
     @given(m=_metalogs(), distance=_DISTANCES)
     def test_edge_points_have_their_outcomes(self, m, distance):
