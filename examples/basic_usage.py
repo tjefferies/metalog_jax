@@ -11,6 +11,7 @@ def _():
     import tempfile
     from pathlib import Path
 
+    import jax
     import jax.numpy as jnp
     import numpy as np
     from jax.experimental import checkify
@@ -51,6 +52,7 @@ def _():
         extract_metalog,
         fit,
         fit_grid,
+        jax,
         jnp,
         np,
         t,
@@ -297,6 +299,21 @@ def _(metalog, ppf_1):
 @app.cell
 def _(Metalog):
     print(Metalog.cdf.__doc__)
+    return
+
+
+@app.cell
+def _(jax, jnp, metalog):
+    # differentiate through the CDF: its derivative in the value is the density
+    x = metalog.ppf(jnp.array([0.1, 0.5, 0.9]))
+    jax.vmap(jax.grad(metalog.cdf))(x), metalog.d(x)
+    return (x,)
+
+
+@app.cell
+def _(jax, metalog, x):
+    # and in the coefficients: how the CDF at the 90th percentile moves with each
+    jax.grad(lambda a: metalog.replace(a=a).cdf(x[2]))(metalog.a)
     return
 
 

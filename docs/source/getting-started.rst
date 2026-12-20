@@ -725,6 +725,52 @@ draws ``u``.
 - ``p(q)``: Alias for CDF (R metalog compatibility)
 - ``d(q)``: Alias for density function (R metalog compatibility)
 
+Derivatives
+~~~~~~~~~~~
+
+``cdf`` (and its alias ``p``), ``sf``, ``logsf`` and the density at a value, ``d``,
+can be differentiated with ``jax.grad``, ``jax.jacfwd``, ``jax.jacrev`` and
+``jax.hessian``, for a ``Metalog`` and an ``SPTMetalog`` alike. The derivative of
+``cdf`` in the value is the density:
+
+.. code-block:: python
+
+   import jax
+
+   x = m.ppf(0.9)
+   jax.grad(m.cdf)(x)                                   # the density, m.d(x)
+   jax.grad(lambda a: m.replace(a=a).cdf(x))(m.a)       # in the coefficients
+   jax.hessian(lambda a: m.replace(a=a).cdf(x))(m.a)    # second order
+
+- **With respect to:** the value and the coefficients ``a``. A derivative in a
+  bound isn't promised.
+- **Orders:** first and second, the mixed second derivative in a value and a
+  coefficient included. Second derivatives work as forward over forward and as
+  forward over reverse, which ``jax.hessian`` uses. Other compositions of modes and
+  third or higher orders aren't promised.
+- **Modes:** forward and reverse; the two agree to rounding.
+- **Where:** at every coefficient vector whose quantile function increases
+  everywhere, whether or not it came from a fit, so an optimiser can move the
+  coefficients away from a fit. They hold under ``jax.jit``, for a batch of values
+  and for a batch of models under ``jax.vmap``. At an infeasible coefficient vector
+  they aren't promised.
+- **Outside the support:** below or above the support, exactly on a bound and at an
+  infinite value, ``cdf`` and ``sf`` are constant, so their derivatives in the value
+  and in the coefficients are 0, for an unbounded metalog at an infinite value too.
+  On a bound this is the derivative from outside the support, not the one-sided
+  limit from inside. The derivative of ``d`` or ``logsf`` at such a value, where the
+  density may be 0 and ``logsf`` ``-inf``, isn't promised, but asking for it doesn't
+  raise.
+- **NaN:** at a NaN value the derivatives of ``cdf`` and ``sf`` are NaN. In reverse
+  mode a NaN value makes the coefficient derivatives of every value in its batch
+  NaN, as with any JAX function; ``jax.vmap`` of the derivative of one value keeps
+  the values apart.
+- **Cost:** a derivative runs the bisection once, as the value does, and then
+  evaluates the derivatives of the quantile function at the result. It doesn't
+  differentiate the steps of the bisection, so a first derivative costs little more
+  than the value: for 10,000 values of a 10-term metalog under ``jax.jit``, about a
+  tenth more.
+
 Module Structure
 ----------------
 

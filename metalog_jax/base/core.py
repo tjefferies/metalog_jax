@@ -9,6 +9,7 @@ The MetalogBase class includes:
     - Quantile function (PPF) computation
     - Probability density function (PDF) computation
     - Cumulative distribution function (CDF) computation
+    - Derivatives of the CDF, the survival function and the density at a value
     - Statistical moments (mean, median, variance, std, mode)
     - Random variable sampling (rvs)
     - Serialization/deserialization (save, load, dumps, loads)
@@ -853,11 +854,11 @@ def _cdf_logit_from_leaves_jvp(
 
     At or below the support, at or above it and at an infinite value, t is
     -inf or +inf and constant, and its tangent is 0, for every boundedness
-    type. There dQ/dt is 0 or infinite, and reverse mode would multiply it by
-    the 0 it sends to a branch not taken, which is NaN, so the derivatives of
-    Q are taken at the median, t = 0, where they are finite. Where q is NaN, t
-    is NaN and so is every derivative of Q, which makes the tangent NaN in both
-    modes.
+    type. There dQ/dt is 0 or infinite. Reverse mode sends a cotangent of 0 to
+    the branch not taken and multiplies it by that derivative, and 0 times
+    infinity is NaN, so the derivatives of Q are taken at the median, t = 0,
+    where they are finite. Where q is NaN, t is NaN and so is every derivative
+    of Q, which makes the tangent NaN in both modes.
 
     Args:
         structure: The metalog's tree structure.
@@ -1815,6 +1816,33 @@ class MetalogBase:
         quantile function: bisection on the logit scale finds the y with
         ppf(y) = q, so cdf(ppf(y)) = y to rounding over all of (0, 1).
 
+        ``cdf``, its alias ``p``, ``sf``, ``logsf`` and the density at a value,
+        ``d``, can be differentiated in the value and in the coefficients ``a``,
+        with ``jax.grad``, ``jax.jacfwd``, ``jax.jacrev`` and ``jax.hessian``:
+
+        - The derivative of ``cdf`` in the value is the density, ``d(q)``.
+        - Orders: first and second, the mixed second derivative in a value and
+          a coefficient included. Second derivatives work as forward over
+          forward and as forward over reverse, which ``jax.hessian`` uses.
+          Other compositions of modes and higher orders aren't promised.
+        - Modes: forward and reverse.
+        - Where: at every coefficient vector whose quantile function increases
+          everywhere, fitted or not; under ``jax.jit``; for a batch of values;
+          and for a batch of models under ``jax.vmap``. At an infeasible
+          coefficient vector the derivatives aren't promised.
+        - Outside the support, exactly on a bound and at an infinite value,
+          ``cdf`` and ``sf`` are constant, and their derivatives in the value
+          and in the coefficients are 0, for an unbounded metalog at an
+          infinite value too. On a bound this is the derivative from outside
+          the support, not the one-sided limit from inside. At a NaN value they
+          are NaN. The derivative of ``d`` or ``logsf`` at such a value isn't
+          promised, but asking for it doesn't raise.
+        - A derivative in a bound isn't promised.
+        - Cost: a derivative runs the bisection once, as the value does, and
+          then evaluates the derivatives of the quantile function at the
+          result. It doesn't differentiate the steps of the bisection, so a
+          first derivative costs little more than the value.
+
         Args:
             q: Quantile values at which to evaluate the CDF: a Python or NumPy
                 number, or an array of any shape, including a 0-d array.
@@ -1826,6 +1854,28 @@ class MetalogBase:
         Raises:
             NotFittedError: If the distribution has not been fitted.
             checkify.JaxRuntimeError: If the fit is infeasible.
+
+        Example:
+            >>> import jax
+            >>> import jax.numpy as jnp
+            >>> from metalog_jax.base import MetalogBoundedness, SPTMetalogParameters
+            >>> from metalog_jax.metalog import fit_spt_metalog
+            >>>
+            >>> params = SPTMetalogParameters(
+            ...     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
+            ...     alpha=0.1, lower_bound=0.0, upper_bound=0.0
+            ... )
+            >>> m = fit_spt_metalog(
+            ...     jnp.array([1.0, 1.6, 2.8]), params, precomputed_quantiles=True
+            ... )
+            >>> round(float(m.cdf(1.6)), 6)
+            0.5
+            >>> # The derivative in the value is the density
+            >>> bool(jnp.allclose(jax.grad(m.cdf)(1.6), m.d(1.6)))
+            True
+            >>> # Below the support the cdf is constant
+            >>> float(jax.grad(m.cdf)(-1.0))
+            0.0
         """  # noqa: DOC502
         return jax.nn.sigmoid(self._checked_cdf_logit(q))
 
@@ -1887,6 +1937,10 @@ class MetalogBase:
 
         The survival function is S(x) = 1 - F(x) = P(X > x).
 
+        It can be differentiated in the value and in the coefficients, as
+        ``cdf`` describes: its derivative in the value is minus the density, and
+        0 wherever the survival function is constant.
+
         Args:
             x: Quantile values at which to evaluate the survival function.
 
@@ -1899,6 +1953,11 @@ class MetalogBase:
 
     def logsf(self, x: chex.Numeric) -> chex.Numeric:
         """Compute the natural logarithm of the survival function.
+
+        It can be differentiated in the value and in the coefficients, as
+        ``cdf`` describes. Where the survival function is 0, at or above the
+        support's upper bound, the result is -inf and its derivative isn't
+        promised.
 
         Args:
             x: Quantile values at which to evaluate log(SF).
@@ -2417,7 +2476,8 @@ class MetalogBase:
         """Probability function alias for R metalog package compatibility.
 
         This method provides compatibility with the R metalog package's `pmetalog`
-        function naming convention. Equivalent to cdf().
+        function naming convention. Equivalent to cdf(), its derivatives
+        included.
 
         Args:
             q: Quantile values at which to evaluate the CDF.
@@ -2432,6 +2492,11 @@ class MetalogBase:
 
         This method provides compatibility with the R metalog package's `dmetalog`
         function naming convention. Computes pdf(cdf(q)).
+
+        It can be differentiated in the value and in the coefficients, as
+        ``cdf`` describes. The derivative in the coefficients includes how
+        cdf(q) moves with them. Outside the support, where the density is 0, its
+        derivative isn't promised.
 
         Args:
             q: Quantile values at which to evaluate the density.

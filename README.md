@@ -1144,6 +1144,7 @@ from jax.experimental import checkify
 
 # Automatic differentiation
 gradient = jax.grad(lambda prob: metalog.ppf(prob))(0.5)
+density = jax.grad(metalog.cdf)(10.0)  # d cdf/dx is the density, metalog.d(10.0)
 
 # JIT compilation. Input checks run through checkify inside transforms, so wrap
 # the jitted function and raise any failed check.
@@ -1155,6 +1156,8 @@ err.throw()
 models = jax.tree.map(lambda *leaves: jnp.stack(leaves), metalog, metalog)
 medians = jax.vmap(lambda m: m.ppf(jnp.array([0.5])))(models)
 ```
+
+`cdf`, `sf`, `logsf` and the density at a value, `d`, can be differentiated in the value and in the coefficients, to first and second order, in forward and reverse mode. Outside the support, on a bound and at an infinite value the derivatives of `cdf` and `sf` are 0, and at a NaN value they are NaN. A derivative in a bound isn't promised. A derivative doesn't differentiate the steps of the bisection that `cdf` runs, so a first derivative costs little more than the value.
 
 `boundedness`, `method` and `num_terms` are static fields, so `jax.jit` compiles once for each combination of them, and models stacked for `jax.vmap` must share them. The same goes for `size` and `max_draws` in `MetalogRandomVariableParameters`, so `rvs` also works under both. `MetalogInputData.from_values` works inside transforms too, so you can `vmap` from raw samples through to fitted coefficients.
 
