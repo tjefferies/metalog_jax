@@ -56,6 +56,7 @@ from metalog_jax.base.parameters import (
     SPTMetalogParameters,
 )
 from metalog_jax.feasibility.analysis import (
+    check_feasibility,
     highest_mode,
     mean_and_variance,
     summary_stats,
@@ -516,6 +517,41 @@ class MetalogBase:
         """  # noqa: DOC502
         self._assert_has_coefficients()
         self.pdf(DEFAULT_Y)
+
+    def assert_certified(self) -> None:
+        """Certify the metalog: raise unless it is a valid distribution.
+
+        Runs the full feasibility certificate, ``check_feasibility``, on the
+        coefficients, and then the grid check of ``assert_fitted``. The
+        certificate decides whether the quantile function decreases anywhere in
+        (0, 1), both tails included, which the grid check can miss beyond
+        DEFAULT_Y or between its points. The certificate runs first, so a metalog
+        it rejects raises its error whatever the grid check finds.
+
+        A fit, a load and a joint-model fit call it on the models they return. A
+        metalog built by hand from coefficients, changed by ``replace`` or
+        rebuilt from its flattened form is not certified until this is called or
+        the metalog passes one of those steps; evaluating it runs the grid check
+        alone.
+
+        The method works under ``jax.jit`` and ``jax.vmap`` through
+        ``jax.experimental.checkify``, as ``assert_fitted`` does. The first call
+        for a number of terms and a term order compiles the certificate, and
+        later calls reuse it whatever the coefficients and bounds.
+
+        Raises:
+            NotFittedError: If the distribution has not been fitted (no coefficients).
+            checkify.JaxRuntimeError: If the feasibility certificate rejects the
+                coefficients, with CERTIFICATE_FAILED_MESSAGE; or if the density
+                isn't positive on DEFAULT_Y, as ``assert_fitted`` raises.
+        """  # noqa: DOC502 -- the helpers raise them, the second through checkify
+        self._assert_has_coefficients()
+        engine = get_engine(int(self.num_terms), self.term_order)
+        # check_feasibility is called as it is, not inside a larger jitted
+        # function, so that every caller shares its one compilation per engine
+        report = check_feasibility(engine, jnp.asarray(self.a, jnp.float64))
+        _assert_certificate_passed(report.feasible)
+        self.assert_fitted()
 
     @staticmethod
     def assert_fit_valid(m: chex.Numeric) -> None:
