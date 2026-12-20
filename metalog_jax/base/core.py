@@ -1251,6 +1251,26 @@ class MetalogBase:
         )
 
     @staticmethod
+    def _assert_density_not_negative(m: chex.Numeric) -> None:
+        """Validate that density values are not negative or NaN, as ``d`` needs.
+
+        ``assert_fit_valid`` without its rejection of 0: far in a tail a
+        feasible metalog's density can underflow to 0.
+
+        Args:
+            m: Array of density values to validate. All elements must be >= 0.
+
+        Raises:
+            checkify.JaxRuntimeError: If any density value is negative or NaN,
+                indicating an infeasible metalog fit.
+        """  # noqa: DOC502 -- checkify.check raises it once the caller functionalizes it
+        checkify.check(
+            jnp.all(m >= 0),
+            "Metalog PDF returned a negative value! "
+            "This is a theoretically invalid PDF.",
+        )
+
+    @staticmethod
     @jax.jit
     def strictly_lower_bound_quantile_transform(
         x: chex.Numeric, lower_bound: chex.Scalar
@@ -1623,6 +1643,20 @@ class MetalogBase:
         assert_float_array(x)
         assert_probability_range(x)
         self._assert_has_coefficients()
+        m = self._unchecked_pdf(x)
+        self.assert_fit_valid(m=m)
+        return m
+
+    def _unchecked_pdf(self, x: chex.Numeric) -> chex.Numeric:
+        """Compute ``pdf`` without checking its argument or its values.
+
+        Args:
+            x: Probability values in (0, 1) at which to evaluate the PDF.
+
+        Returns:
+            chex.Numeric: Probability density values, with the shape of x; 0
+            where the density underflows.
+        """
         # Evaluate the basis in the coefficients' precision: float32 rounding of
         # log(y / (1 - y)) times large coefficients can flip the sign of a small but
         # positive density (e.g. float32 probabilities with a float64 fit).
@@ -1639,7 +1673,6 @@ class MetalogBase:
                 m = (m * (1 + jnp.exp(M)) ** 2) / (
                     (self.upper_bound - self.lower_bound) * jnp.exp(M)
                 )
-        self.assert_fit_valid(m=m)
         return m
 
     def _logit_parts(self) -> tuple[Engine, chex.Array, chex.Array]:
@@ -2523,10 +2556,16 @@ class MetalogBase:
 
         Returns:
             chex.Numeric: Probability density values; 0 outside the support,
-            where the CDF is 0 or 1, and NaN where q is NaN.
+            where the CDF is 0 or 1, and NaN where q is NaN. Far in a tail the
+            density can underflow where the CDF is still inside (0, 1), and
+            there it is 0 or the subnormal number it rounds to.
         """
         y = self.cdf(q)
         inside = (y > 0) & (y < 1)
+        density = self._unchecked_pdf(jnp.where(inside, y, 0.5))
+        # cdf has checked the fit. pdf's own check would also reject a density
+        # that underflows to 0, so only a negative or NaN one is rejected here.
+        self._assert_density_not_negative(density)
         # y itself where it is NaN, so that the NaN and its tangent pass through
         outside = jnp.where(jnp.isnan(y), y, 0.0)
-        return jnp.where(inside, self.pdf(jnp.where(inside, y, 0.5)), outside)
+        return jnp.where(inside, density, outside)
