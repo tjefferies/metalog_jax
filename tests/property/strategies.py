@@ -7,7 +7,10 @@ a compilation.
 """
 # Copyright: Travis Jefferies 2026
 
+import copy
 import functools
+import json
+import math
 import operator
 import re
 from itertools import pairwise
@@ -49,6 +52,8 @@ from metalog_jax.utils import (
     HDRPRNGParameters,
     JaxUniformDistributionParameters,
 )
+from tests.unit.base import saved_metalogs
+from tests.unit.copula import saved_models
 
 BOUNDEDNESS = tuple(MetalogBoundedness)
 FIT_METHODS = (MetalogFitMethod.Feasible, MetalogFitMethod.OLS, MetalogFitMethod.Lasso)
@@ -1492,3 +1497,279 @@ def copula_marginal_entries(draw, dim=None, dependence=None):
         kinds=tuple(kinds),
         heavy_tailed=heavy_tailed,
     )
+
+
+# Saved-file mutations (data-model.md, Generated input families, "Saved-file
+# mutations"; research.md R13): a valid saved file changed by one operation of
+# FR-041. The files are one saved model per loader, and for the joint-model and
+# scenario loaders one per family: tests/unit/base/saved_metalogs.py and
+# tests/unit/copula/saved_models.py fit them once per process. The mutations
+# test the file's structure, not the model in it, so they don't vary term order
+# or boundedness (FR-047a).
+SAVED_FILE_LOADERS = dict(saved_metalogs.METALOG_LOADERS) | {
+    f"{kind}_{family.name.lower()}": loader
+    for kind, loader in saved_models.LOADERS.items()
+    for family in saved_models.FAMILIES
+}
+_SAVED_FILE_TEXTS = {
+    name: functools.partial(saved_metalogs.saved_text, name)
+    for name in saved_metalogs.METALOG_LOADERS
+} | {
+    f"{kind}_{family.name.lower()}": functools.partial(
+        saved_models.saved_text, family, kind
+    )
+    for kind in saved_models.LOADERS
+    for family in saved_models.FAMILIES
+}
+MUTATION_OPERATIONS = (
+    "delete",
+    "add_key",
+    "repeat_key",
+    "replace",
+    "lengthen",
+    "shorten",
+    "change_count",
+    "truncate",
+)
+# Values of another kind (FR-041): null, a string, a boolean, a nested list, an
+# object, the non-finite numbers, a very large integer and a negative number. A
+# whole number is also replaced by the decimal equal to it.
+OTHER_KIND_VALUES = (
+    None,
+    "text",
+    True,
+    False,
+    [[0.5]],
+    {"unknown": 1},
+    math.nan,
+    math.inf,
+    -math.inf,
+    10**30,
+    -1,
+)
+# Counts a whole number is changed to, besides one less and one more: the edges
+# of the 2-to-30 term limit, and the counts that hung or ended the process
+# before the limit existed
+COUNT_VALUES = (-1, 0, 1, 2, 30, 31, 2000, 4000, 10**30)
+UNKNOWN_FIELD = "unknown_field"
+UNKNOWN_FIELD_VALUES = (0, None, "text")
+# A key no saved file holds; a repeated field is written in its place, since a
+# parsed document can't hold one key twice
+_REPEAT_MARKER = "repeated field marker"
+
+
+@functools.cache
+def saved_file_text(name):
+    """The valid saved file a mutation starts from.
+
+    Args:
+        name: A key of SAVED_FILE_LOADERS.
+
+    Returns:
+        str: The text the model's ``dumps`` wrote.
+    """
+    return _SAVED_FILE_TEXTS[name]()
+
+
+def _is_whole(value):
+    """Whether a parsed JSON value is an integer; true and false aren't."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _child_keys(node):
+    """The keys of a parsed object, the indices of a list, or none."""
+    if isinstance(node, dict):
+        return list(node)
+    if isinstance(node, list):
+        return list(range(len(node)))
+    return []
+
+
+def _node_at(document, path):
+    """The value a path of keys and indices leads to in a parsed document."""
+    for key in path:
+        document = document[key]
+    return document
+
+
+# Where each operation can apply, given the value and the object or list that
+# holds it (None for the whole document). Truncation applies to the text.
+_ELIGIBLE = {
+    "delete": lambda node, parent: parent is not None,
+    "add_key": lambda node, parent: isinstance(node, dict),
+    "repeat_key": lambda node, parent: isinstance(parent, dict),
+    "replace": lambda node, parent: True,
+    "lengthen": lambda node, parent: isinstance(node, list) and bool(node),
+    "shorten": lambda node, parent: isinstance(node, list) and bool(node),
+    "change_count": lambda node, parent: _is_whole(node),
+}
+
+
+def _holds_eligible(node, parent, eligible):
+    """Whether the value, or any value inside it, is one eligible applies to."""
+    return eligible(node, parent) or any(
+        _holds_eligible(node[key], node, eligible) for key in _child_keys(node)
+    )
+
+
+@st.composite
+def _mutation_paths(draw, document, eligible):
+    """A path to a value an operation applies to, drawn one level at a time.
+
+    At each level the path stops at the value, if the operation applies to it,
+    or goes on into one of its children that holds such a value, each choice
+    drawn alike. A long list, such as the ranks, counts as one choice per level,
+    so the paths don't crowd into it.
+
+    Args:
+        draw: Hypothesis's draw function.
+        document: The parsed saved file.
+        eligible: The operation's test of a value and the value that holds it.
+
+    Returns:
+        tuple: The keys and indices from the document to the value.
+    """
+    path, node, parent = (), document, None
+    while True:
+        options = [None] if eligible(node, parent) else []
+        options += [
+            key
+            for key in _child_keys(node)
+            if _holds_eligible(node[key], node, eligible)
+        ]
+        key = draw(st.sampled_from(options))
+        if key is None:
+            return path
+        path, node, parent = (*path, key), node[key], node
+
+
+# The value each operation draws, given the value at the path
+_MUTATION_VALUES = {
+    "delete": lambda node: st.none(),
+    "add_key": lambda node: st.sampled_from(UNKNOWN_FIELD_VALUES),
+    "repeat_key": lambda node: st.sampled_from((node, *OTHER_KIND_VALUES)),
+    "replace": lambda node: st.sampled_from(
+        OTHER_KIND_VALUES + ((float(node),) if _is_whole(node) else ())
+    ),
+    "lengthen": lambda node: st.none(),
+    "shorten": lambda node: st.none(),
+    "change_count": lambda node: st.sampled_from((*COUNT_VALUES, node - 1, node + 1)),
+}
+
+
+def _delete(document, path, value):
+    """Remove the field or list entry at the path."""
+    del value
+    del _node_at(document, path[:-1])[path[-1]]
+    return document
+
+
+def _add_unknown_field(document, path, value):
+    """Add UNKNOWN_FIELD with the value to the object at the path."""
+    _node_at(document, path)[UNKNOWN_FIELD] = copy.deepcopy(value)
+    return document
+
+
+def _replace(document, path, value):
+    """Put the value in place of the one at the path, or of the whole document."""
+    if not path:
+        return copy.deepcopy(value)
+    _node_at(document, path[:-1])[path[-1]] = copy.deepcopy(value)
+    return document
+
+
+def _lengthen(document, path, value):
+    """Append a copy of the last entry to the list at the path."""
+    del value
+    entries = _node_at(document, path)
+    entries.append(copy.deepcopy(entries[-1]))
+    return document
+
+
+def _shorten(document, path, value):
+    """Remove the last entry of the list at the path."""
+    del value
+    _node_at(document, path).pop()
+    return document
+
+
+_APPLY = {
+    "delete": _delete,
+    "add_key": _add_unknown_field,
+    "replace": _replace,
+    "change_count": _replace,
+    "lengthen": _lengthen,
+    "shorten": _shorten,
+}
+
+
+class SavedFileMutation(NamedTuple):
+    """One draw of saved_file_mutations(): a saved file and one change to it.
+
+    Attributes:
+        name: The saved file, a key of SAVED_FILE_LOADERS.
+        operation: One of MUTATION_OPERATIONS.
+        path: The keys and indices from the parsed file to the value changed:
+            the field or entry deleted, repeated, replaced or changed; the
+            object given an unknown field; the list lengthened or shortened.
+            Empty for the whole document, and for a truncation.
+        value: The replacement, the changed count, the unknown field's value or
+            the repeated field's value; for a truncation, the number of
+            characters kept; None for the other operations.
+    """
+
+    name: str
+    operation: str
+    path: tuple
+    value: object
+
+    def apply(self, text):
+        """The text changed by this mutation.
+
+        Args:
+            text: The saved file's text, saved_file_text(self.name).
+
+        Returns:
+            str: The mutated text. A repeated field is written into the text
+                itself, and NaN and the infinities as JSON's extended tokens.
+        """
+        if self.operation == "truncate":
+            return text[: self.value]
+        document = json.loads(text)
+        if self.operation == "repeat_key":
+            parent = _node_at(document, self.path[:-1])
+            parent[_REPEAT_MARKER] = copy.deepcopy(self.value)
+            return json.dumps(document).replace(
+                json.dumps(_REPEAT_MARKER), json.dumps(self.path[-1]), 1
+            )
+        mutated = _APPLY[self.operation](document, self.path, self.value)
+        return json.dumps(mutated)
+
+
+@st.composite
+def saved_file_mutations(draw, names=None):
+    """A valid saved file and one mutation of FR-041 (FR-047).
+
+    Draws the file from names, then the operation from MUTATION_OPERATIONS,
+    then, for every operation but truncation, a path to a value it applies to
+    (see _mutation_paths) and the value it puts there; a truncation draws the
+    number of characters it keeps, fewer than the text has.
+
+    Args:
+        draw: Hypothesis's draw function.
+        names: The saved files to draw from, keys of SAVED_FILE_LOADERS; None
+            for all of them.
+
+    Returns:
+        SavedFileMutation: The mutation, which apply() makes to the file's text.
+    """
+    name = draw(st.sampled_from(tuple(names or SAVED_FILE_LOADERS)))
+    operation = draw(st.sampled_from(MUTATION_OPERATIONS))
+    text = saved_file_text(name)
+    if operation == "truncate":
+        kept = draw(st.integers(0, len(text) - 1))
+        return SavedFileMutation(name, operation, (), kept)
+    document = json.loads(text)
+    path = draw(_mutation_paths(document, _ELIGIBLE[operation]))
+    value = draw(_MUTATION_VALUES[operation](_node_at(document, path)))
+    return SavedFileMutation(name, operation, path, value)
