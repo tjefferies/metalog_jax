@@ -796,7 +796,7 @@ _LARGE_LOCATION = SPTMetalog(
 # 8.7e-10 below its upper bound of 8. Research R12's first-order step in that
 # bound, 1e-6 of the distance, is 8.7e-16, below half the spacing of the floats
 # at the bound, 1.8e-15, so it rounded to 0 and P-D13's difference was NaN.
-# _bound_steps takes a spacing there.
+# _bound_steps takes two spacings there.
 _NEXT_TO_THE_UPPER_BOUND = SPTMetalog(
     metalog_params=SPTMetalogParameters(
         boundedness=MetalogBoundedness.STRICTLY_UPPER_BOUND,
@@ -1052,18 +1052,20 @@ def _bound_steps(m, x, field, size):
     scale of that distance, as log(x - lower) does, and the distances of the
     values can differ by many orders of magnitude.
 
-    A step is at least one spacing of the floats at the bound: for a value
-    next to the bound, size times the distance can be below half a spacing,
-    which _representable would round to 0 (_NEXT_TO_THE_UPPER_BOUND). P-D13
-    differences at this one step, not at its halves, so one spacing is enough
-    for every move to change the bound; there it is 1.8e-15 against the value's
-    distance of 8.7e-10.
+    A step is at least _HALVINGS[1] spacings of the floats at the bound: for a
+    value next to the bound, size times the distance can be below half a
+    spacing, which _representable would round to 0 (_NEXT_TO_THE_UPPER_BOUND).
+    P-D13 differences at the step and at its half (_first_order_oracle), so
+    this is enough for every move to change the bound; there it is 3.6e-15
+    against the value's distance of 8.7e-10. For a value within a few spacings
+    of the bound, the step isn't small against the distance, or its moves
+    cross the bound, and the oracle's error estimate says so (_resolved).
 
     Returns:
         jax.Array: One step per value.
     """
     bound = getattr(m.metalog_params, field)
-    return jnp.maximum(size * jnp.abs(x - bound), _spacing(bound))
+    return jnp.maximum(size * jnp.abs(x - bound), _HALVINGS[1] * _spacing(bound))
 
 
 def _bound_differences(function, bound, steps):
@@ -1227,7 +1229,9 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
 
         Each bound the boundedness type uses, each function, both modes: a
         derivative JAX returns matches central differences, so it is never 0
-        where they aren't.
+        where they aren't. The differences are extrapolated, and an example
+        they can't resolve, such as one with a value a few spacings from a
+        bound, is rejected (_resolved).
         """
         x = _interior_values(m, y)
         for field, uses in _BOUNDS:
@@ -1240,7 +1244,11 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
                 def in_bound(b, function=function, field=field):
                     return function(_with_bound(m, field, b), x)
 
-                difference = _bound_differences(in_bound, bound, steps)
+                difference = _resolved(
+                    _first_order_oracle(_bound_differences, in_bound, bound, steps),
+                    _FIRST_ORDER,
+                    f"a first derivative in the {field}",
+                )
                 for mode in _Mode:
                     derivative = _jacobian_or_refusal(in_bound, bound, mode)
                     if derivative is not None:
