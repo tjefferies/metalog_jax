@@ -37,6 +37,7 @@ from metalog_jax.copula.enums import (
     CopulaPlotOptions,
     CopulaPlotScale,
 )
+from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import (
     DEFAULT_TERM_ORDER,
     TermOrder,
@@ -2113,4 +2114,64 @@ def tied_copula_datasets(
         term_order=draw(st.sampled_from(TERM_ORDERS)),
         variable_ids=draw(copula_variable_ids(dim)),
         correlation=correlation,
+    )
+
+
+# The marginal mixes the joint-model and scenario properties fit: one model of
+# each dimension in COPULA_DIMS, all four boundedness types at dimension 4 and
+# the two half-bounded ones at dimension 2. A model compiles once per mix of its
+# marginals' static fields, and each mix is compiled for both families and both
+# term orders, so one mix per dimension covers every type while bounding
+# compilation.
+COPULA_BOUNDEDNESS_MIXES = (
+    (MetalogBoundedness.STRICTLY_LOWER_BOUND, MetalogBoundedness.STRICTLY_UPPER_BOUND),
+    BOUNDEDNESS,
+)
+
+
+def copula_mix_datasets(num_rows=None, dims=COPULA_DIMS, *, tied=False):
+    """Copula datasets whose columns follow a mix from COPULA_BOUNDEDNESS_MIXES.
+
+    Args:
+        num_rows: Number of rows, or None to draw from COPULA_SAMPLE_SIZES.
+        dims: The dimensions to draw, each in COPULA_DIMS.
+        tied: Whether to draw tied_copula_datasets() instead of the tie-free
+            copula_datasets().
+
+    Returns:
+        A strategy of CopulaDataset, shrinking towards the first mix.
+    """
+    datasets = tied_copula_datasets if tied else copula_datasets
+    mixes = [mix for mix in COPULA_BOUNDEDNESS_MIXES if len(mix) in dims]
+    return st.sampled_from(mixes).flatmap(
+        lambda mix: datasets(num_rows=num_rows, boundedness=mix)
+    )
+
+
+def fit_copula_submodel(model, data, columns):
+    """Fit model's family to some columns of its data, with model's marginals.
+
+    The submodel's ranks, or its Kendall's tau-b correlations, are those of the
+    same columns, so it is the margin of model on them. A Student-t submodel
+    keeps model's degrees of freedom, because a profile likelihood over fewer
+    columns may choose another.
+
+    Args:
+        model: A fitted copula of data.
+        data: The (n, d) data model was fitted to.
+        columns: The positions of the columns to keep, at least two.
+
+    Returns:
+        MetalogCopula: The fitted submodel, its columns in the given order.
+    """
+    columns = list(columns)
+    options = {}
+    if model.family == CopulaFamily.STUDENT_T:
+        options["df"] = float(model.df)
+    return fit_copula(
+        jnp.asarray(data[:, columns]),
+        [model.marginals[j] for j in columns],
+        np.asarray(model.variable_ids)[columns].tolist(),
+        family=model.family,
+        **options,
     )
