@@ -152,8 +152,8 @@ def with_coefficient_count(count):
     return edit
 
 
-def assert_invalid_file_error(test, loads, text):
-    """Assert that loading refuses the text with the invalid-file error.
+def assert_invalid_file_error(test, load, source):
+    """Assert that loading refuses the source with the invalid-file error.
 
     The invalid-file error is a ``ValueError``. The infeasibility error is one
     too, so it is ruled out: a malformed file is refused by the checks that run
@@ -161,12 +161,29 @@ def assert_invalid_file_error(test, loads, text):
 
     Args:
         test: The running test case.
-        loads: The loader's ``loads``.
-        text: The saved text.
+        load: The loader's ``loads``, or its ``load``.
+        source: The saved text for ``loads``, or the file's path for ``load``.
     """
     with test.assertRaises(ValueError) as caught:
-        loads(text)
+        load(source)
     test.assertNotIsInstance(caught.exception, checkify.JaxRuntimeError)
+
+
+# A byte that never occurs in UTF-8
+NOT_UTF8_BYTE = b"\xff"
+
+
+def not_utf8(text):
+    """A saved text's UTF-8 bytes with a byte that isn't UTF-8 after the first.
+
+    Args:
+        text: A saved text.
+
+    Returns:
+        bytes: The bytes, which don't decode as UTF-8.
+    """
+    data = text.encode("utf-8")
+    return data[:1] + NOT_UTF8_BYTE + data[1:]
 
 
 def _labelled(axis):
