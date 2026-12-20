@@ -778,6 +778,106 @@ def _unbounded_ppf_at_logit(
     return _horner(mu, x) + _horner(s, x) * t
 
 
+@partial(jax.custom_jvp, nondiff_argnums=(0,))
+def _cdf_logit_from_leaves(
+    structure: jax.tree_util.PyTreeDef, q: chex.Numeric, *leaves: chex.Numeric
+) -> chex.Numeric:
+    """Return logit(cdf(q)) of the metalog that structure and leaves describe.
+
+    A feasible metalog's M is non-decreasing in t = logit(y), so bisection over
+    t in [-_LogitScale.BOUND, _LogitScale.BOUND] converges to the t with M(t)
+    equal to q on the unbounded scale. Working with t keeps both tails exact.
+
+    The bisection is a loop of comparisons, which JAX differentiates to zero,
+    so this function has a derivative rule of its own,
+    ``_cdf_logit_from_leaves_jvp``.
+
+    Args:
+        structure: The metalog's tree structure, from ``jax.tree.flatten``.
+        q: Quantile values, in the coefficients' float dtype.
+        *leaves: The metalog's leaves, from ``jax.tree.flatten``: its
+            coefficients and its parameters' traced fields.
+
+    Returns:
+        chex.Numeric: logit(P(X <= q)): -inf at or below the support, +inf at
+        or above it, and NaN where q is NaN.
+    """
+    model = jax.tree.unflatten(structure, leaves)
+    _, mu, s = model._logit_parts()
+    z = model.quantile_transform(
+        q, model.boundedness, model.lower_bound, model.upper_bound
+    )
+
+    def halve(_, bracket):
+        lo, hi = bracket
+        mid = 0.5 * (lo + hi)
+        below = _unbounded_ppf_at_logit(mu, s, mid) < z
+        return jnp.where(below, mid, lo), jnp.where(below, hi, mid)
+
+    bound = _LogitScale.BOUND.value
+    start = (jnp.full_like(z, -bound), jnp.full_like(z, bound))
+    lo, hi = jax.lax.fori_loop(0, _LogitScale.BISECTION_STEPS.value, halve, start)
+    t = jnp.where(jnp.isnan(z), jnp.nan, 0.5 * (lo + hi))
+    t = jnp.where(z == -jnp.inf, -jnp.inf, jnp.where(z == jnp.inf, jnp.inf, t))
+    # Outside the support the transform gives NaN; the CDF is 0 or 1 there
+    if model.boundedness in (
+        MetalogBoundedness.STRICTLY_LOWER_BOUND,
+        MetalogBoundedness.BOUNDED,
+    ):
+        t = jnp.where(q <= model.lower_bound, -jnp.inf, t)
+    if model.boundedness in (
+        MetalogBoundedness.STRICTLY_UPPER_BOUND,
+        MetalogBoundedness.BOUNDED,
+    ):
+        t = jnp.where(q >= model.upper_bound, jnp.inf, t)
+    return t
+
+
+@_cdf_logit_from_leaves.defjvp
+def _cdf_logit_from_leaves_jvp(
+    structure: jax.tree_util.PyTreeDef,
+    primals: tuple[chex.Numeric, ...],
+    tangents: tuple[chex.Numeric, ...],
+) -> tuple[chex.Numeric, chex.Numeric]:
+    """Differentiate ``_cdf_logit_from_leaves`` by the implicit function theorem.
+
+    The result t solves Q(t; leaves) = q, where Q is the quantile function at a
+    logit (``_ppf_logit``). Differentiating that equation gives
+
+        t' = (q' - dQ/dleaves . leaves') / (dQ/dt),
+
+    which needs only derivatives of Q, a smooth function, and none of the
+    bisection. dQ/dt is positive for a feasible metalog. The rule takes t from
+    ``_cdf_logit_from_leaves`` itself, so JAX differentiates the rule again for
+    a second derivative.
+
+    Outside the support t is infinite and constant, and its tangent is 0.
+
+    Args:
+        structure: The metalog's tree structure.
+        primals: The value q, then the metalog's leaves.
+        tangents: Their tangents, in the same order.
+
+    Returns:
+        tuple[chex.Numeric, chex.Numeric]: t and its tangent, with the shape of
+        q.
+    """
+    q, *leaves = primals
+    q_dot, *leaf_dots = tangents
+    t = _cdf_logit_from_leaves(structure, q, *leaves)
+
+    def quantile(at, *own):
+        return jax.tree.unflatten(structure, own)._ppf_logit(at)
+
+    _, slope = jax.jvp(lambda at: quantile(at, *leaves), (t,), (jnp.ones_like(t),))
+    _, moved = jax.jvp(lambda *own: quantile(t, *own), leaves, leaf_dots)
+    # Multiplying by 1 / slope, not dividing by slope, keeps a point's
+    # derivative alone identical to its derivative in a batch. Under jax.jit a
+    # batch of cotangents divided by slope is compiled as this multiplication,
+    # and one cotangent alone as a division, and the two round differently.
+    return t, jnp.where(jnp.isinf(t), 0.0, (q_dot - moved) * (1.0 / slope))
+
+
 @struct.dataclass
 class MetalogBase:
     """Base class for metalog distribution implementations.
@@ -1566,9 +1666,10 @@ class MetalogBase:
     def _cdf_logit(self, q: chex.Numeric) -> chex.Numeric:
         """Return logit(cdf(q)), by inverting the quantile function.
 
-        A feasible metalog's M is non-decreasing in t = logit(y), so bisection over
-        t in [-_LogitScale.BOUND, _LogitScale.BOUND] converges to the t with M(t)
-        equal to q on the unbounded scale. Working with t keeps both tails exact.
+        The inversion is ``_cdf_logit_from_leaves``, a bisection with its own
+        derivative rule, so the result can be differentiated in q and in the
+        coefficients. A derivative rule may not close over traced values, so it
+        is given the metalog's leaves as arguments.
 
         Args:
             q: Quantile values, in the coefficients' float dtype.
@@ -1577,34 +1678,8 @@ class MetalogBase:
             chex.Numeric: logit(P(X <= q)): -inf at or below the support, +inf at
             or above it, and NaN where q is NaN.
         """
-        _, mu, s = self._logit_parts()
-        z = self.quantile_transform(
-            q, self.boundedness, self.lower_bound, self.upper_bound
-        )
-
-        def halve(_, bracket):
-            lo, hi = bracket
-            mid = 0.5 * (lo + hi)
-            below = _unbounded_ppf_at_logit(mu, s, mid) < z
-            return jnp.where(below, mid, lo), jnp.where(below, hi, mid)
-
-        bound = _LogitScale.BOUND.value
-        start = (jnp.full_like(z, -bound), jnp.full_like(z, bound))
-        lo, hi = jax.lax.fori_loop(0, _LogitScale.BISECTION_STEPS.value, halve, start)
-        t = jnp.where(jnp.isnan(z), jnp.nan, 0.5 * (lo + hi))
-        t = jnp.where(z == -jnp.inf, -jnp.inf, jnp.where(z == jnp.inf, jnp.inf, t))
-        # Outside the support the transform gives NaN; the CDF is 0 or 1 there
-        if self.boundedness in (
-            MetalogBoundedness.STRICTLY_LOWER_BOUND,
-            MetalogBoundedness.BOUNDED,
-        ):
-            t = jnp.where(q <= self.lower_bound, -jnp.inf, t)
-        if self.boundedness in (
-            MetalogBoundedness.STRICTLY_UPPER_BOUND,
-            MetalogBoundedness.BOUNDED,
-        ):
-            t = jnp.where(q >= self.upper_bound, jnp.inf, t)
-        return t
+        leaves, structure = jax.tree.flatten(self)
+        return _cdf_logit_from_leaves(structure, q, *leaves)
 
     @jax.jit
     def _ppf_logit(self, t: chex.Numeric) -> chex.Numeric:
