@@ -103,6 +103,8 @@ from metalog_jax.base.core import (
     _is_number,
     _is_whole,
     _LogitScale,
+    _saved_reals,
+    _saved_whole,
 )
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula._lattice import (
@@ -152,24 +154,54 @@ _IMPROBABLE_INTERVALS = (
 )
 
 
-def _check_saved_ranks_shape(ranks: object, num_rows: object, dim: int) -> None:
-    """Check that saved ranks are ``num_rows`` lists of ``dim`` numbers.
+def _is_row_of_numbers(row: object, dim: int) -> bool:
+    """Tell whether a saved row of ranks is a list of ``dim`` JSON numbers.
 
-    ``loads`` runs this before ``jnp.asarray``, so a ragged, short or long
-    block raises a clear ``ValueError`` and never becomes an array of the
-    wrong shape. The values themselves are checked later by ``from_ranks``.
+    Args:
+        row: One parsed row of a saved ``ranks`` block.
+        dim: The number of variables d, from the file's marginals.
+
+    Returns:
+        bool: True if ``row`` is a list of ``dim`` numbers, none a boolean.
+    """
+    return (
+        isinstance(row, list)
+        and len(row) == dim
+        and all(_is_number(value) for value in row)
+    )
+
+
+def _check_saved_ranks_shape(
+    ranks: object, num_rows: object, dim: int
+) -> list[list[float]]:
+    """Check that saved ranks are ``num_rows`` lists of ``dim`` finite numbers.
+
+    ``num_rows`` is checked first, then compared with the number of rows
+    before any row is read, so a count far from the rows is refused at no more
+    cost than the file's size (FR-011b). ``loads`` runs this before
+    ``jnp.asarray``, so a ragged, short or long block raises a clear
+    ``ValueError`` and never becomes an array of the wrong shape, nor holds a
+    value that isn't a number. Each rank is a real-number field (FR-013), so
+    a NaN or an infinity is refused too; that it is a multiple of 1/2 from 1
+    to ``num_rows``, and the column sums, are checked later by
+    ``from_ranks``.
 
     Args:
         ranks: The parsed ``ranks`` value of a saved file.
         num_rows: The parsed ``num_rows`` value of the same file.
         dim: The number of variables d, from the file's marginals.
 
+    Returns:
+        list[list[float]]: The ranks, as floats.
+
     Raises:
-        ValueError: If ``num_rows`` isn't a positive integer, or ``ranks``
-            isn't a list of ``num_rows`` lists of ``dim`` numbers each.
+        ValueError: If ``num_rows`` isn't a positive integer, ``ranks`` isn't
+            a list of ``num_rows`` lists of ``dim`` numbers each, or a rank
+            isn't finite.
 
     Example:
-        >>> _check_saved_ranks_shape([[1.0, 2.0], [2.0, 1.0]], 2, 2)  # No error
+        >>> _check_saved_ranks_shape([[1, 2.0], [2.0, 1.0]], 2, 2)
+        [[1.0, 2.0], [2.0, 1.0]]
         >>> _check_saved_ranks_shape([[1.0, 2.0], [2.0]], 2, 2)
         Traceback (most recent call last):
             ...
@@ -177,16 +209,17 @@ def _check_saved_ranks_shape(ranks: object, num_rows: object, dim: int) -> None:
     """
     if not _is_whole(num_rows) or num_rows < 1:
         raise ValueError(f"num_rows must be a positive integer, got {num_rows!r}")
-    rows_ok = isinstance(ranks, list) and len(ranks) == num_rows
-    if not rows_ok or not all(
-        isinstance(row, list)
-        and len(row) == dim
-        and all(_is_number(value) for value in row)
-        for row in ranks
+    if not (
+        isinstance(ranks, list)
+        and len(ranks) == num_rows
+        and all(_is_row_of_numbers(row, dim) for row in ranks)
     ):
         raise ValueError(
             f"ranks must be num_rows = {num_rows} rows of d = {dim} numbers each"
         )
+    # Every entry is a number now; reading each as a real refuses NaN and the
+    # infinities
+    return [_saved_reals("ranks", row) for row in ranks]
 
 
 def _validate_ranks(ranks: jax.Array, num_rows: int) -> None:
@@ -2140,10 +2173,14 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         """Check a saved ``EMPIRICAL_BETA`` parameters block and build the model.
 
         The block must hold exactly ``num_rows``, ``ranks`` and
-        ``row_stream_id``, and ``ranks`` must be ``num_rows`` rows of d
-        numbers. The model is then built through ``from_ranks``, as a fit is,
-        which checks the ranks' values and the row stream ID again and rebuilds
-        the padding, the mask and the per-model constants.
+        ``row_stream_id``: ``num_rows`` a positive integer equal to the number
+        of rank rows, compared before the ranks are read; ``ranks`` that many
+        rows of d finite numbers; ``row_stream_id`` an integer. The model is
+        then built through ``from_ranks``, as a fit is, which checks that each
+        rank is a multiple of 1/2 from 1 to ``num_rows`` and each column sums
+        to n(n + 1)/2, that the row stream ID is non-negative and equal to no
+        variable ID, and rebuilds the padding, the mask and the per-model
+        constants (FR-012b).
 
         Args:
             parameters: The file's ``parameters`` object, a dict whose keys are
@@ -2157,18 +2194,19 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
 
         Raises:
             ValueError: If the block's keys are wrong, ``num_rows`` isn't a
-                positive integer, ``ranks`` has the wrong shape, or a rank or
-                the row stream ID fails ``from_ranks``'s checks.
+                positive integer, ``ranks`` has the wrong shape or a rank isn't
+                a finite number, ``row_stream_id`` isn't an integer, or a rank
+                or the row stream ID fails ``from_ranks``'s checks.
         """  # noqa: DOC502 -- the helpers and from_ranks raise these
         parameters = _check_json_keys("parameters", parameters, _PARAMETER_KEYS)
-        _check_saved_ranks_shape(
+        ranks = _check_saved_ranks_shape(
             parameters["ranks"], parameters["num_rows"], len(marginals)
         )
         return cls.from_ranks(
-            ranks=jnp.asarray(parameters["ranks"], dtype=jnp.float64),
+            ranks=jnp.asarray(ranks, dtype=jnp.float64),
             marginals=marginals,
             variable_ids=variable_ids,
-            row_stream_id=parameters["row_stream_id"],
+            row_stream_id=_saved_whole("row_stream_id", parameters["row_stream_id"]),
         )
 
     def _copula_logpdf_logits(self, t: jax.Array) -> jax.Array:
