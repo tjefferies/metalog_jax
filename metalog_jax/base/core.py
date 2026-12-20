@@ -1167,9 +1167,8 @@ class MetalogBase:
         Performs two validation checks:
 
         1. Verifies that coefficients exist (distribution has been fit).
-        2. Computes the PDF at standard quantile points to verify feasibility,
-           which internally calls ``assert_fit_valid`` to ensure all PDF values
-           are strictly positive.
+        2. Computes the PDF at standard quantile points and checks it with
+           ``assert_fit_valid`` to ensure all PDF values are strictly positive.
 
         This method is vmap-compatible through the use of ``jax.experimental.checkify``
         in the underlying PDF validation.
@@ -1180,7 +1179,7 @@ class MetalogBase:
                 PDF values, indicating an infeasible fit.
         """  # noqa: DOC502
         self._assert_has_coefficients()
-        self.pdf(DEFAULT_Y)
+        self.assert_fit_valid(m=self._unchecked_pdf(DEFAULT_Y))
 
     def assert_certified(self) -> None:
         """Certify the metalog: raise unless it is a valid distribution.
@@ -1252,20 +1251,23 @@ class MetalogBase:
 
     @staticmethod
     def _assert_density_not_negative(m: chex.Numeric) -> None:
-        """Validate that density values are not negative or NaN, as ``d`` needs.
+        """Validate that density values are not negative or NaN, as a query needs.
 
         ``assert_fit_valid`` without its rejection of 0: far in a tail a
-        feasible metalog's density can underflow to 0.
+        feasible metalog's density can underflow to 0, which ``pdf``, ``logpdf``
+        and ``d`` return. A feasible density underflows to +0; -0 is a negative
+        density that underflowed, so it is rejected like one.
 
         Args:
-            m: Array of density values to validate. All elements must be >= 0.
+            m: Array of density values to validate. All elements must be >= 0,
+                and not -0.
 
         Raises:
-            checkify.JaxRuntimeError: If any density value is negative or NaN,
-                indicating an infeasible metalog fit.
+            checkify.JaxRuntimeError: If any density value is negative, -0 or
+                NaN, indicating an infeasible metalog fit.
         """  # noqa: DOC502 -- checkify.check raises it once the caller functionalizes it
         checkify.check(
-            jnp.all(m >= 0),
+            jnp.all((m >= 0) & ~jnp.signbit(m)),
             "Metalog PDF returned a negative value! "
             "This is a theoretically invalid PDF.",
         )
@@ -1632,19 +1634,23 @@ class MetalogBase:
                 Can be a scalar or array.
 
         Returns:
-            chex.Numeric: Probability density values. Same shape as input.
+            chex.Numeric: Probability density values. Same shape as input. Far in
+            a tail the density can underflow, and there it is 0 or the subnormal
+            number it rounds to.
 
         Raises:
             ValueError: If x contains values outside (0, 1).
             NotFittedError: If the distribution has not been fitted.
-            checkify.JaxRuntimeError: If the PDF contains non-positive values,
+            checkify.JaxRuntimeError: If the PDF contains negative or NaN values,
                 indicating an infeasible metalog fit.
         """  # noqa: DOC502
         assert_float_array(x)
         assert_probability_range(x)
         self._assert_has_coefficients()
         m = self._unchecked_pdf(x)
-        self.assert_fit_valid(m=m)
+        # Not assert_fit_valid, which would also reject a density that
+        # underflows to 0 at a valid probability (FR-040)
+        self._assert_density_not_negative(m)
         return m
 
     def _unchecked_pdf(self, x: chex.Numeric) -> chex.Numeric:
@@ -1959,7 +1965,7 @@ class MetalogBase:
         elif isinstance(prng_params, JaxUniformDistributionParameters):
             u = _jax_uniforms(jax.random.PRNGKey(prng_params.seed), size)
 
-        self.pdf(DEFAULT_Y_FULL)  # asserts feasibility
+        self.assert_fit_valid(m=self._unchecked_pdf(DEFAULT_Y_FULL))
         return self.ppf(u)
 
     def logpdf(self, x: chex.Numeric) -> chex.Numeric:
@@ -1969,8 +1975,15 @@ class MetalogBase:
             x: Probability values in (0, 1) at which to evaluate log(PDF).
 
         Returns:
-            chex.Numeric: Log-density values. Same shape as input.
-        """
+            chex.Numeric: Log-density values. Same shape as input. This is the
+            log of ``pdf``, so it is -inf where the density underflows to 0.
+
+        Raises:
+            ValueError: If x contains values outside (0, 1).
+            NotFittedError: If the distribution has not been fitted.
+            checkify.JaxRuntimeError: If the PDF contains negative or NaN values,
+                indicating an infeasible metalog fit.
+        """  # noqa: DOC502 -- pdf raises them
         return jnp.log(self.pdf(x))
 
     def logppf(self, x: chex.Numeric) -> chex.Numeric:
@@ -2563,8 +2576,8 @@ class MetalogBase:
         y = self.cdf(q)
         inside = (y > 0) & (y < 1)
         density = self._unchecked_pdf(jnp.where(inside, y, 0.5))
-        # cdf has checked the fit. pdf's own check would also reject a density
-        # that underflows to 0, so only a negative or NaN one is rejected here.
+        # cdf has checked the fit; this is pdf's check of the density, which
+        # rejects a negative or NaN one but not one that underflows to 0
         self._assert_density_not_negative(density)
         # y itself where it is NaN, so that the NaN and its tangent pass through
         outside = jnp.where(jnp.isnan(y), y, 0.0)
