@@ -120,7 +120,7 @@ Functions:
     _load_family: The family's model class, after the estimator check (private).
     _load_variable_ids: Parse and check a file's variable IDs (private).
     _marginal_json: One marginal's saved entry, its type tag and JSON (private).
-    _load_marginal: Rebuild and re-certify one saved marginal (private).
+    _load_marginal: Rebuild one saved marginal, certified by its loads (private).
     _bounds_json: A scenario's bounds as saved, infinities as null (private).
     _load_conditions: Parse a saved scenario's modes and bounds (private).
     _load_bounds: Parse one saved bound list, null as an infinity (private).
@@ -1550,11 +1550,12 @@ def _marginal_json(marginal: MetalogBase) -> dict:
 
 
 def _load_marginal(index: int, entry: object) -> MetalogBase:
-    """Rebuild one saved marginal, then re-certify it as ``fit_copula`` does.
+    """Rebuild one saved marginal, certified as ``fit_copula`` certifies one.
 
     The model is rebuilt by ``Metalog.loads`` or ``SPTMetalog.loads``, as its
-    type tag says, and must pass ``assert_fitted``, the feasibility certificate
-    ``fit_copula`` checks on a supplied marginal.
+    type tag says. That ``loads`` certifies it with ``assert_certified``, the
+    feasibility certificate ``fit_copula`` runs on a supplied marginal, so it
+    isn't certified a second time here; its error gets the marginal's position.
 
     Args:
         index: The marginal's position, for the messages.
@@ -1577,12 +1578,10 @@ def _load_marginal(index: int, entry: object) -> MetalogBase:
             f"{where} type must be one of {list(_MARGINAL_TYPES)}, got {type_name!r}"
         )
     model = _check_json_keys(f"{where} model", entry["model"], _MARGINAL_MODEL_KEYS)
-    marginal = _MARGINAL_TYPES[type_name].loads(json.dumps(model))
     try:
-        marginal.assert_fitted()
+        return _MARGINAL_TYPES[type_name].loads(json.dumps(model))
     except checkify.JaxRuntimeError as exc:
         raise checkify.JaxRuntimeError(f"marginal {index}: {exc}") from exc
-    return marginal
 
 
 def _bounds_json(
@@ -2834,7 +2833,7 @@ MetalogPlotOptions, got 2
         3. The variable IDs are checked by ``_validate_stream_ids``, which
            ``fit_copula`` calls, so a bad ID gives the fit's ``ValueError``.
         4. Each marginal is rebuilt by ``Metalog.loads`` or ``SPTMetalog.loads``,
-           as its type tag says, and re-certified by its ``assert_fitted``, as
+           as its type tag says, which certifies it with ``assert_certified``, as
            ``fit_copula`` certifies a supplied marginal.
         5. The family checks its ``parameters`` block and builds the model
            (its row stream ID, if it has one, through ``_validate_stream_ids``).

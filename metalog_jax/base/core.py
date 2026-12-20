@@ -1599,6 +1599,8 @@ class MetalogBase:
     def load(cls: type[T_MetalogBase], path: Path) -> T_MetalogBase:
         """Load a fitted metalog distribution from a JSON file.
 
+        The loaded metalog is certified, as ``loads`` certifies it.
+
         Args:
             path: File path to the JSON file containing the serialized distribution.
 
@@ -1611,6 +1613,9 @@ class MetalogBase:
             ValueError: If the parameters were saved by the other metalog class
                 (for example, an SPTMetalog's JSON loaded with Metalog.load), or
                 hold an unknown enum value.
+            NotFittedError: If the file holds no coefficients.
+            checkify.JaxRuntimeError: If the file holds a metalog the feasibility
+                certificate rejects.
         """  # noqa: DOC502
         with open(path) as f:
             return cls.loads(f.read())
@@ -1618,6 +1623,12 @@ class MetalogBase:
     @classmethod
     def loads(cls: type[T_MetalogBase], json_string: str) -> T_MetalogBase:
         """Load a fitted metalog distribution from a JSON string.
+
+        The loaded metalog is certified with ``assert_certified`` before it is
+        returned, whichever release wrote the text and however the metalog was
+        made: saving doesn't certify, so the text can hold a metalog built by
+        hand, or a fit an earlier release accepted on the grid check alone.
+        There is no option to load one unchecked.
 
         Args:
             json_string: JSON string containing the serialized distribution.
@@ -1631,10 +1642,15 @@ class MetalogBase:
             ValueError: If the parameters were saved by the other metalog class
                 (for example, an SPTMetalog's JSON loaded with Metalog.loads), or
                 hold an unknown enum value.
+            NotFittedError: If the text holds no coefficients.
+            checkify.JaxRuntimeError: If the text holds a metalog the feasibility
+                certificate rejects, with CERTIFICATE_FAILED_MESSAGE.
         """  # noqa: DOC502
         input_data = json.loads(json_string)
         metalog_params = cls._params_type.from_dict(input_data["metalog_params"])
-        return cls(metalog_params=metalog_params, a=jnp.array(input_data["a"]))
+        metalog = cls(metalog_params=metalog_params, a=jnp.array(input_data["a"]))
+        metalog.assert_certified()
+        return metalog
 
     def q(self, x: chex.Numeric) -> chex.Numeric:
         """Quantile function alias for R metalog package compatibility.
