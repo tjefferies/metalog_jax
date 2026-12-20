@@ -39,11 +39,13 @@ from metalog_jax import metalog as metalog_module
 from metalog_jax.base import (
     MetalogBoundedness,
     MetalogFitMethod,
+    MetalogRandomVariableParameters,
     SPTMetalogParameters,
 )
 from metalog_jax.base import core as base_core
 from metalog_jax.feasibility import check_feasibility, get_engine
 from metalog_jax.metalog import fit, fit_spt_metalog
+from metalog_jax.utils import HDRPRNGParameters
 from tests.property import strategies
 from tests.property.copula_helpers import FEW
 
@@ -710,6 +712,26 @@ def _probabilities():
     return strategies.probabilities(_NUM_VALUES)
 
 
+# The draws whose derivatives P-D8 compares: the first few of the HDR
+# generator's default stream, so they are the same on every call
+_DRAWS = MetalogRandomVariableParameters(
+    prng_params=HDRPRNGParameters(), size=_NUM_VALUES
+)
+
+
+def _sample_derivatives(m):
+    """The derivative of m's samples in its coefficients, in each mode.
+
+    Returns:
+        dict: A Jacobian with one row per draw, for each _Mode.
+    """
+
+    def samples(a):
+        return m.replace(a=a).rvs(_DRAWS)
+
+    return {mode: _jacobian(samples, m.a, mode) for mode in _Mode}
+
+
 # A fixed three-quantile metalog, for the test of P-D8's own tool: its 10th, 50th
 # and 90th percentiles
 _TRIPLET = (1.0, 1.6, 2.8)
@@ -836,15 +858,25 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
     def test_values_are_those_without_the_derivative_rule(self, m, y, distance):
         """P-D8: values are identical with the derivative rule removed (FR-010).
 
-        Inside the support and at the edge values of FR-008b alike.
+        Inside the support and at the edge values of FR-008b alike. The
+        derivatives of samples in the coefficients, which the rule isn't meant
+        to touch, are identical too, in both modes.
         """
         x = jnp.concatenate([_interior_values(m, y), _edge_values(m, distance)])
         expected = {name: f(m, x) for name, f in _METALOG_FUNCTIONS.items()}
+        expected_of_samples = _sample_derivatives(m)
         with _derivative_rules_removed() as removed:
             without = {name: f(m, x) for name, f in _METALOG_FUNCTIONS.items()}
+            without_of_samples = _sample_derivatives(m)
         self.assertNotEmpty(removed, "no derivative rule was found to remove")
         for name, values in expected.items():
             np.testing.assert_array_equal(values, without[name], err_msg=name)
+        for mode, derivative in expected_of_samples.items():
+            np.testing.assert_array_equal(
+                derivative,
+                without_of_samples[mode],
+                err_msg=f"samples in the coefficients, {mode.value} mode",
+            )
 
     def test_cdf_has_no_derivative_with_its_rule_removed(self):
         """Removing the rule, as P-D8 does, removes the derivative of cdf.
