@@ -9,6 +9,11 @@
   model can't be written, the folder is missing or has no write permission, or
   the write fails part-way; a save that succeeds keeps the file's permission
   bits and writes through a symbolic link (FR-014, FR-014a, SC-005).
+- P-X14: for each of the four loaders, on a fixed list of inputs, ``load``
+  from a path that is missing, a folder or unreadable raises the operating
+  system's error unchanged; bytes that aren't UTF-8 raise the invalid-file
+  error, from a file or given to ``loads``; and ``loads`` given an argument
+  that is neither text nor bytes raises ``TypeError`` (FR-014b).
 
 The property names follow contracts/property-catalogue.md, section X, of the
 property-contracts spec. A failure shrinks to a minimal counterexample; pin it
@@ -32,7 +37,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-from absl.testing import absltest
+from absl.testing import absltest, parameterized
 from hypothesis import assume, example, given
 from hypothesis import strategies as st
 
@@ -442,6 +447,74 @@ class SaveTest(absltest.TestCase):
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
             self.assertEqual(path.is_symlink(), through_link)
             self.assertCountEqual(os.listdir(folder), {_FILE_NAME, path.name})
+
+
+# P-X14's saved files: one per loader, and one per family for the joint-model
+# and scenario loaders
+_LOADER_CASES = saved_metalogs.named_cases(name=tuple(strategies.SAVED_FILE_LOADERS))
+
+
+class PathAndEncodingTest(parameterized.TestCase):
+    """P-X14: errors that aren't in the file's text have fixed outcomes."""
+
+    def _path(self):
+        """A path in a new temporary folder, which holds nothing yet."""
+        folder = self.enter_context(tempfile.TemporaryDirectory())
+        return Path(folder) / _FILE_NAME
+
+    @parameterized.named_parameters(_LOADER_CASES)
+    def test_a_missing_path_raises_file_not_found_error(self, name):
+        """A path that names nothing raises FileNotFoundError."""
+        with self.assertRaises(FileNotFoundError):
+            strategies.SAVED_FILE_LOADERS[name].load(self._path())
+
+    @parameterized.named_parameters(_LOADER_CASES)
+    def test_a_folder_raises_is_a_directory_error(self, name):
+        """A path that names a folder raises IsADirectoryError."""
+        path = self._path()
+        path.mkdir()
+        with self.assertRaises(IsADirectoryError):
+            strategies.SAVED_FILE_LOADERS[name].load(path)
+
+    @parameterized.named_parameters(_LOADER_CASES)
+    def test_an_unreadable_file_raises_permission_error(self, name):
+        """A file without read permission raises PermissionError."""
+        path = self._path()
+        path.write_text(strategies.saved_file_text(name), encoding="utf-8")
+        path.chmod(saved_metalogs.UNREADABLE_MODE)
+        if os.access(path, os.R_OK):
+            self.skipTest("this process may read the file anyway, as a root user may")
+        with self.assertRaises(PermissionError):
+            strategies.SAVED_FILE_LOADERS[name].load(path)
+
+    @parameterized.named_parameters(_LOADER_CASES)
+    def test_a_file_that_is_not_utf8_raises_the_invalid_file_error(self, name):
+        """A saved file with a byte that isn't UTF-8 raises the invalid-file error."""
+        path = self._path()
+        path.write_bytes(saved_metalogs.not_utf8(strategies.saved_file_text(name)))
+        saved_metalogs.assert_invalid_file_error(
+            self, strategies.SAVED_FILE_LOADERS[name].load, path
+        )
+
+    @parameterized.named_parameters(_LOADER_CASES)
+    def test_bytes_that_are_not_utf8_raise_the_invalid_file_error(self, name):
+        """Bytes with a byte that isn't UTF-8 raise the invalid-file error."""
+        saved_metalogs.assert_invalid_file_error(
+            self,
+            strategies.SAVED_FILE_LOADERS[name].loads,
+            saved_metalogs.not_utf8(strategies.saved_file_text(name)),
+        )
+
+    @parameterized.named_parameters(
+        saved_metalogs.named_cases(
+            name=tuple(strategies.SAVED_FILE_LOADERS),
+            argument=saved_metalogs.NOT_TEXT_ARGUMENTS,
+        )
+    )
+    def test_an_argument_that_is_not_text_raises_type_error(self, name, argument):
+        """An argument that is neither text nor bytes raises TypeError."""
+        with self.assertRaises(TypeError):
+            strategies.SAVED_FILE_LOADERS[name].loads(argument)
 
 
 if __name__ == "__main__":

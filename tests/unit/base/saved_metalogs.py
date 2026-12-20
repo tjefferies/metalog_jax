@@ -171,6 +171,10 @@ def assert_invalid_file_error(test, load, source):
     test.assertNotIsInstance(caught.exception, checkify.JaxRuntimeError)
 
 
+# Arguments to loads that are neither text nor bytes, by label
+NOT_TEXT_ARGUMENTS = {"integer": 12, "none": None, "list": ["{}"]}
+# No permission at all: a file its owner can't read
+UNREADABLE_MODE = 0o000
 # A byte that never occurs in UTF-8
 NOT_UTF8_BYTE = b"\xff"
 

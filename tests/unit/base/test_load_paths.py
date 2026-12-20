@@ -22,10 +22,6 @@ from absl.testing import absltest, parameterized
 from tests.unit.base import saved_metalogs
 
 _LOADERS = tuple(saved_metalogs.METALOG_LOADERS)
-# Arguments to loads that are neither text nor bytes, by label
-_NOT_TEXT = {"integer": 12, "none": None, "list": ["{}"]}
-# No permission at all: a file its owner can't read
-_UNREADABLE = 0o000
 
 
 class LoadPathTest(parameterized.TestCase):
@@ -54,7 +50,7 @@ class LoadPathTest(parameterized.TestCase):
         """A file without read permission raises PermissionError."""
         path = self._path()
         path.write_text(saved_metalogs.saved_text(loader))
-        path.chmod(_UNREADABLE)
+        path.chmod(saved_metalogs.UNREADABLE_MODE)
         if os.access(path, os.R_OK):
             self.skipTest("this process may read the file anyway, as a root user may")
         with self.assertRaises(PermissionError):
@@ -90,7 +86,9 @@ class LoadsArgumentTest(parameterized.TestCase):
         )
 
     @parameterized.named_parameters(
-        saved_metalogs.named_cases(loader=_LOADERS, argument=_NOT_TEXT)
+        saved_metalogs.named_cases(
+            loader=_LOADERS, argument=saved_metalogs.NOT_TEXT_ARGUMENTS
+        )
     )
     def test_an_argument_that_is_not_text_raises_type_error(self, loader, argument):
         """An argument that is neither text nor bytes raises TypeError."""
