@@ -122,6 +122,8 @@ Functions:
     _is_traced: Whether any leaf of the arguments is a JAX tracer (private).
     _modes_repr: A scenario's concrete modes as ConditionMode members (private).
     _conditional_clamp: A scenario's per-variable logit clamp (private).
+    _quantile_range_ends: A scenario's quantile at 0 and 1, as logits (private).
+    _quantile_range_rule: A scenario's quantile outside (0, 1) (private).
     _conditional_sample_values: A scenario's clamped samples (private).
     _check_format: Check a file's format name and version (private).
     _load_family: The family's model class, after the estimator check (private).
@@ -1913,6 +1915,70 @@ def _conditional_clamp(
     low = jnp.maximum(jnp.minimum(-clamp, lower_logit), -cap)
     high = jnp.minimum(jnp.maximum(clamp, upper_logit), cap)
     return jnp.where(interval, low, -clamp), jnp.where(interval, high, clamp)
+
+
+def _quantile_range_ends(
+    modes: jax.Array, lower_logit: jax.Array, upper_logit: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Return each variable's range ends on the copula-scale logit of a scenario.
+
+    The ends are a free variable's quantile at probabilities 0 and 1 (FR-016):
+    its clamp from ``_conditional_clamp``, narrowed to an ``INTERVAL``
+    variable's interval, which is the bracket its quantile is solved in. A
+    ``FREE`` variable's ends are +-logit(1 - ``_UniformClamp.EPS``), the values
+    a Student-t scenario returned before the rule; an ``INTERVAL`` variable's
+    are its interval's logits, capped at +-``_LogitScale.BOUND``.
+
+    Args:
+        modes: The (d,) integer modes.
+        lower_logit: The (d,) copula-scale logits of the interval lower ends.
+        upper_logit: The (d,) copula-scale logits of the interval upper ends.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The (d,) lower and upper range ends.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> modes = jnp.array([ConditionMode.FREE, ConditionMode.INTERVAL])
+        >>> low, high = _quantile_range_ends(
+        ...     modes, jnp.array([0.0, -2.0]), jnp.array([0.0, jnp.inf])
+        ... )
+        >>> [round(v, 1) for v in low.tolist()], [round(v, 1) for v in high.tolist()]
+        ([-36.7, -2.0], [36.7, 700.0])
+    """
+    low, high = _conditional_clamp(modes, lower_logit, upper_logit)
+    interval = modes == ConditionMode.INTERVAL
+    return (
+        jnp.maximum(jnp.where(interval, lower_logit, -jnp.inf), low),
+        jnp.minimum(jnp.where(interval, upper_logit, jnp.inf), high),
+    )
+
+
+def _quantile_range_rule(
+    p: jax.Array, t: jax.Array, ends: tuple[jax.Array, jax.Array]
+) -> jax.Array:
+    """Give quantile logits FR-016's values at probabilities outside (0, 1).
+
+    Args:
+        p: The (T, d) probabilities, any float.
+        t: The (T, d) quantile logits at p clipped into [0, 1].
+        ends: The (d,) lower and upper range ends, from
+            ``_quantile_range_ends``.
+
+    Returns:
+        jax.Array: t inside (0, 1); the lower end where p is 0 and the upper
+        end where p is 1; NaN where p is below 0, above 1 or NaN.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> p = jnp.array([[-0.5], [0.0], [0.5], [1.0], [2.0], [jnp.nan]])
+        >>> ends = (jnp.array([-3.0]), jnp.array([3.0]))
+        >>> _quantile_range_rule(p, jnp.full((6, 1), 0.25), ends).ravel().tolist()
+        [nan, -3.0, 0.25, 3.0, nan, nan]
+    """
+    low, high = ends
+    t = jnp.where(p == 0.0, low, jnp.where(p == 1.0, high, t))
+    return jnp.where((p >= 0.0) & (p <= 1.0), t, jnp.nan)
 
 
 @_each_member_alone
@@ -3975,14 +4041,20 @@ class ConditionalMetalogCopula:
     def _ppf_tile(self, p: jax.Array) -> jax.Array:
         """Each variable's conditional quantile at one tile of probabilities.
 
+        The kernel sees p clipped into [0, 1]; ``_quantile_range_rule`` then
+        sets the free columns at probabilities outside (0, 1), so the rule of
+        FR-016 is the same for every family.
+
         Args:
-            p: The (T, d) probabilities.
+            p: The (T, d) probabilities, any float.
 
         Returns:
             jax.Array: The (T, d) values, ``EQUAL`` columns at their values.
         """
         low, high = self._clamp_bounds()
-        t = jnp.clip(self._conditional_ppf_logits(p), low, high)
+        t = jnp.clip(self._conditional_ppf_logits(jnp.clip(p, 0.0, 1.0)), low, high)
+        ends = _quantile_range_ends(self.modes, *self._interval_logits())
+        t = _quantile_range_rule(p, t, ends)
         return self._with_equal_values(self.parent._marginal_values(t))
 
     # Public evaluators and sampler
