@@ -911,7 +911,7 @@ class FitCopulaTransformsTest(parameterized.TestCase):
         """A supplied marginal passed to the jit fails with the library's message."""
         entries = [self.supplied, self.supplied, _infeasible_metalog()]
         error, _ = _JIT_FIT(jnp.asarray(self.data), entries, self.ids)
-        self.assertRegex(error.get(), "non-positive")
+        self.assertRegex(error.get(), "feasibility certificate")
 
     def test_none_entry_argument_raises_type_error_at_trace_time(self):
         """None passed to the jit as an entry raises TypeError when traced."""

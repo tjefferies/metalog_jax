@@ -780,7 +780,7 @@ def _column_marginal(
         # closes over it, is certified when the call is traced, so its error
         # names the column as on a direct call
         with _naming_column(column), jax.ensure_compile_time_eval():
-            entry.assert_fitted()
+            entry.assert_certified()
         return entry
     with _naming_column(column):
         if isinstance(entry, SPTMetalogParameters):
