@@ -2515,15 +2515,18 @@ class MetalogBase:
         It can be differentiated in the value and in the coefficients, as
         ``cdf`` describes. The derivative in the coefficients includes how
         cdf(q) moves with them. Outside the support, where the density is 0, its
-        derivative isn't promised.
+        derivative isn't promised. At a NaN value the density and its
+        derivatives are NaN.
 
         Args:
             q: Quantile values at which to evaluate the density.
 
         Returns:
             chex.Numeric: Probability density values; 0 outside the support,
-            where the CDF is 0 or 1.
+            where the CDF is 0 or 1, and NaN where q is NaN.
         """
         y = self.cdf(q)
         inside = (y > 0) & (y < 1)
-        return jnp.where(inside, self.pdf(jnp.where(inside, y, 0.5)), 0.0)
+        # y itself where it is NaN, so that the NaN and its tangent pass through
+        outside = jnp.where(jnp.isnan(y), y, 0.0)
+        return jnp.where(inside, self.pdf(jnp.where(inside, y, 0.5)), outside)
