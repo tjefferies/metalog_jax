@@ -9,8 +9,16 @@ temporary file and replaces the path with it does none of these unless it
 takes care to (a temporary file is created owner-only), so these tests hold
 the atomic save to what writing into the file did. They pass before the save
 is made atomic.
+
+A save also keeps what writing into the file did in the less common cases: a
+file whose bits forbid this process to write it is refused with
+``PermissionError`` and left as it was, rather than replaced; a chain of links
+writes the last link's target; a link whose target doesn't exist yet creates
+the target, and the link then reaches it; and a loop of links raises the
+operating system's error and creates nothing.
 """
 
+import errno
 import os
 import stat
 import tempfile
@@ -32,6 +40,11 @@ _TARGET_NAME = "target.json"
 _FILE_MODES = {"owner_only": 0o600, "group_read": 0o640, "group_write": 0o664}
 # What an earlier file held; any bytes the save replaces
 _EARLIER_TEXT = b"earlier file"
+# Bits that forbid even the owner to write the file
+_READ_ONLY_FILE = 0o444
+# The middle link of a chain, and the two links of a loop
+_MIDDLE_LINK = "middle.json"
+_LOOP_LINKS = ("first.json", "second.json")
 
 
 def _link_text(folder, kind):
@@ -110,6 +123,89 @@ class SuccessfulSaveTest(parameterized.TestCase):
         self.assertEqual(os.readlink(path), _link_text(folder, link))
         self.assertCountEqual(os.listdir(folder), [_FILE_NAME, _TARGET_FOLDER])
         self.assertEqual(os.listdir(target.parent), [_TARGET_NAME])
+
+
+class LessCommonDestinationTest(parameterized.TestCase):
+    """A save treats a read-only file and unusual links as writing into it did."""
+
+    def _folder(self):
+        """A new temporary folder, removed when the test ends."""
+        return Path(self.enter_context(tempfile.TemporaryDirectory()))
+
+    @parameterized.named_parameters(
+        saved_metalogs.named_cases(loader=tuple(saved_metalogs.METALOG_LOADERS))
+    )
+    def test_a_read_only_file_is_refused_and_left_unchanged(self, loader):
+        """A file this process may not write raises PermissionError, unreplaced."""
+        folder = self._folder()
+        path = folder / _FILE_NAME
+        path.write_bytes(_EARLIER_TEXT)
+        path.chmod(_READ_ONLY_FILE)
+        if os.access(path, os.W_OK):
+            self.skipTest("this process may write the file anyway, as a root user may")
+        with self.assertRaises(PermissionError):
+            saved_metalogs.FITTED_METALOGS[loader]().save(path)
+        self.assertEqual(path.read_bytes(), _EARLIER_TEXT)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), _READ_ONLY_FILE)
+        self.assertEqual(os.listdir(folder), [_FILE_NAME])
+
+    @parameterized.named_parameters(
+        saved_metalogs.named_cases(loader=tuple(saved_metalogs.METALOG_LOADERS))
+    )
+    def test_a_chain_of_links_writes_the_last_target(self, loader):
+        """Both links stay, and the file at the end of the chain holds the text."""
+        folder = self._folder()
+        target = folder / _TARGET_NAME
+        target.write_bytes(_EARLIER_TEXT)
+        (folder / _MIDDLE_LINK).symlink_to(_TARGET_NAME)
+        path = folder / _FILE_NAME
+        path.symlink_to(_MIDDLE_LINK)
+        metalog = saved_metalogs.FITTED_METALOGS[loader]()
+        metalog.save(path)
+        self.assertEqual(target.read_text(), metalog.dumps())
+        self.assertEqual(os.readlink(path), _MIDDLE_LINK)
+        self.assertEqual(os.readlink(folder / _MIDDLE_LINK), _TARGET_NAME)
+        self.assertCountEqual(
+            os.listdir(folder), [_FILE_NAME, _MIDDLE_LINK, _TARGET_NAME]
+        )
+
+    @parameterized.named_parameters(
+        saved_metalogs.named_cases(loader=tuple(saved_metalogs.METALOG_LOADERS))
+    )
+    def test_a_link_to_a_missing_file_creates_its_target(self, loader):
+        """The target is created, with an ordinary write's bits, and the link stays."""
+        folder = self._folder()
+        ordinary = folder / _ORDINARY_NAME
+        ordinary.write_bytes(_EARLIER_TEXT)
+        target = folder / _TARGET_NAME
+        path = folder / _FILE_NAME
+        path.symlink_to(_TARGET_NAME)
+        metalog = saved_metalogs.FITTED_METALOGS[loader]()
+        metalog.save(path)
+        self.assertEqual(target.read_text(), metalog.dumps())
+        self.assertEqual(os.readlink(path), _TARGET_NAME)
+        self.assertEqual(
+            stat.S_IMODE(target.stat().st_mode), stat.S_IMODE(ordinary.stat().st_mode)
+        )
+        self.assertCountEqual(
+            os.listdir(folder), [_FILE_NAME, _ORDINARY_NAME, _TARGET_NAME]
+        )
+
+    @parameterized.named_parameters(
+        saved_metalogs.named_cases(loader=tuple(saved_metalogs.METALOG_LOADERS))
+    )
+    def test_a_loop_of_links_raises_and_creates_nothing(self, loader):
+        """The operating system's ELOOP is raised, and both links stay links."""
+        folder = self._folder()
+        first, second = (folder / name for name in _LOOP_LINKS)
+        first.symlink_to(_LOOP_LINKS[1])
+        second.symlink_to(_LOOP_LINKS[0])
+        with self.assertRaises(OSError) as caught:
+            saved_metalogs.FITTED_METALOGS[loader]().save(first)
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+        self.assertTrue(first.is_symlink())
+        self.assertTrue(second.is_symlink())
+        self.assertCountEqual(os.listdir(folder), list(_LOOP_LINKS))
 
 
 if __name__ == "__main__":

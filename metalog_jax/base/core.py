@@ -24,6 +24,7 @@ See Also:
 """
 
 import contextlib
+import errno
 import json
 import math
 import os
@@ -179,8 +180,14 @@ class _SaveFile(Enum):
 _TEMPORARY_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
 
 
-def _existing_mode(path: Path) -> int | None:
-    """The permission bits of the file at a path, or None if there is none.
+def _replaceable_mode(path: Path) -> int | None:
+    """The permission bits of the file a save replaces, if it may replace it.
+
+    A save replaces the file instead of writing into it, which needs only the
+    folder's write permission. Writing into the file needed the file's own,
+    so a file whose bits forbid this process to write it is refused, as it
+    was: its bits keep their meaning. A loop of symbolic links raises the
+    operating system's error here, before anything is created.
 
     Args:
         path: The path, its symbolic links already resolved.
@@ -188,11 +195,18 @@ def _existing_mode(path: Path) -> int | None:
     Returns:
         int | None: The bits, as ``stat.S_IMODE`` gives them; None if nothing
             is at the path.
+
+    Raises:
+        PermissionError: If a file is at the path and this process may not
+            write it.
     """
     try:
-        return stat.S_IMODE(os.stat(path).st_mode)
+        mode = stat.S_IMODE(os.stat(path).st_mode)
     except FileNotFoundError:
         return None
+    if not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+    return mode
 
 
 def _set_mode(file_descriptor: int, path: Path, mode: int) -> None:
@@ -225,11 +239,13 @@ def _save_text(path: Path, text: str) -> None:
     stopped mid-save, the file is the complete earlier one or the complete
     new one, and the temporary file may be left behind.
 
-    A symbolic link is resolved first, so its target is replaced and the
-    link stays. The new file keeps the permission bits of the file it
-    replaces; a new file gets those an ordinary write gives it, 0o666 less
-    the umask. Ownership, extended attributes and other hard links to the
-    earlier file are not preserved.
+    A symbolic link, or a chain of them, is resolved first, so its target is
+    replaced, or created if it doesn't exist yet, and the link stays. The new
+    file keeps the permission bits of the file it replaces, and a file this
+    process may not write is refused, as writing into it was; a new file gets
+    the bits an ordinary write gives it, 0o666 less the umask. Ownership,
+    extended attributes and other hard links to the earlier file are not
+    preserved.
 
     The temporary file's name is random, and it is created only if nothing,
     a symbolic link included, has that name, so the save never writes
@@ -241,10 +257,11 @@ def _save_text(path: Path, text: str) -> None:
 
     Raises:
         OSError: If the destination can't be written, unchanged:
-            ``FileNotFoundError``, ``PermissionError``, or another.
+            ``FileNotFoundError``, ``PermissionError``, or another, such as
+            ``ELOOP`` for a loop of symbolic links.
     """  # noqa: DOC502, DOC503 -- the os calls raise it; the bare raise passes it on
     target = Path(os.path.realpath(path))
-    mode = _existing_mode(target)
+    mode = _replaceable_mode(target)
     temporary = target.with_name(
         f"{_SaveFile.TEMPORARY_PREFIX.value}"
         f"{secrets.token_hex(_SaveFile.NAME_BYTES.value)}"
