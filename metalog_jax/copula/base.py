@@ -117,7 +117,8 @@ Functions:
     _load_family: The family's model class, after the estimator check (private).
     _load_variable_ids: Parse and check a file's variable IDs (private).
     _marginal_json: One marginal's saved entry, its type tag and JSON (private).
-    _load_marginal: Rebuild one saved marginal, certified by its loads (private).
+    _load_marginal: Rebuild one saved marginal, its fields checked (private).
+    _certify_marginals: Certify loaded marginals, naming one that fails (private).
     _bounds_json: A scenario's bounds as saved, infinities as null (private).
     _load_conditions: Parse a saved scenario's modes and bounds (private).
     _load_bounds: Parse one saved bound list, null as an infinity (private).
@@ -1503,25 +1504,24 @@ def _marginal_json(marginal: MetalogBase) -> dict:
 
 
 def _load_marginal(index: int, entry: object) -> MetalogBase:
-    """Rebuild one saved marginal, certified as ``fit_copula`` certifies one.
+    """Rebuild one saved marginal, every field checked but not yet certified.
 
-    The model is rebuilt by ``Metalog.loads`` or ``SPTMetalog.loads``, as its
-    type tag says. That ``loads`` certifies it with ``assert_certified``, the
-    feasibility certificate ``fit_copula`` runs on a supplied marginal, so it
-    isn't certified a second time here; its error gets the marginal's position.
+    The model is rebuilt as ``Metalog.loads`` or ``SPTMetalog.loads`` rebuilds
+    one, as its type tag says, with every check of that ``loads`` but the
+    certificate: the loaders certify the marginals in ``_certify_marginals``,
+    once every other check of the file has passed (FR-012a). A ``ValueError``
+    of the model's fields passes through as it is.
 
     Args:
         index: The marginal's position, for the messages.
         entry: The saved ``{"type", "model"}`` entry.
 
     Returns:
-        MetalogBase: The marginal.
+        MetalogBase: The marginal, not certified.
 
     Raises:
         ValueError: If the entry's keys, its type tag or its model's keys are
-            wrong, or the model's parameters fail to load.
-        checkify.JaxRuntimeError: If the marginal fails its certificate, with
-            its position in the message.
+            wrong, or a field of the model fails its check.
     """
     where = f"marginals[{index}]"
     entry = _check_json_keys(where, entry, _MARGINAL_ENTRY_KEYS)
@@ -1531,10 +1531,29 @@ def _load_marginal(index: int, entry: object) -> MetalogBase:
             f"{where} type must be one of {list(_MARGINAL_TYPES)}, got {type_name!r}"
         )
     model = _check_json_keys(f"{where} model", entry["model"], _MARGINAL_MODEL_KEYS)
-    try:
-        return _MARGINAL_TYPES[type_name].loads(json.dumps(model))
-    except checkify.JaxRuntimeError as exc:
-        raise checkify.JaxRuntimeError(f"marginal {index}: {exc}") from exc
+    return _MARGINAL_TYPES[type_name]._from_saved(model)
+
+
+def _certify_marginals(marginals: Sequence[MetalogBase]) -> None:
+    """Certify each loaded marginal, as ``fit_copula`` certifies a supplied one.
+
+    The loaders call this last, after every other check of the file, so the
+    infeasibility error is raised only for a file that passes them all
+    (FR-012a). The first marginal the certificate rejects raises, its
+    position in the message.
+
+    Args:
+        marginals: The model's marginals, in column order.
+
+    Raises:
+        checkify.JaxRuntimeError: If a marginal fails its certificate, with
+            ``marginal {i}:`` before CERTIFICATE_FAILED_MESSAGE.
+    """
+    for index, marginal in enumerate(marginals):
+        try:
+            marginal.assert_certified()
+        except checkify.JaxRuntimeError as exc:
+            raise checkify.JaxRuntimeError(f"marginal {index}: {exc}") from exc
 
 
 def _bounds_json(
@@ -1863,6 +1882,21 @@ class MetalogCopula:
             NotImplementedError: Always, in the base class.
         """
         raise NotImplementedError(f"{type(self).__name__} has no sampling kernel")
+
+    def _check_condition_modes(self, modes: jax.Array) -> None:
+        """Check a condition's modes against the family's own rule on them.
+
+        A family that can't condition on some mode overrides this, and its
+        ``_condition_single`` checks the same rule. ``ConditionalMetalogCopula
+        .loads`` calls it with the other checks of a saved scenario, before
+        the marginals are certified, since the rule reads the modes alone.
+        The base class allows every mode.
+
+        Args:
+            modes: The (d,) integer ``ConditionMode`` values, each already
+                known.
+        """
+        del modes  # The base class allows every mode
 
     def _condition_single(
         self, modes: jax.Array, lower: jax.Array, upper: jax.Array
@@ -2804,11 +2838,15 @@ MetalogPlotOptions, got 2
         3. The variable IDs, at least two, are checked by
            ``_validate_stream_ids``, which ``fit_copula`` calls, so a bad ID
            gives the fit's ``ValueError``; there is one marginal per ID.
-        4. Each marginal is rebuilt by ``Metalog.loads`` or ``SPTMetalog.loads``,
-           as its type tag says, which certifies it with ``assert_certified``, as
-           ``fit_copula`` certifies a supplied marginal.
+        4. Each marginal is rebuilt as ``Metalog.loads`` or
+           ``SPTMetalog.loads`` rebuilds one, as its type tag says, with every
+           check of that ``loads`` but the certificate.
         5. The family checks its ``parameters`` block and builds the model
            (its row stream ID, if it has one, through ``_validate_stream_ids``).
+        6. Each marginal is certified with ``assert_certified``, as
+           ``fit_copula`` certifies a supplied marginal. Only a file that
+           passes every other check gets here, so the infeasibility error is
+           never raised for a file that is malformed too.
 
         "Identical" outputs after a reload means bit-for-bit, on the same
         backend, platform and library versions. A file loaded by a later
@@ -2827,7 +2865,8 @@ MetalogPlotOptions, got 2
                 is unknown, an ID check fails, or the family's block is
                 invalid.
             NotImplementedError: If the saved family can't be loaded yet.
-            checkify.JaxRuntimeError: If a marginal fails its certificate.
+            checkify.JaxRuntimeError: If a marginal fails its certificate, with
+                ``marginal {i}:`` and its position in the message.
 
         Example:
             >>> import numpy as np
@@ -2847,25 +2886,29 @@ MetalogPlotOptions, got 2
             >>> bool(np.array_equal(loaded.cdf(data[:5]), model.cdf(data[:5])))
             True
         """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
-        return cls._from_json_object(_parse_saved_json(json_string))
+        model = cls._from_json_object(_parse_saved_json(json_string))
+        _certify_marginals(model.marginals)
+        return model
 
     @classmethod
     def _from_json_object(cls, saved: object) -> "MetalogCopula":
-        """Load a model from its parsed JSON, as ``loads`` describes.
+        """Load a model from its parsed JSON, as ``loads`` describes, uncertified.
 
         ``loads`` calls it on the parsed file, and
-        ``ConditionalMetalogCopula.loads`` on a scenario's ``parent``.
+        ``ConditionalMetalogCopula.loads`` on a scenario's ``parent``. It runs
+        steps 1 to 5 of ``loads``; each caller certifies the marginals itself
+        once the rest of its file has passed its checks.
 
         Args:
             saved: The parsed joint model object.
 
         Returns:
-            MetalogCopula: The model, an instance of the saved family's class.
+            MetalogCopula: The model, an instance of the saved family's class,
+            its marginals not yet certified.
 
         Raises:
             ValueError: As ``loads`` does.
             NotImplementedError: As ``loads`` does.
-            checkify.JaxRuntimeError: As ``loads`` does.
         """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
         payload = _check_json_keys("A saved copula model", saved, _SERIALIZED_KEYS)
         _check_format(payload["format"], payload["format_version"])
@@ -3615,13 +3658,17 @@ the dependence of its parent model
            format ``"metalog_jax.copula.conditional"``, and the version 1
            to 1.
         2. The parent loads as ``MetalogCopula.loads`` loads a model, with
-           every check it makes.
+           every check it makes but the certificate.
         3. The modes must be a list of integers, and each bound list a list
-           of numbers and nulls.
-        4. The conditions go through the checks ``condition`` runs, in its
-           order and with its messages: their shapes, the rules every family
-           shares, then the family's own rules in its ``_condition_single``,
-           which computes every cached leaf again.
+           of finite numbers and nulls, ``null`` being the one value a saved
+           file may hold for a number (FR-013a).
+        4. The conditions go through the checks ``condition`` runs, with its
+           messages: their shapes, the rules every family shares, and the
+           family's own rule on the modes.
+        5. Each of the parent's marginals is certified, so the infeasibility
+           error is raised only for a file that passes every check above.
+        6. The family's ``_condition_single`` computes every cached leaf
+           again, with any check that needs them.
 
         "Identical" outputs after a reload means bit-for-bit, on the same
         backend, platform and library versions. A file loaded by a later
@@ -3642,7 +3689,8 @@ the dependence of its parent model
                 the family's scenario isn't an instance of the class ``loads``
                 was called on.
             NotImplementedError: If the parent's family can't be loaded yet.
-            checkify.JaxRuntimeError: If a marginal fails its certificate.
+            checkify.JaxRuntimeError: If a marginal fails its certificate, with
+                ``marginal {i}:`` and its position in the message.
 
         Example:
             >>> import jax.numpy as jnp
@@ -3684,6 +3732,8 @@ the dependence of its parent model
         parent = MetalogCopula._from_json_object(payload["parent"])
         modes, lower, upper = _condition_arrays(parent.dim, *_load_conditions(payload))
         _validate_condition(parent.marginals, modes, lower, upper)
+        parent._check_condition_modes(modes)
+        _certify_marginals(parent.marginals)
         scenario = parent._condition_single(modes, lower, upper)
         if not isinstance(scenario, cls):
             raise ValueError(

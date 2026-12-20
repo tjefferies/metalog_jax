@@ -1488,6 +1488,22 @@ class StudentTMetalogCopula(MetalogCopula):
         variates = _sequential_t_variates(uniforms, self.df)
         return t_cdf_logit(self.df, variates @ self.cholesky.T)
 
+    def _check_condition_modes(self, modes: jax.Array) -> None:
+        """Reject any ``INTERVAL`` mode, as ``_condition_single`` does.
+
+        ``ConditionalMetalogCopula.loads`` calls it before the marginals are
+        certified, so a saved scenario with an interval is the invalid-file
+        error whatever its marginals hold.
+
+        Args:
+            modes: The (d,) integer ``ConditionMode`` values.
+
+        Raises:
+            ValueError: On a direct call, if any mode is ``INTERVAL``.
+            checkify.JaxRuntimeError: Under ``jax.vmap``, for the same modes.
+        """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
+        _reject_intervals(modes)
+
     def _condition_single(
         self, modes: jax.Array, lower: jax.Array, upper: jax.Array
     ) -> "StudentTConditionalMetalogCopula":

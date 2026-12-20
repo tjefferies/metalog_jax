@@ -14,7 +14,10 @@ model.variable_ids; Empirical beta.num_rows, ranks, row_stream_id; Student-t
 
 These rules were already checked on load when the tests were written, so the
 tests pass before the loaders' stricter validation and guard the rules as the
-checks move ahead of the certificate.
+checks move ahead of the certificate. Each case is also loaded with a
+marginal the certificate rejects: the file is still the invalid-file error,
+since the infeasibility error is raised only for a file that passes every
+other check (FR-012a).
 """
 
 from absl.testing import absltest, parameterized
@@ -29,6 +32,11 @@ _UNKNOWN_MODE = 7
 _UNKNOWN_DF_METHOD = 99
 # A rank between two multiples of 1/2
 _OFF_LATTICE_RANK = 1.25
+# Coefficients of a 5-term metalog whose quantile function decreases, which the
+# feasibility certificate rejects
+_INFEASIBLE_COEFFICIENTS = (0.0, -1.0, 0.0, 0.0, 0.0)
+# An INTERVAL (lower, upper] that overlaps an unbounded marginal's support
+_NONEMPTY_INTERVAL = (0.0, 1.0)
 # An INTERVAL (lower, upper] with lower above upper, which holds nothing
 _EMPTY_INTERVAL = (1.0, 0.0)
 # An off-diagonal correlation above 1, which leaves a 2 x 2 correlation matrix
@@ -87,6 +95,29 @@ def _not_positive_definite(joint):
     """Make both off-diagonal correlations 1.5, which no correlation can be."""
     correlation = joint["parameters"]["correlation"]
     correlation[0][1] = correlation[1][0] = _NOT_POSITIVE_DEFINITE
+
+
+def _make_marginal_infeasible(joint):
+    """Give the metalog marginal coefficients the certificate rejects."""
+    model = joint["marginals"][saved_models.METALOG_POSITION]["model"]
+    model["a"] = list(_INFEASIBLE_COEFFICIENTS)
+
+
+def _with_infeasible_marginal(edit):
+    """An edit followed by _make_marginal_infeasible.
+
+    Args:
+        edit: The edit of a parsed joint model to make first.
+
+    Returns:
+        Callable[[dict], None]: Both edits, in that order.
+    """
+
+    def both(joint):
+        edit(joint)
+        _make_marginal_infeasible(joint)
+
+    return both
 
 
 def _setting_parameter(name, value):
@@ -196,6 +227,18 @@ class JointModelFieldsTest(parameterized.TestCase):
             self, saved_models.LOADERS[kind].loads, text
         )
 
+    @parameterized.named_parameters(_joint_rule_cases())
+    def test_a_broken_rule_is_refused_before_the_certificate(self, family, kind, edit):
+        """With a marginal the certificate rejects too, the file is still invalid.
+
+        The infeasibility error is raised only for a file that passes every
+        other check (FR-012a), whichever check the edit breaks.
+        """
+        text = _joint_edited_text(family, kind, _with_infeasible_marginal(edit))
+        saved_metalogs.assert_invalid_file_error(
+            self, saved_models.LOADERS[kind].loads, text
+        )
+
 
 class ScenarioFieldsTest(parameterized.TestCase):
     """A scenario whose modes or bounds break a check of condition is refused."""
@@ -220,6 +263,42 @@ class ScenarioFieldsTest(parameterized.TestCase):
         """The scenario loader raises the invalid-file error for the edited file."""
         text = saved_metalogs.edited_text(
             saved_models.saved_text(family, "scenario"), edit
+        )
+        saved_metalogs.assert_invalid_file_error(
+            self, saved_models.LOADERS["scenario"].loads, text
+        )
+
+    @parameterized.named_parameters(
+        saved_metalogs.named_cases(family=saved_models.FAMILIES, edit=_SCENARIO_RULES)
+    )
+    def test_a_broken_rule_is_refused_before_the_certificate(self, family, edit):
+        """With a parent marginal the certificate rejects too, the file is invalid."""
+
+        def edit_both(scenario):
+            edit(scenario)
+            _make_marginal_infeasible(scenario["parent"])
+
+        text = saved_metalogs.edited_text(
+            saved_models.saved_text(family, "scenario"), edit_both
+        )
+        saved_metalogs.assert_invalid_file_error(
+            self, saved_models.LOADERS["scenario"].loads, text
+        )
+
+    def test_a_student_t_interval_is_refused_before_the_certificate(self):
+        """A Student-t scenario can't hold an INTERVAL, whatever its marginals.
+
+        The family's own rule on the modes reads nothing else, so it is
+        checked with the others, before the marginals are certified.
+        """
+
+        def edit(scenario):
+            scenario["modes"][1] = ConditionMode.INTERVAL.value
+            scenario["lower"][1], scenario["upper"][1] = _NONEMPTY_INTERVAL
+            _make_marginal_infeasible(scenario["parent"])
+
+        text = saved_metalogs.edited_text(
+            saved_models.saved_text(CopulaFamily.STUDENT_T, "scenario"), edit
         )
         saved_metalogs.assert_invalid_file_error(
             self, saved_models.LOADERS["scenario"].loads, text
