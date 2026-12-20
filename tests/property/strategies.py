@@ -2049,3 +2049,68 @@ def skewed_three_term_fit_inputs(draw):
         jnp.asarray(x), DEFAULT_Y, precomputed_quantiles=False
     )
     return data, params
+
+
+# Grid steps on the standard normal scale that tied_copula_datasets() rounds to.
+# Both are coarse: about 4 / step distinct values hold nearly every draw, so each
+# column of either row count in COPULA_SAMPLE_SIZES repeats many of its values.
+TIE_GRID_STEPS = (0.25, 0.5)
+
+
+def has_ties_in_every_column(data):
+    """Whether every column of the (n, d) data repeats a value."""
+    return all(np.unique(column).size < column.size for column in data.T)
+
+
+@st.composite
+def tied_copula_datasets(
+    draw, dim=None, num_rows=None, dependence=None, boundedness=None
+):
+    """Seeded Gaussian copula data rounded to a coarse grid, so every column ties.
+
+    Draws n rows from a Gaussian copula with dependence_correlation(), as
+    copula_datasets() does, rounds each standard normal draw to a multiple of a
+    step from TIE_GRID_STEPS, and maps each column onto the support of its own
+    boundedness by the same strictly increasing transform. Rounding before the
+    transform keeps every value inside its support, and the transform keeps the
+    ties. Unlike copula_datasets(), the data are not tie-free: the properties
+    stated for tied data run on these.
+
+    Args:
+        draw: Hypothesis's draw function.
+        dim: Number of variables, or None to draw from COPULA_DIMS; ignored when
+            boundedness is given.
+        num_rows: Number of rows, or None to draw from COPULA_SAMPLE_SIZES.
+        dependence: Correlation, or None to draw from DEPENDENCE.
+        boundedness: Each column's MetalogBoundedness, or None to draw each from
+            BOUNDEDNESS. A fixed mix keeps the marginals' static fields fixed.
+
+    Returns:
+        A CopulaDataset whose data repeat values in every column.
+    """
+    if boundedness is not None:
+        dim = len(boundedness)
+    elif dim is None:
+        dim = draw(st.sampled_from(COPULA_DIMS))
+    if num_rows is None:
+        num_rows = draw(st.sampled_from(COPULA_SAMPLE_SIZES))
+    if dependence is None:
+        dependence = draw(st.sampled_from(DEPENDENCE))
+    if boundedness is None:
+        boundedness = tuple(draw(st.sampled_from(BOUNDEDNESS)) for _ in range(dim))
+    step = draw(st.sampled_from(TIE_GRID_STEPS))
+    correlation = dependence_correlation(dim, dependence)
+    rng = np.random.default_rng(draw(st.integers(0, 2**32 - 1)))
+    z = rng.multivariate_normal(np.zeros(dim), correlation, size=num_rows)
+    z = step * np.round(z / step)
+    data = np.column_stack([to_support(z[:, j], b) for j, b in enumerate(boundedness)])
+    assume(has_ties_in_every_column(data))
+    return CopulaDataset(
+        data=data,
+        boundedness=boundedness,
+        lower_bounds=tuple(SUPPORT_BOUNDS[b][0] for b in boundedness),
+        upper_bounds=tuple(SUPPORT_BOUNDS[b][1] for b in boundedness),
+        term_order=draw(st.sampled_from(TERM_ORDERS)),
+        variable_ids=draw(copula_variable_ids(dim)),
+        correlation=correlation,
+    )
