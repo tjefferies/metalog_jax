@@ -9,6 +9,7 @@ tests/unit/copula/saved_models.py use the same settings for their marginals.
 """
 
 import functools
+import itertools
 import json
 
 import jax.numpy as jnp
@@ -166,3 +167,42 @@ def assert_invalid_file_error(test, loads, text):
     with test.assertRaises(ValueError) as caught:
         loads(text)
     test.assertNotIsInstance(caught.exception, checkify.JaxRuntimeError)
+
+
+def _labelled(axis):
+    """An axis's (label, value) pairs: a dict's items, or values named by label.
+
+    Args:
+        axis: A dict from label to value, or a sequence of values, each labelled
+            by its enum name or its text, in lower case.
+
+    Returns:
+        list[tuple[str, object]]: The axis's labelled values.
+    """
+    if isinstance(axis, dict):
+        return list(axis.items())
+    return [(str(getattr(value, "name", value)).lower(), value) for value in axis]
+
+
+def named_cases(**axes):
+    """Named parameters for every combination of the axes' values.
+
+    Each case's name joins its values' labels, so a failing case is named by
+    what it holds, as ``parameterized.named_parameters`` reports it.
+
+    Args:
+        **axes: Each argument's values: a sequence, or a dict from label to
+            value.
+
+    Returns:
+        list[dict]: One dict per combination, with ``testcase_name``.
+    """
+    names = list(axes)
+    cases = []
+    for combination in itertools.product(*(_labelled(axes[n]) for n in names)):
+        case = {
+            name: value for name, (_, value) in zip(names, combination, strict=True)
+        }
+        case["testcase_name"] = "".join(f"_{label}" for label, _ in combination)
+        cases.append(case)
+    return cases

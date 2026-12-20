@@ -66,7 +66,7 @@ class MarginalTermCountTest(parameterized.TestCase):
     """A count that disagrees with one marginal's coefficients is refused."""
 
     @parameterized.named_parameters(
-        saved_models.named_cases(
+        saved_metalogs.named_cases(
             family=saved_models.FAMILIES,
             kind=tuple(saved_models.LOADERS),
             num_terms=(3, 7),
@@ -87,7 +87,7 @@ class MarginalTermCountTest(parameterized.TestCase):
         )
 
     @parameterized.named_parameters(
-        saved_models.named_cases(
+        saved_metalogs.named_cases(
             family=saved_models.FAMILIES,
             kind=tuple(saved_models.LOADERS),
             count=(2, 4),
@@ -108,7 +108,7 @@ class MarginalTermCountTest(parameterized.TestCase):
         )
 
     @parameterized.named_parameters(
-        saved_models.named_cases(
+        saved_metalogs.named_cases(
             family=saved_models.FAMILIES, kind=tuple(saved_models.LOADERS)
         )
     )
