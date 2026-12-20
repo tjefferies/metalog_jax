@@ -851,7 +851,13 @@ def _cdf_logit_from_leaves_jvp(
     ``_cdf_logit_from_leaves`` itself, so JAX differentiates the rule again for
     a second derivative.
 
-    Outside the support t is infinite and constant, and its tangent is 0.
+    At or below the support, at or above it and at an infinite value, t is
+    -inf or +inf and constant, and its tangent is 0, for every boundedness
+    type. There dQ/dt is 0 or infinite, and reverse mode would multiply it by
+    the 0 it sends to a branch not taken, which is NaN, so the derivatives of
+    Q are taken at the median, t = 0, where they are finite. Where q is NaN, t
+    is NaN and so is every derivative of Q, which makes the tangent NaN in both
+    modes.
 
     Args:
         structure: The metalog's tree structure.
@@ -865,17 +871,21 @@ def _cdf_logit_from_leaves_jvp(
     q, *leaves = primals
     q_dot, *leaf_dots = tangents
     t = _cdf_logit_from_leaves(structure, q, *leaves)
+    constant = jnp.isinf(t)
+    at_finite = jnp.where(constant, 0.0, t)
 
     def quantile(at, *own):
         return jax.tree.unflatten(structure, own)._ppf_logit(at)
 
-    _, slope = jax.jvp(lambda at: quantile(at, *leaves), (t,), (jnp.ones_like(t),))
-    _, moved = jax.jvp(lambda *own: quantile(t, *own), leaves, leaf_dots)
+    _, slope = jax.jvp(
+        lambda at: quantile(at, *leaves), (at_finite,), (jnp.ones_like(t),)
+    )
+    _, moved = jax.jvp(lambda *own: quantile(at_finite, *own), leaves, leaf_dots)
     # Multiplying by 1 / slope, not dividing by slope, keeps a point's
     # derivative alone identical to its derivative in a batch. Under jax.jit a
     # batch of cotangents divided by slope is compiled as this multiplication,
     # and one cotangent alone as a division, and the two round differently.
-    return t, jnp.where(jnp.isinf(t), 0.0, (q_dot - moved) * (1.0 / slope))
+    return t, jnp.where(constant, 0.0, (q_dot - moved) * (1.0 / slope))
 
 
 @struct.dataclass
