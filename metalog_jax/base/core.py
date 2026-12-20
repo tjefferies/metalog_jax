@@ -24,11 +24,12 @@ See Also:
 """
 
 import json
+import math
 from collections import Counter
 from enum import Enum, unique
 from functools import partial
 from pathlib import Path
-from typing import ClassVar, TextIO, TypeVar
+from typing import ClassVar, TextIO, TypeGuard, TypeVar
 
 import chex
 import jax
@@ -139,6 +140,240 @@ def _parse_saved_json(text: str | bytes | bytearray) -> object:
             object in it repeats a key.
     """  # noqa: DOC502 -- json.loads and the hook raise it
     return json.loads(text, object_pairs_hook=_refuse_repeated_keys)
+
+
+# The field-kind helpers of a saved file (FR-013). Every loader, the copula's
+# included, reads its fields through these, so each kind's rule is written once:
+# a real number is a JSON number, finite, and a whole number is read as that
+# real; a whole number is a JSON integer, so 30.0 and the booleans are refused;
+# a true-or-false field is true or false, so 0 and 1 are refused; a list has
+# the length asked for; an object has exactly its fields. null is refused
+# wherever these are used; a scenario's bounds, the one place it stands for a
+# number (FR-013a), handle it before calling them.
+
+# The range of a whole number in a saved file. Every whole-number field becomes
+# a 64-bit integer (a count, an ID, an enum value), so an integer outside it is
+# refused as the wrong kind instead of overflowing when it is converted.
+_WHOLE_RANGE = np.iinfo(np.int64)
+
+
+def _is_number(value: object) -> TypeGuard[int | float]:
+    """Whether a parsed JSON value is a number; ``true`` and ``false`` aren't.
+
+    Args:
+        value: The value from ``json.loads``.
+
+    Returns:
+        bool: True for an int or a float other than a bool, finite or not.
+    """
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _is_whole(value: object) -> TypeGuard[int]:
+    """Whether a parsed JSON value is a whole number a 64-bit integer holds.
+
+    Args:
+        value: The value from ``json.loads``.
+
+    Returns:
+        bool: True for an int other than a bool, in the int64 range.
+    """
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and int(_WHOLE_RANGE.min) <= value <= int(_WHOLE_RANGE.max)
+    )
+
+
+def _finite_real(value: object) -> float | None:
+    """A parsed JSON number as a finite float, or None if it isn't one.
+
+    Args:
+        value: The value from ``json.loads``.
+
+    Returns:
+        float | None: The value as a float; None for anything but a number,
+            for a non-finite one, and for an integer too large for a float.
+    """
+    if not _is_number(value):
+        return None
+    try:
+        real = float(value)
+    except OverflowError:
+        return None
+    return real if math.isfinite(real) else None
+
+
+def _saved_real(where: str, value: object) -> float:
+    """Read a real-number field: a finite JSON number.
+
+    Args:
+        where: The field's name in the file, for the message.
+        value: The parsed value.
+
+    Returns:
+        float: The value as a float.
+
+    Raises:
+        ValueError: If the value isn't a finite number: a boolean, text, null,
+            a list, an object, NaN or an infinity.
+
+    Example:
+        >>> _saved_real("df", 4)
+        4.0
+        >>> _saved_real("df", True)
+        Traceback (most recent call last):
+            ...
+        ValueError: df must be a number, and finite, got True
+    """
+    real = _finite_real(value)
+    if real is None:
+        raise ValueError(f"{where} must be a number, and finite, got {value!r}")
+    return real
+
+
+def _saved_whole(where: str, value: object) -> int:
+    """Read a whole-number field: a JSON integer that a 64-bit integer holds.
+
+    Args:
+        where: The field's name in the file, for the message.
+        value: The parsed value.
+
+    Returns:
+        int: The value.
+
+    Raises:
+        ValueError: If the value isn't such an integer: a decimal (even 30.0),
+            a boolean, or anything else.
+
+    Example:
+        >>> _saved_whole("num_terms", 5)
+        5
+        >>> _saved_whole("num_terms", 5.0)
+        Traceback (most recent call last):
+            ...
+        ValueError: num_terms must be an integer, got 5.0
+    """
+    if not _is_whole(value):
+        raise ValueError(f"{where} must be an integer, got {value!r}")
+    return value
+
+
+def _saved_bool(where: str, value: object) -> bool:
+    """Read a true-or-false field: ``true`` or ``false``, never 0 or 1.
+
+    Args:
+        where: The field's name in the file, for the message.
+        value: The parsed value.
+
+    Returns:
+        bool: The value.
+
+    Raises:
+        ValueError: If the value isn't a boolean.
+    """
+    if not isinstance(value, bool):
+        raise ValueError(f"{where} must be true or false, got {value!r}")
+    return value
+
+
+def _saved_list(where: str, value: object, length: int | None = None) -> list:
+    """Read a list field, of a given length if one is asked for.
+
+    The length is compared before any entry is read, so a list that a count
+    describes costs no more than the file's own size to refuse (FR-011b).
+
+    Args:
+        where: The field's name in the file, for the message.
+        value: The parsed value.
+        length: The number of entries the list must have; None for any.
+
+    Returns:
+        list: The value.
+
+    Raises:
+        ValueError: If the value isn't a list, or has another length.
+    """
+    if not isinstance(value, list):
+        raise ValueError(f"{where} must be a list, got {type(value).__name__}")
+    if length is not None and len(value) != length:
+        raise ValueError(
+            f"{where} must be a list of {length} entries, got {len(value)}"
+        )
+    return value
+
+
+def _saved_reals(where: str, value: object, length: int | None = None) -> list[float]:
+    """Read a flat list of real numbers, of a given length if one is asked for.
+
+    Args:
+        where: The field's name in the file, for the message.
+        value: The parsed value.
+        length: The number of entries the list must have; None for any.
+
+    Returns:
+        list[float]: The entries as floats.
+
+    Raises:
+        ValueError: If the value isn't a list of that length, or an entry
+            isn't a finite number (a nested list among them).
+
+    Example:
+        >>> _saved_reals("a", [0, 1.5], 2)
+        [0.0, 1.5]
+        >>> _saved_reals("a", [0.0, [1.5]], 2)
+        Traceback (most recent call last):
+            ...
+        ValueError: a must be finite numbers, but entry 1 is [1.5]
+    """
+    reals = []
+    for index, entry in enumerate(_saved_list(where, value, length)):
+        real = _finite_real(entry)
+        if real is None:
+            raise ValueError(
+                f"{where} must be finite numbers, but entry {index} is {entry!r}"
+            )
+        reals.append(real)
+    return reals
+
+
+def _check_json_keys(where: str, found: object, keys: tuple[str, ...]) -> dict:
+    """Read an object field: a JSON object with exactly the given keys.
+
+    A missing or unknown key raises ``ValueError``, never ``KeyError``; a key
+    the text repeats was refused when it was parsed (``_parse_saved_json``).
+    The copula loaders check each object of a saved file with it.
+
+    Args:
+        where: The value's place in the file, for the message, such as
+            ``"parameters"``.
+        found: The parsed value.
+        keys: The keys it must hold, no more and no fewer.
+
+    Returns:
+        dict: ``found``, once checked.
+
+    Raises:
+        ValueError: If ``found`` isn't a dict, or its keys aren't ``keys``.
+
+    Example:
+        >>> _check_json_keys("parameters", {"df": 4.0}, ("df",))
+        {'df': 4.0}
+        >>> _check_json_keys("parameters", {"df": 4.0, "mask": []}, ("df",))
+        Traceback (most recent call last):
+            ...
+        ValueError: parameters expects the keys ['df'], but got ['df', 'mask']
+    """
+    if not isinstance(found, dict):
+        raise ValueError(
+            f"{where} expects a JSON object with the keys {list(keys)}, "
+            f"but got {type(found).__name__}"
+        )
+    if set(found) != set(keys):
+        raise ValueError(
+            f"{where} expects the keys {list(keys)}, but got {sorted(found)}"
+        )
+    return found
 
 
 def _assert_certificate_passed(feasible: chex.Array) -> None:

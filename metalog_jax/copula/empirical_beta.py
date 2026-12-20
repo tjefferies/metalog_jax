@@ -97,7 +97,13 @@ from jax import lax
 from jax.scipy.special import logsumexp
 from jax.typing import ArrayLike
 
-from metalog_jax.base.core import MetalogBase, _LogitScale
+from metalog_jax.base.core import (
+    MetalogBase,
+    _check_json_keys,
+    _is_number,
+    _is_whole,
+    _LogitScale,
+)
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula._lattice import (
     LatticeWindow,
@@ -113,9 +119,6 @@ from metalog_jax.copula._special import betaincinv
 from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
-    _check_json_keys,
-    _is_json_int,
-    _is_json_number,
     _map_query_tiles,
     _stream_uniforms,
     _validate_stream_ids,
@@ -172,13 +175,13 @@ def _check_saved_ranks_shape(ranks: object, num_rows: object, dim: int) -> None:
             ...
         ValueError: ranks must be num_rows = 2 rows of d = 2 numbers each
     """
-    if not _is_json_int(num_rows) or num_rows < 1:
+    if not _is_whole(num_rows) or num_rows < 1:
         raise ValueError(f"num_rows must be a positive integer, got {num_rows!r}")
     rows_ok = isinstance(ranks, list) and len(ranks) == num_rows
     if not rows_ok or not all(
         isinstance(row, list)
         and len(row) == dim
-        and all(_is_json_number(value) for value in row)
+        and all(_is_number(value) for value in row)
         for row in ranks
     ):
         raise ValueError(

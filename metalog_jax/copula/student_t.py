@@ -96,7 +96,13 @@ from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import gammaln
 from jax.typing import ArrayLike
 
-from metalog_jax.base.core import MetalogBase, _LogitScale
+from metalog_jax.base.core import (
+    MetalogBase,
+    _check_json_keys,
+    _is_number,
+    _is_whole,
+    _LogitScale,
+)
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula._special import (
     mvt_cdf,
@@ -110,9 +116,6 @@ from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
     _assert_columns,
-    _check_json_keys,
-    _is_json_int,
-    _is_json_number,
     _stream_uniforms,
     _uniform_logits,
     _validate_stream_ids,
@@ -896,7 +899,7 @@ def _check_saved_correlation(correlation: object, dim: int) -> None:
     if not rows_ok or not all(
         isinstance(row, list)
         and len(row) == dim
-        and all(_is_json_number(value) for value in row)
+        and all(_is_number(value) for value in row)
         for row in correlation
     ):
         raise ValueError(
@@ -927,9 +930,9 @@ def _check_saved_scalars(df: object, df_method: object, projected: object) -> No
             ...
         ValueError: projected must be true or false, got 0
     """
-    if not _is_json_number(df):
+    if not _is_number(df):
         raise ValueError(f"df must be a number, got {df!r}")
-    if not _is_json_int(df_method):
+    if not _is_whole(df_method):
         raise ValueError(f"df_method must be an integer, got {df_method!r}")
     if not isinstance(projected, bool):
         raise ValueError(f"projected must be true or false, got {projected!r}")

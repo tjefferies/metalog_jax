@@ -113,9 +113,6 @@ Functions:
     _modes_repr: A scenario's concrete modes as ConditionMode members (private).
     _conditional_clamp: A scenario's per-variable logit clamp (private).
     _conditional_sample_values: A scenario's clamped samples (private).
-    _is_json_int: Whether a parsed JSON value is an integer, not a bool (private).
-    _is_json_number: Whether a parsed JSON value is a number, not a bool (private).
-    _check_json_keys: Check a parsed JSON object's keys, raising ValueError.
     _check_format: Check a file's format name and version (private).
     _load_family: The family's model class, after the estimator check (private).
     _load_variable_ids: Parse and check a file's variable IDs (private).
@@ -173,7 +170,10 @@ from jax.typing import ArrayLike
 
 from metalog_jax.base.core import (
     MetalogBase,
+    _check_json_keys,
     _hdr_uniforms,
+    _is_number,
+    _is_whole,
     _jax_uniforms,
     _LogitScale,
     _parse_saved_json,
@@ -1369,69 +1369,6 @@ def _conditional_sample_values(
     return scenario._with_equal_values(scenario.parent._marginal_values(t))
 
 
-def _is_json_int(value: object) -> bool:
-    """Whether a parsed JSON value is an integer; ``true`` and ``false`` aren't.
-
-    Args:
-        value: The value from ``json.loads``.
-
-    Returns:
-        bool: True for an int other than a bool.
-    """
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _is_json_number(value: object) -> bool:
-    """Whether a parsed JSON value is a number; ``true`` and ``false`` aren't.
-
-    Args:
-        value: The value from ``json.loads``.
-
-    Returns:
-        bool: True for an int or a float other than a bool.
-    """
-    return isinstance(value, int | float) and not isinstance(value, bool)
-
-
-def _check_json_keys(where: str, found: object, keys: tuple[str, ...]) -> dict:
-    """Check that a parsed JSON value is an object with exactly the given keys.
-
-    Like ``_check_serialized_keys`` for a marginal's ``metalog_params``, a
-    missing or unknown key raises ``ValueError``, never ``KeyError``. Each
-    family's ``_from_parameters_json`` checks its ``parameters`` block with it.
-
-    Args:
-        where: The value's place in the file, for the message, such as
-            ``"parameters"``.
-        found: The parsed value.
-        keys: The keys it must hold, no more and no fewer.
-
-    Returns:
-        dict: ``found``, once checked.
-
-    Raises:
-        ValueError: If ``found`` isn't a dict, or its keys aren't ``keys``.
-
-    Example:
-        >>> _check_json_keys("parameters", {"df": 4.0}, ("df",))
-        {'df': 4.0}
-        >>> _check_json_keys("parameters", {"df": 4.0, "mask": []}, ("df",))
-        Traceback (most recent call last):
-            ...
-        ValueError: parameters expects the keys ['df'], but got ['df', 'mask']
-    """
-    if not isinstance(found, dict):
-        raise ValueError(
-            f"{where} expects a JSON object with the keys {list(keys)}, "
-            f"but got {type(found).__name__}"
-        )
-    if set(found) != set(keys):
-        raise ValueError(
-            f"{where} expects the keys {list(keys)}, but got {sorted(found)}"
-        )
-    return found
-
-
 def _check_format(
     name: object,
     version: object,
@@ -1461,7 +1398,7 @@ def _check_format(
     """
     if name != expected_name:
         raise ValueError(f"format must be {expected_name!r}, got {name!r}")
-    if not (_is_json_int(version) and 1 <= version <= newest_version):
+    if not (_is_whole(version) and 1 <= version <= newest_version):
         raise ValueError(
             f"format_version must be an integer from 1 to {newest_version}, "
             f"got {version!r}; a newer version needs a newer metalog_jax"
@@ -1523,7 +1460,7 @@ def _load_variable_ids(saved: object) -> jax.Array:
         ValueError: If ``saved`` isn't a list of integers, or the IDs fail
             ``_validate_stream_ids``, with the fit's message.
     """
-    if not isinstance(saved, list) or not all(_is_json_int(i) for i in saved):
+    if not isinstance(saved, list) or not all(_is_whole(i) for i in saved):
         raise ValueError(f"variable_ids must be a list of integers, got {saved!r}")
     ids = jnp.asarray(saved, dtype=jnp.int64)
     _validate_stream_ids(ids)
@@ -1657,7 +1594,7 @@ def _load_conditions(
         ([2, 0], [1.0, -inf], [inf, inf])
     """
     modes = payload["modes"]
-    if not isinstance(modes, list) or not all(_is_json_int(m) for m in modes):
+    if not isinstance(modes, list) or not all(_is_whole(m) for m in modes):
         raise ValueError(f"modes must be a list of integers, got {modes!r}")
     lower = _load_bounds("lower", payload["lower"], -math.inf)
     upper = _load_bounds("upper", payload["upper"], math.inf)
@@ -1679,7 +1616,7 @@ def _load_bounds(where: str, saved: object, infinity: float) -> list[float]:
         ValueError: If ``saved`` isn't a list of numbers and nulls.
     """
     if not isinstance(saved, list) or not all(
-        value is None or _is_json_number(value) for value in saved
+        value is None or _is_number(value) for value in saved
     ):
         raise ValueError(f"{where} must be a list of numbers and nulls, got {saved!r}")
     return [infinity if value is None else float(value) for value in saved]
