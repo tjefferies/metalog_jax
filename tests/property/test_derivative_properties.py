@@ -809,6 +809,23 @@ _NEXT_TO_THE_UPPER_BOUND = SPTMetalog(
 _NEXT_TO_THE_UPPER_BOUND_Y = jnp.asarray(
     [0.001, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.947]
 )
+# A three-quantile metalog drawn by the nightly profile whose quantile at 0.933
+# is its upper bound of 1: the value's distance to the bound is below half the
+# spacing of the floats there, so it rounds onto the bound, outside SC-006's
+# region. There logsf's derivative in the value is FR-008b's 0 and its
+# difference NaN. _interior_values rejects it.
+_ON_THE_UPPER_BOUND = SPTMetalog(
+    metalog_params=SPTMetalogParameters(
+        boundedness=MetalogBoundedness.STRICTLY_UPPER_BOUND,
+        alpha=0.45,
+        lower_bound=0.0,
+        upper_bound=1.0,
+    ),
+    a=jnp.asarray([1.91664434, 9.96657731, 8.30770589]),
+)
+_ON_THE_UPPER_BOUND_Y = jnp.asarray(
+    [0.001, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.933]
+)
 
 
 # A seven-term BOUNDED metalog drawn by the ci profile whose spread, 36.5, is on
@@ -839,8 +856,25 @@ _SPREAD_ON_THE_LOGIT_SCALE = Metalog(
 
 
 def _interior_values(m, y):
-    """Values strictly inside the support, at probabilities y squeezed inward."""
-    return m.ppf(jnp.clip(y, _LOWEST_PROBABILITY, _HIGHEST_PROBABILITY))
+    """Values strictly inside the support, at probabilities y squeezed inward.
+
+    A quantile whose distance to a bound is below half the spacing of the
+    floats there rounds onto the bound, outside SC-006's region
+    (_ON_THE_UPPER_BOUND), so an example with a value that isn't strictly
+    inside the support is rejected with hypothesis.assume, after an event that
+    says so.
+    """
+    x = m.ppf(jnp.clip(y, _LOWEST_PROBABILITY, _HIGHEST_PROBABILITY))
+    inside = jnp.ones_like(x, dtype=bool)
+    if strategies.uses_lower(m.boundedness):
+        inside &= x > m.lower_bound
+    if strategies.uses_upper(m.boundedness):
+        inside &= x < m.upper_bound
+    strictly_inside = bool(jnp.all(inside))
+    if not strictly_inside:
+        event("rejected, a value isn't strictly inside the support")
+    assume(strictly_inside)
+    return x
 
 
 def _metalog_steps(m, x, size):
@@ -1106,6 +1140,7 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
     @given(m=_moved_metalogs(), y=_probabilities())
     @example(m=_NEXT_TO_A_BOUND, y=_NIGHTLY_Y)
     @example(m=_LARGE_LOCATION, y=_NIGHTLY_Y)
+    @example(m=_ON_THE_UPPER_BOUND, y=_ON_THE_UPPER_BOUND_Y)
     def test_first_derivatives_match_differences(self, m, y):
         """P-D2: first derivatives match central differences; the modes agree.
 
