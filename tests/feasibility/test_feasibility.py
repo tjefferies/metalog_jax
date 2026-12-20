@@ -314,7 +314,7 @@ class TestFitIntegration:
                 boundedness=bnd, method=m, lower_bound=0.0, upper_bound=0.0, num_terms=4
             )
 
-        with pytest.raises(Exception, match="non-positive"):
+        with pytest.raises(Exception, match="feasibility certificate"):
             fit(data, params(MetalogFitMethod.OLS))
         m = fit(data, params(MetalogFitMethod.Feasible))
         assert bool(check_feasibility(get_engine(4), m.a).feasible)

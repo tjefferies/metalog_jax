@@ -535,15 +535,18 @@ def fit(
     Returns:
         Metalog containing the fitted coefficient vector and the configuration
         parameters used to fit the metalog distribution. The returned object is
-        validated via ``assert_fitted()`` to ensure the fit produces a feasible
-        distribution with strictly positive PDF values.
+        certified via ``assert_certified()``, for every fit method: it passes the
+        full feasibility certificate, so its quantile function never decreases in
+        (0, 1), tails included.
 
     Raises:
         TypeError: If metalog_params.method is not a valid MetalogFitMethod instance,
             or if regression_hyperparams is given for OLS or Feasible.
-        checkify.JaxRuntimeError: If the fitted distribution produces non-positive
-            PDF values, indicating an infeasible fit. This validation is performed
-            by ``assert_fitted()`` before returning.
+        checkify.JaxRuntimeError: If the fitted distribution fails the feasibility
+            certificate, so it isn't a valid distribution: an OLS or Lasso fit
+            can decrease, most often in a tail. The message names
+            MetalogFitMethod.Feasible, the method that fits such data. This
+            validation is performed by ``assert_certified()`` before returning.
         checkify.JaxRuntimeError: For OLS and Feasible, if the basis matrix is rank
             deficient so the fit is not unique (e.g. n = k symmetric probabilities
             with 7, 11, 15, ... terms in the 2016 order,
@@ -552,7 +555,7 @@ def fit(
             cannot certify its result.
         checkify.JaxRuntimeError: For Lasso, if the coefficients aren't finite, or
             the solver stopped at LassoParameters.num_iters steps without
-            converging. Both are checked before the density.
+            converging. Both are checked before the certificate.
 
     Example:
         Basic usage with OLS (no regularization):
@@ -605,7 +608,7 @@ def fit(
     """  # noqa: DOC502
     metalog, model = _fit_regression(data, metalog_params, regression_hyperparams)
     _assert_lasso_solved(model)
-    metalog.assert_fitted()
+    metalog.assert_certified()
     return metalog
 
 
@@ -641,7 +644,7 @@ def _fit_coefficients(
     metalog_params: MetalogParameters,
     regression_hyperparams: RegularizedParameters = None,
 ) -> Metalog:
-    """Fit the coefficients as fit() does, without checking the density.
+    """Fit the coefficients as fit() does, without certifying them.
 
     The grid search uses it, so that one infeasible fit in a vmapped batch doesn't
     raise for the whole batch; it checks each fit with check_feasibility instead.
@@ -839,6 +842,9 @@ def fit_spt_metalog(
             the data or bounds contain NaN.
         checkify.JaxRuntimeError: Under ``jax.vmap``, for the value checks above
             (array shape and type checks still raise AssertionError).
+        checkify.JaxRuntimeError: If the fitted metalog fails the feasibility
+            certificate, which ``assert_certified()`` runs before returning. A
+            triplet that passes the checks above is expected to pass it.
 
     Example:
         >>> import jax.numpy as jnp
@@ -1367,7 +1373,9 @@ def fit_spt_metalog(
         jnp.all(jnp.isfinite(a)),
         "SPT coefficients must be finite; check the data and bounds",
     )
-    return SPTMetalog(metalog_params=spt_metalog_params, a=a)
+    metalog = SPTMetalog(metalog_params=spt_metalog_params, a=a)
+    metalog.assert_certified()
+    return metalog
 
 
 @struct.dataclass
