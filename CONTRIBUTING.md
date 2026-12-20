@@ -202,6 +202,25 @@ Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` 
 
 - **When a property fails,** Hypothesis shrinks the input to a minimal counterexample and prints it. Pin it with `@example(...)` on the test so it always runs, and if it's a real bug, add a regression test in `tests/unit` or `tests/integration` that fails without the fix. Local runs with the `dev` or `nightly` profile save failing examples in `.hypothesis/`, which is git-ignored.
 
+#### Local validation run
+
+Some tests compare results bit for bit with values stored on one platform and set of library versions, or take too long for CI. They carry the `release_validation` marker and are skipped unless pytest is given `--release-validation`, so CI never runs them. Run them yourself:
+
+```bash
+uv run pytest tests/validation --release-validation -q
+uv run --locked pytest tests/feasibility/test_ordinary_vectors.py --release-validation -q
+```
+
+- **What they check:**
+  - `tests/validation/test_release_values.py` refits every setting in `release_values.json` and compares coefficients, evaluations, moments, draws and the saved text with release 3.0.2's.
+  - `tests/validation/test_certificate_high_terms.py` checks the feasibility certificate at 20 and 30 terms.
+  - `tests/validation/test_joint_derivatives.py` checks the derivatives of joint models and scenarios for every family, dimension and term order. CI checks a few of them. It takes about three hours, so run it alone when a change touches those derivatives.
+  - `tests/feasibility/test_ordinary_vectors.py` checks the certificate's reports against its record.
+- **When to run them:** before merging a change that could move a single metalog's results or the certificate's verdicts, and before a release.
+- **Where:** for the stored values, on the platform and versions that stored them: `release_values.json` names them under `inputs`, and the test checks them first. On another platform or set of versions, it fails and lists the differences.
+- **Fits the certificate now refuses:** a fit that 3.0.2 returned and the certificate now refuses doesn't fail the run. The test checks that fitting and loading it raise the certificate failure, and names it in a `RefusedReleaseFit` warning with the certificate's report.
+- **When a value differs,** the failure names each setting and field. Either it's a bug, or the change moves results on purpose and the pull request declares the numerical change. Moving to new JAX, jaxlib or NumPy versions means regenerating the values with the command in `tests/validation/generate_release_values.py`, which installs release 3.0.2 with those versions pinned; that is a declared numerical change too.
+
 ### Documentation
 
 - **API reference:** generated from docstrings by Sphinx autodoc (Google style through napoleon).
