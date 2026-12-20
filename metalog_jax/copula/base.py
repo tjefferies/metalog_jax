@@ -1188,21 +1188,24 @@ def _cdf_from_logits(
     The kernel receives logits capped to [-_LogitScale.BOUND, _LogitScale.BOUND],
     the range a marginal's CDF logit takes when finite, so +inf (u = 1) arrives
     as BOUND, where u rounds to 1. A point with a coordinate at -inf (u = 0) has
-    CDF 0, whatever the kernel gives. The result is clipped to [0, 1].
+    CDF 0, whatever the kernel gives. The result is clipped to [0, 1]. A point
+    with a NaN coordinate has CDF NaN, even with another coordinate at -inf,
+    since the result reads every coordinate (FR-040).
 
     Args:
         model: The copula model.
-        t: The (T, d) logits, possibly infinite.
+        t: The (T, d) logits, possibly infinite or NaN.
         copula_cdf: Runs the kernel, as copula_cdf(model, capped logits):
             ``_copula_cdf_kernel``, or ``_differentiable_copula_cdf`` with its
             derivative rule.
 
     Returns:
-        jax.Array: The (T,) CDF values, in [0, 1].
+        jax.Array: The (T,) CDF values, in [0, 1]; NaN where a logit is NaN.
     """
     bound = _LogitScale.BOUND.value
     values = jnp.clip(copula_cdf(model, jnp.clip(t, -bound, bound)), 0.0, 1.0)
-    return jnp.where(jnp.any(t == -jnp.inf, axis=-1), 0.0, values)
+    values = jnp.where(jnp.any(t == -jnp.inf, axis=-1), 0.0, values)
+    return jnp.where(jnp.any(jnp.isnan(t), axis=-1), jnp.nan, values)
 
 
 @functools.partial(jax.jit, static_argnames=("tile_fn", "block"))
