@@ -178,6 +178,7 @@ from metalog_jax.base.core import (
     _jax_uniforms,
     _LogitScale,
     _parse_saved_json,
+    _save_text,
     _saved_list,
     _saved_whole,
 )
@@ -2931,13 +2932,20 @@ MetalogPlotOptions, got 2
     def save(self, path: Path) -> None:
         """Save the model to a JSON file: exactly the text ``dumps`` returns.
 
+        The save is atomic, as ``MetalogBase.save`` is: the text goes to a
+        temporary file in the same folder, which then replaces the file. A
+        save that raises leaves the earlier file unchanged and no temporary
+        file.
+
         Args:
             path: The file to write, UTF-8.
 
         Raises:
             ValueError: As ``dumps`` does.
-        """  # noqa: DOC502 -- dumps raises it
-        Path(path).write_text(self.dumps(), encoding="utf-8")
+            OSError: If the file can't be written, the operating system's
+                error unchanged.
+        """  # noqa: DOC502 -- dumps and _save_text raise them
+        _save_text(path, self.dumps())
 
     @classmethod
     def load(cls, path: Path) -> "MetalogCopula":
@@ -3746,13 +3754,20 @@ the dependence of its parent model
     def save(self, path: Path) -> None:
         """Save the scenario to a JSON file: exactly the text ``dumps`` returns.
 
+        The save is atomic, as ``MetalogBase.save`` is: the text goes to a
+        temporary file in the same folder, which then replaces the file. A
+        save that raises leaves the earlier file unchanged and no temporary
+        file.
+
         Args:
             path: The file to write, UTF-8.
 
         Raises:
             ValueError: As ``dumps`` does.
-        """  # noqa: DOC502 -- dumps raises it
-        Path(path).write_text(self.dumps(), encoding="utf-8")
+            OSError: If the file can't be written, the operating system's
+                error unchanged.
+        """  # noqa: DOC502 -- dumps and _save_text raise them
+        _save_text(path, self.dumps())
 
     @classmethod
     def load(cls, path: Path) -> "ConditionalMetalogCopula":

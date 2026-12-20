@@ -23,8 +23,12 @@ See Also:
     metalog_jax.metalog: Metalog and SPTMetalog distribution classes.
 """
 
+import contextlib
 import json
 import math
+import os
+import secrets
+import stat
 from collections import Counter
 from collections.abc import Callable
 from enum import Enum, unique
@@ -142,6 +146,125 @@ def _parse_saved_json(text: str | bytes | bytearray) -> object:
             object in it repeats a key.
     """  # noqa: DOC502 -- json.loads and the hook raise it
     return json.loads(text, object_pairs_hook=_refuse_repeated_keys)
+
+
+@unique
+class _SaveFile(Enum):
+    """Settings of the temporary file an atomic save writes, ``_save_text``.
+
+    ``@unique`` stops two members with equal values from becoming aliases of
+    each other.
+
+    Attributes:
+        TEMPORARY_PREFIX: The start of a temporary file's name. The dot hides
+            it in a folder listing, and the library's name says what left it,
+            should the process be stopped mid-save.
+        TEMPORARY_SUFFIX: The end of a temporary file's name.
+        NAME_BYTES: Random bytes in a temporary file's name, written as twice
+            as many hex digits, so no one can predict the name.
+        NEW_FILE_MODE: The permission bits a new file is created with, before
+            the operating system takes off the process's umask: 0o666, as an
+            ordinary ``open(path, "w")`` asks for.
+    """
+
+    TEMPORARY_PREFIX = ".metalog_jax-"
+    TEMPORARY_SUFFIX = ".tmp"
+    NAME_BYTES = 16
+    NEW_FILE_MODE = 0o666
+
+
+# How a temporary file is created: for writing, and only if nothing, not even
+# a symbolic link, has that name already (O_EXCL); not inherited by a child
+# process where the platform can say so
+_TEMPORARY_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+
+
+def _existing_mode(path: Path) -> int | None:
+    """The permission bits of the file at a path, or None if there is none.
+
+    Args:
+        path: The path, its symbolic links already resolved.
+
+    Returns:
+        int | None: The bits, as ``stat.S_IMODE`` gives them; None if nothing
+            is at the path.
+    """
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        return None
+
+
+def _set_mode(file_descriptor: int, path: Path, mode: int) -> None:
+    """Give an open file the permission bits of the file it will replace.
+
+    Through the file descriptor where the platform allows it, so the bits go
+    to the file just created and not to whatever has its name by then.
+
+    Args:
+        file_descriptor: The open file's descriptor.
+        path: The open file's path, for a platform that sets bits by path.
+        mode: The permission bits.
+    """
+    if os.chmod in os.supports_fd:
+        os.chmod(file_descriptor, mode)
+    else:  # Windows, where chmod sets only the read-only flag, by path
+        os.chmod(path, mode)
+
+
+def _save_text(path: Path, text: str) -> None:
+    """Replace the file at a path with the text, atomically (FR-014, FR-014a).
+
+    The text is written, as UTF-8, to a new temporary file in the folder of
+    the file it replaces, which then replaces that file in one step
+    (``os.replace``). A save that raises leaves the earlier file as it was
+    and removes the temporary file, and an error of the operating system is
+    raised unchanged: ``FileNotFoundError`` for a missing folder, for which
+    nothing is created, ``PermissionError`` for a folder that can't be
+    written, and an ``OSError`` such as a full disk's. If the process is
+    stopped mid-save, the file is the complete earlier one or the complete
+    new one, and the temporary file may be left behind.
+
+    A symbolic link is resolved first, so its target is replaced and the
+    link stays. The new file keeps the permission bits of the file it
+    replaces; a new file gets those an ordinary write gives it, 0o666 less
+    the umask. Ownership, extended attributes and other hard links to the
+    earlier file are not preserved.
+
+    The temporary file's name is random, and it is created only if nothing,
+    a symbolic link included, has that name, so the save never writes
+    through a link someone else put there.
+
+    Args:
+        path: The file to write.
+        text: Its new text.
+
+    Raises:
+        OSError: If the destination can't be written, unchanged:
+            ``FileNotFoundError``, ``PermissionError``, or another.
+    """  # noqa: DOC502, DOC503 -- the os calls raise it; the bare raise passes it on
+    target = Path(os.path.realpath(path))
+    mode = _existing_mode(target)
+    temporary = target.with_name(
+        f"{_SaveFile.TEMPORARY_PREFIX.value}"
+        f"{secrets.token_hex(_SaveFile.NAME_BYTES.value)}"
+        f"{_SaveFile.TEMPORARY_SUFFIX.value}"
+    )
+    file_descriptor = os.open(
+        temporary, _TEMPORARY_FLAGS, _SaveFile.NEW_FILE_MODE.value
+    )
+    try:
+        with open(file_descriptor, "w", encoding="utf-8") as file:
+            if mode is not None:
+                _set_mode(file_descriptor, temporary, mode)
+            file.write(text)
+        os.replace(temporary, target)
+    except BaseException:
+        # The save's own error is the one to raise, unchanged; a temporary
+        # file that can't be removed as well is left, as a stopped save leaves
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
 
 
 # The field-kind helpers of a saved file (FR-013). Every loader, the copula's
@@ -1952,14 +2075,21 @@ class MetalogBase:
     def save(self, path: Path) -> None:
         """Save the fitted metalog distribution to a JSON file.
 
-        Writes the JSON that ``dumps`` returns. Read it back with ``load`` on the
-        same class: ``Metalog.load`` or ``SPTMetalog.load``.
+        Writes the JSON that ``dumps`` returns, as UTF-8. Read it back with
+        ``load`` on the same class: ``Metalog.load`` or ``SPTMetalog.load``.
+
+        The save is atomic: the text goes to a temporary file in the same
+        folder, which then replaces the file. A save that raises leaves the
+        earlier file unchanged and no temporary file.
 
         Args:
             path: File path where the JSON file will be written.
-        """
-        with open(path, "w") as f:
-            f.write(self.dumps())
+
+        Raises:
+            OSError: If the file can't be written, the operating system's error
+                unchanged, such as ``FileNotFoundError`` for a missing folder.
+        """  # noqa: DOC502 -- _save_text raises it
+        _save_text(path, self.dumps())
 
     def dumps(self) -> str:
         """Serialize the fitted metalog distribution to a JSON string.
