@@ -2117,19 +2117,39 @@ class MetalogBase:
 
         Writes the JSON that ``dumps`` returns, as UTF-8. Read it back with
         ``load`` on the same class: ``Metalog.load`` or ``SPTMetalog.load``.
+        Saving doesn't certify the metalog; loading does.
 
-        The save is atomic: the text goes to a temporary file in the same
-        folder, which then replaces the file. A save that raises leaves the
-        earlier file unchanged and no temporary file.
+        A save replaces the file instead of writing into it: the text goes to
+        a temporary file with a random name in the file's own folder, which
+        then replaces the file in one step. So:
+
+        - A save that raises leaves the file at the path byte-for-byte as it
+          was, and no temporary file. If the process is stopped mid-save, the
+          file is the complete earlier one or the complete new one, and a
+          temporary file named ``.metalog_jax-*.tmp`` may be left behind.
+          Surviving a power failure isn't promised.
+        - The new file keeps the permission bits of the file it replaces, and
+          a file whose bits forbid this process to write it is refused, as
+          writing into it was. A new file gets the bits an ordinary write
+          gives it: 0o666 less the umask.
+        - When the path is a symbolic link, or a chain of them, the link's
+          target is replaced, and the link stays.
+        - Ownership, extended attributes and other hard links to the earlier
+          file are not preserved: the file at the path is a new file, owned
+          by this process's user, and another hard link still holds the
+          earlier text.
 
         Args:
             path: File path where the JSON file will be written.
 
         Raises:
             NotFittedError: If the metalog has no coefficients, before the path
-                is touched. Saving doesn't certify the metalog: loading does.
-            OSError: If the file can't be written, the operating system's error
-                unchanged, such as ``FileNotFoundError`` for a missing folder.
+                is touched.
+            FileNotFoundError: If the folder doesn't exist; nothing is created.
+            PermissionError: If this process may not write the folder, or the
+                file already at the path.
+            OSError: If the write fails otherwise, such as on a full disk: the
+                operating system's error, unchanged.
         """  # noqa: DOC502 -- the helpers raise them
         # A metalog that can't be written is refused before the path is touched
         self._assert_has_coefficients()
@@ -2153,7 +2173,9 @@ class MetalogBase:
     def load(cls: type[T_MetalogBase], path: Path) -> T_MetalogBase:
         """Load a fitted metalog distribution from a JSON file.
 
-        The loaded metalog is certified, as ``loads`` certifies it.
+        Reads the file as UTF-8, whatever the platform's default encoding, and
+        loads its text as ``loads`` does, so the loaded metalog is certified.
+        The operating system's errors are raised unchanged.
 
         Args:
             path: File path to the JSON file containing the serialized distribution.
@@ -2163,53 +2185,78 @@ class MetalogBase:
                 coefficients and parameters.
 
         Raises:
-            KeyError: If the JSON has no ``a`` or ``metalog_params``.
-            ValueError: If the file fails a check of ``loads``: for example, the
-                parameters were saved by the other metalog class (an
-                SPTMetalog's JSON loaded with Metalog.load), or ``a`` doesn't
-                hold one coefficient per term.
-            checkify.JaxRuntimeError: If the file holds a metalog the feasibility
-                certificate rejects.
-            OSError: If the file can't be read, the operating system's error
-                unchanged.
-        """  # noqa: DOC502
+            KeyError: As ``loads`` does: the file has no ``a`` or
+                ``metalog_params``.
+            ValueError: As ``loads`` does, and for bytes that aren't valid
+                UTF-8 (``UnicodeDecodeError``): the invalid-file error.
+            checkify.JaxRuntimeError: As ``loads`` does: the file holds a
+                metalog the feasibility certificate rejects.
+            FileNotFoundError: If nothing is at the path.
+            IsADirectoryError: If the path is a folder.
+            PermissionError: If this process may not read the file.
+        """  # noqa: DOC502 -- loads and _load_text raise them
         return cls.loads(_load_text(path))
 
     @classmethod
     def loads(cls: type[T_MetalogBase], json_string: str) -> T_MetalogBase:
         """Load a fitted metalog distribution from a JSON string.
 
-        The loaded metalog is certified with ``assert_certified`` before it is
-        returned, whichever release wrote the text and however the metalog was
-        made: saving doesn't certify, so the text can hold a metalog built by
-        hand, or a fit an earlier release accepted on the grid check alone.
-        There is no option to load one unchecked. The first load or fit at a
-        number of terms and term order in a process compiles the certificate
-        (see ``assert_certified``).
+        The text is checked before anything is built from it: that it is
+        JSON; that each object holds exactly its fields, each once; that the
+        term count is an integer from 2 to 30 and equals the number of
+        coefficients, before the coefficients are read (an SPTMetalog's file
+        states no count and holds exactly 3); that the coefficients, the
+        bounds and an SPTMetalog's ``alpha`` are finite numbers, a bound even
+        where the boundedness doesn't read it; and that each enum value is
+        known. The order of these checks isn't part of the contract, nor which
+        error a text with several faults gets.
+
+        The loaded metalog is then certified with ``assert_certified`` before
+        it is returned, whichever release wrote the text and however the
+        metalog was made: saving doesn't certify, so the text can hold a
+        metalog built by hand, or a fit an earlier release accepted on the
+        grid check alone. There is no option to load one unchecked. Only a
+        text that passes every other check reaches the certificate, so its
+        error is never raised for a malformed text. The first load or fit at
+        a number of terms and term order in a process compiles the
+        certificate (see ``assert_certified``).
+
+        What counts as each kind of field (FR-013): a number is a JSON
+        number, and a whole number is read as that number; a field that holds
+        an integer (a term count, an enum value) holds a JSON integer that a
+        64-bit integer holds, so ``30.0`` and ``true`` are refused; a list is
+        flat and of the required length. ``NaN``, ``Infinity`` and ``null``
+        are refused in every field. A file whose ``term_order`` is 1
+        (``KEELIN_2016``) is refused too: ``dumps`` writes that order by
+        leaving ``term_order`` out, so loading and saving the file again would
+        drop the field. A text without coefficients, ``"a": []``, is the
+        invalid-file error, not ``NotFittedError``.
 
         Args:
-            json_string: JSON string containing the serialized distribution.
+            json_string: JSON string containing the serialized distribution,
+                or its UTF-8 bytes.
 
         Returns:
             T_MetalogBase: A new instance of the metalog class with loaded
                 coefficients and parameters.
 
         Raises:
-            KeyError: If the JSON has no ``a`` or ``metalog_params``.
-            ValueError: If the text isn't JSON; an object holds an unknown or
-                repeated field, or isn't an object; the parameters were saved
-                by the other metalog class (for example, an SPTMetalog's JSON
-                loaded with Metalog.loads), or hold an unknown enum value or a
-                term count outside 2 to 30; a field holds a value of the wrong
-                kind (FR-013), such as a decimal where an integer belongs or
-                text, a boolean, null or a non-finite number where a number
-                belongs, in a field the model reads or not; or ``a`` isn't a
-                flat list of as many numbers as the metalog has terms:
-                ``num_terms``, or 3 for an SPTMetalog.
-            checkify.JaxRuntimeError: If the text holds a metalog the feasibility
-                certificate rejects, with CERTIFICATE_FAILED_MESSAGE. Only a
-                text that passes every other check reaches the certificate.
-        """  # noqa: DOC502
+            KeyError: If the JSON has no ``a`` or ``metalog_params``, its
+                top-level fields; a missing field inside them is a
+                ``ValueError``.
+            ValueError: The invalid-file error, for a malformed text: the text
+                isn't JSON (``json.JSONDecodeError``) or the bytes aren't
+                UTF-8; a field is unknown, repeated, or missing below the top
+                level; a value is of the wrong kind, an unknown enum value, or
+                not finite; a count disagrees with its list, or the term count
+                is outside 2 to 30; or the parameters were saved by the other
+                metalog class (for example, an SPTMetalog's JSON loaded with
+                Metalog.loads).
+            TypeError: If ``json_string`` is neither text nor bytes.
+            checkify.JaxRuntimeError: The infeasibility error, if the text
+                holds a metalog the feasibility certificate rejects, with
+                CERTIFICATE_FAILED_MESSAGE.
+        """  # noqa: DOC502 -- the helpers and the parameter class raise them
         metalog = cls._from_saved(_parse_saved_json(json_string))
         metalog.assert_certified()
         return metalog

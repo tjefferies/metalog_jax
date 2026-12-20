@@ -2831,10 +2831,13 @@ MetalogPlotOptions, got 2
 
         Call it on ``MetalogCopula``: it reads the saved ``family`` and returns
         that family's model. Called on a family's class, it also checks that the
-        file holds that family. Loading checks, in this order:
+        file holds that family. Loading checks, in this order, though the order
+        isn't part of the contract, nor which error a file with several faults
+        gets:
 
-        1. The top-level keys must be exactly those ``dumps`` writes, the
-           format ``"metalog_jax.copula"``, and the version 1 to 1.
+        1. The text must be JSON in which no object repeats a field, its
+           top-level keys exactly those ``dumps`` writes, the format
+           ``"metalog_jax.copula"``, and the version 1 to 1.
         2. The family and estimator must be enum values, and the estimator the
            family's.
         3. The variable IDs, at least two, are checked by
@@ -2843,12 +2846,29 @@ MetalogPlotOptions, got 2
         4. Each marginal is rebuilt as ``Metalog.loads`` or
            ``SPTMetalog.loads`` rebuilds one, as its type tag says, with every
            check of that ``loads`` but the certificate.
-        5. The family checks its ``parameters`` block and builds the model
-           (its row stream ID, if it has one, through ``_validate_stream_ids``).
+        5. The family checks its ``parameters`` block, with every check its
+           fit makes, and builds the model. An empirical beta model's
+           ``num_rows`` is a positive integer equal to the number of rank
+           rows, compared before the rows are read; each row holds one rank
+           per variable, a multiple of 1/2 from 1 to ``num_rows``; and its
+           ``row_stream_id`` is an integer from 0 to 2**31 - 1, the stream
+           range, equal to no variable ID. A Student-t model's
+           ``correlation`` is a d x d matrix of finite numbers, symmetric,
+           with a unit diagonal and positive definite; its ``df`` is a finite
+           number above 0, its ``df_method`` a known value and its
+           ``projected`` true or false.
         6. Each marginal is certified with ``assert_certified``, as
            ``fit_copula`` certifies a supplied marginal. Only a file that
            passes every other check gets here, so the infeasibility error is
            never raised for a file that is malformed too.
+
+        A field's kind is read as ``Metalog.loads`` reads it: a number is a
+        finite JSON number; a field that holds an integer holds a JSON integer
+        that a 64-bit integer holds; a true-or-false field holds ``true`` or
+        ``false``; a list has the required length. ``NaN``, ``Infinity`` and
+        ``null`` are refused in every field. Unlike ``Metalog.loads``, a
+        missing field is the invalid-file error at every level, never
+        ``KeyError``, and so is a non-numeric value, never ``TypeError``.
 
         "Identical" outputs after a reload means bit-for-bit, on the same
         backend, platform and library versions. A file loaded by a later
@@ -2856,19 +2876,24 @@ MetalogPlotOptions, got 2
         documented tolerances instead.
 
         Args:
-            json_string: The JSON that ``dumps`` wrote.
+            json_string: The JSON that ``dumps`` wrote, or its UTF-8 bytes.
 
         Returns:
             MetalogCopula: The model, an instance of the saved family's class.
 
         Raises:
-            ValueError: If the JSON is malformed, a key is missing, unknown or
-                repeated, the format or version is unsupported, an enum value
-                is unknown, an ID check fails, or the family's block is
-                invalid.
-            NotImplementedError: If the saved family can't be loaded yet.
-            checkify.JaxRuntimeError: If a marginal fails its certificate, with
-                ``marginal {i}:`` and its position in the message.
+            ValueError: The invalid-file error, for a malformed file: the text
+                isn't JSON or the bytes aren't UTF-8; a field is missing,
+                unknown or repeated, at any level; a value is of the wrong
+                kind, an unknown enum value, or not finite; a count disagrees
+                with its list; the format or version is unsupported; or a
+                check of step 3 or 5 fails.
+            TypeError: If ``json_string`` is neither text nor bytes.
+            NotImplementedError: If the saved family is one the library names
+                but can't load yet. Both families load in this release.
+            checkify.JaxRuntimeError: The infeasibility error, if a marginal
+                fails its certificate, with ``marginal {i}:`` and its
+                zero-based position in the message.
 
         Example:
             >>> import numpy as np
@@ -2933,10 +2958,18 @@ MetalogPlotOptions, got 2
     def save(self, path: Path) -> None:
         """Save the model to a JSON file: exactly the text ``dumps`` returns.
 
-        The save is atomic, as ``MetalogBase.save`` is: the text goes to a
-        temporary file in the same folder, which then replaces the file. A
-        save that raises leaves the earlier file unchanged and no temporary
-        file.
+        A save replaces the file instead of writing into it, as
+        ``MetalogBase.save`` does: the text goes to a temporary file with a
+        random name in the file's own folder, which then replaces the file in
+        one step. A save that raises leaves the file at the path
+        byte-for-byte as it was, and no temporary file; if the process is
+        stopped mid-save, the file is the complete earlier one or the
+        complete new one, and a temporary file ``.metalog_jax-*.tmp`` may be
+        left behind. The new file keeps the earlier file's permission bits, a
+        file this process may not write is refused, and a new file gets the
+        bits an ordinary write gives it. A symbolic link stays, and its
+        target is replaced. Ownership, extended attributes and other hard
+        links to the earlier file are not preserved.
 
         Args:
             path: The file to write, UTF-8.
@@ -2944,8 +2977,11 @@ MetalogPlotOptions, got 2
         Raises:
             ValueError: As ``dumps`` does, before the path is touched: for a
                 batched one, for example.
-            OSError: If the file can't be written, the operating system's
-                error unchanged.
+            FileNotFoundError: If the folder doesn't exist; nothing is created.
+            PermissionError: If this process may not write the folder, or the
+                file already at the path.
+            OSError: If the write fails otherwise, such as on a full disk: the
+                operating system's error, unchanged.
         """  # noqa: DOC502 -- dumps and _save_text raise them
         # dumps runs first, so a model it refuses never touches the path
         _save_text(path, self.dumps())
@@ -2954,6 +2990,9 @@ MetalogPlotOptions, got 2
     def load(cls, path: Path) -> "MetalogCopula":
         """Load a model from a file that ``save`` wrote, as ``loads`` does.
 
+        The file is read as UTF-8, whatever the platform's default encoding.
+        The operating system's errors are raised unchanged.
+
         Args:
             path: The file to read, UTF-8.
 
@@ -2961,11 +3000,13 @@ MetalogPlotOptions, got 2
             MetalogCopula: The model, an instance of the saved family's class.
 
         Raises:
-            ValueError: As ``loads`` does.
+            ValueError: As ``loads`` does, and for bytes that aren't valid
+                UTF-8 (``UnicodeDecodeError``): the invalid-file error.
             NotImplementedError: As ``loads`` does.
             checkify.JaxRuntimeError: As ``loads`` does.
-            OSError: If the file can't be read, the operating system's error
-                unchanged.
+            FileNotFoundError: If nothing is at the path.
+            IsADirectoryError: If the path is a folder.
+            PermissionError: If this process may not read the file.
         """  # noqa: DOC502 -- loads and _load_text raise these
         return cls.loads(_load_text(path))
 
@@ -3665,11 +3706,12 @@ the dependence of its parent model
         Call it on ``ConditionalMetalogCopula``: it reads the parent's
         ``family`` and returns that family's scenario. Called on a family's
         scenario class, it also checks that the file holds that family. Loading
-        checks, in this order:
+        checks, in this order, though the order isn't part of the contract,
+        nor which error a file with several faults gets:
 
-        1. The top-level keys must be exactly those ``dumps`` writes, the
-           format ``"metalog_jax.copula.conditional"``, and the version 1
-           to 1.
+        1. The text must be JSON in which no object repeats a field, its
+           top-level keys exactly those ``dumps`` writes, the format
+           ``"metalog_jax.copula.conditional"``, and the version 1 to 1.
         2. The parent loads as ``MetalogCopula.loads`` loads a model, with
            every check it makes but the certificate.
         3. The modes must be a list of integers, and each bound list a list
@@ -3688,22 +3730,33 @@ the dependence of its parent model
         release, whose tuning constants may differ, gives outputs within the
         documented tolerances instead.
 
+        Fields are read as ``MetalogCopula.loads`` reads them, so a missing
+        field is the invalid-file error at every level, and ``NaN``,
+        ``Infinity`` and ``null`` are refused in every field but ``lower``
+        and ``upper``.
+
         Args:
-            json_string: The JSON that ``dumps`` wrote.
+            json_string: The JSON that ``dumps`` wrote, or its UTF-8 bytes.
 
         Returns:
             ConditionalMetalogCopula: The scenario, an instance of the parent
             family's scenario class.
 
         Raises:
-            ValueError: If the JSON is malformed, a key is missing, unknown or
-                repeated, the format or version is unsupported, the parent
-                fails to load, a condition fails a check of ``condition``, or
-                the family's scenario isn't an instance of the class ``loads``
-                was called on.
-            NotImplementedError: If the parent's family can't be loaded yet.
-            checkify.JaxRuntimeError: If a marginal fails its certificate, with
-                ``marginal {i}:`` and its position in the message.
+            ValueError: The invalid-file error, for a malformed file: the text
+                isn't JSON or the bytes aren't UTF-8; a field is missing,
+                unknown or repeated, at any level; a value is of the wrong
+                kind, an unknown enum value, or not finite; a count disagrees
+                with its list; the format or version is unsupported; the
+                parent fails a check of ``MetalogCopula.loads``; a condition
+                fails a check of ``condition``; or the family's scenario isn't
+                an instance of the class ``loads`` was called on.
+            TypeError: If ``json_string`` is neither text nor bytes.
+            NotImplementedError: If the parent's family is one the library
+                names but can't load yet. Both families load in this release.
+            checkify.JaxRuntimeError: The infeasibility error, if a marginal
+                fails its certificate, with ``marginal {i}:`` and its
+                zero-based position in the message.
 
         Example:
             >>> import jax.numpy as jnp
@@ -3759,10 +3812,18 @@ the dependence of its parent model
     def save(self, path: Path) -> None:
         """Save the scenario to a JSON file: exactly the text ``dumps`` returns.
 
-        The save is atomic, as ``MetalogBase.save`` is: the text goes to a
-        temporary file in the same folder, which then replaces the file. A
-        save that raises leaves the earlier file unchanged and no temporary
-        file.
+        A save replaces the file instead of writing into it, as
+        ``MetalogBase.save`` does: the text goes to a temporary file with a
+        random name in the file's own folder, which then replaces the file in
+        one step. A save that raises leaves the file at the path
+        byte-for-byte as it was, and no temporary file; if the process is
+        stopped mid-save, the file is the complete earlier one or the
+        complete new one, and a temporary file ``.metalog_jax-*.tmp`` may be
+        left behind. The new file keeps the earlier file's permission bits, a
+        file this process may not write is refused, and a new file gets the
+        bits an ordinary write gives it. A symbolic link stays, and its
+        target is replaced. Ownership, extended attributes and other hard
+        links to the earlier file are not preserved.
 
         Args:
             path: The file to write, UTF-8.
@@ -3770,8 +3831,11 @@ the dependence of its parent model
         Raises:
             ValueError: As ``dumps`` does, before the path is touched: for a
                 batched one, for example.
-            OSError: If the file can't be written, the operating system's
-                error unchanged.
+            FileNotFoundError: If the folder doesn't exist; nothing is created.
+            PermissionError: If this process may not write the folder, or the
+                file already at the path.
+            OSError: If the write fails otherwise, such as on a full disk: the
+                operating system's error, unchanged.
         """  # noqa: DOC502 -- dumps and _save_text raise them
         # dumps runs first, so a model it refuses never touches the path
         _save_text(path, self.dumps())
@@ -3779,6 +3843,9 @@ the dependence of its parent model
     @classmethod
     def load(cls, path: Path) -> "ConditionalMetalogCopula":
         """Load a scenario from a file that ``save`` wrote, as ``loads`` does.
+
+        The file is read as UTF-8, whatever the platform's default encoding.
+        The operating system's errors are raised unchanged.
 
         Args:
             path: The file to read, UTF-8.
@@ -3788,10 +3855,12 @@ the dependence of its parent model
             family's scenario class.
 
         Raises:
-            ValueError: As ``loads`` does.
+            ValueError: As ``loads`` does, and for bytes that aren't valid
+                UTF-8 (``UnicodeDecodeError``): the invalid-file error.
             NotImplementedError: As ``loads`` does.
             checkify.JaxRuntimeError: As ``loads`` does.
-            OSError: If the file can't be read, the operating system's error
-                unchanged.
+            FileNotFoundError: If nothing is at the path.
+            IsADirectoryError: If the path is a folder.
+            PermissionError: If this process may not read the file.
         """  # noqa: DOC502 -- loads and _load_text raise these
         return cls.loads(_load_text(path))
