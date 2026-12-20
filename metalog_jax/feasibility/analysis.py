@@ -118,12 +118,16 @@ class _DecreaseSearch(Enum):
     ``@unique`` stops two members with equal values from becoming aliases.
 
     Attributes:
-        STEPS: Halvings of the piece searched. After 64, a piece as wide as the
-            whole logit bracket [-UMAX, UMAX] is narrower than 1e-16; the search
-            only has to land one midpoint where ``M'`` is resolved and negative.
+        POINTS: Points probed in the piece next to a root, each half as far from
+            the root as the one before. In a piece as wide as the whole logit
+            bracket [-UMAX, UMAX], the 16th is 0.022 logit from the root. Any
+            closer, ``y(1-y)`` is within 2.2% of its value at the root, so ``G_1``
+            is hardly better resolved than at the root itself. In scans of
+            coefficient vectors with an edge zero, the 9th point or an earlier one
+            found every decrease that 64 points found.
     """
 
-    STEPS = 64
+    POINTS = 16
 
 
 def _decrease_next_to_roots(
@@ -138,11 +142,11 @@ def _decrease_next_to_roots(
     ``G_1`` shrinks with ``y(1-y)``, so the sign reads 0 where ``M'`` is clearly
     negative. ``M'`` is monotone between consecutive roots of ``M''``, so a
     decrease at such a root reaches into the piece on the median's side of it,
-    where ``G_1`` is larger and resolved. This searches that piece by halving it
-    toward the root: a midpoint where ``G_1`` is negative beyond rounding is a
-    decrease, and the search keeps it as the end next to the root; any other
-    midpoint becomes the far end. A point found is a decrease of ``M``, so the search never
-    reports one that isn't there.
+    where ``G_1`` is larger and resolved. This probes that piece at
+    ``_DecreaseSearch.POINTS`` points: its midpoint, then the point halfway from the
+    root to the point before, and so on toward the root. A point where ``G_1`` is
+    negative beyond rounding is a decrease of ``M``, so the search never reports
+    one that isn't there.
 
     Args:
         engine: Engine for the coefficient layout.
@@ -152,8 +156,8 @@ def _decrease_next_to_roots(
         width: Zero-test width of the sign of ``G_1`` (see :func:`zero_test_width`).
 
     Returns:
-        One boolean per entry of ``u``: True where the search found ``M' < 0``
-        beyond rounding.
+        One boolean per entry of ``u``: True where ``M' < 0`` beyond rounding at
+        one of the points probed.
     """
     following = jnp.concatenate([u[1:], jnp.array([UMAX])])
     preceding = jnp.concatenate([jnp.array([-UMAX]), u[:-1]])
@@ -162,18 +166,14 @@ def _decrease_next_to_roots(
     def falls(v):
         return engine.level_sign(1, mu, s, v, width) < 0
 
-    def search(root, end):
-        def body(_, ends):
-            near, far = ends
-            mid = 0.5 * (near + far)
-            found = falls(mid)
-            return jnp.where(found, mid, near), jnp.where(found, far, mid)
+    def halve(_, state):
+        point, found = state
+        point = 0.5 * (u + point)
+        return point, found | jax.vmap(falls)(point)
 
-        steps = _DecreaseSearch.STEPS.value
-        near, _ = jax.lax.fori_loop(0, steps, body, (root, end))
-        return falls(near)
-
-    return jax.vmap(search)(u, far_end)
+    start = (far_end, jnp.zeros(u.shape, bool))
+    _, found = jax.lax.fori_loop(0, _DecreaseSearch.POINTS.value, halve, start)
+    return found
 
 
 @partial(jax.jit, static_argnames=("engine",))
