@@ -42,12 +42,13 @@ from metalog_jax import metalog as metalog_module
 from metalog_jax.base import (
     MetalogBoundedness,
     MetalogFitMethod,
+    MetalogParameters,
     MetalogRandomVariableParameters,
     SPTMetalogParameters,
 )
 from metalog_jax.base import core as base_core
-from metalog_jax.feasibility import check_feasibility, get_engine
-from metalog_jax.metalog import SPTMetalog, fit, fit_spt_metalog
+from metalog_jax.feasibility import TermOrder, check_feasibility, get_engine
+from metalog_jax.metalog import Metalog, SPTMetalog, fit, fit_spt_metalog
 from metalog_jax.utils import HDRPRNGParameters
 from tests.property import strategies
 from tests.property.copula_helpers import FEW
@@ -753,7 +754,8 @@ _NEAR_THE_BOUNDARY = SPTMetalog(
     a=jnp.asarray([1.07479461, 0.08160832, 0.13332929]),
 )
 _NEAR_THE_BOUNDARY_Y = jnp.asarray([0.1, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875])
-# The probabilities at which the nightly profile drew the next two metalogs
+# The probabilities at which the nightly profile drew the next two metalogs, and
+# the ci profile _SPREAD_ON_THE_LOGIT_SCALE
 _NIGHTLY_Y = jnp.asarray([0.001, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875])
 # A three-quantile metalog drawn by the nightly profile whose first value lies
 # 4.1e-14 above its lower bound of 1, where the density is 9.1e9: research R12's
@@ -783,6 +785,33 @@ _LARGE_LOCATION = SPTMetalog(
         upper_bound=0.0,
     ),
     a=jnp.asarray([49.09972614, 0.10881109, 0.17777239]),
+)
+
+
+# A seven-term BOUNDED metalog drawn by the ci profile whose spread, 36.5, is on
+# the logit scale. Moving its location a1 by the spread put every value of the
+# second model of P-D12's batch on its upper bound, where the density's
+# derivatives are NaN or 1e27; _another_of_its_kind keeps them inside.
+_SPREAD_ON_THE_LOGIT_SCALE = Metalog(
+    metalog_params=MetalogParameters(
+        boundedness=MetalogBoundedness.BOUNDED,
+        method=MetalogFitMethod.Feasible,
+        lower_bound=-2.5357524106803657,
+        upper_bound=2.1399121289278495,
+        num_terms=_NUM_TERMS,
+        term_order=TermOrder.KEELIN_2016,
+    ),
+    a=jnp.asarray(
+        [
+            0.18702663,
+            -2.85728869,
+            -0.22668699,
+            13.88075011,
+            1.70415528,
+            12.15487042,
+            -36.47600585,
+        ]
+    ),
 )
 
 
@@ -897,20 +926,56 @@ def _assert_same_in_a_batch(name, alone, batch, i, what):
             _assert_matches(own, in_batch[i], _FIRST_ORDER, f"{what}, {of}")
 
 
+# _another_of_its_kind moves the location a1 of a metalog with a bound by this
+# much. There a1 lives on the scale of log(x - lower), -log(upper - x) or
+# log((x - lower) / (upper - x)), so the move changes a value's distance to a
+# bound by a factor of e^0.25, about 1.28, at most.
+_LOG_SCALE_MOVE = 0.25
+# The direction of that move for each boundedness type with a bound: away from a
+# strict bound, which takes every value away from it. A BOUNDED metalog's values
+# move towards its upper bound, by less than its bounds move apart.
+_LOG_SCALE_DIRECTION = {
+    MetalogBoundedness.STRICTLY_LOWER_BOUND: 1,
+    MetalogBoundedness.STRICTLY_UPPER_BOUND: -1,
+    MetalogBoundedness.BOUNDED: 1,
+}
+
+
 def _another_of_its_kind(m):
     """A second metalog of m's type, to stack with m into a batch of models.
 
-    Its location a1 is moved by m's spread, which leaves the shape of the
-    quantile function alone, so it is feasible too, and its bounds are moved
-    outwards by as much, so the coefficients and both bounds differ from m's.
+    Its location a1 moves, which leaves the shape of the quantile function
+    alone, so it is feasible too, and its bounds move outwards, so the
+    coefficients and both bounds differ from m's. Its values stay strictly
+    inside its support, each farther from a bound than m's is.
+
+    An unbounded metalog's a1 is in the values' units and moves by m's spread.
+    Otherwise a1 lives on a log scale, where a move of the spread could take
+    every value onto a bound: a spread of 36 on the logit scale gives 1 - 1e-16
+    of the way to the upper bound. There a1 moves by _LOG_SCALE_MOVE, in
+    _LOG_SCALE_DIRECTION. Each bound the type uses moves outwards by half its
+    distance to m's median, which widens a BOUNDED metalog's support by half,
+    more than e^_LOG_SCALE_MOVE makes up for, and a bound it doesn't use moves
+    by the spread.
     """
     spread = _spread(m)
     params = m.metalog_params
+    median = float(m.ppf(jnp.asarray(0.5)))
+    if m.boundedness is MetalogBoundedness.UNBOUNDED:
+        location_move = spread
+    else:
+        location_move = _LOG_SCALE_MOVE * _LOG_SCALE_DIRECTION[m.boundedness]
+    lower_move = spread
+    if strategies.uses_lower(m.boundedness):
+        lower_move = (median - params.lower_bound) / 2
+    upper_move = spread
+    if strategies.uses_upper(m.boundedness):
+        upper_move = (params.upper_bound - median) / 2
     moved = params.replace(
-        lower_bound=params.lower_bound - spread,
-        upper_bound=params.upper_bound + spread,
+        lower_bound=params.lower_bound - lower_move,
+        upper_bound=params.upper_bound + upper_move,
     )
-    return m.replace(a=m.a.at[0].add(spread), metalog_params=moved)
+    return m.replace(a=m.a.at[0].add(location_move), metalog_params=moved)
 
 
 # The bounds a metalog's parameters hold, and whether a boundedness type uses each
@@ -1053,6 +1118,7 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
 
     @FEW
     @given(m=_moved_metalogs(), y=_probabilities())
+    @example(m=_SPREAD_ON_THE_LOGIT_SCALE, y=_NIGHTLY_Y)
     def test_compiled_derivatives_are_right_alone_and_in_a_batch(self, m, y):
         """P-D12: derivatives hold under jax.jit, alone as in a batch (FR-008c).
 
