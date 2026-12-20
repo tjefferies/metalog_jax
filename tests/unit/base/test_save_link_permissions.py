@@ -1,0 +1,94 @@
+# Copyright: Travis Jefferies 2026
+"""A successful save keeps permission bits and writes through a link (FR-014a).
+
+A save that writes into the existing file, as ``MetalogBase.save`` did, keeps
+the file's permission bits and, when the path is a symbolic link, writes the
+link's target and leaves the link in place. A save that writes a temporary
+file and replaces the path with it does neither unless it takes care to, so
+these tests hold the atomic save to what writing into the file did. They pass
+before the save is made atomic.
+"""
+
+import os
+import stat
+import tempfile
+from pathlib import Path
+
+from absl.testing import absltest, parameterized
+
+from tests.unit.base import saved_metalogs
+
+_FILE_NAME = "model.json"
+_TARGET_FOLDER = "data"
+_TARGET_NAME = "target.json"
+# Permission bits other than the 0o644 a new file gets under the usual umask of
+# 0o022, so a save that drops them shows: owner-only, and group-writable. Each
+# keeps the owner's write bit, so writing into the file is allowed.
+_FILE_MODES = {"owner_only": 0o600, "group_read": 0o640, "group_write": 0o664}
+# What an earlier file held; any bytes the save replaces
+_EARLIER_TEXT = b"earlier file"
+
+
+def _link_text(folder, kind):
+    """The text of a symbolic link to the target, relative or absolute.
+
+    Args:
+        folder: The folder that holds the link.
+        kind: "relative" or "absolute".
+
+    Returns:
+        str: The path the link stores.
+    """
+    relative = os.path.join(_TARGET_FOLDER, _TARGET_NAME)
+    return relative if kind == "relative" else str(folder / relative)
+
+
+class SuccessfulSaveTest(parameterized.TestCase):
+    """A save replaces what the path names and keeps how it is reached."""
+
+    def _folder(self):
+        """A new temporary folder, removed when the test ends."""
+        return Path(self.enter_context(tempfile.TemporaryDirectory()))
+
+    @parameterized.named_parameters(
+        saved_metalogs.named_cases(
+            loader=tuple(saved_metalogs.METALOG_LOADERS), mode=_FILE_MODES
+        )
+    )
+    def test_a_save_keeps_the_permission_bits(self, loader, mode):
+        """The saved file holds the new text and keeps its permission bits."""
+        folder = self._folder()
+        path = folder / _FILE_NAME
+        path.write_bytes(_EARLIER_TEXT)
+        path.chmod(mode)
+        metalog = saved_metalogs.FITTED_METALOGS[loader]()
+        metalog.save(path)
+        self.assertEqual(path.read_text(), metalog.dumps())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+        self.assertEqual(os.listdir(folder), [_FILE_NAME])
+
+    @parameterized.named_parameters(
+        saved_metalogs.named_cases(
+            loader=tuple(saved_metalogs.METALOG_LOADERS),
+            link=("relative", "absolute"),
+        )
+    )
+    def test_a_save_to_a_link_writes_its_target(self, loader, link):
+        """The target holds the new text, and the link still points to it."""
+        folder = self._folder()
+        target = folder / _TARGET_FOLDER / _TARGET_NAME
+        target.parent.mkdir()
+        target.write_bytes(_EARLIER_TEXT)
+        path = folder / _FILE_NAME
+        path.symlink_to(_link_text(folder, link))
+        metalog = saved_metalogs.FITTED_METALOGS[loader]()
+        metalog.save(path)
+        self.assertEqual(target.read_text(), metalog.dumps())
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(os.readlink(path), _link_text(folder, link))
+        self.assertCountEqual(os.listdir(folder), [_FILE_NAME, _TARGET_FOLDER])
+        self.assertEqual(os.listdir(target.parent), [_TARGET_NAME])
+
+
+if __name__ == "__main__":
+    absltest.main()
