@@ -203,6 +203,21 @@ class SPTMetalog(MetalogBase):
             >>> SPTMetalog.loads(spt.dumps()) == spt
             True
 
+        Differentiate through the cumulative probability, as with a fitted
+        metalog. The derivative in the value is the density, and the gradient in
+        the three coefficients is the same in forward and in reverse mode:
+
+            >>> import jax
+            >>> x = spt.ppf(jnp.array(0.9))
+            >>> bool(jnp.allclose(jax.grad(spt.cdf)(x), spt.d(x)))
+            True
+            >>> def cdf_of(a):
+            ...     return spt.replace(a=a).cdf(x)
+            >>> bool(jnp.allclose(jax.jacfwd(cdf_of)(spt.a), jax.jacrev(cdf_of)(spt.a)))
+            True
+            >>> [round(float(slope), 4) for slope in jax.grad(cdf_of)(spt.a)]
+            [-0.0445, -0.0979, -0.0391]
+
         Show the fitted quantile function. ``print`` writes one line (wrapped
         here), ``repr`` the same line at full precision, and the ``print`` method
         one term per line. With a lower bound of 0, Q(y) = 0 + exp(M(y)):
