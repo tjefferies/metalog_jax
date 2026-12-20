@@ -5,10 +5,12 @@ Each property differentiates a function in the values it is evaluated at and in
 the coefficients of the model, and checks the result against an oracle that
 doesn't use the derivative: the density (FR-007), or central differences of the
 function itself, or of its first derivatives at second order (SC-006; spec
-research R12). The differences are five-point ones, accurate enough that the
-comparison tests the derivative and not the difference. A first-order comparison
-is made in both modes, forward and reverse, and the two modes must also agree
-with each other.
+research R12). The differences are five-point ones, and those in the values
+and the coefficients are extrapolated from research R12's step and its half,
+accurate enough that the comparison tests the derivative and not the
+difference; where their estimated error says they can't decide a comparison,
+the example is rejected. A first-order comparison is made in both modes,
+forward and reverse, and the two modes must also agree with each other.
 
 The generic tools come first: the tolerances, the comparisons and the central
 differences. Each model family then has its own functions and strategies. A
@@ -32,7 +34,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
-from hypothesis import assume, example, given
+from hypothesis import assume, event, example, given
 from hypothesis import strategies as st
 from jax.experimental import checkify
 
@@ -75,11 +77,15 @@ _DENSITY_IDENTITY = _Tolerance(relative=1e-9, absolute=0.0)
 # metalog whose spread is 0.01.
 _FIRST_ORDER_STEP = 1e-6
 _SECOND_ORDER_STEP = 1e-5
-# A second-order comparison is made only where the oracle's estimated error is
-# at most this fraction of SC-006's tolerance (_assert_resolved_match). In a
-# scan of three-quantile metalogs towards the feasible boundary, the estimate
+# What _extrapolated divides research R12's step by: the step, its half and its
+# quarter
+_HALVINGS = (1, 2, 4)
+# A comparison is made only where the oracle's estimated error is at most this
+# fraction of SC-006's tolerance (_resolved). In a scan of three-quantile
+# metalogs towards the feasible boundary, the estimate of a second derivative's
 # was within 10% of the actual error wherever that exceeded 1e-3 of the
-# tolerance, up to 2e4 times it.
+# tolerance, up to 2e4 times it. At first order the estimate is an upper bound
+# (_first_order_oracle).
 _RESOLVED = 0.1
 
 
@@ -232,7 +238,7 @@ def _extrapolated(differences, function, point, step):
     automatic derivatives are symmetric to 3e-15 and agree across modes to
     1.5e-14. Extrapolated from the same step, it misses by 1e-3 of the
     tolerance. Closer still, no difference at R12's step resolves the
-    derivative, and the estimate says so (_assert_resolved_match).
+    derivative, and the estimate says so (_resolved).
 
     Args:
         differences: _value_differences or _coefficient_differences.
@@ -245,11 +251,54 @@ def _extrapolated(differences, function, point, step):
         its difference from the one from step / 2 and step / 4, its estimated
         error. Each has the shape differences returns.
     """
-    quotients = [differences(function, point, step / halving) for halving in (1, 2, 4)]
+    quotients = [differences(function, point, step / halving) for halving in _HALVINGS]
     first, second = (
         (16 * fine - coarse) / 15 for coarse, fine in itertools.pairwise(quotients)
     )
     return np.stack([first, first - second])
+
+
+def _first_order_oracle(differences, function, point, step):
+    """Richardson's extrapolation from step and its half, with a bound on its error.
+
+    The extrapolation is _extrapolated's from step and step / 2. Its error is
+    estimated by the five-point difference's at step / 2, which is a
+    sixteenth of the one at step, so (difference at step - difference at
+    step / 2) / 15. The extrapolation removes that error's leading term, so
+    where the terms shrink as they should, the estimate exceeds the
+    extrapolation's error.
+
+    At first order the extrapolation is needed where a large location a1 makes
+    the coefficients' step coarse against the shape coefficients: there the
+    five-point difference at research R12's step missed SC-006's tolerance by
+    up to 1.41 times it (_LARGE_LOCATION). A smaller step isn't the remedy:
+    the step is as small as the quantile function's rounding allows
+    (_metalog_steps), and 1e-6 of the shape coefficients' size instead let
+    rounding miss by up to half the tolerance in nightly examples. Nor is
+    _extrapolated's error estimate, which reads the difference at step / 4:
+    at first order, where SC-006's absolute tolerance is 1e-8, that
+    difference's rounding alone made the estimate exceed _RESOLVED of the
+    tolerance in 4 of 174 nightly examples whose oracle missed by 0.01 to 0.13
+    of it. Rounding is left out of this estimate, as it is of the five-point
+    difference R12 measured: the extrapolation's rounding is about that of the
+    difference at step / 2, at most 0.13 of the tolerance in the same 174
+    examples, none of which this estimate rejected.
+
+    Args:
+        differences: _value_differences or _coefficient_differences.
+        function: The function to difference.
+        point: Where to difference it.
+        step: The step differences takes, as the larger of two.
+
+    Returns:
+        np.ndarray: Two stacked: the extrapolation and its estimated error,
+        each of the shape differences returns.
+    """
+    coarse, fine = (
+        np.asarray(differences(function, point, step / halving))
+        for halving in _HALVINGS[:2]
+    )
+    return np.stack([(16 * fine - coarse) / 15, (coarse - fine) / 15])
 
 
 def _compiled(derivative):
@@ -392,8 +441,44 @@ def _first_derivatives(function, mode, model, values):
     )
 
 
+def _resolved(extrapolated, tolerance, what):
+    """The oracle of an extrapolated pair, where it can decide SC-006's match.
+
+    Where the oracle's estimated error exceeds _RESOLVED of the tolerance at
+    any entry, the differences at research R12's step can't decide the
+    comparison, and the example is rejected with hypothesis.assume, after an
+    event that names what can't be resolved. That happens next to the
+    feasible boundary: in a scan of three-quantile metalogs towards it, the
+    five-point difference of a second derivative and its extrapolation both
+    missed by up to 2e4 times the tolerance where the moves the differences
+    make were still feasible. It would happen too at a value so close to a
+    bound that the moves in it cross the bound (_metalog_steps). The estimate
+    doesn't read the automatic derivative.
+
+    Args:
+        extrapolated: The oracle and its estimated error, stacked, from
+            _extrapolated or _first_order_oracle.
+        tolerance: SC-006's _Tolerance for the derivative's order.
+        what: What the oracle is of, for the event.
+
+    Returns:
+        np.ndarray: The oracle.
+    """
+    oracle, error = np.asarray(extrapolated)
+    allowed = tolerance.relative * np.abs(oracle) + tolerance.absolute
+    # Written so that a NaN isn't rejected: _assert_matches fails it
+    unresolved = bool(np.any(np.abs(error) > _RESOLVED * allowed))
+    if unresolved:
+        event(f"rejected, the oracle can't resolve {what}")
+    assume(not unresolved)
+    return oracle
+
+
 def _first_differences(function, model, values, steps):
     """Central differences in the shapes _first_derivatives returns.
+
+    Each is _first_order_oracle's extrapolation, and an example where one
+    can't decide SC-006's first-order match is rejected (_resolved).
 
     Args:
         function: The function, called as function(model, values).
@@ -404,11 +489,20 @@ def _first_differences(function, model, values, steps):
     Returns:
         tuple: The differences in the values and in the coefficients.
     """
-    return (
-        _value_differences(_in_values(function, model), values, steps.values),
-        _coefficient_differences(
-            _in_coefficients(function, model, values), model.a, steps.coefficients
-        ),
+    in_values = _first_order_oracle(
+        _value_differences, _in_values(function, model), values, steps.values
+    )
+    in_coefficients = _first_order_oracle(
+        _coefficient_differences,
+        _in_coefficients(function, model, values),
+        model.a,
+        steps.coefficients,
+    )
+    return tuple(
+        _resolved(pair, _FIRST_ORDER, f"a first derivative {of}")
+        for pair, of in zip(
+            (in_values, in_coefficients), _FIRST_DERIVATIVES, strict=True
+        )
     )
 
 
@@ -457,25 +551,15 @@ def _assert_first_derivatives_match(
 def _assert_resolved_match(automatic, extrapolated, what):
     """Assert SC-006's second-order match where the oracle resolves the derivative.
 
-    Where the oracle's estimated error exceeds _RESOLVED of the tolerance at
-    any entry, the difference at research R12's step can't decide the
-    comparison, and the example is rejected with hypothesis.assume. That
-    happens only next to the feasible boundary: in a scan of three-quantile
-    metalogs towards it, the five-point difference and its extrapolation both
-    missed by up to 2e4 times the tolerance where the moves the differences
-    make were still feasible.
-    The estimate doesn't read the automatic derivative.
+    An example where it doesn't is rejected (_resolved).
 
     Args:
         automatic: The automatic second derivative.
         extrapolated: _extrapolated's pair, the oracle and its
             estimated error, each of automatic's shape.
-        what: What is compared, for the failure message.
+        what: What is compared, for the event and the failure message.
     """
-    oracle, error = np.asarray(extrapolated)
-    tolerance = _SECOND_ORDER.relative * np.abs(oracle) + _SECOND_ORDER.absolute
-    # Written so that a NaN isn't rejected: _assert_matches fails it
-    assume(not np.any(np.abs(error) > _RESOLVED * tolerance))
+    oracle = _resolved(extrapolated, _SECOND_ORDER, what)
     _assert_matches(automatic, oracle, _SECOND_ORDER, what)
 
 
@@ -669,6 +753,37 @@ _NEAR_THE_BOUNDARY = SPTMetalog(
     a=jnp.asarray([1.07479461, 0.08160832, 0.13332929]),
 )
 _NEAR_THE_BOUNDARY_Y = jnp.asarray([0.1, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875])
+# The probabilities at which the nightly profile drew the next two metalogs
+_NIGHTLY_Y = jnp.asarray([0.001, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875])
+# A three-quantile metalog drawn by the nightly profile whose first value lies
+# 4.1e-14 above its lower bound of 1, where the density is 9.1e9: research R12's
+# first-order step in that value, 1e-6 / density, is 1.1e-16, below half the
+# spacing of the floats there, 2.2e-16, so it rounded to 0 and the difference
+# was NaN. _metalog_steps takes 4 spacings there.
+_NEXT_TO_A_BOUND = SPTMetalog(
+    metalog_params=SPTMetalogParameters(
+        boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
+        alpha=0.37,
+        lower_bound=1.0,
+        upper_bound=0.0,
+    ),
+    a=jnp.asarray([2.21672471, 3.757867, -3.13239469]),
+)
+# A three-quantile metalog drawn by the nightly profile whose location a1 is 276
+# times its largest shape coefficient. The coefficients' step, 1e-6 of a1, is
+# coarse against the shape coefficients, and close to the feasible boundary the
+# five-point difference of cdf, sf and the density in the coefficients missed
+# SC-006's tolerance by up to 1.41 times it. Extrapolated from the same step, it
+# misses by 8.3e-3 of it.
+_LARGE_LOCATION = SPTMetalog(
+    metalog_params=SPTMetalogParameters(
+        boundedness=MetalogBoundedness.UNBOUNDED,
+        alpha=0.01,
+        lower_bound=0.0,
+        upper_bound=0.0,
+    ),
+    a=jnp.asarray([49.09972614, 0.10881109, 0.17777239]),
+)
 
 
 def _interior_values(m, y):
@@ -685,6 +800,13 @@ def _metalog_steps(m, x, size):
     in the quantile function is of that size times the machine epsilon, so a
     smaller step would difference rounding.
 
+    A value's step is at least _HALVINGS[-1] spacings of the floats at the
+    value, so that each step the oracles take moves it. Next to a bound,
+    size / density can be below half a spacing, which _representable would
+    round to 0 (_NEXT_TO_A_BOUND), and a step of a few spacings is still small
+    against the value's distance to the bound, the scale on which the
+    function changes there; the oracle's error estimate checks that it is.
+
     Args:
         m: The metalog.
         x: The values.
@@ -693,7 +815,12 @@ def _metalog_steps(m, x, size):
     Returns:
         _Steps: The steps for the values x.
     """
-    return _Steps(values=size / m.d(x), coefficients=size * _size(m))
+    magnitude = jnp.abs(x)
+    spacing = jnp.nextafter(magnitude, jnp.inf) - magnitude
+    finest = _HALVINGS[-1] * spacing
+    return _Steps(
+        values=jnp.maximum(size / m.d(x), finest), coefficients=size * _size(m)
+    )
 
 
 def _edge_values(m, distance):
@@ -883,11 +1010,14 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
 
     @FEW
     @given(m=_moved_metalogs(), y=_probabilities())
+    @example(m=_NEXT_TO_A_BOUND, y=_NIGHTLY_Y)
+    @example(m=_LARGE_LOCATION, y=_NIGHTLY_Y)
     def test_first_derivatives_match_differences(self, m, y):
         """P-D2: first derivatives match central differences; the modes agree.
 
         In the value and in the coefficients, at fits and at coefficients moved
-        away from one (FR-007 to FR-009).
+        away from one (FR-007 to FR-009). The differences are extrapolated, and
+        an example they can't resolve is rejected (_first_differences).
         """
         x = _interior_values(m, y)
         steps = _metalog_steps(m, x, _FIRST_ORDER_STEP)
