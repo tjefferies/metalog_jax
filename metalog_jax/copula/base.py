@@ -176,6 +176,7 @@ from metalog_jax.base.core import (
     _hdr_uniforms,
     _jax_uniforms,
     _LogitScale,
+    _parse_saved_json,
 )
 from metalog_jax.base.enums import MetalogBoundedness, MetalogPlotOptions
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
@@ -2850,9 +2851,10 @@ MetalogPlotOptions, got 2
             MetalogCopula: The model, an instance of the saved family's class.
 
         Raises:
-            ValueError: If the JSON is malformed, a key is missing or unknown,
-                the format or version is unsupported, an enum value is
-                unknown, an ID check fails, or the family's block is invalid.
+            ValueError: If the JSON is malformed, a key is missing, unknown or
+                repeated, the format or version is unsupported, an enum value
+                is unknown, an ID check fails, or the family's block is
+                invalid.
             NotImplementedError: If the saved family can't be loaded yet.
             checkify.JaxRuntimeError: If a marginal fails its certificate.
 
@@ -2874,7 +2876,7 @@ MetalogPlotOptions, got 2
             >>> bool(np.array_equal(loaded.cdf(data[:5]), model.cdf(data[:5])))
             True
         """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
-        return cls._from_json_object(json.loads(json_string))
+        return cls._from_json_object(_parse_saved_json(json_string))
 
     @classmethod
     def _from_json_object(cls, saved: object) -> "MetalogCopula":
@@ -3662,11 +3664,11 @@ the dependence of its parent model
             family's scenario class.
 
         Raises:
-            ValueError: If the JSON is malformed, a key is missing or unknown,
-                the format or version is unsupported, the parent fails to
-                load, a condition fails a check of ``condition``, or the
-                family's scenario isn't an instance of the class ``loads`` was
-                called on.
+            ValueError: If the JSON is malformed, a key is missing, unknown or
+                repeated, the format or version is unsupported, the parent
+                fails to load, a condition fails a check of ``condition``, or
+                the family's scenario isn't an instance of the class ``loads``
+                was called on.
             NotImplementedError: If the parent's family can't be loaded yet.
             checkify.JaxRuntimeError: If a marginal fails its certificate.
 
@@ -3698,7 +3700,7 @@ the dependence of its parent model
         """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
         payload = _check_json_keys(
             "A saved copula scenario",
-            json.loads(json_string),
+            _parse_saved_json(json_string),
             _CONDITIONAL_SERIALIZED_KEYS,
         )
         _check_format(

@@ -24,6 +24,7 @@ See Also:
 """
 
 import json
+from collections import Counter
 from enum import Enum, unique
 from functools import partial
 from pathlib import Path
@@ -94,6 +95,50 @@ CERTIFICATE_FAILED_MESSAGE = (
     "with MetalogFitMethod.Feasible, which returns the best fit that is valid, or "
     "use fewer terms."
 )
+
+
+def _refuse_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
+    """Build a parsed JSON object, refusing a key that appears twice.
+
+    ``json.loads`` keeps the last value of a repeated key and drops the others
+    without a word; as its ``object_pairs_hook``, this refuses the object
+    instead, so no saved field is silently ignored (FR-012, FR-013).
+
+    Args:
+        pairs: The object's (key, value) pairs, in the order of the text.
+
+    Returns:
+        dict: The object.
+
+    Raises:
+        ValueError: If a key appears more than once.
+    """
+    document = dict(pairs)
+    if len(document) < len(pairs):
+        counts = Counter(key for key, _ in pairs)
+        repeated = sorted(key for key, count in counts.items() if count > 1)
+        raise ValueError(f"A saved file holds each field once, but {repeated} repeat")
+    return document
+
+
+def _parse_saved_json(text: str | bytes | bytearray) -> object:
+    """Parse a saved file's text, refusing an object that repeats a key.
+
+    Every loader of a saved metalog, joint model or scenario parses its text
+    here. Text and bytes are read as ``json.loads`` reads them, and any other
+    argument raises its ``TypeError``.
+
+    Args:
+        text: The saved text, or its bytes.
+
+    Returns:
+        object: The parsed JSON value.
+
+    Raises:
+        ValueError: If the text isn't JSON (``json.JSONDecodeError``) or an
+            object in it repeats a key.
+    """  # noqa: DOC502 -- json.loads and the hook raise it
+    return json.loads(text, object_pairs_hook=_refuse_repeated_keys)
 
 
 def _assert_certificate_passed(feasible: chex.Array) -> None:
@@ -1650,15 +1695,16 @@ class MetalogBase:
 
         Raises:
             KeyError: If the JSON has no ``a`` or ``metalog_params``.
-            ValueError: If the parameters were saved by the other metalog class
-                (for example, an SPTMetalog's JSON loaded with Metalog.loads),
-                hold an unknown enum value or a term count outside 2 to 30, or
+            ValueError: If the text isn't JSON or repeats a field, the
+                parameters were saved by the other metalog class (for example,
+                an SPTMetalog's JSON loaded with Metalog.loads), hold an
+                unknown enum value or a term count outside 2 to 30, or
                 ``a`` isn't a list of as many coefficients as the metalog has
                 terms: ``num_terms``, or 3 for an SPTMetalog.
             checkify.JaxRuntimeError: If the text holds a metalog the feasibility
                 certificate rejects, with CERTIFICATE_FAILED_MESSAGE.
         """  # noqa: DOC502
-        input_data = json.loads(json_string)
+        input_data = _parse_saved_json(json_string)
         metalog_params = cls._params_type.from_dict(input_data["metalog_params"])
         coefficients = input_data["a"]
         cls._check_coefficient_count(metalog_params, coefficients)
