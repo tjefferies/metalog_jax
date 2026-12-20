@@ -3,10 +3,12 @@
 
 A save that writes into the existing file, as ``MetalogBase.save`` did, keeps
 the file's permission bits and, when the path is a symbolic link, writes the
-link's target and leaves the link in place. A save that writes a temporary
-file and replaces the path with it does neither unless it takes care to, so
-these tests hold the atomic save to what writing into the file did. They pass
-before the save is made atomic.
+link's target and leaves the link in place; a save that creates the file gives
+it the bits any ordinary write gives a new file. A save that writes a
+temporary file and replaces the path with it does none of these unless it
+takes care to (a temporary file is created owner-only), so these tests hold
+the atomic save to what writing into the file did. They pass before the save
+is made atomic.
 """
 
 import os
@@ -19,6 +21,9 @@ from absl.testing import absltest, parameterized
 from tests.unit.base import saved_metalogs
 
 _FILE_NAME = "model.json"
+# A file written the ordinary way beside a new save, whose bits the save's file
+# must match: 0o666 less the process's umask (FR-014a)
+_ORDINARY_NAME = "ordinary.json"
 _TARGET_FOLDER = "data"
 _TARGET_NAME = "target.json"
 # Permission bits other than the 0o644 a new file gets under the usual umask of
@@ -66,6 +71,23 @@ class SuccessfulSaveTest(parameterized.TestCase):
         self.assertEqual(path.read_text(), metalog.dumps())
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
         self.assertEqual(os.listdir(folder), [_FILE_NAME])
+
+    @parameterized.named_parameters(
+        saved_metalogs.named_cases(loader=tuple(saved_metalogs.METALOG_LOADERS))
+    )
+    def test_a_new_file_gets_the_bits_of_an_ordinary_write(self, loader):
+        """A save that creates the file gives it what writing a new file does."""
+        folder = self._folder()
+        ordinary = folder / _ORDINARY_NAME
+        ordinary.write_bytes(_EARLIER_TEXT)
+        path = folder / _FILE_NAME
+        metalog = saved_metalogs.FITTED_METALOGS[loader]()
+        metalog.save(path)
+        self.assertEqual(path.read_text(), metalog.dumps())
+        self.assertEqual(
+            stat.S_IMODE(path.stat().st_mode), stat.S_IMODE(ordinary.stat().st_mode)
+        )
+        self.assertCountEqual(os.listdir(folder), [_FILE_NAME, _ORDINARY_NAME])
 
     @parameterized.named_parameters(
         saved_metalogs.named_cases(

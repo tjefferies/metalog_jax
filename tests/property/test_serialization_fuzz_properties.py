@@ -8,7 +8,8 @@
   the existing file byte-for-byte unchanged and no temporary file, whether the
   model can't be written, the folder is missing or has no write permission, or
   the write fails part-way; a save that succeeds keeps the file's permission
-  bits and writes through a symbolic link (FR-014, FR-014a, SC-005).
+  bits and writes through a symbolic link, and a save that creates the file
+  gives it the bits of an ordinary write (FR-014, FR-014a, SC-005).
 - P-X14: for each of the four loaders, on a fixed list of inputs, ``load``
   from a path that is missing, a folder or unreadable raises the operating
   system's error unchanged; bytes that aren't UTF-8 raise the invalid-file
@@ -261,6 +262,9 @@ _SAVED_KINDS = ("metalog", "joint", "scenario")
 _SAVE_FAILURES = ("unwritable_model", "read_only_folder", "write_fails")
 _FILE_NAME = "model.json"
 _LINK_NAME = "link.json"
+# A file written the ordinary way beside a save that creates its file: the new
+# file must get the same bits, 0o666 less the umask (FR-014a)
+_ORDINARY_NAME = "ordinary.json"
 # Each keeps the owner's write bit, so writing into the file is allowed and a
 # failure comes only from the case drawn
 _FILE_MODES = (0o600, 0o640, 0o644, 0o664)
@@ -447,6 +451,24 @@ class SaveTest(absltest.TestCase):
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
             self.assertEqual(path.is_symlink(), through_link)
             self.assertCountEqual(os.listdir(folder), {_FILE_NAME, path.name})
+
+    @given(kind=st.sampled_from(_SAVED_KINDS), family=strategies.copula_families())
+    def test_a_save_that_creates_the_file_gives_it_an_ordinary_writes_bits(
+        self, kind, family
+    ):
+        """A new file gets the bits a file written the ordinary way gets."""
+        model = _saveable_model(kind, family)
+        with tempfile.TemporaryDirectory() as folder:
+            ordinary = Path(folder) / _ORDINARY_NAME
+            ordinary.write_bytes(b"")
+            path = Path(folder) / _FILE_NAME
+            model.save(path)
+            self.assertEqual(path.read_text(encoding="utf-8"), model.dumps())
+            self.assertEqual(
+                stat.S_IMODE(path.stat().st_mode),
+                stat.S_IMODE(ordinary.stat().st_mode),
+            )
+            self.assertCountEqual(os.listdir(folder), {_FILE_NAME, _ORDINARY_NAME})
 
 
 # P-X14's saved files: one per loader, and one per family for the joint-model
