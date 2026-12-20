@@ -1,15 +1,60 @@
-# Copyright: Travis Jefferies 2026
-"""Property-based tests of robustness: P-X2.
+"""Property-based tests of robustness: special floats, unchanged inputs, determinism.
 
+Each property covers a metalog, and a joint model and a scenario of both copula
+families (FR-047a). P-X1 also covers dimensions 2 and 4, both term orders and the
+suite's three dependence cases, and its dimension-4 models have a marginal of
+each boundedness type. P-X2 covers a joint model and a scenario, over the same
+dimensions and types. The others hold one dimension and term order, which FR-047a
+does not ask them to vary:
+
+- P-X1: evaluating a joint model's or a scenario's log density, density and
+  cumulative probability, and a metalog's cumulative probability and survival
+  function, never raises for any float query: not-a-number,
+  the infinities, the largest finite number and the subnormal numbers included.
+  Every cumulative probability that reads no not-a-number coordinate lies in
+  [0, 1] (FR-040). What a not-a-number coordinate gives is P-X2's to state.
 - P-X2: a joint model's or a scenario's log density, density or cumulative
   probability is NaN exactly when a coordinate it reads is NaN, and every
   other cumulative probability lies in [0, 1] (FR-040). A joint result reads
   every coordinate; a scenario's log density and density read every column but
   the exact-value ones; and its per-variable cumulative probability reads its
   own column only.
+- P-X4: fitting, conditioning, evaluating and sampling leave their read-only
+  array arguments and their list arguments unchanged, and leave the model's and
+  the scenario's saved form unchanged (FR-042).
+- P-X6: a fit, a conditioning or an evaluation made twice gives identical
+  results, and a point alone gives the same bits as that point in a batch
+  (FR-045).
+- P-X7: four threads evaluating and sampling one model at once give the
+  results one thread gives, bit for bit (FR-045).
+- P-X8: two new processes with different hash seeds give identical results
+  (FR-045).
 
-copula_helpers.py describes the datasets, conditions, fits and shared settings.
+"Identical" is bit for bit, on one backend, platform and set of library
+versions. The joint models of P-X1, P-X7 and P-X8 are fitted once per family,
+dimension, term order and dependence case, from fixed data, and the examples
+draw only the queries and conditions, so each evaluator compiles once per
+family, dimension and term order (research.md, R11). P-X1's joint-model and
+scenario property, whose Student-t cumulative probability at dimension 4 takes
+seconds a call, runs at the suite's reduced example count (FR-050). The
+property names follow
+contracts/property-catalogue.md, section X, of the property-contracts spec. A
+failure shrinks to a minimal counterexample; pin it with ``@example`` and, if
+it's a real bug, add a regression test in tests/unit or tests/integration.
 """
+# Copyright: Travis Jefferies 2026
+
+import functools
+import hashlib
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Final
 
 import jax.numpy as jnp
 import numpy as np
@@ -17,7 +62,18 @@ from absl.testing import absltest, parameterized
 from hypothesis import given
 from hypothesis import strategies as st
 
-from metalog_jax.copula.enums import ConditionMode
+from metalog_jax.base import (
+    MetalogBoundedness,
+    MetalogFitMethod,
+    MetalogInputData,
+    MetalogParameters,
+    MetalogRandomVariableParameters,
+)
+from metalog_jax.copula.enums import ConditionMode, CopulaFamily
+from metalog_jax.copula.fit import fit_copula
+from metalog_jax.feasibility import TermOrder
+from metalog_jax.metalog import fit
+from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
 from tests.property import strategies
 from tests.property.copula_helpers import (
     _FIXED_METHODS,
@@ -26,7 +82,771 @@ from tests.property.copula_helpers import (
     _condition,
     _condition_arrays,
     _fit_dataset,
+    _interior_uniforms,
+    _to_variable_scale,
 )
+
+# Seven terms, so the two term orders give different functions; one count
+# bounds compilation, as in copula_helpers.py
+NUM_TERMS: Final = 7
+# The seed of the fixed joint-model data, and its one row count
+FIXED_DATA_SEED: Final = 20261220
+FIXED_NUM_ROWS: Final = min(strategies.COPULA_SAMPLE_SIZES)
+# The dimension, term order and dependence of the properties FR-047a asks to
+# cover a metalog and both families only, so that they share compiled functions
+ROBUSTNESS_DIM: Final = min(strategies.COPULA_DIMS)
+ROBUSTNESS_ORDER: Final = TermOrder.METALOG_2
+ROBUSTNESS_DEPENDENCE: Final = strategies.DEPENDENCE[1]
+# The dimension whose fixed models have a marginal of each boundedness type
+ALL_TYPES_DIM: Final = len(strategies.BOUNDEDNESS)
+# Query points per example: one array shape, so each evaluator compiles once
+NUM_QUERIES: Final = 8
+# Copula-scale levels of the metalog's in-support queries and quantile probabilities
+QUERY_LEVELS: Final = np.linspace(0.05, 0.95, NUM_QUERIES)
+# The shape of the fixed metalog's gamma data
+GAMMA_SHAPE: Final = 3.0
+# Draws per sample, and the seed they are drawn with
+NUM_DRAWS: Final = 64
+DRAW_SEED: Final = 3
+# The floats FR-040 names: not-a-number, both infinities, the largest finite
+# number, the smallest subnormal and the smallest normal number, each with both
+# signs, and both zeros
+SPECIAL_FLOATS: Final = (
+    math.nan,
+    math.inf,
+    -math.inf,
+    sys.float_info.max,
+    -sys.float_info.max,
+    math.ulp(0.0),
+    -math.ulp(0.0),
+    sys.float_info.min,
+    -sys.float_info.min,
+    0.0,
+    -0.0,
+)
+# One query coordinate: None keeps the in-support point (which shrinking
+# prefers), else a special float or any float at all
+QUERY_COORDINATES: Final = st.one_of(
+    st.none(), st.sampled_from(SPECIAL_FLOATS), st.floats()
+)
+# Threads of P-X7, and the hash seeds of P-X8's two processes
+NUM_THREADS: Final = 4
+HASH_SEEDS: Final = ("1", "2718")
+# How long one new process of P-X8 may take: it imports JAX and compiles its
+# subjects' functions, under a minute on a loaded laptop
+PROCESS_TIMEOUT_SECONDS: Final = 600
+REPOSITORY_ROOT: Final = Path(__file__).resolve().parents[2]
+# What each new process of P-X8 runs: print the fixed subjects' digests as JSON
+DIGEST_SCRIPT: Final = (
+    "import json\n"
+    "from tests.property.test_robustness_properties import (\n"
+    "    PROCESS_SUBJECTS, fixed_digests\n"
+    ")\n"
+    "print(json.dumps(fixed_digests(PROCESS_SUBJECTS)))\n"
+)
+
+
+def read_only(values, dtype=np.float64) -> np.ndarray:
+    """A copy of values that can't be written to.
+
+    Args:
+        values: An array or a nested sequence of numbers.
+        dtype: The copy's dtype.
+
+    Returns:
+        np.ndarray: The copy, with its write flag off.
+    """
+    array = np.array(values, dtype=dtype)
+    array.flags.writeable = False
+    return array
+
+
+def digest(arrays) -> str:
+    """The SHA-256 digest of arrays' dtypes, shapes and bytes, in order.
+
+    Args:
+        arrays: Arrays or array-likes.
+
+    Returns:
+        str: The hexadecimal digest.
+    """
+    sha = hashlib.sha256()
+    for value in arrays:
+        array = np.asarray(value)
+        sha.update(f"{array.dtype.str}{array.shape}".encode())
+        sha.update(array.tobytes())
+    return sha.hexdigest()
+
+
+def draw_params(seed=DRAW_SEED):
+    """jax.random sampling parameters for NUM_DRAWS draws.
+
+    Args:
+        seed: The sampling seed.
+
+    Returns:
+        MetalogRandomVariableParameters: The sampling parameters.
+    """
+    return MetalogRandomVariableParameters(
+        prng_params=JaxUniformDistributionParameters(seed=seed), size=NUM_DRAWS
+    )
+
+
+def fixed_entries(boundedness, term_order):
+    """Feasible fit settings for each column of a fixed-mix dataset.
+
+    Args:
+        boundedness: Each column's MetalogBoundedness.
+        term_order: The TermOrder of every marginal.
+
+    Returns:
+        list[MetalogParameters]: One entry per column, on the column's fixed
+            support (strategies.SUPPORT_BOUNDS).
+    """
+    return [
+        MetalogParameters(
+            boundedness=b,
+            method=MetalogFitMethod.Feasible,
+            lower_bound=strategies.SUPPORT_BOUNDS[b][0],
+            upper_bound=strategies.SUPPORT_BOUNDS[b][1],
+            num_terms=NUM_TERMS,
+            term_order=term_order,
+        )
+        for b in boundedness
+    ]
+
+
+@functools.cache
+def fixed_joint_model(family, dim, term_order, dependence):
+    """A joint model fitted once to fixed Gaussian-copula data.
+
+    The data has FIXED_NUM_ROWS rows from a Gaussian copula with the
+    dependence's correlation, its columns mapped onto the first dim types of
+    strategies.BOUNDEDNESS, and every marginal is a Feasible fit.
+
+    Args:
+        family: The CopulaFamily.
+        dim: The number of variables, from strategies.COPULA_DIMS.
+        term_order: The TermOrder of every marginal.
+        dependence: The correlation, from strategies.DEPENDENCE.
+
+    Returns:
+        MetalogCopula: The fitted model.
+    """
+    boundedness = strategies.BOUNDEDNESS[:dim]
+    correlation = strategies.dependence_correlation(dim, dependence)
+    rng = np.random.default_rng(FIXED_DATA_SEED)
+    z = rng.multivariate_normal(np.zeros(dim), correlation, size=FIXED_NUM_ROWS)
+    data = np.column_stack(
+        [strategies.to_support(z[:, j], b) for j, b in enumerate(boundedness)]
+    )
+    return fit_copula(
+        jnp.asarray(data),
+        fixed_entries(boundedness, term_order),
+        list(strategies.COPULA_VARIABLE_IDS[:dim]),
+        family=family,
+    )
+
+
+def joint_models():
+    """A fixed joint model of a drawn family, dimension, term order and dependence.
+
+    Returns:
+        A strategy of MetalogCopula, each fitted once by fixed_joint_model().
+    """
+    return st.builds(
+        fixed_joint_model,
+        strategies.copula_families(),
+        st.sampled_from(strategies.COPULA_DIMS),
+        st.sampled_from(strategies.TERM_ORDERS),
+        st.sampled_from(strategies.DEPENDENCE),
+    )
+
+
+def robustness_model(family):
+    """The family's fixed model at the robustness dimension, order and dependence.
+
+    Args:
+        family: The CopulaFamily.
+
+    Returns:
+        MetalogCopula: The model fixed_joint_model() fits.
+    """
+    return fixed_joint_model(
+        family, ROBUSTNESS_DIM, ROBUSTNESS_ORDER, ROBUSTNESS_DEPENDENCE
+    )
+
+
+def fixed_marginals():
+    """A marginal of a fixed empirical beta model with one of each boundedness type.
+
+    Returns:
+        A strategy of Metalog: the Feasible fits of the fixed dimension-4 data
+        in a drawn term order, of a drawn boundedness type.
+    """
+    model = st.builds(
+        fixed_joint_model,
+        st.just(CopulaFamily.EMPIRICAL_BETA),
+        st.just(ALL_TYPES_DIM),
+        st.sampled_from(strategies.TERM_ORDERS),
+        st.just(strategies.DEPENDENCE[0]),
+    )
+    column = st.integers(0, ALL_TYPES_DIM - 1)
+    return st.tuples(model, column).map(lambda pair: pair[0].marginals[pair[1]])
+
+
+@st.composite
+def scenarios(draw, model):
+    """The model conditioned on a drawn condition its family accepts.
+
+    Args:
+        draw: Hypothesis's draw function.
+        model: The fitted joint model.
+
+    Returns:
+        ConditionalMetalogCopula: The scenario.
+    """
+    modes = strategies.FAMILY_CONDITION_MODES[model.family]
+    condition = draw(strategies.copula_conditions(model.dim, modes))
+    return _condition(model, *_condition_arrays(model, condition))
+
+
+def robustness_datasets():
+    """Data for a fresh fit at the robustness dimension, of a drawn dependence.
+
+    Returns:
+        A strategy of CopulaDataset at FIXED_NUM_ROWS rows, whose columns have
+        the first ROBUSTNESS_DIM types of strategies.BOUNDEDNESS.
+    """
+    return strategies.copula_datasets(
+        num_rows=FIXED_NUM_ROWS,
+        boundedness=strategies.BOUNDEDNESS[:ROBUSTNESS_DIM],
+    )
+
+
+def robustness_conditions(family):
+    """A condition on ROBUSTNESS_DIM variables that the family accepts.
+
+    Args:
+        family: The CopulaFamily.
+
+    Returns:
+        A strategy of strategies.CopulaCondition.
+    """
+    modes = strategies.FAMILY_CONDITION_MODES[family]
+    return strategies.copula_conditions(ROBUSTNESS_DIM, modes)
+
+
+def interior_points(model):
+    """NUM_QUERIES fixed points inside the joint model's support.
+
+    Args:
+        model: A fitted joint model.
+
+    Returns:
+        np.ndarray: The (NUM_QUERIES, d) points, on each variable's scale.
+    """
+    return _to_variable_scale(model, _interior_uniforms(model.dim)[:NUM_QUERIES])
+
+
+def queries(interior):
+    """Queries the shape of interior, each coordinate any float or the interior one.
+
+    Args:
+        interior: The in-support points, any shape.
+
+    Returns:
+        A strategy of float64 arrays of interior's shape.
+    """
+    interior = np.asarray(interior, dtype=np.float64)
+
+    def mix(coordinates):
+        drawn = np.array([np.nan if c is None else c for c in coordinates])
+        kept = np.array([c is None for c in coordinates])
+        return np.where(kept, interior.ravel(), drawn).reshape(interior.shape)
+
+    return st.lists(
+        QUERY_COORDINATES, min_size=interior.size, max_size=interior.size
+    ).map(mix)
+
+
+def metalog_outputs(m, values, probabilities):
+    """A metalog's evaluations at values and probabilities, and a sample.
+
+    Args:
+        m: The metalog.
+        values: Values for cdf, sf and d.
+        probabilities: Probabilities in (0, 1) for ppf, pdf and logpdf.
+
+    Returns:
+        list: The cdf, sf and d at the values, the ppf, pdf and logpdf at the
+            probabilities, and NUM_DRAWS draws.
+    """
+    return [
+        *(f(jnp.asarray(values)) for f in (m.cdf, m.sf, m.d)),
+        *(f(jnp.asarray(probabilities)) for f in (m.ppf, m.pdf, m.logpdf)),
+        m.rvs(draw_params()),
+    ]
+
+
+def joint_outputs(model, points):
+    """A joint model's log density, density and cumulative probability, and a sample.
+
+    Args:
+        model: The joint model.
+        points: The (m, d) query points.
+
+    Returns:
+        list: The three evaluations at the points, and NUM_DRAWS draws.
+    """
+    x = jnp.asarray(points)
+    return [model.logpdf(x), model.pdf(x), model.cdf(x), model.rvs(draw_params())]
+
+
+def scenario_outputs(scenario, points, probabilities):
+    """A scenario's evaluations at points and probabilities, and a sample.
+
+    Args:
+        scenario: The scenario.
+        points: The (m, d) query points.
+        probabilities: The (m, d) probabilities for ppf.
+
+    Returns:
+        list: The log density, density and cumulative probabilities at the
+            points, the quantiles at the probabilities, and NUM_DRAWS draws.
+    """
+    x = jnp.asarray(points)
+    return [
+        scenario.logpdf(x),
+        scenario.pdf(x),
+        scenario.cdf(x),
+        scenario.ppf(jnp.asarray(probabilities)),
+        scenario.rvs(draw_params()),
+    ]
+
+
+def scenario_probabilities(dim):
+    """QUERY_LEVELS in every column, the (NUM_QUERIES, dim) ppf probabilities.
+
+    Args:
+        dim: The number of variables d.
+
+    Returns:
+        np.ndarray: The probabilities.
+    """
+    return np.tile(QUERY_LEVELS[:, None], (1, dim))
+
+
+@functools.cache
+def fixed_metalog():
+    """A Feasible metalog of fixed gamma data, with a lower bound.
+
+    It has the static fields of the fixed models' second marginal, so it shares
+    their compiled functions.
+
+    Returns:
+        Metalog: The fitted model.
+    """
+    x = np.random.default_rng(FIXED_DATA_SEED).gamma(GAMMA_SHAPE, size=FIXED_NUM_ROWS)
+    (params,) = fixed_entries(
+        (MetalogBoundedness.STRICTLY_LOWER_BOUND,), ROBUSTNESS_ORDER
+    )
+    data = MetalogInputData.from_values(
+        jnp.asarray(x), DEFAULT_Y, precomputed_quantiles=False
+    )
+    return fit(data, params)
+
+
+@functools.cache
+def fixed_scenario(family):
+    """The family's fixed robustness model, with variable 0 conditioned.
+
+    Variable 0 is EQUAL to its median for the Student-t family, which takes
+    exact values only, and in the interval above its median for the empirical
+    beta family.
+
+    Args:
+        family: The CopulaFamily.
+
+    Returns:
+        ConditionalMetalogCopula: The scenario.
+    """
+    model = robustness_model(family)
+    median = float(model.marginals[0].ppf(jnp.asarray(0.5)))
+    mode = (
+        ConditionMode.EQUAL
+        if family == CopulaFamily.STUDENT_T
+        else ConditionMode.INTERVAL
+    )
+    modes = np.array([mode.value, ConditionMode.FREE.value])
+    return _condition(
+        model, modes, np.array([median, -np.inf]), np.array([np.inf, np.inf])
+    )
+
+
+def fixed_subject_outputs(name):
+    """Evaluate and sample one fixed subject of P-X7 and P-X8.
+
+    Args:
+        name: A key of FIXED_SUBJECTS.
+
+    Returns:
+        list: The subject's outputs, as the *_outputs helpers give them.
+    """
+    if name == "metalog":
+        m = fixed_metalog()
+        return metalog_outputs(m, m.ppf(jnp.asarray(QUERY_LEVELS)), QUERY_LEVELS)
+    family = FIXED_SUBJECTS[name]
+    if name.endswith("scenario"):
+        scenario = fixed_scenario(family)
+        points = interior_points(scenario.parent)
+        probabilities = scenario_probabilities(ROBUSTNESS_DIM)
+        return scenario_outputs(scenario, points, probabilities)
+    model = robustness_model(family)
+    return joint_outputs(model, interior_points(model))
+
+
+# The fixed subjects of P-X7 and P-X8, each with its copula family (None for a
+# metalog)
+FIXED_SUBJECTS: Final = {
+    "metalog": None,
+    "empirical_beta_model": CopulaFamily.EMPIRICAL_BETA,
+    "student_t_model": CopulaFamily.STUDENT_T,
+    "empirical_beta_scenario": CopulaFamily.EMPIRICAL_BETA,
+    "student_t_scenario": CopulaFamily.STUDENT_T,
+}
+
+
+# The subjects P-X8's new processes evaluate: a metalog and a model of each
+# family, which keep each process to a few compilations
+PROCESS_SUBJECTS: Final = ("metalog", "empirical_beta_model", "student_t_model")
+
+
+def fixed_digests(names):
+    """The digest of each named fixed subject's outputs.
+
+    Args:
+        names: Keys of FIXED_SUBJECTS.
+
+    Returns:
+        dict[str, str]: Subject name to digest.
+    """
+    return {name: digest(fixed_subject_outputs(name)) for name in names}
+
+
+class RobustnessTestCase(parameterized.TestCase):
+    """Assertions the robustness properties share."""
+
+    def assert_identical(self, actual, expected, what):
+        """Fail unless the two arrays have the same dtype, shape and bytes.
+
+        Args:
+            actual: The array to check.
+            expected: The array it must equal bit for bit.
+            what: What the arrays are, for the message.
+        """
+        actual, expected = np.asarray(actual), np.asarray(expected)
+        same = (
+            actual.dtype == expected.dtype
+            and actual.shape == expected.shape
+            and actual.tobytes() == expected.tobytes()
+        )
+        self.assertTrue(same, f"{what} differ:\n{actual!r}\n{expected!r}")
+
+    def assert_all_identical(self, actual, expected, what):
+        """assert_identical for each pair of two equally long lists of arrays.
+
+        Args:
+            actual: The arrays to check.
+            expected: The arrays they must equal, in order.
+            what: What the arrays are, for the message.
+        """
+        self.assertLen(actual, len(expected))
+        for index, (a, b) in enumerate(zip(actual, expected, strict=True)):
+            self.assert_identical(a, b, f"{what}, output {index}")
+
+    def assert_alone_equals_batch(self, function, points, what):
+        """Each point alone gives the bits it gives in the batch of all of them.
+
+        Args:
+            function: The evaluator, from a batch of points to a result per point.
+            points: The batch, one point per leading index.
+            what: The evaluator's name, for the message.
+        """
+        batch = np.asarray(function(jnp.asarray(points)))
+        for index, point in enumerate(points):
+            alone = function(jnp.asarray(point))
+            self.assert_identical(alone, batch[index], f"{what} at point {index}")
+
+    def assert_probabilities(self, cdf, read_nan, what):
+        """Every cumulative probability that reads no NaN lies in [0, 1].
+
+        Args:
+            cdf: The cumulative probabilities.
+            read_nan: Where a coordinate the probability reads is NaN, cdf's shape.
+            what: The function's name, for the message.
+        """
+        cdf = np.asarray(cdf)
+        checked = cdf[~read_nan]
+        inside = (checked >= 0) & (checked <= 1)
+        self.assertTrue(
+            np.all(inside), f"{what} outside [0, 1] or NaN: {checked[~inside]!r}"
+        )
+
+
+class SpecialFloatQueryTest(RobustnessTestCase):
+    """P-X1: no evaluation raises for a float query; probabilities lie in [0, 1]."""
+
+    @given(m=fixed_marginals(), data=st.data())
+    def test_metalog_queries_never_raise(self, m, data):
+        """A metalog's cdf and sf accept any float and lie in [0, 1]."""
+        q = data.draw(queries(np.asarray(m.ppf(jnp.asarray(QUERY_LEVELS)))))
+
+        cdf, sf = m.cdf(jnp.asarray(q)), m.sf(jnp.asarray(q))
+
+        self.assert_probabilities(cdf, np.isnan(q), "cdf")
+        self.assert_probabilities(sf, np.isnan(q), "sf")
+
+    @FEW
+    @given(model=joint_models(), data=st.data())
+    def test_joint_model_and_scenario_queries_never_raise(self, model, data):
+        """logpdf, pdf and cdf accept any floats; every cdf lies in [0, 1].
+
+        A joint model's cdf reads every coordinate of its point, and a
+        scenario's per-variable cdf reads its own variable's value only.
+        """
+        scenario = data.draw(scenarios(model))
+        x = jnp.asarray(data.draw(queries(interior_points(model))))
+        nan = np.isnan(np.asarray(x))
+
+        model.logpdf(x)
+        model.pdf(x)
+        cdf = model.cdf(x)
+        scenario.logpdf(x)
+        scenario.pdf(x)
+        scenario_cdf = scenario.cdf(x)
+
+        self.assert_probabilities(cdf, np.any(nan, axis=-1), "joint cdf")
+        self.assert_probabilities(scenario_cdf, nan, "scenario cdf")
+
+
+class UnchangedInputsTest(RobustnessTestCase):
+    """P-X4: inputs and saved forms are unchanged by fits, conditions and calls."""
+
+    def assert_arrays_unchanged(self, arrays, saved_bytes):
+        """Each read-only array still holds the bytes it held before.
+
+        Args:
+            arrays: Name to array.
+            saved_bytes: Name to the array's bytes before the calls.
+        """
+        for name, array in arrays.items():
+            self.assertEqual(array.tobytes(), saved_bytes[name], f"{name} changed")
+
+    @FEW
+    @given(
+        x=strategies.samples(),
+        boundedness=st.sampled_from(strategies.BOUNDEDNESS),
+        method=st.sampled_from(strategies.FIT_METHODS),
+        term_order=st.sampled_from(strategies.TERM_ORDERS),
+        data=st.data(),
+    )
+    def test_metalog_leaves_its_inputs_unchanged(
+        self, x, boundedness, method, term_order, data
+    ):
+        """Fitting, evaluating and sampling a metalog change no input."""
+        lower, upper = data.draw(strategies.bounds_around(boundedness, x))
+        params = MetalogParameters(
+            boundedness=boundedness,
+            method=method,
+            lower_bound=lower,
+            upper_bound=upper,
+            num_terms=NUM_TERMS,
+            term_order=term_order,
+        )
+        arrays = {
+            "samples": read_only(x),
+            "probabilities": read_only(DEFAULT_Y),
+            "values": read_only(np.quantile(x, QUERY_LEVELS)),
+            "levels": read_only(QUERY_LEVELS),
+        }
+        saved_bytes = {name: array.tobytes() for name, array in arrays.items()}
+
+        inputs = MetalogInputData.from_values(
+            arrays["samples"], arrays["probabilities"], precomputed_quantiles=False
+        )
+        m = strategies.fit_certified_in_order(inputs, params)
+        saved = m.dumps()
+        metalog_outputs(m, arrays["values"], arrays["levels"])
+
+        self.assert_arrays_unchanged(arrays, saved_bytes)
+        self.assertEqual(m.dumps(), saved)
+
+    @FEW
+    @given(family=strategies.copula_families(), data=st.data())
+    def test_joint_model_and_scenario_leave_their_inputs_unchanged(self, family, data):
+        """Fitting, conditioning, evaluating and sampling change no input."""
+        dataset = data.draw(robustness_datasets())
+        condition = data.draw(robustness_conditions(family))
+        entries = fixed_entries(dataset.boundedness, ROBUSTNESS_ORDER)
+        ids = list(dataset.variable_ids)
+        entries_before = [entry.to_dict() for entry in entries]
+        entry_objects, ids_before = list(entries), list(ids)
+        arrays = {"data": read_only(dataset.data)}
+
+        model = fit_copula(arrays["data"], entries, ids, family=family)
+        modes, lower, upper = _condition_arrays(model, condition)
+        arrays |= {
+            "modes": read_only(modes, dtype=modes.dtype),
+            "lower": read_only(lower),
+            "upper": read_only(upper),
+            "points": read_only(interior_points(model)),
+            "probabilities": read_only(scenario_probabilities(ROBUSTNESS_DIM)),
+        }
+        saved_bytes = {name: array.tobytes() for name, array in arrays.items()}
+        saved = model.dumps()
+        joint_outputs(model, arrays["points"])
+        scenario = model.condition(arrays["modes"], arrays["lower"], arrays["upper"])
+        scenario_saved = scenario.dumps()
+        scenario_outputs(scenario, arrays["points"], arrays["probabilities"])
+
+        self.assert_arrays_unchanged(arrays, saved_bytes)
+        self.assertEqual([entry.to_dict() for entry in entries], entries_before)
+        self.assertTrue(
+            all(a is b for a, b in zip(entries, entry_objects, strict=True))
+        )
+        self.assertEqual(ids, ids_before)
+        self.assertEqual(model.dumps(), saved)
+        self.assertEqual(scenario.dumps(), scenario_saved)
+
+
+class RepeatabilityTest(RobustnessTestCase):
+    """P-X6: a call made twice, or for one point alone, gives the same bits."""
+
+    @FEW
+    @given(
+        inputs=strategies.fit_inputs(),
+        term_order=st.sampled_from(strategies.TERM_ORDERS),
+    )
+    def test_metalog_fits_and_evaluations_repeat(self, inputs, term_order):
+        """A metalog fit twice, evaluated twice and point by point, agrees."""
+        data, params = inputs
+        params = params.replace(term_order=term_order)
+
+        first, second = (
+            strategies.fit_certified_in_order(data, params) for _ in range(2)
+        )
+        values = np.asarray(first.ppf(jnp.asarray(QUERY_LEVELS)))
+
+        self.assertEqual(first.dumps(), second.dumps())
+        self.assert_all_identical(
+            metalog_outputs(first, values, QUERY_LEVELS),
+            metalog_outputs(second, values, QUERY_LEVELS),
+            "two fits",
+        )
+        self.assert_all_identical(
+            metalog_outputs(first, values, QUERY_LEVELS),
+            metalog_outputs(first, values, QUERY_LEVELS),
+            "two evaluations",
+        )
+        for name in ("cdf", "sf", "d"):
+            self.assert_alone_equals_batch(getattr(first, name), values, name)
+        for name in ("ppf", "pdf", "logpdf"):
+            self.assert_alone_equals_batch(getattr(first, name), QUERY_LEVELS, name)
+
+    @FEW
+    @given(family=strategies.copula_families(), data=st.data())
+    def test_joint_model_and_scenario_repeat(self, family, data):
+        """A joint model and a scenario made twice, and point by point, agree."""
+        dataset = data.draw(robustness_datasets())
+        condition = data.draw(robustness_conditions(family))
+        entries = fixed_entries(dataset.boundedness, ROBUSTNESS_ORDER)
+        first, second = (
+            fit_copula(
+                jnp.asarray(dataset.data),
+                entries,
+                list(dataset.variable_ids),
+                family=family,
+            )
+            for _ in range(2)
+        )
+        points = interior_points(first)
+        arrays = _condition_arrays(first, condition)
+        scenario, again = (_condition(first, *arrays) for _ in range(2))
+        probabilities = scenario_probabilities(ROBUSTNESS_DIM)
+
+        self.assertEqual(first.dumps(), second.dumps())
+        self.assert_all_identical(
+            joint_outputs(first, points), joint_outputs(second, points), "two fits"
+        )
+        self.assert_all_identical(
+            joint_outputs(first, points),
+            joint_outputs(first, points),
+            "two evaluations",
+        )
+        for name in ("logpdf", "pdf", "cdf"):
+            self.assert_alone_equals_batch(getattr(first, name), points, name)
+        self.assertEqual(scenario.dumps(), again.dumps())
+        self.assert_all_identical(
+            scenario_outputs(scenario, points, probabilities),
+            scenario_outputs(again, points, probabilities),
+            "two conditionings",
+        )
+        for name in ("logpdf", "pdf", "cdf"):
+            self.assert_alone_equals_batch(
+                getattr(scenario, name), points, f"scenario {name}"
+            )
+        self.assert_alone_equals_batch(scenario.ppf, probabilities, "scenario ppf")
+
+
+class ThreadsTest(RobustnessTestCase):
+    """P-X7: four threads on one model give the results one thread gives."""
+
+    @parameterized.named_parameters(*((name, name) for name in FIXED_SUBJECTS))
+    def test_four_threads_on_one_model_agree(self, name):
+        """Four threads evaluate and sample one fixed subject at once."""
+        expected = digest(fixed_subject_outputs(name))
+        barrier = threading.Barrier(NUM_THREADS, timeout=PROCESS_TIMEOUT_SECONDS)
+
+        def outputs_digest(_):
+            barrier.wait()
+            return digest(fixed_subject_outputs(name))
+
+        with ThreadPoolExecutor(NUM_THREADS) as pool:
+            digests = list(pool.map(outputs_digest, range(NUM_THREADS)))
+
+        self.assertEqual(digests, [expected] * NUM_THREADS)
+
+
+class NewProcessTest(RobustnessTestCase):
+    """P-X8: two new processes with different hash seeds agree."""
+
+    def test_two_processes_with_different_hash_seeds_agree(self):
+        """Each process prints the fixed subjects' digests; they are identical."""
+        processes = [
+            subprocess.Popen(
+                [sys.executable, "-c", DIGEST_SCRIPT],
+                cwd=REPOSITORY_ROOT,
+                env=os.environ | {"PYTHONHASHSEED": seed},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for seed in HASH_SEEDS
+        ]
+        printed = []
+        try:
+            for process in processes:
+                stdout, stderr = process.communicate(timeout=PROCESS_TIMEOUT_SECONDS)
+                self.assertEqual(process.returncode, 0, stderr)
+                printed.append(json.loads(stdout.splitlines()[-1]))
+        finally:
+            for process in processes:
+                process.kill()
+
+        self.assertEqual(set(printed[0]), set(PROCESS_SUBJECTS))
+        self.assertEqual(printed[0], printed[1])
+
 
 # P-X2's fixed marginal mixes: the four boundedness types at dimension 4, and
 # two pairs that cover them again at dimension 2, so the functions compile

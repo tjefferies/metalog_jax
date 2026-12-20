@@ -2177,3 +2177,48 @@ def fit_copula_submodel(model, data, columns):
         family=model.family,
         **options,
     )
+
+
+def fit_certified_in_order(data, params):
+    """Fit as fit_certified() does, reading the coefficients in their term order.
+
+    An OLS or Lasso fit that raises, or returns a model the certificate rejects
+    in params.term_order, is refitted by Feasible. Whether or not the fit itself
+    certifies, the model returned is one the certificate accepts.
+
+    Args:
+        data: The fit's MetalogInputData.
+        params: The fit's MetalogParameters.
+
+    Returns:
+        Metalog: The fitted model.
+    """
+    if params.method != MetalogFitMethod.Feasible:
+        try:
+            m = fit(data, params)
+        except checkify.JaxRuntimeError:
+            m = None
+        if m is not None and is_certified(m.a, params.term_order):
+            return m
+        params = params.replace(method=MetalogFitMethod.Feasible)
+    return fit(data, params)
+
+
+@st.composite
+def ordered_fitted_metalogs(draw, boundedness=None, term_counts=NUM_TERMS):
+    """A fitted Metalog of a drawn boundedness, fit method and term order.
+
+    Draws its data and settings as fit_inputs() does, and its term order from
+    TERM_ORDERS, which give different functions from 7 terms on.
+
+    Args:
+        draw: Hypothesis's draw function.
+        boundedness: The MetalogBoundedness, or None to draw it from BOUNDEDNESS.
+        term_counts: The term counts to draw from.
+
+    Returns:
+        Metalog: The model fit_certified_in_order() fits.
+    """
+    data, params = draw(fit_inputs(boundedness, term_counts=term_counts))
+    params = params.replace(term_order=draw(st.sampled_from(TERM_ORDERS)))
+    return fit_certified_in_order(data, params)
