@@ -24,6 +24,7 @@ from flax import struct
 from metalog_jax.feasibility._exact import i_matrix
 from metalog_jax.feasibility.engine import (
     EPS,
+    TINY,
     UMAX,
     Engine,
     _horner,
@@ -176,6 +177,28 @@ def _decrease_next_to_roots(
     return found
 
 
+def _normalized(a: chex.Array) -> tuple[chex.Array, chex.Numeric]:
+    """Divide ``a`` by its largest magnitude, which keeps Algorithm 1 in range.
+
+    The sign tests are scale-free, so this changes no verdict. The divisor is a
+    whole vector behind an optimization barrier: XLA rewrites a division by a
+    broadcast scalar as a product with the scalar's reciprocal in some programs (a
+    batch under ``jax.vmap``) and not in others (one vector alone), and the two
+    round differently. A division by a vector XLA can't see into stays the same
+    division in every program.
+
+    Args:
+        a: Coefficients, shape (k,).
+
+    Returns:
+        ``(a / scale, scale)``, where ``scale`` is the largest ``|a_i|``, or
+        ``TINY`` if that is smaller.
+    """
+    scale = jnp.maximum(jnp.max(jnp.abs(a)), TINY)
+    divisor = jax.lax.optimization_barrier(jnp.broadcast_to(scale, a.shape))
+    return a / divisor, scale
+
+
 @partial(jax.jit, static_argnames=("engine",))
 def check_feasibility(
     engine: Engine, a: chex.Array, tol: float = 0.0
@@ -197,6 +220,13 @@ def check_feasibility(
     37 in absolute value) when the sign change of ``M''`` lies deeper in the tail,
     and ``interior_feasible`` can be False through a decrease found next to a root
     whose ``M'`` reads as zero.
+
+    A vector gets the same report, bit for bit, alone and as a row of a batch of
+    any size under ``jax.vmap``, with or without ``jax.jit``. The verdict reads
+    values within a few ulps of its zero band, so the arithmetic must not depend
+    on the batch: every sum is added in a fixed order (see
+    ``engine._sum_in_order``) and the normalization is a true division in every
+    program (see :func:`_normalized`).
 
     Args:
         engine: Engine for the coefficient layout.
@@ -230,8 +260,7 @@ def check_feasibility(
         Paper No. 5279416. https://doi.org/10.2139/ssrn.5279416
     """
     width = zero_test_width(tol)
-    scale = jnp.maximum(jnp.max(jnp.abs(a)), 1e-300)
-    an = a / scale  # keeps Algorithm 1 in range; the sign tests are scale-free
+    an, scale = _normalized(a)
     mu, s = engine.split(an)
     u, m = inflection_points(engine, an)
     g = jax.vmap(lambda uu: engine.level(1, mu, s, uu))(u)

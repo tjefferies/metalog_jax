@@ -188,6 +188,47 @@ def _horner_abs(c: chex.Array, x: chex.Numeric) -> chex.Numeric:
     return _horner(jnp.abs(c), jnp.abs(x))
 
 
+def _sum_in_order(terms: chex.Array) -> chex.Array:
+    """Sum ``terms`` along their first axis, one term at a time in index order.
+
+    ``jnp.sum`` and ``@`` leave the order of a sum to XLA, which chooses it by the
+    shapes in the program: a product of one vector with a matrix compiles to an
+    elementwise product and a reduction, while the same product for a batch under
+    ``jax.vmap`` stays a matrix product, and the two round differently. A sum
+    written out term by term is the same sequence of additions alone and in any
+    batch, so the certificate gives a vector the same report either way.
+
+    Args:
+        terms: Array whose first axis, of static length at least 1, holds the
+            terms.
+
+    Returns:
+        ``terms[0] + terms[1] + ...``, added left to right.
+    """
+    total = terms[0]
+    for i in range(1, terms.shape[0]):
+        total = total + terms[i]
+    return total
+
+
+def _dot_in_order(c: chex.Array, rows: chex.Array) -> chex.Array:
+    """Return ``c @ rows`` for a vector ``c``, summed in index order.
+
+    See :func:`_sum_in_order` for why the order is fixed.
+
+    Args:
+        c: Vector of length n (static, at least 1).
+        rows: Matrix with n rows.
+
+    Returns:
+        ``c[0] * rows[0] + c[1] * rows[1] + ...``, added left to right.
+    """
+    total = c[0] * rows[0]
+    for i in range(1, c.shape[0]):
+        total = total + c[i] * rows[i]
+    return total
+
+
 class Engine:
     """Trace-time tables and level evaluators for one ``(num_terms, order)`` pair.
 
@@ -244,14 +285,15 @@ class Engine:
         x = 0.5 * jnp.tanh(0.5 * u)
         pm, ps = _poly_der(mu, j), _poly_der(s, j)
         rows_y, rows_z = self._rational[j]
-        hy, hz = s @ rows_y, s @ rows_z
+        hy, hz = _dot_in_order(s, rows_y), _dot_in_order(s, rows_z)
         trans = _horner(pm, x) + _horner(ps, x) * u
         trans_mag = _horner_abs(pm, x) + _horner_abs(ps, x) * jnp.abs(u)
         rat = jnp.where(y < 0.5, _horner(hy, y), _horner(hz, z))
         # Rounding bound of the rational part: |s| @ |rows| keeps the size of the
         # terms that cancel inside s @ rows (y, z >= 0, so Horner is already absolute)
         abs_s = jnp.abs(s)
-        my, mz = abs_s @ jnp.abs(rows_y), abs_s @ jnp.abs(rows_z)
+        my = _dot_in_order(abs_s, jnp.abs(rows_y))
+        mz = _dot_in_order(abs_s, jnp.abs(rows_z))
         rat_mag = jnp.where(y < 0.5, _horner(my, y), _horner(mz, z))
         logw = -jax.nn.softplus(-u) - jax.nn.softplus(u)  # log(y(1-y)), stable
         return trans, trans_mag, rat, rat_mag, logw
@@ -315,7 +357,7 @@ class Engine:
         """
         pt = 0.5 if at_one else -0.5
         width = 64 * EPS
-        tol = width * (jnp.sum(jnp.abs(s)) + jnp.sum(jnp.abs(mu)) + TINY)
+        tol = width * (_sum_in_order(jnp.abs(s)) + _sum_in_order(jnp.abs(mu)) + TINY)
         edge_tol = width * _horner_abs(s, pt)  # s(edge)'s own rounding error
         sign, found = 0.0, False
         for m in range(0, j + 1):  # first non-vanishing s^(m) at the edge dominates
@@ -423,7 +465,7 @@ class _PolyLevel:
         c = _poly_der(self.cz if at_one else self.cy, self.m) * (
             ((-1.0) ** self.m) if at_one else 1.0
         )
-        tol = 64 * EPS * jnp.sum(jnp.abs(c)) + TINY
+        tol = 64 * EPS * _sum_in_order(jnp.abs(c)) + TINY
         nz = jnp.abs(c) > tol
         return jnp.where(jnp.any(nz), jnp.sign(c[jnp.argmax(nz)]), 0.0)
 
@@ -697,7 +739,8 @@ def inflection_points(engine: Engine, a: chex.Array) -> tuple[chex.Array, chex.A
     mu, s = engine.split(a)
     i = engine.istar
     rows_y, rows_z = engine._rational[i]
-    cy, cz = (s @ rows_y)[:i], (s @ rows_z)[:i]  # Lemma 4: degree <= i-1
+    # Lemma 4: degree <= i-1
+    cy, cz = _dot_in_order(s, rows_y)[:i], _dot_in_order(s, rows_z)[:i]
     u, m = jnp.zeros((0,)), jnp.zeros((0,), bool)
     for mm in range(i - 2, -1, -1):
         poly = _PolyLevel(cy, cz, mm)
