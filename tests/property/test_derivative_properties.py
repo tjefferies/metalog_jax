@@ -25,13 +25,14 @@ import contextlib
 import dataclasses
 import enum
 import functools
+import itertools
 from unittest import mock
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
-from hypothesis import assume, given
+from hypothesis import assume, example, given
 from hypothesis import strategies as st
 from jax.experimental import checkify
 
@@ -44,7 +45,7 @@ from metalog_jax.base import (
 )
 from metalog_jax.base import core as base_core
 from metalog_jax.feasibility import check_feasibility, get_engine
-from metalog_jax.metalog import fit, fit_spt_metalog
+from metalog_jax.metalog import SPTMetalog, fit, fit_spt_metalog
 from metalog_jax.utils import HDRPRNGParameters
 from tests.property import strategies
 from tests.property.copula_helpers import FEW
@@ -74,6 +75,12 @@ _DENSITY_IDENTITY = _Tolerance(relative=1e-9, absolute=0.0)
 # metalog whose spread is 0.01.
 _FIRST_ORDER_STEP = 1e-6
 _SECOND_ORDER_STEP = 1e-5
+# A second-order comparison is made only where the oracle's estimated error is
+# at most this fraction of SC-006's tolerance (_assert_resolved_match). In a
+# scan of three-quantile metalogs towards the feasible boundary, the estimate
+# was within 10% of the actual error wherever that exceeded 1e-3 of the
+# tolerance, up to 2e4 times it.
+_RESOLVED = 0.1
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -205,6 +212,44 @@ def _coefficient_differences(function, coefficients, step):
         shift = jnp.zeros_like(coefficients).at[i].set(exact)
         columns.append(_central_difference(function, coefficients, shift, exact))
     return np.stack(columns, axis=-1)
+
+
+def _extrapolated(differences, function, point, step):
+    """Richardson's extrapolation of central differences, with its error.
+
+    The five-point difference's error is c * step**4 plus terms of order
+    step**6, so sixteen times the difference at half the step, less the one at
+    the step, over fifteen, cancels its leading term. The same extrapolation
+    from step / 2 and step / 4 is closer to the derivative by a factor of about
+    64, so where the terms shrink as they should, the two extrapolations differ
+    by about the first one's error. The moves reach twice the step, as the
+    five-point difference's do.
+
+    Next to the feasible boundary a metalog's density peaks sharply, and there
+    the five-point difference of a second derivative at research R12's step
+    can miss by more than SC-006's tolerance: by 1.07 times it on a nightly
+    example whose density is 48.8 at its peak and 0.7 to 9 elsewhere, whose
+    automatic derivatives are symmetric to 3e-15 and agree across modes to
+    1.5e-14. Extrapolated from the same step, it misses by 1e-3 of the
+    tolerance. Closer still, no difference at R12's step resolves the
+    derivative, and the estimate says so (_assert_resolved_match).
+
+    Args:
+        differences: _value_differences or _coefficient_differences.
+        function: The function to difference.
+        point: Where to difference it.
+        step: The step differences takes, as the largest of three.
+
+    Returns:
+        np.ndarray: Two stacked: the extrapolation from step and step / 2, and
+        its difference from the one from step / 2 and step / 4, its estimated
+        error. Each has the shape differences returns.
+    """
+    quotients = [differences(function, point, step / halving) for halving in (1, 2, 4)]
+    first, second = (
+        (16 * fine - coarse) / 15 for coarse, fine in itertools.pairwise(quotients)
+    )
+    return np.stack([first, first - second])
 
 
 def _compiled(derivative):
@@ -367,7 +412,21 @@ def _first_differences(function, model, values, steps):
     )
 
 
-def _assert_first_derivatives_match(name, function, model, values, steps):
+def _eager_first_derivatives(function):
+    """_first_derivatives of function in each mode, evaluated without jax.jit.
+
+    Returns:
+        dict: For each _Mode, a function of (model, values) that returns the
+        pair _first_derivatives returns.
+    """
+    return {
+        mode: functools.partial(_first_derivatives, function, mode) for mode in _Mode
+    }
+
+
+def _assert_first_derivatives_match(
+    name, function, model, values, steps, *, derivatives=None
+):
     """Assert P-D2 for one function: both modes, in the values and coefficients.
 
     Args:
@@ -376,11 +435,14 @@ def _assert_first_derivatives_match(name, function, model, values, steps):
         model: The model whose coefficients are differentiated.
         values: The values, inside SC-006's region.
         steps: The first-order _Steps for the model and values.
+        derivatives: The first derivatives to check, as _eager_first_derivatives
+            returns them; by default, those.
     """
+    derivatives = derivatives or _eager_first_derivatives(function)
     differences = _first_differences(function, model, values, steps)
     automatic = {}
     for mode in _Mode:
-        automatic[mode] = _first_derivatives(function, mode, model, values)
+        automatic[mode] = derivatives[mode](model, values)
         for of, derivative, difference in zip(
             _FIRST_DERIVATIVES, automatic[mode], differences, strict=True
         ):
@@ -392,12 +454,45 @@ def _assert_first_derivatives_match(name, function, model, values, steps):
         _assert_modes_agree(forward, reverse, f"{name}, forward and reverse")
 
 
-def _assert_second_derivatives_match(name, function, model, values, steps, inner):
+def _assert_resolved_match(automatic, extrapolated, what):
+    """Assert SC-006's second-order match where the oracle resolves the derivative.
+
+    Where the oracle's estimated error exceeds _RESOLVED of the tolerance at
+    any entry, the difference at research R12's step can't decide the
+    comparison, and the example is rejected with hypothesis.assume. That
+    happens only next to the feasible boundary: in a scan of three-quantile
+    metalogs towards it, the five-point difference and its extrapolation both
+    missed by up to 2e4 times the tolerance where the moves the differences
+    make were still feasible.
+    The estimate doesn't read the automatic derivative.
+
+    Args:
+        automatic: The automatic second derivative.
+        extrapolated: _extrapolated's pair, the oracle and its
+            estimated error, each of automatic's shape.
+        what: What is compared, for the failure message.
+    """
+    oracle, error = np.asarray(extrapolated)
+    tolerance = _SECOND_ORDER.relative * np.abs(oracle) + _SECOND_ORDER.absolute
+    # Written so that a NaN isn't rejected: _assert_matches fails it
+    assume(not np.any(np.abs(error) > _RESOLVED * tolerance))
+    _assert_matches(automatic, oracle, _SECOND_ORDER, what)
+
+
+def _assert_second_derivatives_match(
+    name, function, model, values, steps, *, inner, compiled
+):
     """Assert P-D3 for one function, as forward over the inner mode.
 
-    The oracle is central differences of the first derivatives in the inner
-    mode, so a caller checks those first derivatives first (P-D2): otherwise a
-    derivative wrong at both orders would agree with itself.
+    The automatic second derivatives are evaluated without jax.jit. The oracle
+    is extrapolated central differences (_extrapolated) of the
+    compiled first derivatives, so a caller checks those first (P-D2):
+    otherwise a derivative wrong at both orders would agree with itself. The
+    differences evaluate them twelve times for the values and twelve times per
+    coefficient twice over, so they are compiled once, as a user compiles
+    first derivatives (P-D12), rather than run one operation at a time. An
+    example whose oracle can't resolve a second derivative is rejected
+    (_assert_resolved_match).
 
     Args:
         name: The function's name, for failure messages.
@@ -405,7 +500,9 @@ def _assert_second_derivatives_match(name, function, model, values, steps, inner
         model: The model whose coefficients are differentiated.
         values: The values, inside SC-006's region.
         steps: The second-order _Steps for the model and values.
-        inner: The _Mode of the first derivative.
+        inner: The _Mode of the first derivatives.
+        compiled: _first_derivatives of function in the inner mode, under
+            _compiled.
     """
     a = model.a
     what = f"{name}, forward over {inner.value}"
@@ -417,23 +514,31 @@ def _assert_second_derivatives_match(name, function, model, values, steps, inner
         of_coefficients = _in_coefficients(function, model, values)
         return _jacobian(of_coefficients, coefficients, inner)
 
-    _assert_matches(
+    # compiled returns the pair (in the values, in the coefficients)
+    def compiled_in_values(v):
+        return compiled(model, v)[0]
+
+    def compiled_in_coefficients(coefficients):
+        return compiled(model.replace(a=coefficients), values)[1]
+
+    def compiled_mixed(coefficients):
+        return compiled(model.replace(a=coefficients), values)[0]
+
+    _assert_resolved_match(
         _value_derivative(_in_values(in_values, model), values, _Mode.FORWARD),
-        _value_differences(_in_values(in_values, model), values, steps.values),
-        _SECOND_ORDER,
+        _extrapolated(_value_differences, compiled_in_values, values, steps.values),
         f"{what}, twice in the values",
     )
-    _assert_matches(
+    _assert_resolved_match(
         jax.jacfwd(in_coefficients)(a),
-        _coefficient_differences(in_coefficients, a, steps.coefficients),
-        _SECOND_ORDER,
+        _extrapolated(
+            _coefficient_differences, compiled_in_coefficients, a, steps.coefficients
+        ),
         f"{what}, twice in the coefficients",
     )
-    mixed = _in_coefficients(in_values, model, values)
-    _assert_matches(
-        jax.jacfwd(mixed)(a),
-        _coefficient_differences(mixed, a, steps.coefficients),
-        _SECOND_ORDER,
+    _assert_resolved_match(
+        jax.jacfwd(_in_coefficients(in_values, model, values))(a),
+        _extrapolated(_coefficient_differences, compiled_mixed, a, steps.coefficients),
         f"{what}, in the values then the coefficients",
     )
 
@@ -547,6 +652,23 @@ def _moved_metalogs(draw):
         m = m.replace(a=m.a + _LARGEST_MOVE * _spread(m) * jnp.asarray(shifts))
     assume(_is_feasible(m, m.a) and _differences_stay_feasible(m))
     return m
+
+
+# A three-quantile metalog next to the feasible boundary, drawn by the nightly
+# profile: its density is 48.8 at a probability of 0.09 and 0.7 to 9 at the
+# values below. The five-point difference of its density's second derivative in
+# the coefficients missed SC-006's tolerance there, where the extrapolated one
+# meets it (_extrapolated).
+_NEAR_THE_BOUNDARY = SPTMetalog(
+    metalog_params=SPTMetalogParameters(
+        boundedness=MetalogBoundedness.UNBOUNDED,
+        alpha=0.01,
+        lower_bound=0.0,
+        upper_bound=0.0,
+    ),
+    a=jnp.asarray([1.07479461, 0.08160832, 0.13332929]),
+)
+_NEAR_THE_BOUNDARY_Y = jnp.asarray([0.1, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875])
 
 
 def _interior_values(m, y):
@@ -774,19 +896,30 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
 
     @FEW
     @given(m=_moved_metalogs(), y=_probabilities())
+    @example(m=_NEAR_THE_BOUNDARY, y=_NEAR_THE_BOUNDARY_Y)
     def test_second_derivatives_match_differences(self, m, y):
         """P-D3: second derivatives, mixed included, match central differences.
 
-        Forward over forward and forward over reverse (FR-009a). The oracle
-        differences the first derivatives, so they are checked first (P-D2).
+        Forward over forward and forward over reverse (FR-009a), evaluated
+        without jax.jit. The oracle differences the first derivatives compiled
+        with jax.jit, so they are checked first (P-D2), as are the ones
+        evaluated without it. An example next to the feasible boundary, where
+        the oracle can't resolve a second derivative at research R12's step,
+        is rejected (_assert_resolved_match).
         """
         x = _interior_values(m, y)
         first = _metalog_steps(m, x, _FIRST_ORDER_STEP)
         second = _metalog_steps(m, x, _SECOND_ORDER_STEP)
         for name, function in _METALOG_FUNCTIONS.items():
+            compiled = {mode: _COMPILED_FIRST_DERIVATIVES[name, mode] for mode in _Mode}
             _assert_first_derivatives_match(name, function, m, x, first)
+            _assert_first_derivatives_match(
+                f"compiled {name}", function, m, x, first, derivatives=compiled
+            )
             for inner in _Mode:
-                _assert_second_derivatives_match(name, function, m, x, second, inner)
+                _assert_second_derivatives_match(
+                    name, function, m, x, second, inner=inner, compiled=compiled[inner]
+                )
 
     @FEW
     @given(m=_moved_metalogs(), y=_probabilities())
