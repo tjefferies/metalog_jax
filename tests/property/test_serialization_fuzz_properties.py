@@ -4,6 +4,11 @@
   (``strategies.saved_file_mutations``) loads within the time limit, either to
   a usable model whose saved text, parsed, equals the mutated file, parsed, or
   with a documented error of its loader (FR-011 to FR-013a, FR-041, SC-004).
+- P-X10: a save of a metalog, a joint model or a scenario that fails leaves
+  the existing file byte-for-byte unchanged and no temporary file, whether the
+  model can't be written, the folder is missing or has no write permission, or
+  the write fails part-way; a save that succeeds keeps the file's permission
+  bits and writes through a symbolic link (FR-014, FR-014a, SC-005).
 
 The property names follow contracts/property-catalogue.md, section X, of the
 property-contracts spec. A failure shrinks to a minimal counterexample; pin it
@@ -12,20 +17,32 @@ tests/unit/base or tests/unit/copula.
 """
 # Copyright: Travis Jefferies 2026
 
+import contextlib
+import errno
 import functools
 import json
+import os
+import resource
+import signal
+import stat
+import tempfile
 import time
+from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest
-from hypothesis import example, given
+from hypothesis import assume, example, given
+from hypothesis import strategies as st
 
 from metalog_jax.copula import ConditionalMetalogCopula, MetalogCopula
+from metalog_jax.utils import NotFittedError
 from tests.property import strategies
 from tests.property.copula_helpers import FEW
 from tests.property.strategies import SavedFileMutation
 from tests.unit.base import saved_metalogs
+from tests.unit.copula import saved_models
 
 # The spec's time limit for one load, in seconds (spec.md, Assumptions)
 _LOAD_TIME_LIMIT_SECONDS = 5.0
@@ -229,6 +246,202 @@ class SavedFileMutationTest(absltest.TestCase):
             return
         self.assertLess(time.perf_counter() - start, _LOAD_TIME_LIMIT_SECONDS)
         self._assert_usable(mutation.name, model, text)
+
+
+# P-X10's models: a metalog, and each family's joint model and scenario
+_SAVED_KINDS = ("metalog", "joint", "scenario")
+# The ways a save over an existing file fails (FR-014): a model that can't be
+# written, a folder without write permission, and a write that fails part-way.
+# A save into a missing folder, where no file exists, has its own test.
+_SAVE_FAILURES = ("unwritable_model", "read_only_folder", "write_fails")
+_FILE_NAME = "model.json"
+_LINK_NAME = "link.json"
+# Each keeps the owner's write bit, so writing into the file is allowed and a
+# failure comes only from the case drawn
+_FILE_MODES = (0o600, 0o640, 0o644, 0o664)
+# A folder its owner can read and enter but not write
+_READ_ONLY_FOLDER = 0o500
+_WRITABLE_FOLDER = 0o700
+# What an earlier file at the path held: any bytes, up to this many
+_MAX_EXISTING_BYTES = 64
+
+
+def _saveable_model(kind, family):
+    """The fitted metalog, or the family's joint model or scenario.
+
+    Args:
+        kind: One of _SAVED_KINDS.
+        family: The CopulaFamily of a joint model or scenario.
+
+    Returns:
+        The model, which saves.
+    """
+    if kind == "metalog":
+        return saved_metalogs.fitted_metalog()
+    return saved_models.SAVED_MODELS[kind](family)
+
+
+def _unwritable_model(kind, family):
+    """A model whose save raises, and the error it raises (FR-014).
+
+    Args:
+        kind: One of _SAVED_KINDS.
+        family: The CopulaFamily of a joint model or scenario.
+
+    Returns:
+        tuple[object, type]: An unfitted metalog and NotFittedError, or a batch
+            of two joint models or scenarios and the ValueError of ``dumps``.
+    """
+    if kind == "metalog":
+        return saved_metalogs.fitted_metalog().replace(a=jnp.array([])), NotFittedError
+    model = _saveable_model(kind, family)
+    return jax.tree.map(lambda leaf: jnp.stack([leaf, leaf]), model), ValueError
+
+
+def _save_error(model, path, error_type):
+    """Save a model, and return the error of the given type the save raised.
+
+    Args:
+        model: The model to save.
+        path: Where to save it.
+        error_type: The exception type to catch.
+
+    Returns:
+        BaseException | None: The error, or None if the save returned.
+    """
+    try:
+        model.save(path)
+    except error_type as error:
+        return error
+    return None
+
+
+@contextlib.contextmanager
+def _file_size_limit(limit):
+    """Make a write that takes a file past ``limit`` bytes fail, as a full disk does.
+
+    The process's file size limit is lowered, with the signal that the kernel
+    sends past it ignored, so the write raises ``OSError`` with ``EFBIG``
+    however the save writes. Both are restored on exit.
+
+    Args:
+        limit: The largest size, in bytes, any file may grow to.
+
+    Yields:
+        None: While the limit holds.
+    """
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    previous = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        signal.signal(signal.SIGXFSZ, previous)
+
+
+@contextlib.contextmanager
+def _read_only(folder):
+    """Take the write permission from a folder, and give it back on exit.
+
+    Args:
+        folder: The folder.
+
+    Yields:
+        None: While the folder is read-only.
+    """
+    folder.chmod(_READ_ONLY_FOLDER)
+    try:
+        yield
+    finally:
+        folder.chmod(_WRITABLE_FOLDER)
+
+
+class SaveTest(absltest.TestCase):
+    """P-X10: a failed save changes nothing; a successful one keeps the file's ways."""
+
+    def _destination_error(self, failure, model, path):
+        """Make a save of a writable model fail at its destination.
+
+        Args:
+            failure: "read_only_folder" or "write_fails".
+            model: A model that saves.
+            path: The existing file's path.
+
+        Returns:
+            tuple[type, BaseException | None]: The error the save must raise,
+                and what it raised.
+        """
+        if failure == "read_only_folder":
+            with _read_only(path.parent):
+                # Skipped where the process may write anyway, as a root user may
+                assume(not os.access(path.parent, os.W_OK))
+                return PermissionError, _save_error(model, path, PermissionError)
+        with _file_size_limit(len(model.dumps()) // 2):
+            return OSError, _save_error(model, path, OSError)
+
+    @given(
+        kind=st.sampled_from(_SAVED_KINDS),
+        family=strategies.copula_families(),
+        failure=st.sampled_from(_SAVE_FAILURES),
+        existing=st.binary(max_size=_MAX_EXISTING_BYTES),
+        mode=st.sampled_from(_FILE_MODES),
+    )
+    def test_a_failed_save_leaves_the_existing_file_unchanged(
+        self, kind, family, failure, existing, mode
+    ):
+        """The earlier file keeps its bytes and no other file appears."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / _FILE_NAME
+            path.write_bytes(existing)
+            path.chmod(mode)
+            if failure == "unwritable_model":
+                model, expected = _unwritable_model(kind, family)
+                error = _save_error(model, path, expected)
+            else:
+                expected, error = self._destination_error(
+                    failure, _saveable_model(kind, family), path
+                )
+            self.assertEqual(path.read_bytes(), existing)
+            self.assertEqual(os.listdir(folder), [_FILE_NAME])
+        self.assertIsInstance(error, expected)
+        if failure == "write_fails":
+            # The operating system's error, raised unchanged
+            self.assertEqual(error.errno, errno.EFBIG)
+
+    @given(kind=st.sampled_from(_SAVED_KINDS), family=strategies.copula_families())
+    def test_a_save_to_a_missing_folder_creates_nothing(self, kind, family):
+        """The save raises FileNotFoundError and leaves the parent folder empty."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "missing" / _FILE_NAME
+            with self.assertRaises(FileNotFoundError):
+                _saveable_model(kind, family).save(path)
+            self.assertEqual(os.listdir(folder), [])
+
+    @given(
+        kind=st.sampled_from(_SAVED_KINDS),
+        family=strategies.copula_families(),
+        existing=st.binary(max_size=_MAX_EXISTING_BYTES),
+        mode=st.sampled_from(_FILE_MODES),
+        through_link=st.booleans(),
+    )
+    def test_a_successful_save_keeps_the_permission_bits_and_the_link(
+        self, kind, family, existing, mode, through_link
+    ):
+        """The file holds the new text, keeps its bits, and a link stays a link."""
+        model = _saveable_model(kind, family)
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / _FILE_NAME
+            target.write_bytes(existing)
+            target.chmod(mode)
+            path = Path(folder) / _LINK_NAME if through_link else target
+            if through_link:
+                path.symlink_to(_FILE_NAME)
+            model.save(path)
+            self.assertEqual(target.read_text(encoding="utf-8"), model.dumps())
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
+            self.assertEqual(path.is_symlink(), through_link)
+            self.assertCountEqual(os.listdir(folder), {_FILE_NAME, path.name})
 
 
 if __name__ == "__main__":
