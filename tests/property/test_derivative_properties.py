@@ -609,6 +609,59 @@ _COMPILED_FIRST_DERIVATIVES = {
     for name, function in _METALOG_FUNCTIONS.items()
     for mode in _Mode
 }
+# The same for a batch of models, each with its own values, built once
+_COMPILED_FIRST_DERIVATIVES_OF_A_BATCH = {
+    (name, mode): _compiled(
+        jax.vmap(functools.partial(_first_derivatives, function, mode))
+    )
+    for name, function in _METALOG_FUNCTIONS.items()
+    for mode in _Mode
+}
+# The functions whose compiled derivative for one value, or one model, has the
+# same bits alone as in a batch (FR-008c, FR-045): those that read only the
+# cdf's logit, whose derivative rule is written to round the same way in both.
+# The density also runs pdf's own arithmetic, which JAX differentiates and XLA
+# compiles differently for one value and for a batch. Its derivative alone
+# differs from its row of a batch in the last digits (2e-12 of its size at
+# most, measured), as the derivative of pdf itself does with no cdf in it, and
+# as it did before the derivative rule. So the density is compared at SC-006's
+# first-order tolerance, the outcome research R17 gives for this case.
+_IDENTICAL_IN_A_BATCH = ("cdf", "sf", "logsf")
+
+
+def _assert_same_in_a_batch(name, alone, batch, i, what):
+    """Assert first derivatives alone are row i of a batch's (FR-008c, FR-045).
+
+    Args:
+        name: The function's name; see _IDENTICAL_IN_A_BATCH.
+        alone: The pair _first_derivatives gives for one value, or one model.
+        batch: The pair it gives for the batch.
+        i: The row of the batch that alone belongs to.
+        what: What is compared, for the failure message.
+    """
+    for of, own, in_batch in zip(_FIRST_DERIVATIVES, alone, batch, strict=True):
+        if name in _IDENTICAL_IN_A_BATCH:
+            np.testing.assert_array_equal(own, in_batch[i], err_msg=f"{what}, {of}")
+        else:
+            _assert_matches(own, in_batch[i], _FIRST_ORDER, f"{what}, {of}")
+
+
+def _another_of_its_kind(m):
+    """A second metalog of m's type, to stack with m into a batch of models.
+
+    Its location a1 is moved by m's spread, which leaves the shape of the
+    quantile function alone, so it is feasible too, and its bounds are moved
+    outwards by as much, so the coefficients and both bounds differ from m's.
+    """
+    spread = _spread(m)
+    params = m.metalog_params
+    moved = params.replace(
+        lower_bound=params.lower_bound - spread,
+        upper_bound=params.upper_bound + spread,
+    )
+    return m.replace(a=m.a.at[0].add(spread), metalog_params=moved)
+
+
 # The bounds a metalog's parameters hold, and whether a boundedness type uses each
 _BOUNDS = (
     ("lower_bound", strategies.uses_lower),
@@ -718,11 +771,19 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
     def test_compiled_derivatives_are_right_alone_and_in_a_batch(self, m, y):
         """P-D12: derivatives hold under jax.jit, alone as in a batch (FR-008c).
 
-        Compiled first derivatives match central differences, and each value's
-        derivative alone has the same bits as its row of the batch's (FR-045).
+        Compiled first derivatives match central differences. Each value's
+        derivative alone is its row of the batch's, and in a batch of two
+        models under jax.vmap, each with its own values, each model's
+        derivative is the one it has alone: with the same bits for cdf, sf and
+        logsf, and within SC-006's tolerance for the density (FR-045; see
+        _IDENTICAL_IN_A_BATCH).
         """
         x = _interior_values(m, y)
         steps = _metalog_steps(m, x, _FIRST_ORDER_STEP)
+        other = _another_of_its_kind(m)
+        x_other = _interior_values(other, y)
+        models = jax.tree.map(lambda *leaves: jnp.stack(leaves), m, other)
+        values = jnp.stack([x, x_other])
         for name, function in _METALOG_FUNCTIONS.items():
             differences = _first_differences(function, m, x, steps)
             for mode in _Mode:
@@ -736,12 +797,12 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
                         derivative, difference, _FIRST_ORDER, f"{what}, {of}"
                     )
                 for i, value in enumerate(x):
-                    for of, alone, in_batch in zip(
-                        _FIRST_DERIVATIVES, compiled(m, value), batch, strict=True
-                    ):
-                        np.testing.assert_array_equal(
-                            alone, in_batch[i], err_msg=f"{what}, {of}, value {i}"
-                        )
+                    alone = compiled(m, value)
+                    _assert_same_in_a_batch(name, alone, batch, i, f"{what}, value {i}")
+                of_models = _COMPILED_FIRST_DERIVATIVES_OF_A_BATCH[name, mode]
+                both = of_models(models, values)
+                for i, own in enumerate((batch, compiled(other, x_other))):
+                    _assert_same_in_a_batch(name, own, both, i, f"{what}, model {i}")
 
     @FEW
     @given(m=_metalogs(), y=_probabilities())
