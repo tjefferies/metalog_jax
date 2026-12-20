@@ -205,6 +205,12 @@ def _representable(point, step):
     return (point + step) - point
 
 
+def _spacing(point):
+    """The spacing of the floats at each entry of point: the gap above its size."""
+    magnitude = jnp.abs(point)
+    return jnp.nextafter(magnitude, jnp.inf) - magnitude
+
+
 def _value_differences(function, values, steps):
     """Central differences of an elementwise function, one step per value."""
     steps = _representable(values, steps)
@@ -786,6 +792,23 @@ _LARGE_LOCATION = SPTMetalog(
     ),
     a=jnp.asarray([49.09972614, 0.10881109, 0.17777239]),
 )
+# A three-quantile metalog drawn by the nightly profile whose last value lies
+# 8.7e-10 below its upper bound of 8. Research R12's first-order step in that
+# bound, 1e-6 of the distance, is 8.7e-16, below half the spacing of the floats
+# at the bound, 1.8e-15, so it rounded to 0 and P-D13's difference was NaN.
+# _bound_steps takes a spacing there.
+_NEXT_TO_THE_UPPER_BOUND = SPTMetalog(
+    metalog_params=SPTMetalogParameters(
+        boundedness=MetalogBoundedness.STRICTLY_UPPER_BOUND,
+        alpha=0.36,
+        lower_bound=0.0,
+        upper_bound=8.0,
+    ),
+    a=jnp.asarray([3.54414876, 3.4760595, 5.65916444]),
+)
+_NEXT_TO_THE_UPPER_BOUND_Y = jnp.asarray(
+    [0.001, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.947]
+)
 
 
 # A seven-term BOUNDED metalog drawn by the ci profile whose spread, 36.5, is on
@@ -844,9 +867,7 @@ def _metalog_steps(m, x, size):
     Returns:
         _Steps: The steps for the values x.
     """
-    magnitude = jnp.abs(x)
-    spacing = jnp.nextafter(magnitude, jnp.inf) - magnitude
-    finest = _HALVINGS[-1] * spacing
+    finest = _HALVINGS[-1] * _spacing(x)
     return _Steps(
         values=jnp.maximum(size / m.d(x), finest), coefficients=size * _size(m)
     )
@@ -997,10 +1018,18 @@ def _bound_steps(m, x, field, size):
     scale of that distance, as log(x - lower) does, and the distances of the
     values can differ by many orders of magnitude.
 
+    A step is at least one spacing of the floats at the bound: for a value
+    next to the bound, size times the distance can be below half a spacing,
+    which _representable would round to 0 (_NEXT_TO_THE_UPPER_BOUND). P-D13
+    differences at this one step, not at its halves, so one spacing is enough
+    for every move to change the bound; there it is 1.8e-15 against the value's
+    distance of 8.7e-10.
+
     Returns:
         jax.Array: One step per value.
     """
-    return size * jnp.abs(x - getattr(m.metalog_params, field))
+    bound = getattr(m.metalog_params, field)
+    return jnp.maximum(size * jnp.abs(x - bound), _spacing(bound))
 
 
 def _bound_differences(function, bound, steps):
@@ -1157,6 +1186,7 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
 
     @FEW
     @given(m=_metalogs(), y=_probabilities())
+    @example(m=_NEXT_TO_THE_UPPER_BOUND, y=_NEXT_TO_THE_UPPER_BOUND_Y)
     def test_bound_derivatives_are_right_or_raise(self, m, y):
         """P-D13: a derivative in a bound is right or raises (FR-010a).
 
