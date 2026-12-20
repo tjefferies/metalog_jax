@@ -176,6 +176,7 @@ from metalog_jax.base.core import (
     _hdr_uniforms,
     _is_whole,
     _jax_uniforms,
+    _load_text,
     _LogitScale,
     _parse_saved_json,
     _save_text,
@@ -2963,8 +2964,10 @@ MetalogPlotOptions, got 2
             ValueError: As ``loads`` does.
             NotImplementedError: As ``loads`` does.
             checkify.JaxRuntimeError: As ``loads`` does.
-        """  # noqa: DOC502 -- loads raises these
-        return cls.loads(Path(path).read_text(encoding="utf-8"))
+            OSError: If the file can't be read, the operating system's error
+                unchanged.
+        """  # noqa: DOC502 -- loads and _load_text raise these
+        return cls.loads(_load_text(path))
 
 
 @struct.dataclass
@@ -3788,5 +3791,7 @@ the dependence of its parent model
             ValueError: As ``loads`` does.
             NotImplementedError: As ``loads`` does.
             checkify.JaxRuntimeError: As ``loads`` does.
-        """  # noqa: DOC502 -- loads raises these
-        return cls.loads(Path(path).read_text(encoding="utf-8"))
+            OSError: If the file can't be read, the operating system's error
+                unchanged.
+        """  # noqa: DOC502 -- loads and _load_text raise these
+        return cls.loads(_load_text(path))

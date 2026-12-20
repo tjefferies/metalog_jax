@@ -284,6 +284,29 @@ def _save_text(path: Path, text: str) -> None:
         raise
 
 
+def _load_text(path: Path) -> str:
+    """Read a saved file's text as UTF-8, for every loader's ``load`` (FR-014b).
+
+    The file is read as UTF-8 whatever the platform's default encoding, as
+    ``_save_text`` writes it. The operating system's errors are raised
+    unchanged.
+
+    Args:
+        path: The file to read.
+
+    Returns:
+        str: Its text.
+
+    Raises:
+        UnicodeDecodeError: If the bytes aren't valid UTF-8; it is a
+            ``ValueError``, the invalid-file error.
+        OSError: If the file can't be read, unchanged: ``FileNotFoundError``
+            for a missing path, ``IsADirectoryError`` for a folder,
+            ``PermissionError`` for a file this process may not read.
+    """  # noqa: DOC502 -- read_text raises them
+    return Path(path).read_text(encoding="utf-8")
+
+
 # The field-kind helpers of a saved file (FR-013). Every loader, the copula's
 # included, reads its fields through these, so each kind's rule is written once:
 # a real number is a JSON number, finite, and a whole number is read as that
@@ -2147,9 +2170,10 @@ class MetalogBase:
                 hold one coefficient per term.
             checkify.JaxRuntimeError: If the file holds a metalog the feasibility
                 certificate rejects.
+            OSError: If the file can't be read, the operating system's error
+                unchanged.
         """  # noqa: DOC502
-        with open(path) as f:
-            return cls.loads(f.read())
+        return cls.loads(_load_text(path))
 
     @classmethod
     def loads(cls: type[T_MetalogBase], json_string: str) -> T_MetalogBase:
