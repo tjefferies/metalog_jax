@@ -89,6 +89,9 @@ Functions:
     _mask_log_density: -inf outside the support, NaN where a logit is NaN.
     _safe_logits: Replace the infinite and NaN logits by 0 (private).
     _cdf_from_logits: Run the copula CDF kernel on logits that may be infinite.
+    _kernel_with_jacobian: A pointwise kernel with a derivative rule of d forward
+    passes, which reverse mode can run (private).
+    _differentiable_kernel: Run a kernel through _kernel_with_jacobian (private).
     _clamp_bound: The safe-range clamp on the logit scale (private).
     _map_members: Run a sampler on each member of a batch, one at a time (private).
     _each_member_alone: Make jax.vmap of a sampler map each batch member alone (private).
@@ -166,6 +169,7 @@ import numpy as np
 from flax import struct
 from jax import lax
 from jax.core import Tracer
+from jax.custom_derivatives import SymbolicZero
 from jax.experimental import checkify
 from jax.typing import ArrayLike
 
@@ -644,7 +648,208 @@ def _safe_logits(t: jax.Array) -> jax.Array:
     return jnp.where(jnp.isfinite(t), t, 0.0)
 
 
-def _cdf_from_logits(model: "MetalogCopula", t: jax.Array) -> jax.Array:
+def _copula_log_density_kernel(model: "MetalogCopula", t: jax.Array) -> jax.Array:
+    """The family's copula log density kernel, ``_copula_logpdf_logits``.
+
+    Args:
+        model: The copula model.
+        t: The (T, d) finite logits.
+
+    Returns:
+        jax.Array: The (T,) copula log densities.
+    """
+    return model._copula_logpdf_logits(t)
+
+
+def _copula_cdf_kernel(model: "MetalogCopula", t: jax.Array) -> jax.Array:
+    """The family's copula CDF kernel, ``_copula_cdf_logits``.
+
+    Args:
+        model: The copula model.
+        t: The (T, d) logits, capped to +-``_LogitScale.BOUND``.
+
+    Returns:
+        jax.Array: The (T,) copula CDF values.
+    """
+    return model._copula_cdf_logits(t)
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(0, 1))
+def _kernel_with_jacobian(
+    kernel: Callable[[Any, jax.Array], jax.Array],
+    structure: jax.tree_util.PyTreeDef,
+    t: jax.Array,
+    *leaves: jax.Array,
+) -> jax.Array:
+    """Run a pointwise kernel, with a derivative rule JAX can reverse.
+
+    A kernel maps a (T, d) tile of logits to (T,) or (T, d) results, each
+    row from its own row of logits alone. Its loops (the empirical beta
+    copula's row tiles, the special functions' series and inversions) can be
+    differentiated in forward mode only, so this function has a derivative
+    rule of its own, ``_kernel_with_jacobian_jvp``. Callers read this function
+    from the module each time they are traced, and ``_kernel_with_jacobian.fun``
+    runs the kernel without the rule, so a test can remove the rule.
+
+    Args:
+        kernel: The kernel, called as kernel(model, t). Static.
+        structure: The model's tree structure, from ``jax.tree.flatten``.
+            Static.
+        t: The (T, d) logits.
+        *leaves: The model's leaves.
+
+    Returns:
+        jax.Array: kernel(model, t).
+    """
+    return kernel(jax.tree.unflatten(structure, leaves), t)
+
+
+def _logit_jacobian(
+    kernel: Callable[[Any, jax.Array], jax.Array], model: Any, t: jax.Array
+) -> jax.Array:
+    """Return a pointwise kernel's derivatives in each column of its logits.
+
+    Moving column j of every row at once gives each row's derivative in its
+    own logit j, since a row's result reads its own logits only. The d
+    columns are d forward passes of the kernel, batched together.
+
+    Args:
+        kernel: The kernel, called as kernel(model, t).
+        model: The model.
+        t: The (T, d) logits.
+
+    Returns:
+        jax.Array: (d, T, ...): entry j is the derivative of every result in
+        its row's logit j.
+    """
+    dim = t.shape[-1]
+
+    def column(direction: jax.Array) -> jax.Array:
+        moved = jnp.broadcast_to(direction, t.shape)
+        return jax.jvp(lambda logits: kernel(model, logits), (t,), (moved,))[1]
+
+    return jax.vmap(column)(jnp.eye(dim, dtype=t.dtype))
+
+
+def _kernel_with_jacobian_jvp(
+    kernel: Callable[[Any, jax.Array], jax.Array],
+    structure: jax.tree_util.PyTreeDef,
+    primals: tuple[jax.Array, ...],
+    tangents: tuple[jax.Array | SymbolicZero, ...],
+) -> tuple[jax.Array, jax.Array]:
+    """Differentiate ``_kernel_with_jacobian`` by a Jacobian of d forward passes.
+
+    The derivative in the logits is the kernel's Jacobian in them
+    (``_logit_jacobian``), contracted with their tangent. The Jacobian is a
+    function of the primal values only, and the contraction is linear in the
+    tangent, so reverse mode transposes the contraction and runs the kernel's
+    loops forward only. The kernel is evaluated again inside the rule for
+    the Jacobian, so a second derivative differentiates the rule's forward
+    passes, again in forward mode.
+
+    The tangents of the model's own leaves (a copula's ranks, correlation or
+    degrees of freedom, and a scenario's cached condition leaves) are a plain
+    forward-mode term: right in forward mode, and in reverse mode JAX's own
+    error for a loop wherever the kernel loops, rather than a silent 0. A
+    tangent that is symbolically 0 adds no term.
+
+    Args:
+        kernel: The kernel, called as kernel(model, t).
+        structure: The model's tree structure.
+        primals: The logits, then the model's leaves.
+        tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The kernel's results and their tangents.
+    """
+    t, *leaves = primals
+    t_dot, *leaf_dots = tangents
+    results = _kernel_with_jacobian(kernel, structure, t, *leaves)
+    model = jax.tree.unflatten(structure, leaves)
+    terms = []
+    if not isinstance(t_dot, SymbolicZero):
+        jacobian = _logit_jacobian(kernel, model, t)
+        # One factor per column, broadcast over the axes of a row's results
+        factors = jnp.moveaxis(t_dot, -1, 0).reshape(
+            jacobian.shape[:2] + (1,) * (jacobian.ndim - 2)
+        )
+        terms.append(jnp.sum(jacobian * factors, axis=0))
+    moving = [i for i, dot in enumerate(leaf_dots) if not isinstance(dot, SymbolicZero)]
+    if moving:
+
+        def in_moving(*moved: jax.Array) -> jax.Array:
+            own = list(leaves)
+            for i, leaf in zip(moving, moved, strict=True):
+                own[i] = leaf
+            return kernel(jax.tree.unflatten(structure, own), t)
+
+        _, term = jax.jvp(
+            in_moving,
+            tuple(leaves[i] for i in moving),
+            tuple(leaf_dots[i] for i in moving),
+        )
+        terms.append(term)
+    tangent = sum(terms[1:], terms[0]) if terms else jnp.zeros_like(results)
+    return results, tangent
+
+
+_kernel_with_jacobian.defjvp(_kernel_with_jacobian_jvp, symbolic_zeros=True)
+
+
+def _with_marginals_held(model: Any) -> Any:
+    """Return model with its marginals' leaves held out of differentiation.
+
+    The kernels read the copula's leaves and never a marginal's, so holding
+    the marginals with ``lax.stop_gradient`` changes no derivative, and it
+    keeps their tangents from reaching ``_kernel_with_jacobian``'s rule as
+    terms to compute.
+
+    Args:
+        model: A joint model, or a scenario, whose parent is held instead.
+
+    Returns:
+        The model with the same values.
+    """
+    if isinstance(model, ConditionalMetalogCopula):
+        return model.replace(parent=_with_marginals_held(model.parent))
+    return model.replace(marginals=lax.stop_gradient(model.marginals))
+
+
+def _differentiable_kernel(
+    kernel: Callable[[Any, jax.Array], jax.Array], model: Any, t: jax.Array
+) -> jax.Array:
+    """Run kernel(model, t) through ``_kernel_with_jacobian``'s derivative rule.
+
+    Args:
+        kernel: A pointwise kernel, called as kernel(model, t).
+        model: The joint model or scenario.
+        t: The (T, d) logits.
+
+    Returns:
+        jax.Array: kernel(model, t), bit for bit.
+    """
+    leaves, structure = jax.tree.flatten(_with_marginals_held(model))
+    return _kernel_with_jacobian(kernel, structure, t, *leaves)
+
+
+def _differentiable_copula_cdf(model: "MetalogCopula", t: jax.Array) -> jax.Array:
+    """Run the family's copula CDF kernel with ``_kernel_with_jacobian``'s rule.
+
+    Args:
+        model: The copula model.
+        t: The (T, d) logits, capped to +-``_LogitScale.BOUND``.
+
+    Returns:
+        jax.Array: The (T,) copula CDF values.
+    """
+    return _differentiable_kernel(_copula_cdf_kernel, model, t)
+
+
+def _cdf_from_logits(
+    model: "MetalogCopula",
+    t: jax.Array,
+    copula_cdf: Callable[["MetalogCopula", jax.Array], jax.Array],
+) -> jax.Array:
     """Run the copula CDF kernel on logits that may be infinite.
 
     The kernel receives logits capped to [-_LogitScale.BOUND, _LogitScale.BOUND],
@@ -655,12 +860,15 @@ def _cdf_from_logits(model: "MetalogCopula", t: jax.Array) -> jax.Array:
     Args:
         model: The copula model.
         t: The (T, d) logits, possibly infinite.
+        copula_cdf: Runs the kernel, as copula_cdf(model, capped logits):
+            ``_copula_cdf_kernel``, or ``_differentiable_copula_cdf`` with its
+            derivative rule.
 
     Returns:
         jax.Array: The (T,) CDF values, in [0, 1].
     """
     bound = _LogitScale.BOUND.value
-    values = jnp.clip(model._copula_cdf_logits(jnp.clip(t, -bound, bound)), 0.0, 1.0)
+    values = jnp.clip(copula_cdf(model, jnp.clip(t, -bound, bound)), 0.0, 1.0)
     return jnp.where(jnp.any(t == -jnp.inf, axis=-1), 0.0, values)
 
 
@@ -2101,7 +2309,8 @@ class MetalogCopula:
         log_marginals = sum(
             m._logpdf_logit(safe[:, j]) for j, m in enumerate(self.marginals)
         )
-        return _mask_log_density(self._copula_logpdf_logits(safe) + log_marginals, t)
+        log_copula = _differentiable_kernel(_copula_log_density_kernel, self, safe)
+        return _mask_log_density(log_copula + log_marginals, t)
 
     def _joint_density_tile(self, x: jax.Array) -> jax.Array:
         """The joint density of one tile of values.
@@ -2123,7 +2332,9 @@ class MetalogCopula:
         Returns:
             jax.Array: The (T,) CDF values, in [0, 1].
         """
-        return _cdf_from_logits(self, self._marginal_logits(x))
+        return _cdf_from_logits(
+            self, self._marginal_logits(x), _differentiable_copula_cdf
+        )
 
     def _copula_log_density_tile(self, u: jax.Array) -> jax.Array:
         """The copula log density of one tile of uniforms.
@@ -2157,7 +2368,7 @@ class MetalogCopula:
         Returns:
             jax.Array: The (T,) CDF values, in [0, 1].
         """
-        return _cdf_from_logits(self, _uniform_logits(u))
+        return _cdf_from_logits(self, _uniform_logits(u), _copula_cdf_kernel)
 
     # Public evaluators and samplers
 
