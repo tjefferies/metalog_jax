@@ -1,0 +1,371 @@
+# Copyright: Travis Jefferies 2026
+"""Regression tests: derivatives through a joint model and a scenario (D3).
+
+The kernels of a joint model and of a scenario run ``lax.while_loop``s (the
+empirical beta copula's row tiles and the special functions' series and
+inversions), which reverse-mode differentiation can't run through: ``jax.grad``
+of the joint log density, of the empirical beta joint cumulative probability
+and of a scenario's per-variable cumulative probability raised JAX's loop
+error, where FR-009 asks for a derivative that agrees with forward mode.
+
+Each test runs a fixed model of each family, at dimensions 2 and 4, in both
+term orders and the suite's three dependence cases, with marginals of all four
+boundedness types, one of them a three-quantile entry. The oracles are central
+differences of the functions themselves, with the step and tolerance of SC-006
+(spec research R12), and the other mode, to a relative 1e-10.
+"""
+
+import functools
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from absl.testing import absltest, parameterized
+
+from metalog_jax.base import (
+    MetalogBoundedness,
+    MetalogFitMethod,
+    MetalogParameters,
+    SPTMetalogParameters,
+)
+from metalog_jax.copula.enums import ConditionMode, CopulaFamily
+from metalog_jax.copula.fit import fit_copula
+from metalog_jax.feasibility import TermOrder
+
+# Seven terms, the fewest for which the two term orders span different functions
+_NUM_TERMS = 7
+_NUM_ROWS = 200
+_DATA_SEED = 5
+# Each model's first column is a three-quantile entry: its 10th, 50th and 90th
+# percentiles
+_ALPHA = 0.1
+# The boundedness of each column, by dimension: all four types at dimension 4
+_MIXES = {
+    2: (MetalogBoundedness.BOUNDED, MetalogBoundedness.UNBOUNDED),
+    4: tuple(MetalogBoundedness),
+}
+# The bounds each type's data lie inside (see _to_support); 0 where unused
+_BOUNDS = {
+    MetalogBoundedness.UNBOUNDED: (0.0, 0.0),
+    MetalogBoundedness.STRICTLY_LOWER_BOUND: (0.0, 0.0),
+    MetalogBoundedness.STRICTLY_UPPER_BOUND: (0.0, 0.0),
+    MetalogBoundedness.BOUNDED: (0.0, 1.0),
+}
+# Each point's marginal probabilities, one row per point, inside SC-006's
+# [0.001, 0.999]; column j of a point is read up to the model's dimension. None
+# is 0.5: there the Student-t quantile's derivative is wrong, a defect apart
+# from D3, which this file doesn't test.
+_PROBABILITIES = np.array(
+    [[0.2, 0.6, 0.35, 0.8], [0.55, 0.3, 0.7, 0.45], [0.85, 0.75, 0.15, 0.6]]
+)
+# The marginal probability of the Student-t scenario's exact value
+_EXACT_PROBABILITY = 0.4
+
+# SC-006 and research R12: central differences with step 1e-6 (in the values,
+# and of the coefficients' size in the coefficients) match a first derivative a
+# when |a - f| <= 1e-5 max(|a|, |f|) + 1e-8. The differences are five-point
+# ones, whose error is of order step**4.
+_STEP = 1e-6
+_RELATIVE = 1e-5
+_ABSOLUTE = 1e-8
+# SC-006: forward and reverse mode agree to a relative 1e-10 of the largest entry
+_MODES_AGREE = 1e-10
+
+
+def _correlation(dim, rho):
+    """A Gaussian copula correlation: rho everywhere, or on pairs when negative.
+
+    Equicorrelation at -0.6 isn't positive definite at dimension 4, so a
+    negative rho goes on the pairs (0, 1) and (2, 3) only.
+    """
+    if rho >= 0:
+        return (1 - rho) * np.eye(dim) + rho * np.ones((dim, dim))
+    correlation = np.eye(dim)
+    for j in range(0, dim - 1, 2):
+        correlation[j, j + 1] = correlation[j + 1, j] = rho
+    return correlation
+
+
+def _to_support(z, boundedness):
+    """Normal draws mapped strictly increasingly onto the type's support."""
+    if boundedness is MetalogBoundedness.STRICTLY_LOWER_BOUND:
+        return np.exp(z)
+    if boundedness is MetalogBoundedness.STRICTLY_UPPER_BOUND:
+        return -np.exp(-z)
+    if boundedness is MetalogBoundedness.BOUNDED:
+        return 1 / (1 + np.exp(-z))
+    return z
+
+
+def _entry(column, boundedness, term_order):
+    """Column 0's three-quantile entry, or a Feasible fit's for the others."""
+    lower, upper = _BOUNDS[boundedness]
+    if column == 0:
+        return SPTMetalogParameters(
+            boundedness=boundedness, alpha=_ALPHA, lower_bound=lower, upper_bound=upper
+        )
+    return MetalogParameters(
+        boundedness=boundedness,
+        method=MetalogFitMethod.Feasible,
+        lower_bound=lower,
+        upper_bound=upper,
+        num_terms=_NUM_TERMS,
+        term_order=term_order,
+    )
+
+
+@functools.cache
+def _model(family, dim, term_order, rho):
+    """A model of the family fitted to Gaussian copula data with correlation rho."""
+    rng = np.random.default_rng(_DATA_SEED)
+    z = rng.multivariate_normal(np.zeros(dim), _correlation(dim, rho), size=_NUM_ROWS)
+    mix = _MIXES[dim]
+    data = np.column_stack([_to_support(z[:, j], b) for j, b in enumerate(mix)])
+    entries = [_entry(j, b, term_order) for j, b in enumerate(mix)]
+    return fit_copula(jnp.asarray(data), entries, list(range(dim)), family=family)
+
+
+# (test name, family, dimension, term order, dependence): each family covers both
+# dimensions, both term orders and the three dependence cases
+_CASES = [
+    (
+        f"{family.name.lower()}_{dim}d_{order.name.lower()}_{label}",
+        family,
+        dim,
+        order,
+        rho,
+    )
+    for family in CopulaFamily
+    for dim, order, label, rho in (
+        (2, TermOrder.KEELIN_2016, "independent", 0.0),
+        (4, TermOrder.METALOG_2, "positive", 0.8),
+        (4, TermOrder.KEELIN_2016, "negative", -0.6),
+    )
+]
+
+
+def _points(model):
+    """Values at _PROBABILITIES, each column by its marginal's quantile."""
+    return jnp.stack(
+        [
+            m.ppf(jnp.asarray(_PROBABILITIES[:, j]))
+            for j, m in enumerate(model.marginals)
+        ],
+        axis=-1,
+    )
+
+
+def _condition(model):
+    """The scenario's arrays: variable 1 conditioned, the others free.
+
+    The empirical beta family takes an interval, between the 20th and 90th
+    percentiles of variable 1; the Student-t family takes an exact value, its
+    40th percentile, since it rejects intervals.
+    """
+    dim = model.dim
+    marginal = model.marginals[1]
+    modes = np.full(dim, ConditionMode.FREE.value)
+    lower = np.zeros(dim)
+    upper = np.zeros(dim)
+    if model.family is CopulaFamily.EMPIRICAL_BETA:
+        modes[1] = ConditionMode.INTERVAL.value
+        lower[1] = float(marginal.ppf(jnp.asarray(0.2)))
+        upper[1] = float(marginal.ppf(jnp.asarray(0.9)))
+    else:
+        modes[1] = ConditionMode.EQUAL.value
+        lower[1] = float(marginal.ppf(jnp.asarray(_EXACT_PROBABILITY)))
+    return jnp.asarray(modes), jnp.asarray(lower), jnp.asarray(upper)
+
+
+def _with_coefficients(model, coefficients):
+    """The model with each marginal's coefficients replaced, in column order."""
+    marginals = tuple(
+        m.replace(a=a) for m, a in zip(model.marginals, coefficients, strict=True)
+    )
+    return model.replace(marginals=marginals)
+
+
+def _coefficients(model):
+    """Each marginal's coefficients, as a tuple in column order."""
+    return tuple(m.a for m in model.marginals)
+
+
+def _value_derivatives(function, x, mode):
+    """Each point's derivatives in its own values, the values' axis last.
+
+    The points are independent, so moving column j of every point at once
+    gives column j of each point's gradient.
+    """
+    dim = x.shape[-1]
+    if mode == "forward":
+        derivatives = jax.vmap(
+            lambda e: jax.jvp(function, (x,), (jnp.broadcast_to(e, x.shape),))[1]
+        )(jnp.eye(dim))
+        return jnp.moveaxis(derivatives, 0, -1)
+    # The gradient of the sum over points, one per output column
+    derivatives = jax.jacrev(lambda v: jnp.sum(function(v), axis=0))(x)
+    return jnp.moveaxis(derivatives, -2, 0)
+
+
+def _central_difference(function, point, shift, step):
+    """The five-point central difference of function at point along shift."""
+    near = function(point + shift) - function(point - shift)
+    far = function(point + 2 * shift) - function(point - 2 * shift)
+    return (8 * near - far) / (12 * step)
+
+
+def _value_differences(function, x):
+    """Central differences of function in each column of every point."""
+    columns = [
+        _central_difference(function, x, jnp.zeros_like(x).at[:, j].set(_STEP), _STEP)
+        for j in range(x.shape[-1])
+    ]
+    return np.stack(columns, axis=-1)
+
+
+def _coefficient_differences(function, coefficients):
+    """Central differences in each marginal's coefficients, one array per marginal.
+
+    A marginal's step is _STEP of its coefficients' size, the largest in
+    absolute value: the quantile function rounds on that scale, so a smaller
+    step would difference rounding.
+    """
+    differences = []
+    for k, a in enumerate(coefficients):
+        step = _STEP * float(jnp.max(jnp.abs(a)))
+
+        def in_marginal(moved, k=k):
+            return function((*coefficients[:k], moved, *coefficients[k + 1 :]))
+
+        columns = [
+            _central_difference(in_marginal, a, jnp.zeros_like(a).at[i].set(step), step)
+            for i in range(a.shape[0])
+        ]
+        differences.append(np.stack(columns, axis=-1))
+    return differences
+
+
+def _assert_matches_differences(automatic, differences, what):
+    """Assert |a - f| <= 1e-5 max(|a|, |f|) + 1e-8 everywhere (SC-006)."""
+    automatic, differences = np.asarray(automatic), np.asarray(differences)
+    gap = np.abs(automatic - differences)
+    bound = _RELATIVE * np.maximum(np.abs(automatic), np.abs(differences)) + _ABSOLUTE
+    # Written so that a NaN on either side fails
+    if not np.all(gap <= bound):
+        raise AssertionError(
+            f"{what}: automatic derivatives\n{automatic}\ndon't match central "
+            f"differences\n{differences}"
+        )
+
+
+def _assert_modes_agree(forward, reverse, what):
+    """Assert forward and reverse agree to _MODES_AGREE of the largest entry."""
+    forward, reverse = np.asarray(forward), np.asarray(reverse)
+    scale = max(np.max(np.abs(forward)), np.max(np.abs(reverse)))
+    if not np.all(np.abs(forward - reverse) <= _MODES_AGREE * scale):
+        raise AssertionError(f"{what}:\nforward\n{forward}\nreverse\n{reverse}")
+
+
+class JointDerivativeTest(parameterized.TestCase):
+    """Regression test: first derivatives of a joint model and of a scenario."""
+
+    def _assert_derivatives(self, model, function, x, name):
+        """Assert both modes match differences in the values and coefficients.
+
+        Args:
+            model: The joint model whose marginal coefficients are moved.
+            function: function(model, values) of the points x.
+            x: The (P, d) points.
+            name: The function's name, for failure messages.
+        """
+        coefficients = _coefficients(model)
+
+        def in_values(v):
+            return function(model, v)
+
+        def in_coefficients(c):
+            return function(_with_coefficients(model, c), x)
+
+        expected_in_values = _value_differences(in_values, x)
+        expected_in_coefficients = _coefficient_differences(
+            in_coefficients, coefficients
+        )
+        automatic = {}
+        for mode, jacobian in (("forward", jax.jacfwd), ("reverse", jax.jacrev)):
+            in_v = _value_derivatives(in_values, x, mode)
+            in_c = jacobian(in_coefficients)(coefficients)
+            _assert_matches_differences(
+                in_v, expected_in_values, f"{name}, {mode} mode, in the values"
+            )
+            for k, (derivative, expected) in enumerate(
+                zip(in_c, expected_in_coefficients, strict=True)
+            ):
+                _assert_matches_differences(
+                    derivative,
+                    expected,
+                    f"{name}, {mode} mode, in marginal {k}'s coefficients",
+                )
+            automatic[mode] = (in_v, *in_c)
+        for forward, reverse in zip(
+            automatic["forward"], automatic["reverse"], strict=True
+        ):
+            _assert_modes_agree(forward, reverse, f"{name}, forward and reverse")
+
+    @parameterized.named_parameters(*_CASES)
+    def test_joint_log_density_derivatives_match_differences(
+        self, family, dim, term_order, rho
+    ):
+        """The joint log density's derivatives match differences in both modes.
+
+        Reverse mode raised JAX's loop error (FR-008, FR-009).
+        """
+        model = _model(family, dim, term_order, rho)
+        self._assert_derivatives(
+            model, lambda m, v: m.logpdf(v), _points(model), "logpdf"
+        )
+
+    @parameterized.named_parameters(
+        *[case for case in _CASES if case[1] is CopulaFamily.EMPIRICAL_BETA]
+    )
+    def test_empirical_beta_cdf_derivatives_match_differences(
+        self, family, dim, term_order, rho
+    ):
+        """The empirical beta joint cdf's derivatives match differences in both modes.
+
+        Reverse mode raised JAX's loop error (FR-008, FR-009).
+        """
+        model = _model(family, dim, term_order, rho)
+        self._assert_derivatives(model, lambda m, v: m.cdf(v), _points(model), "cdf")
+
+    @parameterized.named_parameters(*_CASES)
+    def test_scenario_cdf_derivatives_match_differences(
+        self, family, dim, term_order, rho
+    ):
+        """A scenario's per-variable cdf's derivatives match differences in both modes.
+
+        The scenario conditions variable 1 and leaves the others free; its
+        derivative in the marginal coefficients conditions the model anew, so
+        it includes how the condition moves with them. Only the free columns
+        are compared: an exact-value column's cdf is a step at its value. In
+        the values, reverse mode raised JAX's loop error; in the coefficients,
+        both modes of the empirical beta scenario raised (FR-008, FR-009).
+        """
+        model = _model(family, dim, term_order, rho)
+        condition = _condition(model)
+        scenario = model.condition(*condition)
+        free = np.asarray(condition[0] != ConditionMode.EQUAL.value)
+        p = jnp.asarray(_PROBABILITIES[:, :dim])
+        x = scenario.ppf(p)
+
+        def free_cdf(m, v):
+            return m.condition(*condition).cdf(v)[:, free]
+
+        # In the values, a column that isn't free is held at its exact value
+        def cdf(m, v):
+            return free_cdf(m, jnp.where(free, v, x))
+
+        self._assert_derivatives(model, cdf, x, "scenario cdf")
+
+
+if __name__ == "__main__":
+    absltest.main()
