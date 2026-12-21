@@ -30,7 +30,9 @@ and term order, which FR-047a does not ask them to vary:
 - P-X6: a fit, a conditioning or an evaluation made twice gives identical
   results, a point alone gives the same bits as that point in a batch, and the
   feasibility certificate and the highest mode give a coefficient vector alone
-  what they give each row of a batch under jax.vmap (FR-045).
+  what they give each row of a batch under jax.vmap. A Feasible fit of a dataset
+  alone and in a batch is the one exception: it agrees within FR-045's
+  tolerances, with the same verdict and number of exchange iterations (FR-045).
 - P-X7: four threads evaluating and sampling one model at once give the
   results one thread gives, bit for bit (FR-045).
 - P-X8: two new processes with different hash seeds give identical results
@@ -89,10 +91,12 @@ from metalog_jax.copula.enums import ConditionMode, CopulaFamily
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import (
     TermOrder,
+    best_feasible_fit,
     check_feasibility,
     get_engine,
     highest_mode,
 )
+from metalog_jax.grid_search import fit_grid
 from metalog_jax.metalog import Metalog, SPTMetalog, fit, fit_spt_metalog
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
 from tests.feasibility.test_batch_invariance import REPRO, REPRO_ENGINE
@@ -156,6 +160,100 @@ QUERY_COORDINATES: Final = st.one_of(
 # the pinned vector's report differed there as it did in a batch of one; one
 # size keeps the compilations to two per function, term count and order (FR-050)
 CERTIFICATE_BATCH_SIZE: Final = 7
+# FR-045's tolerances for a Feasible fit of one dataset alone and in a batch, where
+# the exchange method's projection turns rounding in the least-squares start into
+# differences of up to about 5e-7 of the largest coefficient (correction of
+# 2026-12-21): the coefficients' largest difference, as a fraction of the largest
+# coefficient alone, and each residual sum's difference relative to it alone
+FEASIBLE_COEFFICIENT_TOLERANCE: Final = 1e-6
+FEASIBLE_RESIDUAL_TOLERANCE: Final = 1e-6
+# The term count of P-X6's Feasible fits: the pinned datasets', and one count
+# bounds compilation
+FEASIBLE_NUM_TERMS: Final = 5
+# The batch size P-X6 fits a dataset in, with fit_grid and under jax.vmap: the
+# certificate's, so the vmap of best_feasible_fit compiles one shape
+FEASIBLE_BATCH_SIZE: Final = CERTIFICATE_BATCH_SIZE
+# Two Student-t datasets, as quantiles at DEFAULT_Y in hexadecimal, of the probe
+# that found Feasible fits differ alone and in a batch: the second and third it
+# drew from np.random.default_rng(7) (degrees of freedom uniform in [1.5, 10],
+# scale in [0.1, 100], shift in [-50, 50]). With 5 terms and TermOrder.KEELIN_2016
+# the first's least-squares fit is feasible, and alone and in a batch of one it
+# differed by 3 units in the last place; the second takes 4 exchange iterations,
+# and fit alone and fit_grid differed by about 1e-8 of its largest coefficient
+PROBE_QUANTILES: Final = (
+    "-0x1.47093457fb384p+7 -0x1.414498451726fp+7 -0x1.389dae28c10cfp+7 "
+    "-0x1.2de0a219aad1dp+7 -0x1.2634b5c1a4f10p+7 -0x1.23162761eb365p+7 "
+    "-0x1.19b8e92af0253p+7 -0x1.051077f41d6f8p+7 -0x1.d25edc7d1288dp+6 "
+    "-0x1.c93e805a1b343p+6 -0x1.b209263afbac5p+6 -0x1.aebd99578d427p+6 "
+    "-0x1.982d1702c89c4p+6 -0x1.70a21629f6039p+6 -0x1.596285fdd153dp+6 "
+    "-0x1.4b4511394c0e5p+6 -0x1.465df4cbe46c1p+6 -0x1.3b81929c9a380p+6 "
+    "-0x1.32df61b851e5bp+6 -0x1.294855d6e3fefp+6 -0x1.21b6c82133cbcp+6 "
+    "-0x1.1fe1cf3b65f39p+6 -0x1.0809472e3c32ep+6 -0x1.feb7bb60c0d5bp+5 "
+    "-0x1.df20f2a6c8a24p+5 -0x1.c889c7b32bc04p+5 -0x1.c35772f1d6eb6p+5 "
+    "-0x1.a050783679c7cp+5 -0x1.939f9b10df2e0p+5 -0x1.9166d1cb65880p+5 "
+    "-0x1.7c6a41b7f650ap+5 -0x1.719aa350b4454p+5 -0x1.68f8b1550ae84p+5 "
+    "-0x1.472a4cf3c848cp+5 -0x1.3e7a3a13de6d6p+5 -0x1.383ab50fc65adp+5 "
+    "-0x1.2585fe3844cddp+5 -0x1.0b01bc724706fp+5 -0x1.fdf61e31d9d8cp+4 "
+    "-0x1.d7fe6caf5bb31p+4 -0x1.af738bc1a1695p+4 -0x1.8db46f501ebb4p+4 "
+    "-0x1.7c6875736979dp+4 -0x1.714e83d168a16p+4 -0x1.629730d3a9107p+4 "
+    "-0x1.4cba48b613fb0p+4 -0x1.38102cda2ccc1p+4 -0x1.334b5de658356p+4 "
+    "-0x1.1137ecfd2918fp+4 -0x1.ff2ccd255d03bp+3 -0x1.fa5ae52c1881cp+3 "
+    "-0x1.d7ac7055e09bap+3 -0x1.b42116bbc7f0ap+3 -0x1.ad55416940fd7p+3 "
+    "-0x1.a8a3bedfa43c4p+3 -0x1.825a6b9624514p+3 -0x1.5d98a0706a439p+3 "
+    "-0x1.f704c91d19bf8p+2 -0x1.8488c28e5a6d8p+2 -0x1.2b90bc041c7a8p+2 "
+    "-0x1.6cdba74bb6f83p+1 0x1.d49c9dd277adcp-1 0x1.bf56421e7f750p+1 "
+    "0x1.5dd6a53fb2e8cp+2 0x1.97ec9630fd94fp+2 0x1.d9b8d7b08e639p+2 "
+    "0x1.1cf658d264916p+3 0x1.a644ce3dc625ep+3 0x1.0f3eea66c7a05p+4 "
+    "0x1.2326ee6a92c13p+4 0x1.2c0b7f910fde5p+4 0x1.3b5c766a85eddp+4 "
+    "0x1.4374e5c13808bp+4 0x1.55afed0218cc9p+4 0x1.67d3c28b1d5a4p+4 "
+    "0x1.6e0d506d684cbp+4 0x1.dac5b1cd9a89fp+4 0x1.e8b75f4b0082bp+4 "
+    "0x1.f1e252d281c53p+4 0x1.f8bb8a4862d9dp+4 0x1.0cd5eca22721fp+5 "
+    "0x1.321626de9091ap+5 0x1.3c000ad01c592p+5 0x1.3df80eefc4058p+5 "
+    "0x1.432311ccd7a69p+5 0x1.4a6c37014aaabp+5 0x1.56e1c4ce80b82p+5 "
+    "0x1.73b19d0ea89acp+5 0x1.a4944506191a8p+5 0x1.d6124924eb100p+5 "
+    "0x1.dc89da6a2b122p+5 0x1.e13aabf51850fp+5 0x1.fadf6e0575662p+5 "
+    "0x1.1b2e9e932fe4ep+6 0x1.2b75f5ad9f95ap+6 0x1.32f6512669ca2p+6 "
+    "0x1.4bce4d618e1dcp+6 0x1.5813057fd7833p+6 0x1.5b1d5d976501cp+6 "
+    "0x1.021ac1e77858fp+7 0x1.1f5edb846ea14p+7 0x1.530c2ffe80a1bp+7 "
+    "0x1.5cca83afc2314p+7 0x1.63248bff99f2fp+7 0x1.6760918a29c97p+7"
+)
+EXCHANGE_QUANTILES: Final = (
+    "-0x1.811f590938eb6p+0 -0x1.43e19b0175281p+0 -0x1.d009fbeb9f065p-1 "
+    "0x1.d3ff57c63af60p-6 0x1.857c562a37aaap+3 0x1.ad35ec2f7872ap+3 "
+    "0x1.f9f76c51de23dp+3 0x1.22580af72a3acp+4 0x1.368e097a1def1p+4 "
+    "0x1.3c473443b11adp+4 0x1.421ced3a3a399p+4 0x1.445eefa178278p+4 "
+    "0x1.4997b13bf5e05p+4 0x1.4cf38f3fd1df4p+4 0x1.4f743d71b0eaap+4 "
+    "0x1.5198c68466ba5p+4 0x1.5256a447d9eb4p+4 0x1.60c396b29971cp+4 "
+    "0x1.6d163274d3bb0p+4 0x1.71f6435f91c9dp+4 0x1.7432de37f5280p+4 "
+    "0x1.799716149a6f5p+4 0x1.8099ad6ad4cadp+4 0x1.866bd969980b7p+4 "
+    "0x1.8964cc6d86b53p+4 0x1.92a769dd29e5ep+4 0x1.93d2f46d4b5b7p+4 "
+    "0x1.95282fc358ac4p+4 0x1.9e8b6feae96fcp+4 0x1.a4418d2245cecp+4 "
+    "0x1.a75091f3ba486p+4 0x1.ab189185d2d49p+4 0x1.b60b7a94f44d2p+4 "
+    "0x1.b951782e30a6ep+4 0x1.b9fecf6ab7756p+4 0x1.bc41438256e11p+4 "
+    "0x1.be7cacf152d03p+4 0x1.c010143b78332p+4 0x1.c42a32b630eb8p+4 "
+    "0x1.c6f2d97a6200cp+4 0x1.c7aa5e7189273p+4 0x1.c84514eecbd16p+4 "
+    "0x1.cc51d447aee24p+4 0x1.cef11cd25f080p+4 0x1.d3af7af05f401p+4 "
+    "0x1.d5f8a502d2299p+4 0x1.d6d5fa0299de8p+4 0x1.d92edb4d75904p+4 "
+    "0x1.dd3d8d16c04abp+4 0x1.e1331f45b8466p+4 0x1.e553a66bca803p+4 "
+    "0x1.e896a7e2c3ed7p+4 0x1.e9e6cc1089d6fp+4 0x1.f36940aad3168p+4 "
+    "0x1.f56b85e6176d1p+4 0x1.f6d57221855f6p+4 0x1.f7126fec5302bp+4 "
+    "0x1.f84f59a9f6e94p+4 0x1.fc0513514c790p+4 0x1.fe18dfeee1e92p+4 "
+    "0x1.00bfbc5a620f2p+5 0x1.016fb602b2ff2p+5 0x1.0283102b403f4p+5 "
+    "0x1.039230034dce7p+5 0x1.040f81068be39p+5 0x1.05d456f078badp+5 "
+    "0x1.077edeef68755p+5 0x1.089a1f0f51875p+5 0x1.09800e5de3c0cp+5 "
+    "0x1.09e465ca35744p+5 0x1.0b69e772c022ap+5 0x1.0cb0db7d94768p+5 "
+    "0x1.0e8b33473e827p+5 0x1.105ce01d1d0f8p+5 0x1.10bc9ef45afc8p+5 "
+    "0x1.11caae086e4bep+5 0x1.14231fa2b8219p+5 0x1.148dc0127f837p+5 "
+    "0x1.1592946afc7d9p+5 0x1.15e126e8c8b10p+5 0x1.163d6767cb0a7p+5 "
+    "0x1.18562ffe4ffecp+5 0x1.1e4b5f822d47dp+5 0x1.1ff582b3e0073p+5 "
+    "0x1.22006dc87f097p+5 0x1.24d43a57b2d6bp+5 0x1.2b5bcc6d1a9f1p+5 "
+    "0x1.2e1dd2dacc0e9p+5 0x1.31794d78a6a33p+5 0x1.3634d61d577b8p+5 "
+    "0x1.3979d23f76568p+5 0x1.4064060bb4263p+5 0x1.4745e07ad95d6p+5 "
+    "0x1.4cfda3f2d647ap+5 0x1.65780f2d5c8e6p+5 0x1.762777c1e14cfp+5 "
+    "0x1.7d80ba30d805ap+5 0x1.9046c14a7bf7dp+5 0x1.9631a2fae7582p+5 "
+    "0x1.be7f5a4011d95p+5 0x1.03227edcf5130p+6 0x1.56ed9272914bfp+6 "
+    "0x1.1d20cdbc861a8p+7 0x1.7a0be5e179e55p+7 0x1.b7fdf5fa1c6c8p+7"
+)
 # Threads of P-X7, and the hash seeds of P-X8's two processes
 NUM_THREADS: Final = 4
 HASH_SEEDS: Final = ("1", "2718")
@@ -177,6 +275,46 @@ DIGEST_SCRIPT: Final = (
     ")\n"
     "print(json.dumps(fixed_digests(PROCESS_SUBJECTS)))\n"
 )
+
+
+def quantiles_from_hex(text) -> np.ndarray:
+    """The floats a whitespace-separated text of hexadecimal floats spells.
+
+    Args:
+        text: The text, as float.hex writes each float.
+
+    Returns:
+        np.ndarray: The float64 values, in order.
+    """
+    return np.array([float.fromhex(value) for value in text.split()])
+
+
+def feasible_quantiles():
+    """Quantiles at DEFAULT_Y of a drawn sample, for a Feasible fit.
+
+    Returns:
+        A strategy of float64 arrays shaped like DEFAULT_Y.
+    """
+    return strategies.samples().map(lambda x: np.quantile(x, np.asarray(DEFAULT_Y)))
+
+
+def feasible_params(term_order):
+    """Unbounded Feasible fit settings with FEASIBLE_NUM_TERMS terms.
+
+    Args:
+        term_order: The TermOrder.
+
+    Returns:
+        MetalogParameters: The settings.
+    """
+    return MetalogParameters(
+        boundedness=MetalogBoundedness.UNBOUNDED,
+        method=MetalogFitMethod.Feasible,
+        lower_bound=0.0,
+        upper_bound=0.0,
+        num_terms=FEASIBLE_NUM_TERMS,
+        term_order=term_order,
+    )
 
 
 def read_only(values, dtype=np.float64) -> np.ndarray:
@@ -642,6 +780,31 @@ class RobustnessTestCase(parameterized.TestCase):
                 [leaf[row] for leaf in rows], alone, f"{what}, row {row} of a batch"
             )
 
+    def assert_close_to_largest(self, actual, expected, what):
+        """Fail unless no entry differs by more than FR-045's share of the largest.
+
+        Args:
+            actual: The coefficients in a batch.
+            expected: The coefficients alone.
+            what: What the coefficients are, for the message.
+        """
+        actual, expected = np.asarray(actual), np.asarray(expected)
+        gap = np.max(np.abs(actual - expected))
+        bound = FEASIBLE_COEFFICIENT_TOLERANCE * np.max(np.abs(expected))
+        self.assertLessEqual(gap, bound, f"{what}:\n{actual!r}\n{expected!r}")
+
+    def assert_relatively_close(self, actual, expected, what):
+        """Fail unless actual is within FR-045's relative tolerance of expected.
+
+        Args:
+            actual: The residual sum in a batch.
+            expected: The residual sum alone.
+            what: What the residual sums are, for the message.
+        """
+        gap = abs(float(actual) - float(expected))
+        bound = FEASIBLE_RESIDUAL_TOLERANCE * abs(float(expected))
+        self.assertLessEqual(gap, bound, f"{what}: {actual!r} vs {expected!r}")
+
     def assert_probabilities(self, cdf, read_nan, what):
         """Every cumulative probability that reads no NaN lies in [0, 1].
 
@@ -785,7 +948,10 @@ class UnchangedInputsTest(RobustnessTestCase):
 
 
 class RepeatabilityTest(RobustnessTestCase):
-    """P-X6: a call made twice, or for one point alone, gives the same bits."""
+    """P-X6: a call made twice, or for one point alone, gives the same bits.
+
+    A Feasible fit alone and in a batch agrees within FR-045's tolerances instead.
+    """
 
     @FEW
     @given(
@@ -875,6 +1041,51 @@ class RepeatabilityTest(RobustnessTestCase):
         self.assert_alone_equals_every_row(
             lambda row: highest_mode(engine, row), a, "highest_mode"
         )
+
+    @FEW
+    @given(q=feasible_quantiles(), order=st.sampled_from(strategies.TERM_ORDERS))
+    @example(q=quantiles_from_hex(PROBE_QUANTILES), order=TermOrder.KEELIN_2016)
+    @example(q=quantiles_from_hex(EXCHANGE_QUANTILES), order=TermOrder.KEELIN_2016)
+    def test_feasible_fit_agrees_alone_and_in_a_batch(self, q, order):
+        """A Feasible fit alone and in a batch agree within FR-045's tolerances.
+
+        fit alone is compared with the dataset's rows of fit_grid, the library's
+        batched path, and best_feasible_fit alone, the solver fit runs, with its
+        rows under jax.vmap, which also give the residual sums. The verdict and
+        the number of exchange iterations are identical.
+        """
+        y = jnp.asarray(DEFAULT_Y)
+        batch = jnp.tile(jnp.asarray(q), (FEASIBLE_BATCH_SIZE, 1))
+        params = feasible_params(order)
+
+        def solve(x):
+            return best_feasible_fit(x, y, FEASIBLE_NUM_TERMS, order)
+
+        alone = solve(jnp.asarray(q))
+        rows = jax.vmap(solve)(batch)
+        inputs = MetalogInputData.from_values(
+            jnp.asarray(q), y, precomputed_quantiles=True
+        )
+        model = fit(inputs, params)
+        grid = fit_grid(batch, y, params)
+
+        for row in range(FEASIBLE_BATCH_SIZE):
+            where = f"row {row} of a batch"
+            self.assert_close_to_largest(
+                grid.metalog.a[row], model.a, f"fit_grid's coefficients, {where}"
+            )
+            for name in ("a_star", "a_ols"):
+                self.assert_close_to_largest(
+                    getattr(rows, name)[row], getattr(alone, name), f"{name}, {where}"
+                )
+            for name in ("rss_star", "rss_ols"):
+                self.assert_relatively_close(
+                    getattr(rows, name)[row], getattr(alone, name), f"{name}, {where}"
+                )
+            self.assertEqual(bool(rows.feasible[row]), bool(alone.feasible), where)
+            self.assertEqual(bool(grid.feasible[row]), bool(alone.feasible), where)
+            self.assertEqual(int(rows.iterations[row]), int(alone.iterations), where)
+            self.assertEqual(int(grid.iterations[row]), int(alone.iterations), where)
 
 
 class ThreadsTest(RobustnessTestCase):
