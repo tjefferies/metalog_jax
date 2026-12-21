@@ -28,6 +28,7 @@ import dataclasses
 import enum
 import functools
 import itertools
+import sys
 from unittest import mock
 
 import jax
@@ -355,32 +356,47 @@ def _assert_edge_outcomes(derivative, nan, what):
         )
 
 
-# The library modules whose derivative rules P-D8 removes. A rule is a
-# module-level jax.custom_jvp of one of them; it is replaced by the function it
-# wraps, and every function those modules compile is compiled again, before and
-# after, so that no compiled copy keeps or loses the rule.
+# The library modules whose derivative rules P-D8 removes for a metalog. A rule
+# is a module-level jax.custom_jvp or jax.custom_vjp of one of them; it is
+# replaced by the function it wraps, and every function those modules compile
+# is compiled again, before and after, so that no compiled copy keeps or loses
+# the rule.
 _RULE_MODULES = (base_core, metalog_module)
+# The copula's package: P-D8 for a joint model removes the rules of every
+# library module, and asserts that some are the copula's
+_COPULA_PACKAGE = "metalog_jax.copula"
+_RULE_TYPES = (jax.custom_jvp, jax.custom_vjp)
 
 
-def _derivative_rules():
-    """The library's derivative rules: (module, name, rule) for each.
+def _library_modules():
+    """Every module of the library imported so far, the copula's included."""
+    return tuple(
+        module
+        for name, module in sorted(sys.modules.items())
+        if module is not None
+        and (name == "metalog_jax" or name.startswith("metalog_jax."))
+    )
+
+
+def _derivative_rules(modules):
+    """The derivative rules the modules define: (module, name, rule) for each.
 
     Only rules a module defines count: one it imports, such as JAX's own rule
     for logit, isn't the library's.
     """
     return [
         (module, name, value)
-        for module in _RULE_MODULES
+        for module in modules
         for name, value in vars(module).items()
-        if isinstance(value, jax.custom_jvp)
+        if isinstance(value, _RULE_TYPES)
         and getattr(value, "__module__", None) == module.__name__
     ]
 
 
-def _compiled_functions():
-    """The functions of _RULE_MODULES compiled by jax.jit, their classes' included."""
+def _compiled_functions(modules):
+    """The functions of the modules compiled by jax.jit, their classes' included."""
     found = []
-    for module in _RULE_MODULES:
+    for module in modules:
         for value in vars(module).values():
             members = vars(value).values() if isinstance(value, type) else ()
             for member in (value, *members):
@@ -391,31 +407,35 @@ def _compiled_functions():
     return found
 
 
-def _clear_compiled_functions():
-    """Drop the compiled copies of _compiled_functions(), so they trace again."""
-    for function in _compiled_functions():
+def _clear_compiled_functions(modules):
+    """Drop the compiled copies of the modules' functions, so they trace again."""
+    for function in _compiled_functions(modules):
         function.clear_cache()
 
 
 @contextlib.contextmanager
-def _derivative_rules_removed():
+def _derivative_rules_removed(modules=_RULE_MODULES):
     """Evaluate the library with each derivative rule replaced by its function.
 
+    Args:
+        modules: The modules whose rules are removed.
+
     Yields:
-        list[str]: The names of the rules removed inside the context. A caller
-        asserts there is one, or it would compare the library with itself.
+        list[str]: The qualified names of the rules removed inside the
+        context, as module.name. A caller asserts there is one, or it would
+        compare the library with itself.
     """
-    rules = _derivative_rules()
+    rules = _derivative_rules(modules)
     with contextlib.ExitStack() as patches:
         for module, name, rule in rules:
             patches.enter_context(mock.patch.object(module, name, rule.fun))
         if rules:
-            _clear_compiled_functions()
+            _clear_compiled_functions(modules)
         try:
-            yield [name for _, name, _ in rules]
+            yield [f"{module.__name__}.{name}" for module, name, _ in rules]
         finally:
             if rules:
-                _clear_compiled_functions()
+                _clear_compiled_functions(modules)
 
 
 def _in_values(function, model):
@@ -1915,6 +1935,211 @@ def _joint_first_order_functions(case):
     return dict(_DENSITIES)
 
 
+# How many of a joint case's edge rows an example checks, drawn from all of
+# them, besides the row with a NaN beside a value outside its support: a fixed
+# number, so their derivatives compile once per family, dimension and term
+# order, and few, since each row's derivatives in the coefficients condition a
+# scenario anew
+_NUM_EDGE_PICKS = 4
+# Draws an edge row's index, taken modulo the number of rows
+_EDGE_PICKS = st.lists(
+    st.integers(0, 2**16), min_size=_NUM_EDGE_PICKS, max_size=_NUM_EDGE_PICKS
+)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _EdgeRow:
+    """What an edge row of a joint case holds.
+
+    Attributes:
+        column: The column whose value is at an edge.
+        nan: Whether that value is NaN.
+    """
+
+    column: int
+    nan: bool
+
+
+def _interval_edges(case, j, distance):
+    """A scenario's interval ends for column j, and a value beyond each.
+
+    Only finite ends of an INTERVAL column count; none for a joint model.
+    """
+    if case.condition is None:
+        return []
+    modes, lower, upper = case.condition
+    if int(modes[j]) != ConditionMode.INTERVAL.value:
+        return []
+    ends = []
+    for end, sign in ((float(lower[j]), -1), (float(upper[j]), 1)):
+        if np.isfinite(end):
+            ends += [end, end + sign * distance]
+    return ends
+
+
+def _outside(m, distance):
+    """A finite value outside m's support, or +inf for an unbounded metalog."""
+    if strategies.uses_lower(m.boundedness):
+        return m.lower_bound - distance
+    if strategies.uses_upper(m.boundedness):
+        return m.upper_bound + distance
+    return jnp.inf
+
+
+def _edge_points(case, distance, picks):
+    """FR-008b's edge points of a joint case, and what each holds.
+
+    A row is the case's first point with one free column's value at one of
+    its edge values (_edge_values, and a scenario's interval ends and beyond).
+    The picks choose _NUM_EDGE_PICKS such rows, and a last row has a NaN in
+    the first free column and a value outside its support in another column.
+
+    Returns:
+        tuple: The (_NUM_EDGE_PICKS + 1, d) points and an _EdgeRow for each.
+    """
+    base = case.values[0]
+    rows, kinds = [], []
+    free = np.flatnonzero(np.asarray(case.free))
+    for j in free:
+        m = case.model.marginals[j]
+        edges = [
+            *np.asarray(_edge_values(m, distance)),
+            *_interval_edges(case, j, distance),
+        ]
+        for value in edges:
+            rows.append(base.at[j].set(value))
+            kinds.append(_EdgeRow(column=int(j), nan=bool(np.isnan(value))))
+    rows = [rows[pick % len(rows)] for pick in picks]
+    kinds = [kinds[pick % len(kinds)] for pick in picks]
+    first, other = int(free[0]), (int(free[0]) + 1) % case.model.dim
+    rows.append(
+        base.at[first]
+        .set(jnp.nan)
+        .at[other]
+        .set(_outside(case.model.marginals[other], distance))
+    )
+    kinds.append(_EdgeRow(column=first, nan=True))
+    return jnp.stack(rows), kinds
+
+
+def _pointwise_joint_derivatives(function, case, points, mode):
+    """The derivatives of function at each point alone, in one mode.
+
+    Returns:
+        tuple: (N, *out, d) in the values, then (N, *out, K) for each marginal,
+        where function gives (*out) for one point.
+    """
+    subject = _subject(case.model, case.condition)
+    coefficients = _coefficients(case.model)
+
+    def in_values(point):
+        return _jacobian(lambda v: function(subject, v[None])[0], point, mode)
+
+    def in_coefficients(point):
+        def of_coefficients(c):
+            model = _with_coefficients(case.model, c)
+            return function(_subject(model, case.condition), point[None])[0]
+
+        return _jacobian(of_coefficients, coefficients, mode)
+
+    return (_pointwise(in_values, points), *_pointwise(in_coefficients, points))
+
+
+def _assert_cdf_edge_outcomes(derivatives, kinds, case, what):
+    """Assert FR-008b's outcomes for a joint or a scenario's per-variable cdf.
+
+    At an edge value of column j, the derivatives in its value and in the
+    coefficients are 0: for a joint cdf, those in column j's value and
+    marginal j's coefficients; for a scenario's cdf, those of column j's cdf
+    in its value and in every marginal's coefficients. Where column j is NaN,
+    the same derivatives are NaN, and for a joint cdf, which reads every
+    value, so are those in every value and every marginal's coefficients.
+
+    Args:
+        derivatives: _pointwise_joint_derivatives' tuple for the cdf.
+        kinds: The _EdgeRow of each point.
+        case: The _JointCase.
+        what: What is checked, for the failure message.
+    """
+    in_values, *in_coefficients = (np.asarray(d) for d in derivatives)
+    scenario = case.condition is not None
+    for i, kind in enumerate(kinds):
+        j = kind.column
+        if scenario:
+            checked = [in_values[i, j, j], *(c[i, j] for c in in_coefficients)]
+        elif kind.nan:
+            checked = [in_values[i], *(c[i] for c in in_coefficients)]
+        else:
+            checked = [in_values[i, j], in_coefficients[j][i]]
+        flat = np.concatenate([np.ravel(c) for c in checked])
+        ok = np.all(np.isnan(flat)) if kind.nan else np.all(flat == 0)
+        if not ok:
+            expected = "NaN" if kind.nan else "0"
+            raise AssertionError(
+                f"{what}: expected {expected} at point {i}, whose column {j} is "
+                f"at an edge, got\n{flat}"
+            )
+
+
+def _assert_exact_columns_unread(derivatives, case, what):
+    """Assert a scenario's derivatives in an exact-value column's value are 0.
+
+    Args:
+        derivatives: (N, *out, d) derivatives in the values, at points whose
+            exact-value columns are values or NaN.
+        case: The _JointCase of a scenario.
+        what: What is checked, for the failure message.
+    """
+    exact = ~np.asarray(case.free)
+    in_exact = np.asarray(derivatives)[..., exact]
+    if not np.all(in_exact == 0):
+        raise AssertionError(f"{what}: expected 0 in an exact value, got\n{in_exact}")
+
+
+def _assert_other_free_values_unread(in_values, case, what):
+    """Assert each free variable's cdf has derivative 0 in another one's value.
+
+    Args:
+        in_values: The (N, d, d) derivatives of the per-variable cdf in the
+            values, at points inside the scenario's region.
+        case: The _JointCase of a scenario.
+        what: What is checked, for the failure message.
+    """
+    free = np.asarray(case.free)
+    across = (free[:, None] & free[None, :]) & ~np.eye(free.size, dtype=bool)
+    off = np.asarray(in_values)[:, across]
+    if not np.all(off == 0):
+        raise AssertionError(f"{what}: expected 0 across free variables, got\n{off}")
+
+
+def _cdf_modes(case):
+    """The modes FR-009 supports for the case's cdf: forward only for Student-t's."""
+    if case.condition is None and case.model.family is CopulaFamily.STUDENT_T:
+        return (_Mode.FORWARD,)
+    return tuple(_Mode)
+
+
+def _all_functions(case):
+    """Every function of FR-008 for the case, with each result as an array."""
+    functions = {**_DENSITIES, **_CDF}
+    if case.condition is None and case.model.family is CopulaFamily.STUDENT_T:
+        functions["cdf_with_error"] = lambda s, x: jnp.stack(s.cdf_with_error(x))
+    return functions
+
+
+def _joint_sample_derivatives(model):
+    """The derivative of the model's samples in every marginal's coefficients.
+
+    Returns:
+        dict: For each _Mode, one Jacobian per marginal.
+    """
+
+    def samples(coefficients):
+        return _with_coefficients(model, coefficients).rvs(_DRAWS)
+
+    return {mode: _jacobian(samples, _coefficients(model), mode) for mode in _Mode}
+
+
 class JointDerivativePropertiesTest(parameterized.TestCase):
     """Derivatives of a joint model's and a scenario's functions (FR-008)."""
 
@@ -1992,6 +2217,88 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
             slope = _joint_value_derivative(cdf, case.values, mode)[:, k, k]
             what = f"d cdf/dx of the free variable, {mode.value} mode, against pdf"
             _assert_matches(slope, density, _FIRST_ORDER, what)
+
+    @FEW
+    @given(
+        case=st.one_of(_joint_cases(), _scenario_cases()),
+        distance=_DISTANCES,
+        picks=_EDGE_PICKS,
+    )
+    def test_values_are_those_without_the_derivative_rules(self, case, distance, picks):
+        """P-D8: values are identical with the derivative rules removed (FR-010).
+
+        Every function of FR-008 for a joint model or a scenario, inside
+        SC-006's region and at FR-008b's edge points alike, with every
+        derivative rule of the library removed, the copula's among them. The
+        derivatives of the joint samples in every marginal's coefficients, which
+        the rules aren't meant to touch, are identical too, in both modes.
+        """
+        edges, _ = _edge_points(case, distance, picks)
+        values = jnp.concatenate([case.values, edges])
+        functions = _all_functions(case)
+        subject = _subject(case.model, case.condition)
+        expected = {name: f(subject, values) for name, f in functions.items()}
+        expected_of_samples = _joint_sample_derivatives(case.model)
+        with _derivative_rules_removed(_library_modules()) as removed:
+            subject = _subject(case.model, case.condition)
+            without = {name: f(subject, values) for name, f in functions.items()}
+            without_of_samples = _joint_sample_derivatives(case.model)
+        copula_rules = [name for name in removed if name.startswith(_COPULA_PACKAGE)]
+        self.assertNotEmpty(copula_rules, "no derivative rule of the copula was found")
+        for name, results in expected.items():
+            np.testing.assert_array_equal(results, without[name], err_msg=name)
+        for mode, derivatives in expected_of_samples.items():
+            for k, derivative in enumerate(derivatives):
+                np.testing.assert_array_equal(
+                    derivative,
+                    without_of_samples[mode][k],
+                    err_msg=f"samples in marginal {k}'s coefficients, {mode.value}",
+                )
+
+    @FEW
+    @given(
+        case=st.one_of(_joint_cases(), _scenario_cases()),
+        distance=_DISTANCES,
+        picks=_EDGE_PICKS,
+    )
+    def test_edge_points_have_their_outcomes(self, case, distance, picks):
+        """P-D9: at FR-008b's edge points the cdfs have the outcomes it gives.
+
+        A joint cdf, coordinate by coordinate: at a value outside its
+        marginal's support, on a bound or infinite, the derivatives in that
+        value and in that marginal's coefficients are 0; where it is NaN,
+        every derivative is NaN, beside a value outside its support too. A
+        scenario's per-variable cdf, variable by variable, with an interval's
+        ends and the values beyond them as edges too: that variable's cdf has
+        derivative 0 in its value and in every marginal's coefficients, and
+        NaN where its value is NaN. A scenario's results have derivative 0 in
+        an exact value, NaN or not, and each free variable's cdf has 0 in
+        another's value. Each in every mode FR-009 supports, each point alone;
+        the densities' derivatives there aren't promised, but asking for them
+        doesn't raise (FR-008b).
+        """
+        edges, kinds = _edge_points(case, distance, picks)
+        for name, function in {**_DENSITIES, **_CDF}.items():
+            modes = _cdf_modes(case) if name in _CDF else tuple(_Mode)
+            for mode in modes:
+                derivatives = _pointwise_joint_derivatives(function, case, edges, mode)
+                if name in _CDF:
+                    what = f"{name}, {mode.value} mode"
+                    _assert_cdf_edge_outcomes(derivatives, kinds, case, what)
+        if case.condition is None:
+            return
+        exact = ~case.free
+        unread = jnp.concatenate([case.values, jnp.where(exact, jnp.nan, case.values)])
+        for name, function in {**_DENSITIES, **_CDF}.items():
+            for mode in _Mode:
+                in_values = _pointwise_joint_derivatives(function, case, unread, mode)[
+                    0
+                ]
+                what = f"{name}, {mode.value} mode"
+                if name in _CDF:
+                    _assert_other_free_values_unread(in_values, case, what)
+                    in_values = in_values[:, np.asarray(case.free)]
+                _assert_exact_columns_unread(in_values, case, what)
 
 
 if __name__ == "__main__":
