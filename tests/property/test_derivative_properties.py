@@ -48,6 +48,7 @@ from metalog_jax.base import (
     SPTMetalogParameters,
 )
 from metalog_jax.base import core as base_core
+from metalog_jax.copula import empirical_beta
 from metalog_jax.copula.enums import ConditionMode, CopulaFamily
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import TermOrder, check_feasibility, get_engine
@@ -2145,6 +2146,232 @@ def _joint_sample_derivatives(model):
 _REVERSE_THROUGH_A_LOOP = "Reverse-mode differentiation does not work"
 
 
+def _compiled_joint_derivatives(function, mode, *, batched=False):
+    """_joint_first_derivatives of function in one mode, compiled as _compiled does.
+
+    The compiled function takes (model, condition, values, free), so a new
+    model, condition or set of values compiles nothing. With batched, it runs
+    jax.vmap over a batch of models and their values, sharing the condition.
+    The batch is taken outside checkify.checkify, which can't functionalize a
+    check inside a batched loop, such as a marginal's cdf solve.
+    """
+
+    def derivatives(model, condition, values, free):
+        case = _JointCase(model, condition, values, free, direction=())
+        return _joint_first_derivatives(function, case, mode)
+
+    if not batched:
+        return _compiled(derivatives)
+    checked = jax.vmap(
+        checkify.checkify(jax.jit(derivatives)), in_axes=(0, None, 0, None)
+    )
+
+    def run(*args):
+        error, result = checked(*args)
+        error.throw()
+        return result
+
+    return run
+
+
+# The compiled derivatives P-D12 checks, built once each: (function's name,
+# mode, batched) for every function of _all_functions but cdf_with_error's
+# stacked error, for which cdf_with_error's p stands
+_JOINT_COMPILED_FUNCTIONS = {
+    **_DENSITIES,
+    **_CDF,
+    "cdf_with_error": _STUDENT_T_CDFS["cdf_with_error"],
+}
+_COMPILED_JOINT_DERIVATIVES = {
+    (name, mode, batched): _compiled_joint_derivatives(function, mode, batched=batched)
+    for name, function in _JOINT_COMPILED_FUNCTIONS.items()
+    for mode in _Mode
+    for batched in (False, True)
+}
+
+
+def _compiled_functions_of(case):
+    """The functions P-D12 compiles for the case, with their modes and oracle.
+
+    Returns:
+        list: (name, modes, tolerance, oracle) for each function.
+    """
+    joint_t = case.condition is None and case.model.family is CopulaFamily.STUDENT_T
+    checks = [
+        (name, tuple(_Mode), _FIRST_ORDER, _JOINT_FIRST_ORDER_ORACLE)
+        for name in _DENSITIES
+    ]
+    if joint_t:
+        checks += [
+            (name, (_Mode.FORWARD,), _STUDENT_T_FIRST_ORDER, _five_point_oracle)
+            for name in _STUDENT_T_CDFS
+        ]
+    else:
+        checks.append(("cdf", tuple(_Mode), _FIRST_ORDER, _JOINT_FIRST_ORDER_ORACLE))
+    return checks
+
+
+def _another_joint_model(model):
+    """A second model like model, to stack with it into a batch of models.
+
+    Each marginal is _another_of_its_kind's: its location moves and its bounds
+    move outwards, so its values stay inside its support.
+    """
+    marginals = tuple(_another_of_its_kind(m) for m in model.marginals)
+    return model.replace(marginals=marginals)
+
+
+# The joint and scenario functions whose derivatives must have the same bits
+# alone as in a batch (FR-008c, FR-045). The densities read their marginals'
+# densities, whose derivatives FR-008c lets differ in the last digits (see
+# _IDENTICAL_IN_A_BATCH), so they are compared at SC-006's first-order
+# tolerance
+_JOINT_IDENTICAL_IN_A_BATCH = ("cdf", "cdf_with_error")
+
+
+def _assert_joint_same_in_a_batch(name, alone, batch, i, what):
+    """Assert each derivative alone is row i of the batch's (FR-008c, FR-045).
+
+    Args:
+        name: The function's name; see _JOINT_IDENTICAL_IN_A_BATCH.
+        alone: The derivatives _joint_first_derivatives gives alone.
+        batch: The ones it gives for the batch.
+        i: The row of the batch that alone belongs to.
+        what: What is compared, for the failure message.
+    """
+    for k, (own, in_batch) in enumerate(zip(alone, batch, strict=True)):
+        message = f"{what}, result {k}"
+        if name in _JOINT_IDENTICAL_IN_A_BATCH:
+            np.testing.assert_array_equal(own, in_batch[i], err_msg=message)
+        else:
+            _assert_matches(own, in_batch[i], _FIRST_ORDER, message)
+
+
+def _scalar_derivative_or_refusal(function, parameter, mode):
+    """The derivative of function in a scalar parameter, or None where it raises.
+
+    Forward mode is one jax.jvp, not jax.jacfwd, so that no jax.vmap stands
+    between the parameter and the function. A _REFUSALS error is FR-010a's
+    other outcome.
+    """
+    try:
+        if mode is _Mode.FORWARD:
+            return jax.jvp(function, (parameter,), (jnp.ones_like(parameter),))[1]
+        return jax.jacrev(function)(parameter)
+    except _REFUSALS:
+        return None
+
+
+def _scalar_differences(function, parameter, step, tolerance, what):
+    """Extrapolated central differences of function in a scalar parameter.
+
+    An example they can't resolve is rejected (_resolved).
+    """
+    pair = _JOINT_FIRST_ORDER_ORACLE(
+        _coefficient_differences,
+        lambda p: function(p[0]),
+        jnp.reshape(parameter, (1,)),
+        step,
+    )
+    return _resolved(pair[..., 0], tolerance, what)
+
+
+def _copula_parameters(model):
+    """The copula's own parameters, each as (name, value, step, function of it).
+
+    The Student-t family's degrees of freedom and the correlation of its first
+    two variables, and the empirical beta family's rank of the first row in
+    the first column. Each function rebuilds the model with the parameter
+    moved, its cached leaves computed again.
+    """
+    if model.family is CopulaFamily.STUDENT_T:
+
+        def with_df(df):
+            return model.replace(df=df)
+
+        def with_correlation(rho):
+            correlation = model.correlation.at[0, 1].set(rho).at[1, 0].set(rho)
+            return model.replace(
+                correlation=correlation, cholesky=jnp.linalg.cholesky(correlation)
+            )
+
+        return [
+            ("df", model.df, _FIRST_ORDER_STEP * model.df, with_df),
+            (
+                "correlation",
+                model.correlation[0, 1],
+                _FIRST_ORDER_STEP,
+                with_correlation,
+            ),
+        ]
+
+    def with_rank(rank):
+        ranks = model.ranks.at[0, 0].set(rank)
+        norm = empirical_beta._log_beta_norm(ranks, model.mask, model.num_rows)
+        return model.replace(ranks=ranks, log_beta_norm=norm)
+
+    rank = model.ranks[0, 0]
+    return [("rank", rank, _FIRST_ORDER_STEP * rank, with_rank)]
+
+
+def _condition_parameters(case):
+    """A scenario's condition values, each as (name, value, step, function of it).
+
+    Each finite end of an INTERVAL and each EQUAL value, with a step of
+    _FIRST_ORDER_STEP over its marginal's density there. Each function
+    conditions the model with the value moved.
+    """
+    if case.condition is None:
+        return []
+    modes = case.condition[0]
+    parameters = []
+    for j, m in enumerate(case.model.marginals):
+        mode = int(modes[j])
+        ends = (("lower", 1),) if mode == ConditionMode.EQUAL.value else ()
+        if mode == ConditionMode.INTERVAL.value:
+            ends = (("lower", 1), ("upper", 2))
+        for label, index in ends:
+            value = case.condition[index][j]
+            if not bool(jnp.isfinite(value)):
+                continue
+
+            def with_value(v, j=j, index=index):
+                moved = list(case.condition)
+                moved[index] = moved[index].at[j].set(v)
+                return case.model.condition(*moved)
+
+            step = _FIRST_ORDER_STEP / float(m.d(value))
+            parameters.append((f"{label} end of variable {j}", value, step, with_value))
+    return parameters
+
+
+def _bound_parameters(case):
+    """Each bound a marginal uses, as (name, value, step, function of it).
+
+    The step is _bound_steps' smallest over the free values of that column,
+    and the function rebuilds the model, and its scenario, with the bound
+    moved.
+    """
+    parameters = []
+    for j, m in enumerate(case.model.marginals):
+        for field, uses in _BOUNDS:
+            if not uses(m.boundedness):
+                continue
+
+            def with_bound(b, j=j, field=field):
+                marginals = list(case.model.marginals)
+                marginals[j] = _with_bound(marginals[j], field, b)
+                model = case.model.replace(marginals=tuple(marginals))
+                return _subject(model, case.condition)
+
+            bound = jnp.asarray(getattr(m.metalog_params, field), dtype=jnp.float64)
+            step = float(
+                jnp.min(_bound_steps(m, case.values[:, j], field, _FIRST_ORDER_STEP))
+            )
+            parameters.append((f"{field} of marginal {j}", bound, step, with_bound))
+    return parameters
+
+
 class JointDerivativePropertiesTest(parameterized.TestCase):
     """Derivatives of a joint model's and a scenario's functions (FR-008)."""
 
@@ -2361,6 +2588,98 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
                     ValueError, _REVERSE_THROUGH_A_LOOP, msg=f"{name}, {of}"
                 ):
                     jax.eval_shape(derivative)
+
+    @FEW
+    @given(case=st.one_of(_joint_cases(), _scenario_cases()))
+    def test_compiled_derivatives_are_right_alone_and_in_a_batch(self, case):
+        """P-D12: derivatives hold under jax.jit, alone as in a batch (FR-008c).
+
+        Compiled first derivatives of every function of FR-008, in every mode
+        FR-009 supports, match central differences. Each point's derivatives
+        alone are its row of the batch's, and in a batch of two models under
+        jax.vmap, each with its own values and the condition shared, each
+        model's are the ones it has alone: with the same bits for the cdfs, and
+        within SC-006's tolerance for the densities (FR-045; see
+        _JOINT_IDENTICAL_IN_A_BATCH).
+        """
+        other = _another_joint_model(case.model)
+        models = jax.tree.map(lambda *leaves: jnp.stack(leaves), case.model, other)
+        values = jnp.stack([case.values, case.values])
+        arguments = (case.condition, case.values, case.free)
+        for name, modes, tolerance, oracle in _compiled_functions_of(case):
+            function = _JOINT_COMPILED_FUNCTIONS[name]
+            differences = _joint_first_differences(
+                function, case, tolerance=tolerance, oracle=oracle
+            )
+            for mode in modes:
+                compiled = _COMPILED_JOINT_DERIVATIVES[name, mode, False]
+                batch = compiled(case.model, *arguments)
+                what = f"compiled {name}, {mode.value} mode"
+                for of, derivative, difference in zip(
+                    _joint_labels(case), batch, differences, strict=True
+                ):
+                    _assert_matches(derivative, difference, tolerance, f"{what}, {of}")
+                for i in range(_NUM_POINTS):
+                    alone = compiled(
+                        case.model, case.condition, case.values[i : i + 1], case.free
+                    )
+                    _assert_joint_same_in_a_batch(
+                        name, [d[0] for d in alone], batch, i, f"{what}, point {i}"
+                    )
+                of_models = _COMPILED_JOINT_DERIVATIVES[name, mode, True]
+                both = of_models(models, case.condition, values, case.free)
+                own = (batch, compiled(other, *arguments))
+                for i, alone in enumerate(own):
+                    _assert_joint_same_in_a_batch(
+                        name, alone, both, i, f"{what}, model {i}"
+                    )
+
+    @FEW
+    @given(case=st.one_of(_joint_cases(), _scenario_cases()))
+    def test_parameter_derivatives_are_right_or_raise(self, case):
+        """P-D13: a derivative in a bound, copula parameter or condition is right.
+
+        Or it raises (FR-010a). Each bound a marginal uses, the copula's own parameters, and a
+        scenario's condition values, for every function of FR-008, in every
+        mode FR-009 supports: a derivative JAX returns matches central
+        differences, so it is never 0, nor NaN, where they aren't. Forward
+        mode is one jax.jvp. The differences are extrapolated, and an example
+        they can't resolve is rejected.
+        """
+        built = [
+            (
+                name,
+                value,
+                step,
+                lambda p, with_model=with_model: _subject(
+                    with_model(p), case.condition
+                ),
+            )
+            for name, value, step, with_model in _copula_parameters(case.model)
+        ]
+        parameters = _bound_parameters(case) + built + _condition_parameters(case)
+        for name, modes, tolerance, _ in _compiled_functions_of(case):
+            function = _JOINT_COMPILED_FUNCTIONS[name]
+            for parameter, value, step, subject in parameters:
+
+                def in_parameter(p, function=function, subject=subject):
+                    return _free_results(function(subject(p), case.values), case.free)
+
+                what = f"{name} in the {parameter}"
+                difference = _scalar_differences(
+                    in_parameter, value, step, tolerance, what
+                )
+                for mode in modes:
+                    derivative = _scalar_derivative_or_refusal(
+                        in_parameter, value, mode
+                    )
+                    if derivative is not None:
+                        _assert_matches(
+                            derivative,
+                            difference,
+                            tolerance,
+                            f"{what}, {mode.value} mode",
+                        )
 
 
 if __name__ == "__main__":
