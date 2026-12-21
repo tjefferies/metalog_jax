@@ -12,6 +12,14 @@ a density that isn't positive as the sign of an infeasible fit, so ``d``, and
 there, for a feasible metalog. FR-040 asks that no density query raise for any
 float value (P-X1). A negative or NaN density is still the sign of an
 infeasible fit, and still raises.
+
+The density's formula can also overflow for a feasible metalog: at the smallest
+normal probability the slope y (1 - y) / M'(y) underflows to 0 while the
+back-transform's factor exp(-M) of a lower-bounded metalog overflows, and next
+to the upper bound of a steep bounded metalog (1 + e^M)^2 and e^M overflow
+together. 0 times inf and inf over inf are NaN, so ``pdf``, ``logpdf`` and ``d``
+raised there too. There the density is computed from its log on the logit
+scale instead.
 """
 
 import jax
@@ -43,17 +51,38 @@ _TAILS = {
     MetalogBoundedness.BOUNDED: ((1e-20, 0.5, 1 - 1e-16), 0.0, 1.0),
 }
 
-# A three-quantile metalog drawn by the nightly profile of the derivative
-# properties: d(-1e300) raised where cdf(-1e300) is 2e-151
-_DRAWN = SPTMetalog(
-    metalog_params=SPTMetalogParameters(
-        boundedness=MetalogBoundedness.STRICTLY_UPPER_BOUND,
-        alpha=0.43,
-        lower_bound=0.0,
-        upper_bound=1.0,
-    ),
-    a=jnp.asarray([1.36871484, 5.32195802, 6.65422953]),
-)
+# The coefficients of a three-quantile metalog drawn by the nightly profile of
+# the derivative properties: strictly upper-bounded, d(-1e300) raised where
+# cdf(-1e300) is 2e-151
+_DRAWN_A = (1.36871484, 5.32195802, 6.65422953)
+
+
+def _drawn(boundedness):
+    """The drawn metalog's coefficients with the boundedness type, on (0, 1)."""
+    params = SPTMetalogParameters(
+        boundedness=boundedness, alpha=0.43, lower_bound=0.0, upper_bound=1.0
+    )
+    return SPTMetalog(metalog_params=params, a=jnp.asarray(_DRAWN_A))
+
+
+_DRAWN = _drawn(MetalogBoundedness.STRICTLY_UPPER_BOUND)
+
+# A steep bounded metalog, M(y) = 25 logit(y), on (-1e10, 0). Next to its upper
+# bound e^M reaches 1e154, where (1 + e^M)^2 overflows, and then 1e299, where
+# (U - L) e^M overflows too.
+_STEEP_LOWER_BOUND = -1e10
+_STEEP_A = (0.0, 25.0, 0.0)
+
+
+def _steep(a=_STEEP_A):
+    """The steep bounded metalog, or one on its bounds with coefficients a."""
+    params = SPTMetalogParameters(
+        boundedness=MetalogBoundedness.BOUNDED,
+        alpha=_ALPHA,
+        lower_bound=_STEEP_LOWER_BOUND,
+        upper_bound=0.0,
+    )
+    return SPTMetalog(metalog_params=params, a=jnp.asarray(a))
 
 
 def _three_quantile(boundedness):
@@ -75,6 +104,12 @@ _CASES = [
         for boundedness in MetalogBoundedness
     ),
     ("drawn_strictly_upper_bound", lambda: _DRAWN),
+    (
+        "drawn_strictly_lower_bound",
+        lambda: _drawn(MetalogBoundedness.STRICTLY_LOWER_BOUND),
+    ),
+    ("drawn_bounded", lambda: _drawn(MetalogBoundedness.BOUNDED)),
+    ("steep_bounded", _steep),
 ]
 
 
@@ -129,12 +164,17 @@ class MetalogDensityFarInATailTest(parameterized.TestCase):
 # Probabilities in each tail. Where a density underflows above, it does at
 # some of these: the unbounded metalog's at 1e-304, the strictly upper-bounded
 # ones' in the lower tail, the strictly lower-bounded one's at 1 - 1e-15 and the
-# largest float below 1. The median is a control in every case.
+# largest float below 1. The density's formula overflows to NaN at the smallest
+# normal float for the drawn lower-bounded and bounded metalogs, and from
+# 1 - 1e-12 up for the steep one. The median is a control in every case.
+_SMALLEST_NORMAL = float(np.finfo(np.float64).tiny)
 _TAIL_PROBABILITIES = (
+    _SMALLEST_NORMAL,
     1e-304,
     2e-151,
     1e-100,
     0.5,
+    1 - 1e-12,
     1 - 1e-15,
     float(np.nextafter(1.0, 0.0)),
 )
@@ -237,6 +277,125 @@ class MetalogDensityAtATailProbabilityTest(parameterized.TestCase):
         """
         m = _unbounded_spt(a)
         y = jnp.asarray([probability])
+        for name in ("pdf", "logpdf"):
+            function = getattr(m, name)
+            for how, evaluate in (
+                ("alone", lambda v, f=function: f(v[0])),
+                ("under jax.jit", _compiled(function)),
+                ("under jax.vmap", jax.vmap(function)),
+            ):
+                with (
+                    self.subTest(function=name, how=how),
+                    self.assertRaisesRegex(
+                        checkify.JaxRuntimeError, "Metalog PDF returned a"
+                    ),
+                ):
+                    evaluate(y)
+
+
+def _expected_log_density(m, probability):
+    """The log density of a three-quantile metalog at y, from its own formula.
+
+    M(y) = a0 + a1 L + a2 (y - 0.5) L with L = logit(y), so M'(y) is
+    (a1 + a2 (y - 0.5) + a2 y (1 - y) L) / (y (1 - y)), and the density of X is
+    1 / (M'(y) dX/dM). Written in logs, in NumPy, independently of the library,
+    for the lower-bounded and bounded types.
+    """
+    a0, a1, a2 = np.asarray(m.a)
+    y = np.float64(probability)
+    logit = np.log(y) - np.log1p(-y)
+    big_m = a0 + a1 * logit + a2 * (y - 0.5) * logit
+    log_slope = (
+        np.log(a1 + a2 * (y - 0.5) + a2 * y * (1 - y) * logit)
+        - np.log(y)
+        - np.log1p(-y)
+    )
+    if m.boundedness == MetalogBoundedness.STRICTLY_LOWER_BOUND:
+        log_dx_dm = big_m
+    else:
+        width = float(m.upper_bound) - float(m.lower_bound)
+        log_dx_dm = np.log(width) + big_m - 2 * np.logaddexp(0.0, big_m)
+    return -log_slope - log_dx_dm
+
+
+# (test name, a function that builds the metalog, a probability at which its
+# density's formula overflows to NaN while the density itself is finite)
+_OVERFLOWS = [
+    (
+        "drawn_strictly_lower_bound",
+        lambda: _drawn(MetalogBoundedness.STRICTLY_LOWER_BOUND),
+        _SMALLEST_NORMAL,
+    ),
+    ("drawn_bounded", lambda: _drawn(MetalogBoundedness.BOUNDED), _SMALLEST_NORMAL),
+    ("steep_bounded", _steep, 1 - 1e-12),
+]
+
+# A value next to the steep metalog's upper bound, 0, whose cumulative
+# probability, 1 - 5.8e-13, is one at which the density's formula overflows
+_STEEP_NEAR_UPPER_BOUND = -1e-296
+
+# The log density from the logit scale and the one from the formula above
+# differ only by rounding: each sums terms near 700 in magnitude
+_LOG_DENSITY_RTOL = 1e-12
+
+
+class MetalogDensityWhereItsFormulaOverflowsTest(parameterized.TestCase):
+    """Regression test: pdf, logpdf and d don't raise where the formula overflows."""
+
+    @parameterized.named_parameters(*_OVERFLOWS)
+    def test_density_is_the_one_its_log_gives(self, build, probability):
+        """There pdf and logpdf are the finite density and its log (FR-040)."""
+        m = build()
+        y = jnp.asarray(probability)
+        expected = _expected_log_density(m, probability)
+        np.testing.assert_allclose(float(m.logpdf(y)), expected, rtol=_LOG_DENSITY_RTOL)
+        # An absolute error e in the log is a relative error of about e in exp
+        np.testing.assert_allclose(
+            float(m.pdf(y)), np.exp(expected), rtol=_LOG_DENSITY_RTOL * abs(expected)
+        )
+
+    def test_density_too_large_for_a_float_is_inf(self):
+        """Where the density exceeds the largest float, pdf is inf.
+
+        logpdf is still the finite log density there.
+        """
+        m = _steep()
+        y = jnp.asarray(1 - 1e-15)
+        expected = _expected_log_density(m, 1 - 1e-15)
+        self.assertGreater(expected, np.log(_LARGEST))
+        self.assertEqual(float(m.pdf(y)), np.inf)
+        np.testing.assert_allclose(float(m.logpdf(y)), expected, rtol=_LOG_DENSITY_RTOL)
+
+    def test_density_at_a_value_is_pdf_at_its_probability(self):
+        """Next to the steep metalog's upper bound, d(q) is pdf(cdf(q)), finite.
+
+        Alone, in a batch with the median, under jax.jit and under jax.vmap,
+        with the same bits (FR-045).
+        """
+        m = _steep()
+        q = jnp.asarray(_STEEP_NEAR_UPPER_BOUND)
+        density = m.d(q)
+        _assert_densities(density, f"d({_STEEP_NEAR_UPPER_BOUND})")
+        self.assertGreater(float(density), 0.0)
+        np.testing.assert_array_equal(density, m.pdf(m.cdf(q)))
+        values = jnp.asarray([_STEEP_NEAR_UPPER_BOUND, float(m.ppf(jnp.asarray(0.5)))])
+        alone = np.array([m.d(value) for value in values])
+        for how, evaluate in (
+            ("as it is", m.d),
+            ("under jax.jit", _compiled(m.d)),
+            ("under jax.vmap", jax.vmap(m.d)),
+        ):
+            np.testing.assert_array_equal(evaluate(values), alone, err_msg=how)
+
+    def test_infeasible_density_whose_formula_overflows_still_raises(self):
+        """A negative slope whose formula overflows to NaN still raises.
+
+        The steep metalog with its slope's sign flipped: at 1e-12 its density's
+        formula is -inf / inf, and its log is the log of a negative slope.
+        Alone, under jax.jit and under jax.vmap, for pdf and logpdf.
+        """
+        m = _steep(a=(0.0, -25.0, 0.0))
+        y = jnp.asarray([1e-12])
         for name in ("pdf", "logpdf"):
             function = getattr(m, name)
             for how, evaluate in (

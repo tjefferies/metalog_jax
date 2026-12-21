@@ -908,6 +908,45 @@ def _cdf_logit_from_leaves_jvp(
     return t, jnp.where(constant, 0.0, (z_dot - moved) * (1.0 / slope))
 
 
+@jax.custom_jvp
+def _nan_replaced(m: chex.Numeric, replacement: chex.Numeric) -> chex.Numeric:
+    """Return m with each NaN replaced by replacement.
+
+    Its derivative is m's alone, everywhere: where m isn't NaN, it is computed
+    exactly as m's own, with no select of tangents around it.
+
+    Args:
+        m: Values, some of them NaN.
+        replacement: Values for the NaNs, with the shape of m.
+
+    Returns:
+        chex.Numeric: m where it isn't NaN, and replacement where it is.
+    """
+    return jnp.where(jnp.isnan(m), replacement, m)
+
+
+@_nan_replaced.defjvp
+def _nan_replaced_jvp(
+    primals: tuple[chex.Numeric, chex.Numeric],
+    tangents: tuple[chex.Numeric, chex.Numeric],
+) -> tuple[chex.Numeric, chex.Numeric]:
+    """Pass m's tangent through unchanged, and drop the replacement's.
+
+    A plain ``jnp.where`` would select between the two tangents, and under
+    ``jax.jit`` that select changes how XLA compiles m's derivative, in its
+    last bits.
+
+    Args:
+        primals: m and the replacement.
+        tangents: Their tangents.
+
+    Returns:
+        tuple[chex.Numeric, chex.Numeric]: The result and m's tangent.
+    """
+    m, replacement = primals
+    return _nan_replaced(m, replacement), tangents[0]
+
+
 @struct.dataclass
 class MetalogBase:
     """Base class for metalog distribution implementations.
@@ -1250,24 +1289,34 @@ class MetalogBase:
         )
 
     @staticmethod
-    def _assert_density_not_negative(m: chex.Numeric) -> None:
+    def _assert_density_not_negative(
+        m: chex.Numeric, log_density: chex.Numeric
+    ) -> None:
         """Validate that density values are not negative or NaN, as a query needs.
 
         ``assert_fit_valid`` without its rejection of 0: far in a tail a
         feasible metalog's density can underflow to 0, which ``pdf``, ``logpdf``
         and ``d`` return. A feasible density underflows to +0; -0 is a negative
-        density that underflowed, so it is rejected like one.
+        density that underflowed, so it is rejected like one. Where the
+        formula's density is NaN, the query returns the density's log from the
+        logit scale instead (``_pdf_and_log_where_nan``), so that log must not
+        be NaN. The check reads m itself, not m with its NaNs replaced, so that
+        it leaves the compiled arithmetic of m, and of its derivatives, as it was.
 
         Args:
-            m: Array of density values to validate. All elements must be >= 0,
-                and not -0.
+            m: Array of density values to validate, from the density's formula.
+                Each must be >= 0 and not -0, or NaN with a log density that
+                isn't.
+            log_density: The log densities on the logit scale where m is NaN,
+                with the shape of m.
 
         Raises:
             checkify.JaxRuntimeError: If any density value is negative, -0 or
                 NaN, indicating an infeasible metalog fit.
         """  # noqa: DOC502 -- checkify.check raises it once the caller functionalizes it
+        from_log = jnp.isnan(m) & ~jnp.isnan(log_density)
         checkify.check(
-            jnp.all((m >= 0) & ~jnp.signbit(m)),
+            jnp.all(((m >= 0) & ~jnp.signbit(m)) | from_log),
             "Metalog PDF returned a negative value! "
             "This is a theoretically invalid PDF.",
         )
@@ -1636,7 +1685,27 @@ class MetalogBase:
         Returns:
             chex.Numeric: Probability density values. Same shape as input. Far in
             a tail the density can underflow, and there it is 0 or the subnormal
-            number it rounds to.
+            number it rounds to. Where the density's formula overflows, it is
+            computed from its log instead, and is inf if it exceeds the largest
+            float.
+
+        Raises:
+            ValueError: If x contains values outside (0, 1).
+            NotFittedError: If the distribution has not been fitted.
+            checkify.JaxRuntimeError: If the PDF contains negative or NaN values,
+                indicating an infeasible metalog fit.
+        """  # noqa: DOC502 -- _checked_pdf raises them
+        m, log_density = self._checked_pdf(x)
+        return _nan_replaced(m, jnp.exp(log_density))
+
+    def _checked_pdf(self, x: chex.Numeric) -> tuple[chex.Numeric, chex.Numeric]:
+        """Check x, compute ``_pdf_and_log_where_nan`` and check the density.
+
+        Args:
+            x: Probability values in (0, 1) at which to evaluate the PDF.
+
+        Returns:
+            tuple[chex.Numeric, chex.Numeric]: ``_pdf_and_log_where_nan(x)``.
 
         Raises:
             ValueError: If x contains values outside (0, 1).
@@ -1647,11 +1716,11 @@ class MetalogBase:
         assert_float_array(x)
         assert_probability_range(x)
         self._assert_has_coefficients()
-        m = self._unchecked_pdf(x)
+        m, log_density = self._pdf_and_log_where_nan(x)
         # Not assert_fit_valid, which would also reject a density that
         # underflows to 0 at a valid probability (FR-040)
-        self._assert_density_not_negative(m)
-        return m
+        self._assert_density_not_negative(m, log_density)
+        return m, log_density
 
     def _unchecked_pdf(self, x: chex.Numeric) -> chex.Numeric:
         """Compute ``pdf`` without checking its argument or its values.
@@ -1680,6 +1749,47 @@ class MetalogBase:
                     (self.upper_bound - self.lower_bound) * jnp.exp(M)
                 )
         return m
+
+    def _pdf_and_log_where_nan(
+        self, x: chex.Numeric
+    ) -> tuple[chex.Numeric, chex.Numeric]:
+        """Compute ``_unchecked_pdf``, and the log density where it is NaN.
+
+        The density's formula can be NaN where the density is a number. At the
+        smallest normal probabilities the slope 1 / M'(y) of a lower-bounded or
+        bounded metalog underflows to 0 while the back-transform's factor
+        overflows to inf, and next to the upper bound of a steep bounded metalog
+        (1 + e^M)^2 and e^M both overflow: 0 times inf and inf over inf are NaN.
+        There the log density is ``_logpdf_logit``, which is NaN too only where
+        the slope is negative or NaN, as an infeasible fit's is. Callers replace
+        the formula's NaNs by it with ``_nan_replaced``, so every value that
+        isn't NaN, and its derivative, is the formula's, bit for bit.
+
+        Args:
+            x: Probability values in (0, 1) at which to evaluate the PDF.
+
+        Returns:
+            tuple[chex.Numeric, chex.Numeric]: The formula's densities m, and
+            the log densities on the logit scale where m is NaN (at the median
+            elsewhere), each with the shape of x.
+        """
+        m = self._unchecked_pdf(x)
+        return m, self._log_density_where_nan(jnp.asarray(x, dtype=m.dtype), m)
+
+    @jax.jit
+    def _log_density_where_nan(self, x: chex.Numeric, m: chex.Numeric) -> chex.Numeric:
+        """Return ``_logpdf_logit`` at logit(x) where m is NaN, at 0 elsewhere.
+
+        Args:
+            x: Probability values in (0, 1), in the dtype of m.
+            m: The densities ``_unchecked_pdf`` gives at x.
+
+        Returns:
+            chex.Numeric: Log densities, with the shape of x.
+        """
+        # The median where m is a number: the log density there is unused
+        t = jnp.where(jnp.isnan(m), jnp.log(x) - jnp.log1p(-x), 0.0)
+        return self._logpdf_logit(t)
 
     def _logit_parts(self) -> tuple[Engine, chex.Array, chex.Array]:
         """The engine and the location and scale polynomials of the coefficients.
@@ -1977,14 +2087,17 @@ class MetalogBase:
         Returns:
             chex.Numeric: Log-density values. Same shape as input. This is the
             log of ``pdf``, so it is -inf where the density underflows to 0.
+            Where the density's formula overflows, it is the log density on the
+            logit scale, which is finite even where ``pdf`` is inf.
 
         Raises:
             ValueError: If x contains values outside (0, 1).
             NotFittedError: If the distribution has not been fitted.
             checkify.JaxRuntimeError: If the PDF contains negative or NaN values,
                 indicating an infeasible metalog fit.
-        """  # noqa: DOC502 -- pdf raises them
-        return jnp.log(self.pdf(x))
+        """  # noqa: DOC502 -- _checked_pdf raises them
+        m, log_density = self._checked_pdf(x)
+        return _nan_replaced(jnp.log(m), log_density)
 
     def logppf(self, x: chex.Numeric) -> chex.Numeric:
         """Compute the natural logarithm of the percent point function.
@@ -2571,14 +2684,17 @@ class MetalogBase:
             chex.Numeric: Probability density values; 0 outside the support,
             where the CDF is 0 or 1, and NaN where q is NaN. Far in a tail the
             density can underflow where the CDF is still inside (0, 1), and
-            there it is 0 or the subnormal number it rounds to.
+            there it is 0 or the subnormal number it rounds to. Where the
+            density's formula overflows, as ``pdf`` describes, it is computed
+            from its log instead, and its derivative there isn't promised.
         """
         y = self.cdf(q)
         inside = (y > 0) & (y < 1)
-        density = self._unchecked_pdf(jnp.where(inside, y, 0.5))
+        m, log_density = self._pdf_and_log_where_nan(jnp.where(inside, y, 0.5))
         # cdf has checked the fit; this is pdf's check of the density, which
         # rejects a negative or NaN one but not one that underflows to 0
-        self._assert_density_not_negative(density)
+        self._assert_density_not_negative(m, log_density)
+        density = _nan_replaced(m, jnp.exp(log_density))
         # y itself where it is NaN, so that the NaN and its tangent pass through
         outside = jnp.where(jnp.isnan(y), y, 0.0)
         return jnp.where(inside, density, outside)
