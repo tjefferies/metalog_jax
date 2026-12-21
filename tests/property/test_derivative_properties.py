@@ -1968,6 +1968,31 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
                     name, function, case, inner=inner
                 )
 
+    @FEW
+    @given(case=_scenario_cases())
+    def test_scenario_first_derivatives_match_differences(self, case):
+        """P-D6: a scenario's first derivatives match differences; the modes agree.
+
+        Its log density, density and per-variable cdf, in the free variables'
+        values and in every marginal's coefficients, with the scenario
+        conditioned anew as they move, in forward and in reverse mode, which
+        agree to a relative 1e-10 (FR-008, FR-009). With one free variable,
+        the derivative of its cdf in its value is the scenario's density, to
+        SC-006's first-order tolerance, in both modes (FR-032).
+        """
+        for name, function in {**_DENSITIES, **_CDF}.items():
+            _assert_joint_first_derivatives_match(name, function, case)
+        free = np.flatnonzero(np.asarray(case.free))
+        if free.size != 1:
+            return
+        k = int(free[0])
+        density = _subject(case.model, case.condition).pdf(case.values)
+        cdf = _in_joint_values(_CDF["cdf"], case)
+        for mode in _Mode:
+            slope = _joint_value_derivative(cdf, case.values, mode)[:, k, k]
+            what = f"d cdf/dx of the free variable, {mode.value} mode, against pdf"
+            _assert_matches(slope, density, _FIRST_ORDER, what)
+
 
 if __name__ == "__main__":
     absltest.main()
