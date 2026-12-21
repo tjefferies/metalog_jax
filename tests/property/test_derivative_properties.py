@@ -47,11 +47,13 @@ from metalog_jax.base import (
     SPTMetalogParameters,
 )
 from metalog_jax.base import core as base_core
+from metalog_jax.copula.enums import ConditionMode, CopulaFamily
+from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import TermOrder, check_feasibility, get_engine
 from metalog_jax.metalog import Metalog, SPTMetalog, fit, fit_spt_metalog
 from metalog_jax.utils import HDRPRNGParameters
 from tests.property import strategies
-from tests.property.copula_helpers import FEW
+from tests.property.copula_helpers import FEW, _condition_arrays
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1317,6 +1319,654 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
                     _assert_edge_outcomes(
                         derivative, nan, f"{name}, {mode.value} mode, {of}"
                     )
+
+
+# --- A joint model and a scenario --------------------------------------------
+#
+# A function here is called as function(subject, values), where the subject is a
+# joint model or a scenario of it and the values are (_NUM_POINTS, d). The points
+# are independent, so the derivative in the values is each point's gradient in
+# its own d values, and the derivative in the marginal coefficients has one row
+# per point and one array per marginal. A scenario is conditioned anew from the
+# model whenever its marginal coefficients move, so that its derivative includes
+# how the conditioning moves with them.
+
+# One row count, so each family's kernels compile for one band of rows
+_JOINT_NUM_ROWS = min(strategies.COPULA_SAMPLE_SIZES)
+# One fixed mix of boundedness types per dimension, since a new mix of the
+# marginals' static fields compiles every function anew. Column
+# _THREE_QUANTILE_COLUMN is a three-quantile entry and the others Feasible fits,
+# so the fits have all four types between the two dimensions, and the
+# three-quantile marginals two of them (FR-047a).
+_JOINT_MIXES = {
+    2: (MetalogBoundedness.BOUNDED, MetalogBoundedness.UNBOUNDED),
+    4: strategies.BOUNDEDNESS,
+}
+_THREE_QUANTILE_COLUMN = 0
+# The three-quantile entry's percentiles: the 10th, 50th and 90th
+_THREE_QUANTILE_ALPHA = 0.1
+# One number of points, so each derivative compiles once per family, dimension
+# and term order
+_NUM_POINTS = 4
+# SC-006: the Student-t joint cdf's own error can reach 1e-4, so its first and
+# second derivatives are held to a relative 1e-3 and 1e-2
+_STUDENT_T_FIRST_ORDER = _Tolerance(relative=1e-3, absolute=1e-8)
+_STUDENT_T_SECOND_ORDER = _Tolerance(relative=1e-2, absolute=1e-6)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _JointCase:
+    """A joint model, or a scenario of it, at values in SC-006's region.
+
+    Attributes:
+        model: The fitted joint model.
+        condition: The scenario's (modes, lower, upper) arrays, or None for the
+            joint model itself.
+        values: The (_NUM_POINTS, d) values.
+        free: The (d,) booleans of the variables whose values are compared:
+            every one of a joint model, the non-EQUAL ones of a scenario.
+        direction: One move per marginal, in the size of its coefficients,
+            along which second derivatives in the coefficients are taken.
+    """
+
+    model: object
+    condition: tuple | None
+    values: jax.Array
+    free: jax.Array
+    direction: tuple
+
+
+def _subject(model, condition):
+    """The model itself, or its scenario of the condition."""
+    return model if condition is None else model.condition(*condition)
+
+
+def _coefficients(model):
+    """Each marginal's coefficients, in column order."""
+    return tuple(m.a for m in model.marginals)
+
+
+def _with_coefficients(model, coefficients):
+    """The model with each marginal's coefficients replaced, in column order."""
+    marginals = tuple(
+        m.replace(a=a) for m, a in zip(model.marginals, coefficients, strict=True)
+    )
+    return model.replace(marginals=marginals)
+
+
+def _free_results(results, free):
+    """A per-variable result with the columns that aren't free set to 0.
+
+    An exact-value column's cdf is a step at its value, outside SC-006's
+    region. Setting it to 0, rather than dropping it, keeps the shape, so a
+    new pattern of modes compiles nothing.
+    """
+    return jnp.where(free, results, 0.0) if results.ndim > 1 else results
+
+
+def _in_joint_values(function, case):
+    """The function at the case's subject, as a function of the (P, d) values.
+
+    A column that isn't free is held at its value.
+    """
+    subject = _subject(case.model, case.condition)
+
+    def of_values(values):
+        results = function(subject, jnp.where(case.free, values, case.values))
+        return _free_results(results, case.free)
+
+    return of_values
+
+
+def _in_marginal_coefficients(function, case):
+    """The function at the case's values, in every marginal's coefficients."""
+
+    def of_coefficients(coefficients):
+        model = _with_coefficients(case.model, coefficients)
+        results = function(_subject(model, case.condition), case.values)
+        return _free_results(results, case.free)
+
+    return of_coefficients
+
+
+def _joint_value_derivative(function, values, mode):
+    """Each point's derivatives in its own values, in one mode, the values' axis last.
+
+    The points are independent, so moving column j of every point at once
+    gives column j of each point's gradient.
+
+    Returns:
+        jax.Array: (P, *out, d), where function returns (P, *out).
+    """
+    dim = values.shape[-1]
+    if mode is _Mode.FORWARD:
+        columns = jax.vmap(
+            lambda e: jax.jvp(
+                function, (values,), (jnp.broadcast_to(e, values.shape),)
+            )[1]
+        )(jnp.eye(dim))
+        return jnp.moveaxis(columns, 0, -1)
+    # The gradient of the sum over the points, one per output column
+    rows = jax.jacrev(lambda v: jnp.sum(function(v), axis=0))(values)
+    return jnp.moveaxis(rows, -2, 0)
+
+
+def _joint_labels(case):
+    """What each of _joint_first_derivatives' results is taken in."""
+    return (
+        "in the values",
+        *(f"in marginal {k}'s coefficients" for k in range(case.model.dim)),
+    )
+
+
+def _joint_first_derivatives(function, case, mode):
+    """The derivatives of function in the values and in each marginal's coefficients.
+
+    Returns:
+        tuple: (P, *out, d) in the values, then (P, *out, K) for each marginal.
+    """
+    return (
+        _joint_value_derivative(_in_joint_values(function, case), case.values, mode),
+        *_jacobian(
+            _in_marginal_coefficients(function, case),
+            _coefficients(case.model),
+            mode,
+        ),
+    )
+
+
+def _five_point_oracle(differences, function, point, step):
+    """The five-point difference at step, with an estimated error of 0.
+
+    For the Student-t joint cdf, whose tolerances are a relative 1e-3 and
+    1e-2, the difference at research R12's step is accurate far beyond them, and
+    each evaluation integrates on a lattice, so the extrapolation's second
+    difference isn't worth its cost.
+
+    Returns:
+        np.ndarray: The difference and a zero error, stacked as _resolved takes them.
+    """
+    difference = np.asarray(differences(function, point, step))
+    return np.stack([difference, np.zeros_like(difference)])
+
+
+# The oracle of a joint model's or a scenario's first derivatives, but the
+# Student-t joint cdf's (_five_point_oracle): _extrapolated, whose error
+# estimate reads the difference at a quarter of the step and so takes in
+# rounding, which _first_order_oracle's leaves out. A joint function sums the
+# rounding of its marginals and its copula: in a forward-mode run of P-D4, an
+# empirical beta logpdf's derivative in a shape coefficient, 4.6e-5, was
+# 1.6e-8 from _first_order_oracle's, past SC-006's absolute 1e-8, and the
+# larger entries of its row differed by about 1e-8 too. The same run with
+# _extrapolated rejected 7 of 106 comparisons, that one among them, and
+# failed none.
+_JOINT_FIRST_ORDER_ORACLE = _extrapolated
+
+
+def _column_differences(function, column, steps):
+    """Central differences of function in a column of the values, one step per point.
+
+    As _value_differences, for a function of the column that returns
+    (P, *out): each point's step divides its own row.
+    """
+    steps = _representable(column, steps)
+    near = function(column + steps) - function(column - steps)
+    far = function(column + 2 * steps) - function(column - 2 * steps)
+    divisor = jnp.reshape(12 * steps, steps.shape + (1,) * (near.ndim - 1))
+    return (8 * near - far) / divisor
+
+
+def _joint_value_differences(oracle, function, case, size):
+    """Differences of function(values) in each free column, the values' axis last.
+
+    Returns:
+        np.ndarray: The oracle and its error, stacked, each (P, *out, d); 0 in
+        a column that isn't free, in which function is constant.
+    """
+    values = case.values
+    shape = (2, *np.shape(function(values)))
+    columns = []
+    for j, m in enumerate(case.model.marginals):
+        if not bool(case.free[j]):
+            columns.append(np.zeros(shape))
+            continue
+
+        def in_column(column, j=j):
+            return function(values.at[:, j].set(column))
+
+        steps = _metalog_steps(m, values[:, j], size).values
+        columns.append(oracle(_column_differences, in_column, values[:, j], steps))
+    return np.stack(columns, axis=-1)
+
+
+def _joint_first_differences(function, case, *, tolerance, oracle):
+    """Central differences in the shapes _joint_first_derivatives returns.
+
+    An example where one can't decide the match is rejected (_resolved).
+
+    Args:
+        function: The function, called as function(subject, values).
+        case: The _JointCase.
+        tolerance: The first-order _Tolerance of the function.
+        oracle: _JOINT_FIRST_ORDER_ORACLE or _five_point_oracle.
+
+    Returns:
+        tuple: The differences in the values, then in each marginal's
+        coefficients.
+    """
+    pairs = [
+        _joint_value_differences(
+            oracle, _in_joint_values(function, case), case, _FIRST_ORDER_STEP
+        )
+    ]
+    of_coefficients = _in_marginal_coefficients(function, case)
+    coefficients = _coefficients(case.model)
+    for k, m in enumerate(case.model.marginals):
+
+        def in_marginal(a, k=k):
+            return of_coefficients((*coefficients[:k], a, *coefficients[k + 1 :]))
+
+        pairs.append(
+            oracle(
+                _coefficient_differences,
+                in_marginal,
+                coefficients[k],
+                _FIRST_ORDER_STEP * _size(m),
+            )
+        )
+    return tuple(
+        _resolved(pair, tolerance, f"a first derivative {of}")
+        for pair, of in zip(pairs, _joint_labels(case), strict=True)
+    )
+
+
+def _assert_joint_first_derivatives_match(
+    name,
+    function,
+    case,
+    *,
+    modes=tuple(_Mode),
+    tolerance=_FIRST_ORDER,
+    oracle=_JOINT_FIRST_ORDER_ORACLE,
+):
+    """Assert P-D4 or P-D6 for one function: in the values and the coefficients.
+
+    Forward mode is checked first, then reverse mode, then that they agree.
+
+    Args:
+        name: The function's name, for failure messages.
+        function: The function, called as function(subject, values).
+        case: The _JointCase, inside SC-006's region.
+        modes: The _Modes the function supports (FR-009).
+        tolerance: The function's first-order _Tolerance.
+        oracle: _JOINT_FIRST_ORDER_ORACLE or _five_point_oracle.
+    """
+    differences = _joint_first_differences(
+        function, case, tolerance=tolerance, oracle=oracle
+    )
+    automatic = {}
+    for mode in modes:
+        automatic[mode] = _joint_first_derivatives(function, case, mode)
+        for of, derivative, difference in zip(
+            _joint_labels(case), automatic[mode], differences, strict=True
+        ):
+            what = f"{name}, {mode.value} mode, {of}"
+            _assert_matches(derivative, difference, tolerance, what)
+    if len(automatic) > 1:
+        for forward, reverse in zip(
+            automatic[_Mode.FORWARD], automatic[_Mode.REVERSE], strict=True
+        ):
+            _assert_modes_agree(forward, reverse, f"{name}, forward and reverse")
+
+
+def _assert_joint_second_derivatives_match(
+    name,
+    function,
+    case,
+    *,
+    inner,
+    tolerance=_SECOND_ORDER,
+    oracle=_extrapolated,
+):
+    """Assert P-D7, P-D10 or P-D11 for one function, as forward over inner.
+
+    Twice in the values, each point's d x d Hessian. In the coefficients, the
+    Hessian times the case's direction, a move of every marginal's
+    coefficients at once: twice in the coefficients, and mixed, in the values
+    then along the direction. The oracle is central differences of the first
+    derivatives in the inner mode; P-D4 and P-D6 check those against
+    differences of the function. An example whose oracle can't resolve a
+    second derivative is rejected (_resolved).
+
+    Args:
+        name: The function's name, for failure messages.
+        function: The function, called as function(subject, values).
+        case: The _JointCase, inside SC-006's region.
+        inner: The _Mode of the first derivatives.
+        tolerance: The function's second-order _Tolerance.
+        oracle: _extrapolated or _five_point_oracle.
+    """
+    what = f"{name}, forward over {inner.value}"
+    coefficients = _coefficients(case.model)
+
+    def moved(t):
+        return tuple(
+            a + t * s for a, s in zip(coefficients, case.direction, strict=True)
+        )
+
+    def in_values(values):
+        return _joint_value_derivative(_in_joint_values(function, case), values, inner)
+
+    def in_coefficients_along(t):
+        of_coefficients = _in_marginal_coefficients(function, case)
+        return jnp.concatenate(_jacobian(of_coefficients, moved(t), inner), axis=-1)
+
+    def in_values_along(t):
+        model = _with_coefficients(case.model, moved(t))
+        along = dataclasses.replace(case, model=model)
+        return _joint_value_derivative(
+            _in_joint_values(function, along), case.values, inner
+        )
+
+    def along(derivative):
+        return jax.jvp(derivative, (jnp.zeros(()),), (jnp.ones(()),))[1]
+
+    def differences_along(derivative):
+        pair = oracle(
+            _coefficient_differences,
+            lambda t: derivative(t[0]),
+            jnp.zeros(1),
+            _SECOND_ORDER_STEP,
+        )
+        return pair[..., 0]
+
+    checks = (
+        (
+            "twice in the values",
+            _joint_value_derivative(in_values, case.values, _Mode.FORWARD),
+            _joint_value_differences(oracle, in_values, case, _SECOND_ORDER_STEP),
+        ),
+        (
+            "twice in the coefficients, along the direction",
+            along(in_coefficients_along),
+            differences_along(in_coefficients_along),
+        ),
+        (
+            "in the values, then along the direction",
+            along(in_values_along),
+            differences_along(in_values_along),
+        ),
+    )
+    for of, automatic, extrapolated in checks:
+        expected = _resolved(extrapolated, tolerance, f"{what}, {of}")
+        _assert_matches(automatic, expected, tolerance, f"{what}, {of}")
+
+
+def _joint_entries(dataset):
+    """One marginal entry per column: three-quantile, or a Feasible fit's.
+
+    Each carries its column's boundedness and bounds, and a fit the dataset's
+    term order.
+    """
+    entries = []
+    for j, boundedness in enumerate(dataset.boundedness):
+        lower, upper = dataset.lower_bounds[j], dataset.upper_bounds[j]
+        if j == _THREE_QUANTILE_COLUMN:
+            entries.append(
+                SPTMetalogParameters(
+                    boundedness=boundedness,
+                    alpha=_THREE_QUANTILE_ALPHA,
+                    lower_bound=lower,
+                    upper_bound=upper,
+                )
+            )
+        else:
+            entries.append(
+                MetalogParameters(
+                    boundedness=boundedness,
+                    method=MetalogFitMethod.Feasible,
+                    lower_bound=lower,
+                    upper_bound=upper,
+                    num_terms=_NUM_TERMS,
+                    term_order=dataset.term_order,
+                )
+            )
+    return entries
+
+
+@st.composite
+def _joint_models(draw, families):
+    """A model of a family, dimension 2 or 4, fitted to Gaussian copula data.
+
+    The data draw the dependence case, term order and IDs (FR-047a). A model
+    whose coefficients the central differences would move out of the feasible
+    set is rejected.
+    """
+    family = draw(st.sampled_from(families))
+    dim = draw(st.sampled_from(strategies.COPULA_DIMS))
+    dataset = draw(
+        strategies.copula_datasets(
+            num_rows=_JOINT_NUM_ROWS, boundedness=_JOINT_MIXES[dim]
+        )
+    )
+    model = fit_copula(
+        jnp.asarray(dataset.data),
+        _joint_entries(dataset),
+        list(dataset.variable_ids),
+        family=family,
+    )
+    stays = all(_differences_stay_feasible(m) for m in model.marginals)
+    if not stays:
+        event("rejected, a difference moves a marginal out of the feasible set")
+    assume(stays)
+    return model
+
+
+@st.composite
+def _probability_grid(draw, dim):
+    """(_NUM_POINTS, dim) probabilities, each column a shuffled probabilities()."""
+    columns = [
+        draw(st.permutations(list(np.asarray(draw(_probabilities())[:_NUM_POINTS]))))
+        for _ in range(dim)
+    ]
+    return jnp.asarray(np.column_stack(columns))
+
+
+@st.composite
+def _directions(draw, model):
+    """A move of every marginal's coefficients, each in its coefficients' size.
+
+    A direction along which the second-order differences would leave the
+    feasible set is rejected.
+    """
+    direction = tuple(
+        _size(m) * jnp.asarray(draw(st.lists(st.floats(-1, 1), min_size=k, max_size=k)))
+        for m in model.marginals
+        for k in (m.a.shape[0],)
+    )
+    stays = all(
+        _is_feasible(m, m.a + sign * _DIFFERENCE_REACH * s)
+        for m, s in zip(model.marginals, direction, strict=True)
+        for sign in (-1, 1)
+    )
+    if not stays:
+        event("rejected, the direction moves a marginal out of the feasible set")
+    assume(stays)
+    return direction
+
+
+@st.composite
+def _joint_cases(draw, families=strategies.COPULA_FAMILIES):
+    """A joint model at values inside SC-006's region, and a direction."""
+    model = draw(_joint_models(families))
+    y = draw(_probability_grid(model.dim))
+    values = jnp.stack(
+        [_interior_values(m, y[:, j]) for j, m in enumerate(model.marginals)],
+        axis=-1,
+    )
+    return _JointCase(
+        model=model,
+        condition=None,
+        values=values,
+        free=jnp.ones(model.dim, dtype=bool),
+        direction=draw(_directions(model)),
+    )
+
+
+@st.composite
+def _scenario_conditions(draw, model):
+    """A condition the model's family accepts, with at least one free variable.
+
+    In half the draws every variable but one is EQUAL, so that FR-032's
+    identity applies. The levels are on the copula scale, mapped onto each
+    variable's scale by its marginal (_condition_arrays).
+
+    Returns:
+        tuple: The (modes, lower, upper) arrays.
+    """
+    accepted = strategies.FAMILY_CONDITION_MODES[model.family]
+    not_equal = tuple(mode for mode in accepted if mode is not ConditionMode.EQUAL)
+    if draw(st.booleans()):
+        free = draw(st.integers(0, model.dim - 1))
+        modes = tuple(
+            draw(st.sampled_from(not_equal)) if j == free else ConditionMode.EQUAL
+            for j in range(model.dim)
+        )
+    else:
+        modes = tuple(draw(st.sampled_from(accepted)) for _ in range(model.dim))
+        assume(any(mode is not ConditionMode.EQUAL for mode in modes))
+    levels = [draw(strategies.copula_condition_levels(mode)) for mode in modes]
+    condition = strategies.CopulaCondition(
+        modes=modes,
+        lower_levels=tuple(lower for lower, _ in levels),
+        upper_levels=tuple(upper for _, upper in levels),
+    )
+    return tuple(jnp.asarray(array) for array in _condition_arrays(model, condition))
+
+
+def _scenario_values(model, condition, p):
+    """The scenario's conditional quantiles at p, inside SC-006's region.
+
+    The region for a scenario: each free variable strictly inside its support
+    under the conditions (spec Terms), with a marginal and a conditional cdf
+    between 0.001 and 0.999. p is squeezed inward as for a metalog, and an
+    example with a value outside the region is rejected, after an event that
+    says so. An EQUAL column holds its value.
+    """
+    modes, lower, upper = condition
+    scenario = model.condition(*condition)
+    x = scenario.ppf(jnp.clip(p, _LOWEST_PROBABILITY, _HIGHEST_PROBABILITY))
+    free = modes != ConditionMode.EQUAL
+    interval = modes == ConditionMode.INTERVAL
+    inside = ~interval | ((x > lower) & (x < upper))
+    marginal = jnp.stack(
+        [m.cdf(x[:, j]) for j, m in enumerate(model.marginals)], axis=-1
+    )
+    for j, m in enumerate(model.marginals):
+        if strategies.uses_lower(m.boundedness):
+            inside = inside.at[:, j].set(inside[:, j] & (x[:, j] > m.lower_bound))
+        if strategies.uses_upper(m.boundedness):
+            inside = inside.at[:, j].set(inside[:, j] & (x[:, j] < m.upper_bound))
+    in_region = inside
+    for probabilities in (marginal, scenario.cdf(x)):
+        in_region &= (probabilities >= _LOWEST_PROBABILITY / 2) & (
+            probabilities <= 1 - _LOWEST_PROBABILITY / 2
+        )
+    ok = bool(jnp.all(in_region | ~free))
+    if not ok:
+        event("rejected, a free value isn't inside the scenario's region")
+    assume(ok)
+    return x
+
+
+@st.composite
+def _scenario_cases(draw, families=strategies.COPULA_FAMILIES):
+    """A scenario at values inside SC-006's region, and a direction."""
+    model = draw(_joint_models(families))
+    condition = draw(_scenario_conditions(model))
+    p = draw(_probability_grid(model.dim))
+    return _JointCase(
+        model=model,
+        condition=condition,
+        values=_scenario_values(model, condition, p),
+        free=condition[0] != ConditionMode.EQUAL,
+        direction=draw(_directions(model)),
+    )
+
+
+# The functions of FR-008 for a joint model of either family and for a
+# scenario, each called as function(subject, values)
+_DENSITIES = {
+    "logpdf": lambda s, x: s.logpdf(x),
+    "pdf": lambda s, x: s.pdf(x),
+}
+_CDF = {"cdf": lambda s, x: s.cdf(x)}
+# The Student-t joint cdf, with and without its error estimate: forward mode only
+_STUDENT_T_CDFS = {
+    "cdf": lambda s, x: s.cdf(x),
+    "cdf_with_error": lambda s, x: s.cdf_with_error(x)[0],
+}
+
+
+def _joint_first_order_functions(case):
+    """The functions P-D4 checks: the densities, and the empirical beta cdf."""
+    if case.model.family is CopulaFamily.EMPIRICAL_BETA:
+        return {**_DENSITIES, **_CDF}
+    return dict(_DENSITIES)
+
+
+class JointDerivativePropertiesTest(parameterized.TestCase):
+    """Derivatives of a joint model's and a scenario's functions (FR-008)."""
+
+    @FEW
+    @given(case=_joint_cases())
+    def test_first_derivatives_match_differences(self, case):
+        """P-D4: first derivatives match central differences; the modes agree.
+
+        The log density and density of either family, and the empirical beta
+        joint cdf, in the values and in every marginal's coefficients, in
+        forward and in reverse mode, which agree to a relative 1e-10 (FR-008,
+        FR-009). The differences are extrapolated, and an example they can't
+        resolve is rejected.
+        """
+        for name, function in _joint_first_order_functions(case).items():
+            _assert_joint_first_derivatives_match(name, function, case)
+
+    @FEW
+    @given(case=_joint_cases(families=(CopulaFamily.STUDENT_T,)))
+    def test_student_t_cdf_forward_derivatives_match_differences(self, case):
+        """P-D5: the Student-t joint cdf's forward derivatives match differences.
+
+        With and without its error estimate, in the values and in every
+        marginal's coefficients, to a relative 1e-3, since the cdf's own error
+        can reach 1e-4 (FR-008, FR-009; SC-006). Forward mode only: reverse
+        mode is P-D11's.
+        """
+        for name, function in _STUDENT_T_CDFS.items():
+            _assert_joint_first_derivatives_match(
+                name,
+                function,
+                case,
+                modes=(_Mode.FORWARD,),
+                tolerance=_STUDENT_T_FIRST_ORDER,
+                oracle=_five_point_oracle,
+            )
+
+    @FEW
+    @given(case=st.one_of(_joint_cases(), _scenario_cases()))
+    def test_density_second_derivatives_match_differences(self, case):
+        """P-D7: the densities' second derivatives match central differences.
+
+        The log density and density of a joint model or of a scenario, twice
+        in the values, in the coefficients and mixed, as forward over forward
+        and as forward over reverse (FR-009a). An example whose oracle can't
+        resolve a second derivative is rejected.
+        """
+        for name, function in _DENSITIES.items():
+            for inner in _Mode:
+                _assert_joint_second_derivatives_match(
+                    name, function, case, inner=inner
+                )
 
 
 if __name__ == "__main__":
