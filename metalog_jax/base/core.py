@@ -2143,16 +2143,15 @@ class MetalogBase:
             path: File path where the JSON file will be written.
 
         Raises:
-            NotFittedError: If the metalog has no coefficients, before the path
-                is touched.
+            NotFittedError: As ``dumps`` does, if the metalog has no
+                coefficients, before the path is touched.
             FileNotFoundError: If the folder doesn't exist; nothing is created.
             PermissionError: If this process may not write the folder, or the
                 file already at the path.
             OSError: If the write fails otherwise, such as on a full disk: the
                 operating system's error, unchanged.
-        """  # noqa: DOC502 -- the helpers raise them
-        # A metalog that can't be written is refused before the path is touched
-        self._assert_has_coefficients()
+        """  # noqa: DOC502 -- dumps and the helpers raise them
+        # dumps runs first, so a metalog it refuses never touches the path
         _save_text(path, self.dumps())
 
     def dumps(self) -> str:
@@ -2162,9 +2161,17 @@ class MetalogBase:
         boundedness, fit method, bounds and number of terms for a Metalog;
         boundedness, bounds and alpha for an SPTMetalog.
 
+        A metalog without coefficients is refused, as ``save`` refuses it,
+        because its text, ``"a": []``, is one ``loads`` refuses with the
+        invalid-file error.
+
         Returns:
             str: JSON string representation of the distribution.
-        """
+
+        Raises:
+            NotFittedError: If the metalog has no coefficients.
+        """  # noqa: DOC502 -- _assert_has_coefficients raises it
+        self._assert_has_coefficients()
         return json.dumps(
             {"a": self.a.tolist(), "metalog_params": self.metalog_params.to_dict()}
         )

@@ -7,7 +7,9 @@ model, so a save that failed had already emptied whatever was at the path
 byte-for-byte unchanged and leave no temporary file beside it (FR-014,
 SC-005). An unfitted metalog, one without coefficients, is a model that
 cannot be written: its save raises ``NotFittedError``, the library's error
-for a model that hasn't been fitted.
+for a model that hasn't been fitted. Its ``dumps`` raises the same error, so
+no text the library writes is one its loaders refuse (SC-004): a text without
+coefficients, ``"a": []``, is the invalid-file error on load.
 """
 
 import os
@@ -57,6 +59,19 @@ class FailedSaveTest(parameterized.TestCase):
         self.assertEqual(path.read_bytes(), existing)
         self.assertEqual(os.listdir(folder), [_FILE_NAME])
         self.assertIsInstance(error, NotFittedError)
+
+
+class UnfittedDumpsTest(parameterized.TestCase):
+    """An unfitted metalog has no text: dumps refuses it as save does."""
+
+    @parameterized.named_parameters(
+        saved_metalogs.named_cases(loader=tuple(saved_metalogs.METALOG_LOADERS))
+    )
+    def test_dumps_of_an_unfitted_metalog_raises_not_fitted_error(self, loader):
+        """An unfitted metalog's dumps raises NotFittedError, not ``"a": []``."""
+        fitted = saved_metalogs.FITTED_METALOGS[loader]()
+        with self.assertRaises(NotFittedError):
+            fitted.replace(a=jnp.array([])).dumps()
 
 
 if __name__ == "__main__":
