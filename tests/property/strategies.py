@@ -73,8 +73,11 @@ STUDENT_T_DF = (3.0, 10.0)
 # Rows of a Student-t recovery dataset: enough for the profile likelihood to
 # recover nu within sampling error
 STUDENT_T_SAMPLE_SIZE = 5000
-# Small and large stream IDs, up to the largest int32, so ID handling is exercised
-COPULA_VARIABLE_IDS = (0, 1, 2, 7, 1_000, 65_536, 2**31 - 2, 2**31 - 1)
+# Small and large stream IDs, so ID handling is exercised. They stop one below the
+# largest stream ID, 2**31 - 1: an empirical beta fit's default row stream ID is
+# the largest variable ID plus 1, so it reaches the top of the range, and a fit
+# refuses an ID above it.
+COPULA_VARIABLE_IDS = (0, 1, 2, 7, 1_000, 65_536, 2**31 - 3, 2**31 - 2)
 # The families every copula property runs over, from a fixed list
 COPULA_FAMILIES = (CopulaFamily.EMPIRICAL_BETA, CopulaFamily.STUDENT_T)
 CONDITION_MODES = tuple(ConditionMode)
