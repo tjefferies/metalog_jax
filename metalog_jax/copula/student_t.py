@@ -1207,7 +1207,8 @@ class StudentTMetalogCopula(MetalogCopula):
             df_method: How nu was chosen.
             projected: True if P was repaired by Higham's projection.
             marginals: The d fitted metalog marginals, in column order.
-            variable_ids: The d distinct non-negative stream IDs.
+            variable_ids: The d distinct stream IDs, from 0 to
+                ``_StreamIds.MAX``.
 
         Returns:
             StudentTMetalogCopula: The model.
@@ -1315,7 +1316,7 @@ class StudentTMetalogCopula(MetalogCopula):
                 unchecked.
             marginals: The d marginals, rebuilt and re-certified.
             variable_ids: The (d,) int64 IDs, already checked to be distinct
-                and non-negative.
+                and in the stream range.
 
         Returns:
             StudentTMetalogCopula: The model.

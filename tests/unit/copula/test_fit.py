@@ -68,6 +68,9 @@ from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
 _SEED = 20261211
 _NUM_ROWS = 300
 _IDS = (101, 205, 330)
+# The largest stream ID a stream's draws are documented for, and one above it
+_LARGEST_STREAM_ID = 2**31 - 1
+_ABOVE_STREAM_RANGE = 2**31
 _NUM_TERMS = 5
 _SPT_ALPHA = 0.1
 
@@ -742,6 +745,18 @@ class FitCopulaRaisesTest(parameterized.TestCase):
         ("negative_id", {"variable_ids": (101, -1, 330)}),
         ("negative_row_stream_id", {"row_stream_id": -1}),
         ("row_stream_id_equal_to_an_id", {"row_stream_id": 205}),
+        (
+            "id_above_the_stream_range",
+            {"variable_ids": (101, _ABOVE_STREAM_RANGE, 330)},
+        ),
+        (
+            "row_stream_id_above_the_stream_range",
+            {"row_stream_id": _ABOVE_STREAM_RANGE},
+        ),
+        (
+            "default_row_stream_id_above_the_stream_range",
+            {"variable_ids": (101, 205, _LARGEST_STREAM_ID)},
+        ),
         ("df_for_empirical_beta", {"df": 5.0}),
     )
     def test_bad_identifier_or_option_raises_value_error(self, overrides):
@@ -865,6 +880,18 @@ class FitCopulaTransformsTest(parameterized.TestCase):
         ("negative_id", {"variable_ids": jnp.asarray([101, -1, 330])}),
         ("negative_row_stream_id", {"row_stream_id": -1}),
         ("row_stream_id_equal_to_an_id", {"row_stream_id": 205}),
+        (
+            "id_above_the_stream_range",
+            {"variable_ids": jnp.asarray([101, _ABOVE_STREAM_RANGE, 330])},
+        ),
+        (
+            "row_stream_id_above_the_stream_range",
+            {"row_stream_id": _ABOVE_STREAM_RANGE},
+        ),
+        (
+            "default_row_stream_id_above_the_stream_range",
+            {"variable_ids": jnp.asarray([101, 205, _LARGEST_STREAM_ID])},
+        ),
         ("non_finite_data", {"bad_value": np.nan}),
     )
     def test_value_checks_surface_as_checkify_errors(self, overrides):

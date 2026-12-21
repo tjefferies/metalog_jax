@@ -14,10 +14,10 @@ model.variable_ids; Empirical beta.num_rows, ranks, row_stream_id; Student-t
 
 These rules were already checked on load when the tests were written, so the
 tests pass before the loaders' stricter validation and guard the rules as the
-checks move ahead of the certificate. One rule was added later: a row stream
-ID above 2**31 - 1, the largest ID a stream's draws are documented for, which
-a load accepted until then (FR-013, a value out of range). Each case is also loaded with a
-marginal the certificate rejects: the file is still the invalid-file error,
+checks move ahead of the certificate. Two rules were added later: a row stream
+ID, and then a variable ID, above 2**31 - 1, the largest ID a stream's draws
+are documented for, which a load accepted until then (FR-013, a value out of
+range). Each case is also loaded with a marginal the certificate rejects: the file is still the invalid-file error,
 since the infeasibility error is raised only for a file that passes every
 other check (FR-012a).
 """
@@ -78,6 +78,22 @@ def _off_lattice_rank(joint):
 def _rank_above_num_rows(joint):
     """Put a rank one above the row count in the first row."""
     joint["parameters"]["ranks"][0][0] = joint["parameters"]["num_rows"] + 1
+
+
+def _setting_variable_id(value):
+    """An edit that sets the second variable's ID.
+
+    Args:
+        value: The ID to save.
+
+    Returns:
+        Callable[[dict], None]: The edit of the parsed joint model.
+    """
+
+    def edit(joint):
+        joint["variable_ids"][1] = value
+
+    return edit
 
 
 def _row_stream_id_of_a_variable(joint):
@@ -163,6 +179,10 @@ def _empty_interval(scenario):
 # to, and the edit that breaks it in a parsed joint model
 _JOINT_RULES = {
     "repeated_variable_id": (saved_models.FAMILIES, _repeated_variable_id),
+    "variable_id_above_the_stream_range": (
+        saved_models.FAMILIES,
+        _setting_variable_id(_ABOVE_STREAM_RANGE),
+    ),
     "single_marginal": (saved_models.FAMILIES, _single_marginal),
     "num_rows_off_by_one": ((CopulaFamily.EMPIRICAL_BETA,), _num_rows_off_by_one),
     "rank_of_one_and_a_quarter": ((CopulaFamily.EMPIRICAL_BETA,), _off_lattice_rank),
@@ -249,8 +269,22 @@ class JointModelFieldsTest(parameterized.TestCase):
         )
 
 
-class RowStreamRangeTest(parameterized.TestCase):
+class StreamRangeTest(parameterized.TestCase):
     """The largest stream ID, the end of the range a file may hold, loads."""
+
+    @parameterized.named_parameters(
+        saved_metalogs.named_cases(
+            family=saved_models.FAMILIES, kind=tuple(saved_models.LOADERS)
+        )
+    )
+    def test_the_largest_variable_id_loads(self, family, kind):
+        """A variable ID of 2**31 - 1 loads, and the model holds it."""
+        text = _joint_edited_text(
+            family, kind, _setting_variable_id(_LARGEST_STREAM_ID)
+        )
+        loaded = saved_models.LOADERS[kind].loads(text)
+        joint = loaded if kind == "joint" else loaded.parent
+        self.assertEqual(int(joint.variable_ids[1]), _LARGEST_STREAM_ID)
 
     @parameterized.named_parameters(
         saved_metalogs.named_cases(kind=tuple(saved_models.LOADERS))

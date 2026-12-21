@@ -132,7 +132,6 @@ from metalog_jax.copula.enums import (
     _Blocks,
     _ConditionalPpf,
     _Floors,
-    _StreamIds,
     _UniformClamp,
 )
 from metalog_jax.utils import assert_condition
@@ -221,40 +220,6 @@ def _check_saved_ranks_shape(
     # Every entry is a number now; reading each as a real refuses NaN and the
     # infinities
     return [_saved_reals("ranks", row) for row in ranks]
-
-
-def _saved_row_stream_id(value: object) -> int:
-    """Read a saved row stream ID: an integer no larger than the largest stream ID.
-
-    The row choice draws from the stream of this ID, and a stream's draws are
-    documented for IDs from 0 to ``_StreamIds.MAX``, so a larger ID is a value
-    out of range (FR-013). That it is non-negative and equal to no variable ID
-    is checked later by ``from_ranks``, as a fit checks it.
-
-    Args:
-        value: The parsed ``row_stream_id`` value of a saved file.
-
-    Returns:
-        int: The row stream ID.
-
-    Raises:
-        ValueError: If ``value`` isn't an integer, or is above
-            ``_StreamIds.MAX``.
-
-    Example:
-        >>> _saved_row_stream_id(206)
-        206
-        >>> _saved_row_stream_id(2**31)
-        Traceback (most recent call last):
-            ...
-        ValueError: row_stream_id must be at most 2147483647, got 2147483648
-    """
-    row_stream_id = _saved_whole("row_stream_id", value)
-    if row_stream_id > _StreamIds.MAX.value:
-        raise ValueError(
-            f"row_stream_id must be at most {_StreamIds.MAX.value}, got {row_stream_id}"
-        )
-    return row_stream_id
 
 
 def _validate_ranks(ranks: jax.Array, num_rows: int) -> None:
@@ -1981,8 +1946,8 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
             betaln(a, n + 1 - a) at the lattice points a = 1 + j/2, for the CDF
             and sampling chains; entries past a = n are 0. Rebuilt at load,
             never saved.
-        row_stream_id: The int64 stream ID of the sampling row choice,
-            non-negative and equal to no variable ID.
+        row_stream_id: The int64 stream ID of the sampling row choice, from
+            0 to ``_StreamIds.MAX`` and equal to no variable ID.
 
     Example:
         >>> import jax.numpy as jnp
@@ -2097,9 +2062,10 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         Args:
             ranks: The (n, d) average ranks of the data, unpadded.
             marginals: The d fitted metalog marginals, in column order.
-            variable_ids: The d distinct non-negative stream IDs.
-            row_stream_id: The non-negative stream ID of the row choice, equal
-                to no variable ID.
+            variable_ids: The d distinct stream IDs, from 0 to
+                ``_StreamIds.MAX``.
+            row_stream_id: The stream ID of the row choice, from 0 to
+                ``_StreamIds.MAX`` and equal to no variable ID.
 
         Returns:
             EmpiricalBetaMetalogCopula: The model.
@@ -2144,9 +2110,10 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
                 n_pad = ``padded_row_count(num_rows)``.
             num_rows: The true row count n, a plain Python integer.
             marginals: The d fitted metalog marginals, in column order.
-            variable_ids: The d distinct non-negative stream IDs.
-            row_stream_id: The non-negative stream ID of the row choice, equal
-                to no variable ID.
+            variable_ids: The d distinct stream IDs, from 0 to
+                ``_StreamIds.MAX``.
+            row_stream_id: The stream ID of the row choice, from 0 to
+                ``_StreamIds.MAX`` and equal to no variable ID.
 
         Returns:
             EmpiricalBetaMetalogCopula: The model.
@@ -2210,12 +2177,11 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         The block must hold exactly ``num_rows``, ``ranks`` and
         ``row_stream_id``: ``num_rows`` a positive integer equal to the number
         of rank rows, compared before the ranks are read; ``ranks`` that many
-        rows of d finite numbers; ``row_stream_id`` an integer no larger than
-        ``_StreamIds.MAX``, the largest stream ID. The model is
+        rows of d finite numbers; ``row_stream_id`` an integer. The model is
         then built through ``from_ranks``, as a fit is, which checks that each
         rank is a multiple of 1/2 from 1 to ``num_rows`` and each column sums
-        to n(n + 1)/2, that the row stream ID is non-negative and equal to no
-        variable ID, and rebuilds the padding, the mask and the per-model
+        to n(n + 1)/2, that the row stream ID is from 0 to ``_StreamIds.MAX``,
+        the stream range, and equal to no variable ID, and rebuilds the padding, the mask and the per-model
         constants (FR-012b).
 
         Args:
@@ -2223,7 +2189,7 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
                 unchecked.
             marginals: The d marginals, rebuilt and re-certified.
             variable_ids: The (d,) int64 IDs, already checked to be distinct
-                and non-negative.
+                and in the stream range.
 
         Returns:
             EmpiricalBetaMetalogCopula: The model.
@@ -2231,9 +2197,8 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         Raises:
             ValueError: If the block's keys are wrong, ``num_rows`` isn't a
                 positive integer, ``ranks`` has the wrong shape or a rank isn't
-                a finite number, ``row_stream_id`` isn't an integer or is above
-                ``_StreamIds.MAX``, or a rank or the row stream ID fails
-                ``from_ranks``'s checks.
+                a finite number, ``row_stream_id`` isn't an integer, or a rank
+                or the row stream ID fails ``from_ranks``'s checks.
         """  # noqa: DOC502 -- the helpers and from_ranks raise these
         parameters = _check_json_keys("parameters", parameters, _PARAMETER_KEYS)
         ranks = _check_saved_ranks_shape(
@@ -2243,7 +2208,7 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
             ranks=jnp.asarray(ranks, dtype=jnp.float64),
             marginals=marginals,
             variable_ids=variable_ids,
-            row_stream_id=_saved_row_stream_id(parameters["row_stream_id"]),
+            row_stream_id=_saved_whole("row_stream_id", parameters["row_stream_id"]),
         )
 
     def _copula_logpdf_logits(self, t: jax.Array) -> jax.Array:

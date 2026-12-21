@@ -192,6 +192,7 @@ from metalog_jax.copula.enums import (
     CopulaPlotScale,
     DependenceEstimator,
     _Blocks,
+    _StreamIds,
     _UniformClamp,
 )
 from metalog_jax.metalog import Metalog, SPTMetalog
@@ -315,11 +316,13 @@ _FAMILY_LOADERS: dict[CopulaFamily, _FamilyLoader] = {
 def _validate_stream_ids(
     variable_ids: chex.Array | Sequence[int], row_stream_id: chex.Numeric | None = None
 ) -> None:
-    """Check that the stream IDs are distinct and non-negative.
+    """Check that the stream IDs are distinct and inside the stream range.
 
-    The variable IDs must be distinct and non-negative, and the row stream ID,
-    when given, must be non-negative and equal none of them. The Student-t
-    family has no row stream, so it passes None. ``fit_copula`` and ``loads``
+    The variable IDs must be distinct and from 0 to ``_StreamIds.MAX``, the
+    range a stream's draws are documented for, and the row stream ID, when
+    given, must be in that range too and equal none of them. A file may hold
+    only IDs in the range, so a fit that passes these checks saves a file that
+    loads. The Student-t family has no row stream, so it passes None. ``fit_copula`` and ``loads``
     both call this function. The checks go through ``assert_condition``, so
     they raise ``ValueError`` on a direct call, and under ``jax.jit`` (inside
     ``checkify.checkify``) or ``jax.vmap`` they surface as checkify errors.
@@ -329,8 +332,9 @@ def _validate_stream_ids(
         row_stream_id: The integer ID of the empirical beta row stream, or None.
 
     Raises:
-        ValueError: If an ID is negative or repeated, or ``row_stream_id`` is
-            negative or equal to an ID, on a direct call.
+        ValueError: If an ID is negative, above ``_StreamIds.MAX`` or repeated,
+            or ``row_stream_id`` is negative, above ``_StreamIds.MAX`` or equal
+            to an ID, on a direct call.
         checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
 
     Example:
@@ -343,11 +347,22 @@ def _validate_stream_ids(
         Traceback (most recent call last):
             ...
         ValueError: row_stream_id 205 must equal none of variable_ids [101 205 330]
+        >>> _validate_stream_ids((101, 205, 2**31 - 1), row_stream_id=2**31)
+        Traceback (most recent call last):
+            ...
+        ValueError: row_stream_id must be at most 2147483647, got 2147483648
     """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
+    largest = _StreamIds.MAX.value
     ids = jnp.asarray(variable_ids)
     assert_condition(
         jnp.all(ids >= 0),
         "variable_ids must be non-negative, got {}",
+        ids,
+        error=ValueError,
+    )
+    assert_condition(
+        jnp.all(ids <= largest),
+        f"variable_ids must be at most {largest}, got {{}}",
         ids,
         error=ValueError,
     )
@@ -363,6 +378,12 @@ def _validate_stream_ids(
     assert_condition(
         row >= 0,
         "row_stream_id must be non-negative, got {}",
+        row,
+        error=ValueError,
+    )
+    assert_condition(
+        row <= largest,
+        f"row_stream_id must be at most {largest}, got {{}}",
         row,
         error=ValueError,
     )
@@ -1459,8 +1480,8 @@ def _load_variable_ids(saved: object) -> jax.Array:
     """Parse a file's variable IDs and check them as ``fit_copula`` does.
 
     The IDs are whole numbers, at least ``_MIN_DIM`` of them, one per marginal
-    (the caller compares the marginals with their count), distinct and
-    non-negative (FR-012b).
+    (the caller compares the marginals with their count), distinct and from 0
+    to ``_StreamIds.MAX``, the stream range (FR-012b, FR-013).
 
     Args:
         saved: The file's ``variable_ids``.
@@ -1695,7 +1716,7 @@ class MetalogCopula:
 
     The constructor checks the static invariants: d >= 2, and
     ``len(marginals) == dim == variable_ids.shape[-1]``. The ID values (distinct
-    and non-negative) are checked where they enter, by ``fit_copula`` and
+    and in the stream range) are checked where they enter, by ``fit_copula`` and
     ``loads`` through ``_validate_stream_ids``, so pytree transforms can rebuild
     the model with traced, placeholder or None leaves.
 
@@ -1735,8 +1756,8 @@ class MetalogCopula:
         dim: The number of variables d, at least 2. Static.
         family: The copula family. Static.
         estimator: How the dependence was estimated. Static.
-        variable_ids: The (d,) int64 stable stream IDs, distinct and
-            non-negative: variable j's random stream is keyed by
+        variable_ids: The (d,) int64 stable stream IDs, distinct and from 0
+            to ``_StreamIds.MAX``: variable j's random stream is keyed by
             ``variable_ids[j]``, not by its position. A list, a tuple or an
             integer array is stored as an int64 array.
 
@@ -1978,7 +1999,7 @@ class MetalogCopula:
                 unchecked.
             marginals: The d marginals, rebuilt and re-certified.
             variable_ids: The (d,) int64 IDs, already checked to be distinct
-                and non-negative.
+                and in the stream range.
 
         Returns:
             MetalogCopula: The family's model.
@@ -2842,7 +2863,8 @@ MetalogPlotOptions, got 2
            family's.
         3. The variable IDs, at least two, are checked by
            ``_validate_stream_ids``, which ``fit_copula`` calls, so a bad ID
-           gives the fit's ``ValueError``; there is one marginal per ID.
+           gives the fit's ``ValueError``: they are distinct integers from 0
+           to 2**31 - 1, the stream range. There is one marginal per ID.
         4. Each marginal is rebuilt as ``Metalog.loads`` or
            ``SPTMetalog.loads`` rebuilds one, as its type tag says, with every
            check of that ``loads`` but the certificate.

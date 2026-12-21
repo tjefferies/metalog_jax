@@ -523,13 +523,14 @@ class _StreamIds(Enum):
 
     A variable ID or a row stream ID names the uniform stream it draws from,
     and the stream draws, jax.random's and HDR's, are documented for IDs from
-    0 to MAX. Load checks a saved row stream ID against MAX, so it can only go
-    up: lowering it could make a file an earlier release saved fail to load,
-    which is a breaking change.
+    0 to MAX. Fit and load both check every variable ID and row stream ID
+    against MAX, so a fit never gives a model whose saved file is refused. MAX
+    can only go up: lowering it could make a file an earlier release saved
+    fail to load, which is a breaking change.
 
     Attributes:
-        MAX: The largest stream ID, 2**31 - 1, the largest int32. A saved
-            ``row_stream_id`` above it is refused on load.
+        MAX: The largest stream ID, 2**31 - 1, the largest int32. A variable ID
+            or ``row_stream_id`` above it is refused by a fit and on load.
     """
 
     MAX = 2**31 - 1

@@ -111,6 +111,9 @@ _SAMPLE_SEED = 7
 _NUM_ROWS = 200
 _IDS = (101, 205, 330)
 _ROW_STREAM_ID = 331
+# The largest stream ID a stream's draws are documented for, and one above it
+_LARGEST_STREAM_ID = 2**31 - 1
+_ABOVE_STREAM_RANGE = 2**31
 _NUM_TERMS = 5
 _SPT_ALPHA = 0.1
 _NUM_POINTS = 25
@@ -488,6 +491,14 @@ class StreamIdErrorsTest(_FittedModelTestCase):
         ("negative_id", {"variable_ids": [101, -1, 330]}),
         ("negative_row_stream_id", {"row_stream_id": -1}),
         ("row_stream_id_equal_to_an_id", {"row_stream_id": 205}),
+        (
+            "id_above_the_stream_range",
+            {"variable_ids": [101, _ABOVE_STREAM_RANGE, 330]},
+        ),
+        (
+            "row_stream_id_above_the_stream_range",
+            {"row_stream_id": _ABOVE_STREAM_RANGE},
+        ),
     )
     def test_bad_stream_ids_raise_the_fits_value_error(self, overrides):
         """The load error is the one fit_copula raises for the same IDs."""
@@ -504,6 +515,45 @@ class StreamIdErrorsTest(_FittedModelTestCase):
 
         with self.assertRaisesWithLiteralMatch(ValueError, str(fit_error.exception)):
             MetalogCopula.loads(self._edited(edit))
+
+
+class StreamRangeTest(parameterized.TestCase):
+    """A fit holds only stream IDs a file may hold, so its saved file loads (SC-004)."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Draw the shared data."""
+        super().setUpClass()
+        cls.data = _correlated_data(np.random.default_rng(_SEED), _NUM_ROWS)
+
+    @parameterized.named_parameters(
+        ("largest_variable_id", [101, 205, _LARGEST_STREAM_ID], 0),
+        ("largest_row_stream_id", list(_IDS), _LARGEST_STREAM_ID),
+    )
+    def test_a_fit_at_the_end_of_the_stream_range_saves_and_loads(
+        self, variable_ids, row_stream_id
+    ):
+        """The largest stream ID fits, saves and loads with its IDs unchanged."""
+        model = fit_copula(
+            self.data, list(_ENTRIES), variable_ids, row_stream_id=row_stream_id
+        )
+        with _temporary_path() as path:
+            model.save(path)
+            loaded = MetalogCopula.load(path)
+        for name in ("variable_ids", "row_stream_id"):
+            np.testing.assert_array_equal(
+                getattr(loaded, name), getattr(model, name), err_msg=name
+            )
+
+    def test_the_default_row_stream_id_past_the_largest_id_is_refused(self):
+        """With an ID of 2**31 - 1, the default row stream ID is out of range.
+
+        The default is max(variable_ids) + 1, 2**31, which no file may hold, so
+        the fit raises ValueError instead of giving a model whose file is
+        refused on load.
+        """
+        with self.assertRaisesRegex(ValueError, f"at most {_LARGEST_STREAM_ID}"):
+            fit_copula(self.data, list(_ENTRIES), [101, 205, _LARGEST_STREAM_ID])
 
 
 def _rank_rows(ranks, column):
@@ -1570,6 +1620,7 @@ class StudentTStreamIdErrorsTest(_StudentTModelTestCase):
     @parameterized.named_parameters(
         ("repeated_id", [101, 205, 101]),
         ("negative_id", [101, -1, 330]),
+        ("id_above_the_stream_range", [101, _ABOVE_STREAM_RANGE, 330]),
     )
     def test_bad_variable_ids_raise_the_fits_value_error(self, variable_ids):
         """The load error is the one fit_copula raises for the same IDs."""

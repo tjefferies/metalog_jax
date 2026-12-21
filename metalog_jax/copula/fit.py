@@ -267,15 +267,18 @@ def fit_copula(
             samples.
         marginals: One marginal entry, broadcast to every column, or a length-d
             sequence of entries, one per column.
-        variable_ids: The d distinct non-negative stream IDs, as a list, a tuple
-            or an integer array. Stored as an int64 (d,) array.
+        variable_ids: The d distinct stream IDs, each from 0 to 2**31 - 1
+            (``_StreamIds.MAX``), the range a stream's draws are documented
+            for and a saved file may hold, as a list, a tuple or an integer
+            array. Stored as an int64 (d,) array.
         family: The copula family, ``CopulaFamily.EMPIRICAL_BETA`` or
             ``CopulaFamily.STUDENT_T``. Static under ``jax.jit``.
         df: Student-t only: a fixed nu > 0, or None to choose nu by profile
             likelihood. Must be None for the empirical beta family.
         row_stream_id: Empirical beta only: the stream ID of the row choice,
-            non-negative and equal to no variable ID. Defaults to
-            max(variable_ids) + 1. Must be None for the Student-t family.
+            from 0 to 2**31 - 1 and equal to no variable ID. Defaults to
+            max(variable_ids) + 1, so with a variable ID of 2**31 - 1 it must
+            be given. Must be None for the Student-t family.
 
     Returns:
         EmpiricalBetaMetalogCopula | StudentTMetalogCopula: The fitted model of
@@ -286,11 +289,12 @@ def fit_copula(
             IDs isn't d, ``df`` is given for the empirical beta family,
             ``row_stream_id`` is given for the Student-t family, n < 2 or a
             fitted column has fewer rows than its number of terms (naming the
-            column); or, on a direct call, if an ID or ``row_stream_id`` fails
-            ``_validate_stream_ids``, ``df`` <= 0, the data aren't finite, or a
-            column is constant or lies outside a supplied marginal's support
-            (naming the column). For a batch, the error of the first dataset
-            that fails alone.
+            column); or, on a direct call, if an ID or ``row_stream_id``
+            (given or the default) is negative or above 2**31 - 1, an ID
+            repeats or ``row_stream_id`` equals one, ``df`` <= 0, the data
+            aren't finite, or a column is constant or lies outside a supplied
+            marginal's support (naming the column). For a batch, the error of
+            the first dataset that fails alone.
         TypeError: If ``marginals`` is neither an entry nor a sequence of
             entries, or a marginal entry isn't a ``MetalogParameters``, an
             ``SPTMetalogParameters`` or a fitted metalog (naming the column),
