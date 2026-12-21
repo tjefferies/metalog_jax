@@ -28,8 +28,9 @@ and term order, which FR-047a does not ask them to vary:
   three-quantile metalogs, joint models and scenarios, and the same after a
   flatten and unflatten of the pytree (FR-043).
 - P-X6: a fit, a conditioning or an evaluation made twice gives identical
-  results, and a point alone gives the same bits as that point in a batch
-  (FR-045).
+  results, a point alone gives the same bits as that point in a batch, and the
+  feasibility certificate gives a coefficient vector alone the report it gives
+  each row of a batch under jax.vmap (FR-045).
 - P-X7: four threads evaluating and sampling one model at once give the
   results one thread gives, bit for bit (FR-045).
 - P-X8: two new processes with different hash seeds give identical results
@@ -73,7 +74,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 
 from metalog_jax.base import (
@@ -86,9 +87,10 @@ from metalog_jax.base import (
 from metalog_jax.copula.base import ConditionalMetalogCopula, MetalogCopula
 from metalog_jax.copula.enums import ConditionMode, CopulaFamily
 from metalog_jax.copula.fit import fit_copula
-from metalog_jax.feasibility import TermOrder
+from metalog_jax.feasibility import TermOrder, check_feasibility, get_engine
 from metalog_jax.metalog import Metalog, SPTMetalog, fit, fit_spt_metalog
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
+from tests.feasibility.test_batch_invariance import REPRO, REPRO_ENGINE
 from tests.property import strategies
 from tests.property.copula_helpers import (
     _FIXED_METHODS,
@@ -144,6 +146,11 @@ SPECIAL_FLOATS: Final = (
 QUERY_COORDINATES: Final = st.one_of(
     st.none(), st.sampled_from(SPECIAL_FLOATS), st.floats()
 )
+# The batch size P-X6 certifies a vector in. In a batch of seven jax.vmap turns
+# the certificate's products into matrix products that add in another order, and
+# the pinned vector's report differed there as it did in a batch of one; one
+# size keeps the compilations to two per term count and order (FR-050)
+CERTIFICATE_BATCH_SIZE: Final = 7
 # Threads of P-X7, and the hash seeds of P-X8's two processes
 NUM_THREADS: Final = 4
 HASH_SEEDS: Final = ("1", "2718")
@@ -614,6 +621,22 @@ class RobustnessTestCase(parameterized.TestCase):
             alone = function(jnp.asarray(point))
             self.assert_identical(alone, batch[index], f"{what} at point {index}")
 
+    def assert_alone_equals_every_row(self, function, a, what):
+        """A vector alone gives the bits of each row of a batch of copies of it.
+
+        Args:
+            function: From one vector to a pytree of arrays, batched by jax.vmap.
+            a: The vector.
+            what: The function's name, for the message.
+        """
+        alone = jax.tree.leaves(function(jnp.asarray(a)))
+        batch = jnp.tile(jnp.asarray(a), (CERTIFICATE_BATCH_SIZE, 1))
+        rows = jax.tree.leaves(jax.vmap(function)(batch))
+        for row in range(CERTIFICATE_BATCH_SIZE):
+            self.assert_all_identical(
+                [leaf[row] for leaf in rows], alone, f"{what}, row {row} of a batch"
+            )
+
     def assert_probabilities(self, cdf, read_nan, what):
         """Every cumulative probability that reads no NaN lies in [0, 1].
 
@@ -831,6 +854,19 @@ class RepeatabilityTest(RobustnessTestCase):
                 getattr(scenario, name), points, f"scenario {name}"
             )
         self.assert_alone_equals_batch(scenario.ppf, probabilities, "scenario ppf")
+
+    @FEW
+    @given(
+        a=strategies.coefficient_vectors(),
+        order=st.sampled_from(strategies.TERM_ORDERS),
+    )
+    @example(a=np.array(REPRO), order=REPRO_ENGINE[1])
+    def test_certificate_reads_the_same_alone_and_in_a_batch(self, a, order):
+        """check_feasibility's whole report for a vector alone is its row in a batch."""
+        engine = get_engine(len(a), order)
+        self.assert_alone_equals_every_row(
+            lambda row: check_feasibility(engine, row), a, "check_feasibility"
+        )
 
 
 class ThreadsTest(RobustnessTestCase):
