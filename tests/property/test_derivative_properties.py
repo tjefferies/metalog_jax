@@ -2140,6 +2140,11 @@ def _joint_sample_derivatives(model):
     return {mode: _jacobian(samples, _coefficients(model), mode) for mode in _Mode}
 
 
+# JAX's own error for reverse mode through a loop, which the Student-t joint cdf
+# raises (FR-009)
+_REVERSE_THROUGH_A_LOOP = "Reverse-mode differentiation does not work"
+
+
 class JointDerivativePropertiesTest(parameterized.TestCase):
     """Derivatives of a joint model's and a scenario's functions (FR-008)."""
 
@@ -2299,6 +2304,63 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
                     _assert_other_free_values_unread(in_values, case, what)
                     in_values = in_values[:, np.asarray(case.free)]
                 _assert_exact_columns_unread(in_values, case, what)
+
+    @FEW
+    @given(
+        case=st.one_of(
+            _joint_cases(families=(CopulaFamily.EMPIRICAL_BETA,)), _scenario_cases()
+        )
+    )
+    def test_cdf_second_derivatives_match_differences(self, case):
+        """P-D10: the cdfs' second derivatives match central differences.
+
+        The empirical beta joint cdf and either family's per-variable scenario
+        cdf, twice in the values, in the coefficients and mixed, as forward
+        over forward and as forward over reverse (FR-009a). An example whose
+        oracle can't resolve a second derivative is rejected.
+        """
+        for inner in _Mode:
+            _assert_joint_second_derivatives_match(
+                "cdf", _CDF["cdf"], case, inner=inner
+            )
+
+    @FEW
+    @given(case=_joint_cases(families=(CopulaFamily.STUDENT_T,)))
+    def test_student_t_cdf_second_derivatives_and_reverse_mode(self, case):
+        """P-D11: the Student-t joint cdf's second derivatives, and its reverse mode.
+
+        With and without its error estimate: forward over forward, twice in
+        the values, in the coefficients and mixed, matches central differences
+        to a relative 1e-2 (FR-009a; SC-006). Its reverse-mode derivative, in
+        the values or in the coefficients, raises JAX's ValueError for a loop
+        and returns nothing (FR-009). The reverse-mode derivative is only
+        built, with jax.eval_shape, as FR-009 asks the error then: run, its
+        linearization of a 4-variable cdf took over 30 GB before the error.
+        """
+        for name, function in _STUDENT_T_CDFS.items():
+            _assert_joint_second_derivatives_match(
+                name,
+                function,
+                case,
+                inner=_Mode.FORWARD,
+                tolerance=_STUDENT_T_SECOND_ORDER,
+                oracle=_five_point_oracle,
+            )
+            reverse = {
+                "in the values": lambda f=function: _joint_value_derivative(
+                    _in_joint_values(f, case), case.values, _Mode.REVERSE
+                ),
+                "in the coefficients": lambda f=function: _jacobian(
+                    _in_marginal_coefficients(f, case),
+                    _coefficients(case.model),
+                    _Mode.REVERSE,
+                ),
+            }
+            for of, derivative in reverse.items():
+                with self.assertRaisesRegex(
+                    ValueError, _REVERSE_THROUGH_A_LOOP, msg=f"{name}, {of}"
+                ):
+                    jax.eval_shape(derivative)
 
 
 if __name__ == "__main__":
