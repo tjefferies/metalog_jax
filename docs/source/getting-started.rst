@@ -301,11 +301,12 @@ Keelin's (2016) (see `Metalog 2.0 Term Order`_). For bounded and semi-bounded me
 fit, like OLS, is least squares on the log- or logit-transformed quantiles (the
 paper's Section 4.10); the back-transform keeps it valid.
 
-Plain least squares (OLS) can return coefficients whose density goes negative
-somewhere, which makes the fit an invalid distribution, and this is more likely as
-you add terms. ``fit`` checks OLS results on a grid of probabilities and raises.
-``Feasible`` never returns an invalid distribution: every result is certified by
-``check_feasibility``, and ``fit`` raises if certification fails.
+Plain least squares (OLS) and Lasso can return coefficients whose density goes
+negative somewhere, which makes the fit an invalid distribution, and this is more
+likely as you add terms. ``fit`` refuses such a fit: every result, whatever the
+method, must pass the exact feasibility certificate, ``check_feasibility``, or
+``fit`` raises (see `Certified Fits`_). ``Feasible`` never returns an invalid
+distribution, so it never raises for this reason.
 
 .. code-block:: python
 
@@ -338,16 +339,80 @@ coefficients, so choosing it costs nothing in fit quality. It takes no
    report = check_feasibility(get_engine(6), res.a_star)  # exact: every mode and both tails
 
 ``check_feasibility`` is exact rather than grid-based, so it cannot miss a region of
-negative density, including one in the far tails beyond the probabilities ``fit``
-checks. Every sign it tests is decided exactly up to floating-point rounding, whatever
-the scale of the coefficients.
+negative density, including one in the far tails beyond the probabilities of
+``DEFAULT_Y``. Every sign it tests is decided exactly up to floating-point rounding,
+whatever the scale of the coefficients.
+
+Certified Fits
+~~~~~~~~~~~~~~
+
+Every metalog that ``fit`` returns is *certified*: it has passed the feasibility
+certificate, the exact check above that its quantile function doesn't decrease
+anywhere in (0, 1), both tails included. This holds for all three fit methods and
+for ``fit_spt_metalog``. A least-squares or Lasso fit that fails the certificate
+isn't returned: ``fit`` raises ``checkify.JaxRuntimeError`` with a message that says
+the model failed the feasibility certificate and names ``MetalogFitMethod.Feasible``
+as the remedy. Fit the same data with ``Feasible``, or with fewer terms:
+
+.. code-block:: python
+
+   import numpy as np
+   from jax.experimental import checkify
+
+   # 200 draws from a Student-t distribution with 2 degrees of freedom
+   heavy = jnp.array(np.random.default_rng(0).standard_t(df=2, size=200))
+   heavy_data = MetalogInputData.from_values(heavy, DEFAULT_Y, precomputed_quantiles=False)
+   ols_params = MetalogParameters(
+       boundedness=MetalogBoundedness.UNBOUNDED,
+       method=MetalogFitMethod.OLS,
+       lower_bound=0.0,
+       upper_bound=0.0,
+       num_terms=12,
+   )
+   try:
+       fit(heavy_data, ols_params)
+   except checkify.JaxRuntimeError as err:
+       print(err)  # The metalog failed the feasibility certificate: ...
+
+   m = fit(heavy_data, ols_params.replace(method=MetalogFitMethod.Feasible))
+
+A metalog is certified at four steps, and only there: a fit, a load (``load`` or
+``loads``), entry into a joint-model fit (``fit_copula``), and an explicit call of
+``assert_certified()``. A metalog made any other way is not certified, even when it
+was made from a certified one: one built from coefficients with ``Metalog(params,
+a)``, one changed with ``replace``, or one rebuilt from its flattened form with
+``jax.tree_util``. Saving doesn't certify either. Evaluating a metalog never runs the
+certificate. ``ppf``, ``pdf``, ``cdf``, ``rvs`` and the other methods run only the
+cheap grid check, which looks at the density at the probabilities of ``DEFAULT_Y``,
+0.001 to 0.999, and can miss a decrease beyond them or between them. ``fit_grid``
+doesn't refuse fits either: it marks each one in ``GridResult.feasible``, by the same
+certificate (see `Grid Search with JAX vmap`_).
+
+``assert_certified()`` certifies any metalog on request. It returns ``None`` when
+the metalog passes, raises ``checkify.JaxRuntimeError`` (with the same message as
+``fit``) when the certificate rejects it, and raises ``NotFittedError`` when it has
+no coefficients. It works under ``jax.jit`` and ``jax.vmap``:
+
+.. code-block:: python
+
+   from metalog_jax.metalog import Metalog
+
+   # Built from the coefficients of the certified fit above, so not certified itself
+   hand_built = Metalog(metalog_params=m.metalog_params, a=m.a)
+   hand_built.assert_certified()  # returns None: it passes
+
+The first certifying step at a number of terms and term order in a process compiles
+the certificate. On an Apple M3 CPU that adds about 0.6 s at 5 terms, 1.5 s at 9
+and 3.2 s at 16 to the first fit or load. Later fits and loads at that number of
+terms and term order reuse the compilation, whatever the data, the number of samples
+or the bounds.
 
 Ordinary Least Squares (OLS)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Closed-form least squares with no regularization. It's the fastest fit method in a
-large grid, where ``fit_grid`` marks the invalid fits; ``fit`` raises if the density
-is negative at any of the probabilities it checks:
+large grid, where ``fit_grid`` marks the invalid fits; ``fit`` raises if the fit
+fails the feasibility certificate (see `Certified Fits`_):
 
 .. code-block:: python
 
@@ -443,8 +508,8 @@ Use JAX's ``vmap`` for efficient hyperparameter search:
 
    extract_metalog(lasso_results, 0).print()
 
-``fit`` checks each fit's density, so under ``vmap`` one infeasible fit raises for
-the whole batch. ``metalog_jax.grid_search.fit_grid`` marks it instead:
+``fit`` certifies each fit, so under ``vmap`` one infeasible fit raises for the
+whole batch. ``metalog_jax.grid_search.fit_grid`` marks it instead:
 ``GridResult.feasible`` says which fits are valid distributions, decided exactly by
 ``check_feasibility``, and has the same shape as ``ks_dist``. An infeasible fit's KS
 distance doesn't compare two distributions, so pass the mask to
@@ -575,6 +640,10 @@ Save and load fitted metalog distributions:
    # Or use string serialization
    json_str = m.dumps()
    loaded = Metalog.loads(json_str)
+
+Loading certifies the model, as a fit does (see `Certified Fits`_): a file that
+holds a metalog the feasibility certificate rejects raises
+``checkify.JaxRuntimeError``, whichever release saved it. Saving doesn't certify.
 
 Load a model with the class that saved it. An ``SPTMetalog``'s JSON stores
 ``alpha`` and no fit method, so ``Metalog.load`` rejects it with a ``ValueError``:

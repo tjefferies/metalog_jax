@@ -528,16 +528,25 @@ class MetalogBase:
         DEFAULT_Y or between its points. The certificate runs first, so a metalog
         it rejects raises its error whatever the grid check finds.
 
-        A fit, a load and a joint-model fit call it on the models they return. A
-        metalog built by hand from coefficients, changed by ``replace`` or
-        rebuilt from its flattened form is not certified until this is called or
-        the metalog passes one of those steps; evaluating it runs the grid check
-        alone.
+        A metalog is certified when it has passed the certificate at one of the
+        certifying steps: a fit (``fit`` with any method, or
+        ``fit_spt_metalog``), a load (``load`` or ``loads``), entry into a
+        joint-model fit (``fit_copula``), or this call. Those steps call it on
+        the models they return. Nothing else certifies: a metalog built by hand
+        from coefficients, changed by ``replace`` or rebuilt from its flattened
+        form is not certified, even when it was made from a certified one, until
+        this is called or the metalog passes another certifying step. Saving
+        doesn't certify either. Evaluating a metalog (``ppf``, ``pdf``, ``cdf``,
+        ``rvs`` and the others) never runs the certificate: it runs the grid
+        check alone, so evaluating an uncertified metalog doesn't certify it.
 
         The method works under ``jax.jit`` and ``jax.vmap`` through
         ``jax.experimental.checkify``, as ``assert_fitted`` does. The first call
-        for a number of terms and a term order compiles the certificate, and
-        later calls reuse it whatever the coefficients and bounds.
+        for a number of terms and a term order in a process compiles the
+        certificate, and every certifying step shares that compilation: on an
+        Apple M3 CPU it adds about 0.6 s at 5 terms, 1.5 s at 9 and 3.2 s at 16
+        to the first fit or load. Later calls reuse it whatever the coefficients,
+        the data, the number of samples and the bounds.
 
         Raises:
             NotFittedError: If the distribution has not been fitted (no coefficients).
@@ -1628,7 +1637,9 @@ class MetalogBase:
         returned, whichever release wrote the text and however the metalog was
         made: saving doesn't certify, so the text can hold a metalog built by
         hand, or a fit an earlier release accepted on the grid check alone.
-        There is no option to load one unchecked.
+        There is no option to load one unchecked. The first load or fit at a
+        number of terms and term order in a process compiles the certificate
+        (see ``assert_certified``).
 
         Args:
             json_string: JSON string containing the serialized distribution.

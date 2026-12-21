@@ -18,6 +18,16 @@ implementation based on the MetalogFitMethod specified in MetalogParameters:
 - MetalogFitMethod.Lasso -> metalog_jax.regression.lasso.fit_lasso
 - MetalogFitMethod.Feasible -> metalog_jax.feasibility.a_star.fit_feasible
 
+Every metalog that fit and fit_spt_metalog return is certified: it has passed the
+feasibility certificate, an exact check that its quantile function doesn't
+decrease anywhere in (0, 1), tails included. A fit that fails it raises
+checkify.JaxRuntimeError instead of returning. A Metalog or SPTMetalog built
+directly from coefficients is not certified: evaluating it runs only the grid
+check on DEFAULT_Y, until MetalogBase.assert_certified is called or it passes
+another certifying step (a load, or entry into a joint-model fit). The first fit
+at a number of terms and term order in a process also compiles the certificate;
+see MetalogBase.assert_certified for what that costs.
+
 See Also:
     metalog_jax.base: Base classes and parameter configurations.
     metalog_jax.regression: Regression implementations for fitting.
@@ -312,6 +322,10 @@ class Metalog(MetalogBase):
     std, skewness, kurtosis). It also provides serialization capabilities for
     saving and loading fitted distributions.
 
+    ``fit`` and ``load`` return a certified Metalog. One built directly from
+    coefficients, as ``Metalog(metalog_params, a)``, is not certified until
+    ``assert_certified()`` is called on it (see MetalogBase.assert_certified).
+
     Attributes:
         metalog_params: Configuration parameters for the standard metalog fit,
             including boundedness type (UNBOUNDED, STRICTLY_LOWER_BOUND,
@@ -586,6 +600,14 @@ def fit(
             >>> m = fit(data, metalog_params)
 
     Note:
+        - The returned metalog stays certified only as it is: one made from it by
+          ``replace``, by building a Metalog from its coefficients or by
+          unflattening it is not certified until ``assert_certified()`` is called
+          on it (see MetalogBase.assert_certified).
+        - The first fit at a number of terms and term order in a process compiles
+          the feasibility certificate: about 0.6 s at 5 terms, 1.5 s at 9 and
+          3.2 s at 16 on an Apple M3 CPU. Later fits at that number of terms and
+          term order reuse it, whatever the data.
         - The regression_hyperparams parameter is only applicable for LASSO method.
           Passing it with OLS or Feasible raises a TypeError.
         - If regression_hyperparams is None, sensible defaults are used for each method.
@@ -823,6 +845,9 @@ def fit_spt_metalog(
             - metalog_params: The input configuration parameters
             - a: Coefficient vector of length 3 containing the fitted metalog
               parameters [a1, a2, a3] that define the quantile function
+
+            It is certified, as ``fit``'s result is: it passes the full
+            feasibility certificate, run by ``assert_certified()``.
 
     Raises:
         AssertionError: If array has fewer than 3 elements, is not rank 1,

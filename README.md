@@ -285,7 +285,7 @@ Start with `MetalogFitMethod.Feasible`. Set `MetalogParameters.method` to one of
 | Method | Use when | Hyperparameters |
 |--------|----------|-----------------|
 | `MetalogFitMethod.Feasible` | **Recommended default.** Always returns a valid distribution: the OLS fit when it is valid, otherwise the closest valid metalog | None |
-| `MetalogFitMethod.OLS` | You need speed: in a large grid, about 6 times faster than `Feasible` at 10 terms, with the invalid fits marked. Closed-form least squares; `fit` raises if the density is negative on its check grid | None |
+| `MetalogFitMethod.OLS` | You need speed: in a large grid, about 6 times faster than `Feasible` at 10 terms, with the invalid fits marked. Closed-form least squares; `fit` raises if the fit fails the feasibility certificate | None |
 | `MetalogFitMethod.Lasso` | Noisy data or many terms; L1 regularization shrinks unneeded coefficients | `LassoParameters` |
 
 ### Always-Feasible Fitting
@@ -302,10 +302,11 @@ and semi-bounded metalogs the fit, like OLS, is least squares on the log- or
 logit-transformed quantiles (the paper's Section 4.10); the back-transform keeps it
 valid.
 
-Plain least squares (`OLS`) can return coefficients whose "density" goes negative
-somewhere, which is more likely as you add terms. `fit` checks OLS results on a grid of
-probabilities and raises. `Feasible` never returns an invalid distribution: every result
-is certified by the exact check below, and `fit` raises if certification fails.
+Plain least squares (`OLS`) and `Lasso` can return coefficients whose "density" goes
+negative somewhere, which is more likely as you add terms. `fit` refuses such a fit:
+every result, whatever the method, must pass the exact feasibility certificate below,
+or `fit` raises (see [Certified Fits](#certified-fits)). `Feasible` never returns an
+invalid distribution, so it never raises for this reason.
 
 ```python
 params = MetalogParameters(
@@ -336,6 +337,60 @@ coefficients.
 When the OLS fit is already valid, `Feasible` returns exactly the OLS coefficients, so
 choosing it costs nothing in fit quality; it only departs from OLS when OLS is invalid.
 It takes no `regression_hyperparams` (passing them raises a `TypeError`).
+
+#### Certified Fits
+
+Every metalog that `fit` and `fit_spt_metalog` return is *certified*: it has passed
+`check_feasibility`, so its quantile function doesn't decrease anywhere in (0, 1),
+tails included. A least-squares or Lasso fit that fails is not returned: `fit` raises
+`checkify.JaxRuntimeError`, whose message says the model failed the feasibility
+certificate and names `MetalogFitMethod.Feasible` as the remedy.
+
+```python
+import numpy as np
+from jax.experimental import checkify
+
+# 200 draws from a Student-t distribution with 2 degrees of freedom
+heavy = jnp.array(np.random.default_rng(0).standard_t(df=2, size=200))
+heavy_data = MetalogInputData.from_values(heavy, DEFAULT_Y, precomputed_quantiles=False)
+ols_params = MetalogParameters(
+    boundedness=MetalogBoundedness.UNBOUNDED,
+    method=MetalogFitMethod.OLS,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    num_terms=12,
+)
+try:
+    fit(heavy_data, ols_params)
+except checkify.JaxRuntimeError as err:
+    print(err)  # The metalog failed the feasibility certificate: ...
+
+metalog = fit(heavy_data, ols_params.replace(method=MetalogFitMethod.Feasible))
+```
+
+A metalog is certified at four steps, and only there: a fit, a load (`load` or
+`loads`), entry into a joint-model fit (`fit_copula`), and a call of
+`assert_certified()`. One made any other way is not certified, even when it came from
+a certified one: built from coefficients with `Metalog(params, a)`, changed with
+`replace`, or rebuilt from its flattened form. Saving doesn't certify. Evaluation
+(`ppf`, `pdf`, `cdf`, `rvs` and the rest) never runs the certificate; it runs only a
+cheap check of the density at the `DEFAULT_Y` probabilities, 0.001 to 0.999, which can
+miss a decrease in the tails. `fit_grid` marks each fit in `GridResult.feasible` by the
+same certificate instead of raising.
+
+Call `assert_certified()` to certify any metalog: it returns `None` when the metalog
+passes, raises `checkify.JaxRuntimeError` when the certificate rejects it, and works
+under `jax.jit` and `jax.vmap`.
+
+```python
+hand_built = Metalog(metalog_params=metalog.metalog_params, a=metalog.a)
+hand_built.assert_certified()  # returns None: it passes
+```
+
+The first fit or load at a number of terms and term order in a process compiles the
+certificate: about 0.6 s at 5 terms, 1.5 s at 9 and 3.2 s at 16 on an Apple M3 CPU.
+Later fits and loads at that number of terms and term order reuse it, whatever the
+data, the number of samples or the bounds.
 
 #### Fitting Many Datasets with `Feasible`
 
@@ -530,7 +585,7 @@ metalog = fit(data, params, regression_hyperparams=lasso_params)
 
 ### SPT Metalog (3-Term Analytical Fitting)
 
-For rapid approximation with minimal data, use the Symmetric Percentile Triplet method. SPT metalog computes coefficients analytically from just three quantiles and **validates feasibility upfront** - ensuring the resulting distribution has a valid (non-negative) PDF before returning. This fail-fast behavior prevents downstream errors from infeasible fits.
+For rapid approximation with minimal data, use the Symmetric Percentile Triplet method. SPT metalog computes coefficients analytically from just three quantiles and **validates feasibility upfront** - ensuring the resulting distribution has a valid (non-negative) PDF before returning - and certifies the result, as `fit` does (see [Certified Fits](#certified-fits)). This fail-fast behavior prevents downstream errors from infeasible fits.
 
 ```python
 import jax.numpy as jnp
@@ -854,6 +909,10 @@ json_str = metalog.dumps()
 loaded2 = Metalog.loads(json_str)
 assert metalog == loaded == loaded2
 ```
+
+Loading certifies the model, as a fit does (see [Certified Fits](#certified-fits)): a file
+holding a metalog the feasibility certificate rejects raises `checkify.JaxRuntimeError`,
+whichever release saved it. Saving doesn't certify.
 
 Load a model with the class that saved it. An `SPTMetalog`'s JSON stores `alpha` and no fit method, so `Metalog.load` rejects it with a `ValueError`:
 

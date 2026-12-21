@@ -13,6 +13,7 @@ def _():
 
     import jax.numpy as jnp
     import numpy as np
+    from jax.experimental import checkify
     from scipy.stats import t
 
     from metalog_jax.base import (
@@ -23,6 +24,7 @@ def _():
         MetalogPlotOptions,
         MetalogRandomVariableParameters,
     )
+    from metalog_jax.grid_search import extract_metalog, fit_grid
     from metalog_jax.metalog import (
         Metalog,
         fit,
@@ -45,7 +47,10 @@ def _():
         MetalogPlotOptions,
         MetalogRandomVariableParameters,
         Path,
+        checkify,
+        extract_metalog,
         fit,
+        fit_grid,
         jnp,
         np,
         t,
@@ -136,6 +141,81 @@ def _(data_1, fit, metalog_params):
 @app.cell
 def _(fit):
     print(fit.__doc__)
+    return
+
+
+@app.cell
+def _(
+    DEFAULT_Y,
+    MetalogBoundedness,
+    MetalogFitMethod,
+    MetalogInputData,
+    MetalogParameters,
+    checkify,
+    fit,
+    jnp,
+    np,
+):
+    # every fit is certified: fit returns a metalog only if its quantile function
+    # never decreases in (0, 1), tails included, and raises otherwise. A 12-term
+    # least-squares fit of 200 heavy-tailed draws (Student-t, 2 degrees of
+    # freedom) decreases in a tail, so fit refuses it
+    heavy = jnp.array(np.random.default_rng(0).standard_t(df=2, size=200))
+    heavy_data = MetalogInputData.from_values(
+        x=heavy, y=DEFAULT_Y, precomputed_quantiles=False
+    )
+    heavy_params = MetalogParameters(
+        boundedness=MetalogBoundedness.UNBOUNDED,
+        lower_bound=0,
+        upper_bound=1,
+        method=MetalogFitMethod.OLS,
+        num_terms=12,
+    )
+    try:
+        fit(heavy_data, heavy_params)
+    except checkify.JaxRuntimeError as _err:
+        print(_err)
+    return heavy_data, heavy_params
+
+
+@app.cell
+def _(MetalogFitMethod, fit, heavy_data, heavy_params, jnp):
+    # the Feasible method fits the same data with the closest valid metalog
+    feasible_metalog = fit(
+        heavy_data, heavy_params.replace(method=MetalogFitMethod.Feasible)
+    )
+    feasible_metalog.ppf(jnp.array([0.05, 0.5, 0.95]))
+    return
+
+
+@app.cell
+def _(checkify, extract_metalog, fit_grid, heavy_data, heavy_params):
+    # fit_grid marks each fit instead of refusing it. Evaluation runs only the grid
+    # check, the density at DEFAULT_Y (0.001 to 0.999), which the refused fit
+    # passes. A metalog taken out of a grid, built from coefficients or changed
+    # with replace is not certified until assert_certified() is called on it
+    heavy_grid = fit_grid(heavy_data.x, heavy_data.y, heavy_params)
+    print("feasible:", bool(heavy_grid.feasible))
+    uncertified = extract_metalog(heavy_grid)
+    uncertified.assert_fitted()  # the grid check passes
+    try:
+        uncertified.assert_certified()
+    except checkify.JaxRuntimeError as _err:
+        print(_err)
+    return
+
+
+@app.cell
+def _(Metalog, metalog, metalog_params):
+    # assert_certified() returns None for a valid metalog, such as one built by
+    # hand from the coefficients of the 5-term fit above
+    print(Metalog(metalog_params=metalog_params, a=metalog.a).assert_certified())
+    return
+
+
+@app.cell
+def _(Metalog):
+    print(Metalog.assert_certified.__doc__)
     return
 
 
