@@ -711,7 +711,7 @@ class UnchangedInputsTest(RobustnessTestCase):
         inputs = MetalogInputData.from_values(
             arrays["samples"], arrays["probabilities"], precomputed_quantiles=False
         )
-        m = strategies.fit_certified_in_order(inputs, params)
+        m = strategies.fit_certified(inputs, params)
         saved = m.dumps()
         metalog_outputs(m, arrays["values"], arrays["levels"])
 
@@ -769,9 +769,7 @@ class RepeatabilityTest(RobustnessTestCase):
         data, params = inputs
         params = params.replace(term_order=term_order)
 
-        first, second = (
-            strategies.fit_certified_in_order(data, params) for _ in range(2)
-        )
+        first, second = (strategies.fit_certified(data, params) for _ in range(2))
         values = np.asarray(first.ppf(jnp.asarray(QUERY_LEVELS)))
 
         self.assertEqual(first.dumps(), second.dumps())

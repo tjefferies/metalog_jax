@@ -271,13 +271,24 @@ def is_certified(a, order=DEFAULT_TERM_ORDER):
 
 
 def fit_certified(data, params):
-    """Fit, replacing an OLS or Lasso fit that isn't certified feasible by Feasible."""
+    """Fit, replacing an OLS or Lasso fit that isn't certified feasible by Feasible.
+
+    The certificate reads the coefficients in the model's own term order, so a
+    fit in either order is judged by the function it is.
+
+    Args:
+        data: The fit's MetalogInputData.
+        params: The fit's MetalogParameters.
+
+    Returns:
+        Metalog: The fitted model, one the certificate accepts.
+    """
     if params.method != MetalogFitMethod.Feasible:
         try:
             m = fit(data, params)
         except checkify.JaxRuntimeError:  # infeasible on DEFAULT_Y or rank deficient
             m = None
-        if m is not None and is_certified(m.a):
+        if m is not None and is_certified(m.a, m.term_order):
             return m
         params = params.replace(method=MetalogFitMethod.Feasible)
     return fit(data, params)
@@ -2179,31 +2190,6 @@ def fit_copula_submodel(model, data, columns):
     )
 
 
-def fit_certified_in_order(data, params):
-    """Fit as fit_certified() does, reading the coefficients in their term order.
-
-    An OLS or Lasso fit that raises, or returns a model the certificate rejects
-    in params.term_order, is refitted by Feasible. Whether or not the fit itself
-    certifies, the model returned is one the certificate accepts.
-
-    Args:
-        data: The fit's MetalogInputData.
-        params: The fit's MetalogParameters.
-
-    Returns:
-        Metalog: The fitted model.
-    """
-    if params.method != MetalogFitMethod.Feasible:
-        try:
-            m = fit(data, params)
-        except checkify.JaxRuntimeError:
-            m = None
-        if m is not None and is_certified(m.a, params.term_order):
-            return m
-        params = params.replace(method=MetalogFitMethod.Feasible)
-    return fit(data, params)
-
-
 @st.composite
 def ordered_fitted_metalogs(draw, boundedness=None, term_counts=NUM_TERMS):
     """A fitted Metalog of a drawn boundedness, fit method and term order.
@@ -2217,8 +2203,8 @@ def ordered_fitted_metalogs(draw, boundedness=None, term_counts=NUM_TERMS):
         term_counts: The term counts to draw from.
 
     Returns:
-        Metalog: The model fit_certified_in_order() fits.
+        Metalog: The model fit_certified() fits.
     """
     data, params = draw(fit_inputs(boundedness, term_counts=term_counts))
     params = params.replace(term_order=draw(st.sampled_from(TERM_ORDERS)))
-    return fit_certified_in_order(data, params)
+    return fit_certified(data, params)
