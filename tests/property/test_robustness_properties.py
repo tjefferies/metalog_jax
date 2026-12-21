@@ -29,8 +29,8 @@ and term order, which FR-047a does not ask them to vary:
   flatten and unflatten of the pytree (FR-043).
 - P-X6: a fit, a conditioning or an evaluation made twice gives identical
   results, a point alone gives the same bits as that point in a batch, and the
-  feasibility certificate gives a coefficient vector alone the report it gives
-  each row of a batch under jax.vmap (FR-045).
+  feasibility certificate and the highest mode give a coefficient vector alone
+  what they give each row of a batch under jax.vmap (FR-045).
 - P-X7: four threads evaluating and sampling one model at once give the
   results one thread gives, bit for bit (FR-045).
 - P-X8: two new processes with different hash seeds give identical results
@@ -87,7 +87,12 @@ from metalog_jax.base import (
 from metalog_jax.copula.base import ConditionalMetalogCopula, MetalogCopula
 from metalog_jax.copula.enums import ConditionMode, CopulaFamily
 from metalog_jax.copula.fit import fit_copula
-from metalog_jax.feasibility import TermOrder, check_feasibility, get_engine
+from metalog_jax.feasibility import (
+    TermOrder,
+    check_feasibility,
+    get_engine,
+    highest_mode,
+)
 from metalog_jax.metalog import Metalog, SPTMetalog, fit, fit_spt_metalog
 from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
 from tests.feasibility.test_batch_invariance import REPRO, REPRO_ENGINE
@@ -149,7 +154,7 @@ QUERY_COORDINATES: Final = st.one_of(
 # The batch size P-X6 certifies a vector in. In a batch of seven jax.vmap turns
 # the certificate's products into matrix products that add in another order, and
 # the pinned vector's report differed there as it did in a batch of one; one
-# size keeps the compilations to two per term count and order (FR-050)
+# size keeps the compilations to two per function, term count and order (FR-050)
 CERTIFICATE_BATCH_SIZE: Final = 7
 # Threads of P-X7, and the hash seeds of P-X8's two processes
 NUM_THREADS: Final = 4
@@ -861,11 +866,14 @@ class RepeatabilityTest(RobustnessTestCase):
         order=st.sampled_from(strategies.TERM_ORDERS),
     )
     @example(a=np.array(REPRO), order=REPRO_ENGINE[1])
-    def test_certificate_reads_the_same_alone_and_in_a_batch(self, a, order):
-        """check_feasibility's whole report for a vector alone is its row in a batch."""
+    def test_certificate_and_mode_read_the_same_alone_and_in_a_batch(self, a, order):
+        """check_feasibility's report and highest_mode alone are their batch rows."""
         engine = get_engine(len(a), order)
         self.assert_alone_equals_every_row(
             lambda row: check_feasibility(engine, row), a, "check_feasibility"
+        )
+        self.assert_alone_equals_every_row(
+            lambda row: highest_mode(engine, row), a, "highest_mode"
         )
 
 
