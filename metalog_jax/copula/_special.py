@@ -86,6 +86,7 @@ import chex
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.custom_derivatives import SymbolicZero
 from jax.scipy.special import erfc, log_ndtr, ndtr, ndtri
 from jax.scipy.stats import norm
 
@@ -1730,8 +1731,115 @@ def t_ppf_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
         Abramowitz, M., & Stegun, I. A. (Eds.). (1964). Handbook of
         Mathematical Functions, 26.7.1. National Bureau of Standards.
     """
-    (quantile,) = _map_tiles(_t_ppf_logit_tile, _t_arguments(df, logit), (1.0, -1.0))
+    return _t_quantile_at_logit(*_t_arguments(df, logit))
+
+
+def _t_log_density(df: chex.Array, t: chex.Array) -> chex.Array:
+    """Returns the Student-t log density, smooth in t and df.
+
+    log f(t) = log Gamma((df + 1) / 2) - log Gamma(df / 2) - log(df pi) / 2
+    - (df + 1) / 2 log(1 + t^2 / df). Below |t| = sqrt(df) the last log is
+    log1p(t^2 / df), with t^2 formed from t, not |t|, so its derivatives at
+    t = 0 are right; above it, 2 log|t| - log df + log1p(df / t^2), so t^2
+    never overflows. Each branch sees only arguments where it is finite, so
+    neither mode of differentiation meets a NaN from the branch not taken.
+
+    Args:
+        df: Degrees of freedom.
+        t: Points.
+
+    Returns:
+        log f(t), elementwise.
+    """
+    near = t * t <= df
+    inner = jnp.where(near, t, 0.0)
+    outer = jnp.abs(jnp.where(near, df, t))
+    log_ratio = jnp.where(
+        near,
+        jnp.log1p(inner * inner * (1.0 / df)),
+        2.0 * jnp.log(outer) - jnp.log(df) + jnp.log1p(df / outer / outer),
+    )
+    return (
+        lax.lgamma(0.5 * (df + 1.0))
+        - lax.lgamma(0.5 * df)
+        - 0.5 * jnp.log(df * math.pi)
+        - 0.5 * (df + 1.0) * log_ratio
+    )
+
+
+@jax.custom_jvp
+def _t_quantile_at_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
+    """Solves for the Student-t quantile at a logit; ``t_ppf_logit``'s kernel.
+
+    The solve is a bracketed iteration that ends at the median by a branch,
+    so JAX's derivative of it is wrong at and next to logit 0: 0 at 0 and
+    NaN next to it. This function has a derivative rule of its own,
+    ``_t_quantile_at_logit_jvp``. ``t_ppf_logit`` reads this function from the
+    module each time it is traced, and ``_t_quantile_at_logit.fun`` is the
+    solve without the rule, so a test can remove the rule.
+
+    Args:
+        df: Degrees of freedom, float64.
+        logit: Logits of the probabilities, float64.
+
+    Returns:
+        The quantiles, of the broadcast shape of the arguments.
+    """
+    (quantile,) = _map_tiles(_t_ppf_logit_tile, (df, logit), (1.0, -1.0))
     return quantile
+
+
+def _t_quantile_at_logit_jvp(
+    primals: tuple[chex.Array, chex.Array],
+    tangents: tuple[chex.Array | SymbolicZero, chex.Array | SymbolicZero],
+) -> tuple[chex.Array, chex.Array]:
+    """Differentiates the t quantile at a logit by the implicit function theorem.
+
+    The quantile q solves F(q; df) = p with p = sigmoid(logit). In the logit,
+    dq/dlogit = p (1 - p) / f(q), taken as exp(log p + log(1 - p) - log f(q))
+    so it keeps its precision in both tails. In df, with s(df) = F(-|q|; df)
+    the small side ``_t_small_side`` evaluates, dq/ddf = sign(q) ds/ddf / f(q),
+    which is 0 at the median, where F(0; df) = 1/2 for every df. ds/ddf is
+    JAX's forward derivative of the incomplete beta function's loops, so
+    reverse mode in df raises JAX's loop error rather than returning a number
+    (FR-010a). A tangent that is symbolically 0 adds no term, so a df that
+    isn't differentiated costs nothing and leaves reverse mode in the logit
+    free of loops. Both slopes are smooth functions of q, df and the logit,
+    and q comes from ``_t_quantile_at_logit`` itself, so JAX differentiates
+    the rule again for a second derivative.
+
+    Args:
+        primals: df and the logits.
+        tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
+
+    Returns:
+        tuple[chex.Array, chex.Array]: The quantiles and their tangents.
+    """
+    df, logit = primals
+    df_dot, logit_dot = tangents
+    quantile = _t_quantile_at_logit(df, logit)
+    log_density = _t_log_density(df, quantile)
+    terms = []
+    if not isinstance(logit_dot, SymbolicZero):
+        in_logit = jnp.exp(
+            jax.nn.log_sigmoid(logit) + jax.nn.log_sigmoid(-logit) - log_density
+        )
+        terms.append(in_logit * logit_dot)
+    if not isinstance(df_dot, SymbolicZero):
+        # The small side is read off the median, where its own derivative in df
+        # is finite; sign(q) makes the term 0 at the median
+        off_median = jnp.where(quantile == 0.0, 1.0, quantile)
+        _, small_dot = jax.jvp(
+            lambda n: _t_small_side(n, off_median),
+            (jnp.broadcast_to(df, quantile.shape),),
+            (jnp.broadcast_to(df_dot, quantile.shape),),
+        )
+        terms.append(jnp.sign(quantile) * small_dot * jnp.exp(-log_density))
+    tangent = sum(terms[1:], terms[0]) if terms else jnp.zeros_like(quantile)
+    return quantile, jnp.broadcast_to(tangent, quantile.shape)
+
+
+_t_quantile_at_logit.defjvp(_t_quantile_at_logit_jvp, symbolic_zeros=True)
 
 
 class _Lattice(NamedTuple):

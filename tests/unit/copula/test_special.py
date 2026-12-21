@@ -1090,6 +1090,110 @@ class StudentTTest(parameterized.TestCase):
                 )
 
 
+# The quantile's derivatives at a logit: degrees of freedom below 1, moderate and
+# large, at the median, next to it on both sides, and into both tails. Before
+# its derivative rule the derivative in the logit was 0 at the median and NaN
+# next to it.
+_T_DERIVATIVE_DF = (0.7, 5.0, 40.0)
+_T_DERIVATIVE_LOGITS = (0.0, 1e-12, -1e-12, 1e-9, -1e-9, 1e-6, 0.5, -3.0, 30.0)
+# The derivative in the logit is p (1 - p) / f(q), with f the t density from
+# scipy at the quantile the function returns: the two agree to rounding, a few
+# ulps of each log, so 1e-12 leaves room and fails a derivative that is wrong.
+_T_SLOPE_RTOL = 1e-12
+# SC-006's first- and second-order tolerances, |a - f| <= rtol max(|a|, |f|) +
+# atol, against five-point central differences whose step is _T_STEP of the
+# variable's size (at least 1): their truncation error is of order step**4 and
+# their rounding about 1e-16 / step, both far below the tolerance.
+_T_FIRST_ORDER = (1e-5, 1e-8)
+_T_SECOND_ORDER = (1e-4, 1e-6)
+_T_STEP = 1e-4
+
+
+def _five_point(function, x, step):
+    """The five-point central difference of a scalar function at x."""
+    near = function(x + step) - function(x - step)
+    far = function(x + 2 * step) - function(x - 2 * step)
+    return (8 * near - far) / (12 * step)
+
+
+def _assert_matches(automatic, expected, tolerance):
+    """Assert |a - f| <= rtol max(|a|, |f|) + atol; a NaN on either side fails."""
+    rtol, atol = tolerance
+    gap = abs(automatic - expected)
+    if not gap <= rtol * max(abs(automatic), abs(expected)) + atol:
+        raise AssertionError(f"automatic {automatic} doesn't match {expected}")
+
+
+class StudentTQuantileDerivativeTest(parameterized.TestCase):
+    """Tests the derivatives of the Student-t quantile at a logit."""
+
+    @parameterized.parameters(*_T_DERIVATIVE_DF)
+    def test_derivative_in_the_logit_is_p_times_one_minus_p_over_the_density(self, df):
+        """dq/dlogit = p (1 - p) / f(q), in both modes, the median included.
+
+        Args:
+            df: Degrees of freedom.
+        """
+        for logit in _T_DERIVATIVE_LOGITS:
+            q = float(t_ppf_logit(df, logit))
+            expected = special.expit(logit) * special.expit(-logit) / stats.t.pdf(q, df)
+            forward = jax.jvp(lambda x: t_ppf_logit(df, x), (logit,), (1.0,))[1]
+            reverse = jax.grad(lambda x: t_ppf_logit(df, x))(logit)
+
+            with self.subTest(logit=logit):
+                np.testing.assert_allclose(forward, expected, rtol=_T_SLOPE_RTOL)
+                np.testing.assert_allclose(reverse, expected, rtol=_T_SLOPE_RTOL)
+
+    @parameterized.parameters(*_T_DERIVATIVE_DF)
+    def test_second_derivative_in_the_logit_matches_differences(self, df):
+        """The second derivative in the logit matches differences of the first.
+
+        Args:
+            df: Degrees of freedom.
+        """
+        slope = jax.grad(lambda x: t_ppf_logit(df, x))
+        for logit in _T_DERIVATIVE_LOGITS:
+            step = _T_STEP * max(1.0, abs(logit))
+            automatic = float(jax.jvp(slope, (logit,), (1.0,))[1])
+
+            with self.subTest(logit=logit):
+                _assert_matches(
+                    automatic, _five_point(slope, logit, step), _T_SECOND_ORDER
+                )
+
+    @parameterized.parameters(*_T_DERIVATIVE_DF)
+    def test_forward_derivative_in_df_matches_differences(self, df):
+        """The forward derivative in df matches differences, and is 0 at the median.
+
+        Args:
+            df: Degrees of freedom.
+        """
+        for logit in _T_DERIVATIVE_LOGITS:
+
+            def in_df(n, logit=logit):
+                return t_ppf_logit(n, logit)
+
+            automatic = float(jax.jvp(in_df, (df,), (1.0,))[1])
+
+            with self.subTest(logit=logit):
+                _assert_matches(
+                    automatic, _five_point(in_df, df, _T_STEP * df), _T_FIRST_ORDER
+                )
+                if logit == 0.0:
+                    self.assertEqual(automatic, 0.0)
+
+    def test_reverse_derivative_in_df_raises_the_loop_error(self):
+        """Reverse mode in df raises JAX's loop error rather than a number.
+
+        The derivative in df runs through the incomplete beta function's loops,
+        which JAX can't reverse; a wrong number is what FR-010a forbids.
+        """
+        with self.assertRaisesRegex(
+            ValueError, "Reverse-mode differentiation does not work"
+        ):
+            jax.grad(lambda n: t_ppf_logit(n, 0.5))(5.0)
+
+
 # The multivariate t CDF's target is an absolute error of at most 1e-4 for 2 to
 # 20 dimensions, correlations up to 0.95 in size and 2 to 50 degrees of freedom.
 # The same number bounds the error estimate the function returns. Against
