@@ -178,7 +178,9 @@ def _stirling_correction(z: chex.Array) -> chex.Array:
     delta(z) = log Gamma(z) - ((z - 1/2) log z - z + log(2 pi) / 2). From
     ``_StirlingSeries.MIN_ARGUMENT`` up it is summed as the Stirling series, so
     it never subtracts two values near log Gamma(z); below that it is taken from
-    ``lgamma``, whose values are small there.
+    ``lgamma``, whose values are small there. Each side's argument is chosen by
+    the same comparison as the result: ``jnp.maximum`` and ``jnp.minimum``
+    would halve the derivative at the threshold, where their arguments tie.
 
     Args:
         z: Positive arguments.
@@ -187,14 +189,15 @@ def _stirling_correction(z: chex.Array) -> chex.Array:
         delta(z), elementwise.
     """
     threshold = _StirlingSeries.MIN_ARGUMENT.value
-    large = jnp.maximum(z, threshold)
+    use_series = z >= threshold
+    large = jnp.where(use_series, z, threshold)
     inverse_square = 1.0 / (large * large)
     series = jnp.zeros_like(large)
     for coefficient in reversed(_STIRLING_COEFFICIENTS):
         series = series * inverse_square + coefficient
-    small = jnp.minimum(z, threshold)
+    small = jnp.where(use_series, threshold, z)
     leading = (small - 0.5) * jnp.log(small) - small + _HALF_LOG_TWO_PI
-    return jnp.where(z >= threshold, series / large, lax.lgamma(small) - leading)
+    return jnp.where(use_series, series / large, lax.lgamma(small) - leading)
 
 
 def _log_pair(x: chex.Array, y: chex.Array) -> tuple[chex.Array, chex.Array]:

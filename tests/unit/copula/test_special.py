@@ -70,7 +70,7 @@ from metalog_jax.copula._special import (
     t_ppf,
     t_ppf_logit,
 )
-from metalog_jax.copula.enums import _Blocks, _MvtCdf
+from metalog_jax.copula.enums import _Blocks, _MvtCdf, _StirlingSeries
 from tests.unit.copula import reference
 
 # betaincinv and gammaincinv share an accuracy target: a relative error of about
@@ -1122,6 +1122,33 @@ def _assert_matches(automatic, expected, tolerance):
     gap = abs(automatic - expected)
     if not gap <= rtol * max(abs(automatic), abs(expected)) + atol:
         raise AssertionError(f"automatic {automatic} doesn't match {expected}")
+
+
+# The Stirling correction's derivative is digamma(z) - log z + 1 / (2 z), which
+# scipy's digamma gives to about 1e-16, so to about 1e-13 of its size, 8e-4 at
+# the argument where the correction switches from lgamma to its series.
+_STIRLING_SLOPE_RTOL = 1e-11
+_STIRLING_SWITCH = _StirlingSeries.MIN_ARGUMENT.value
+
+
+class StirlingCorrectionDerivativeTest(parameterized.TestCase):
+    """Tests the derivatives of the Stirling correction about its switch point."""
+
+    @parameterized.parameters(
+        _STIRLING_SWITCH - 1e-3, _STIRLING_SWITCH, _STIRLING_SWITCH + 1e-3
+    )
+    def test_derivative_is_exact_in_both_modes(self, z):
+        """The derivative is digamma(z) - log z + 1 / (2 z), at the switch too.
+
+        Args:
+            z: The argument.
+        """
+        expected = special.digamma(z) - np.log(z) + 0.5 / z
+        forward = jax.jvp(_special._stirling_correction, (z,), (1.0,))[1]
+        reverse = jax.grad(_special._stirling_correction)(z)
+
+        np.testing.assert_allclose(forward, expected, rtol=_STIRLING_SLOPE_RTOL)
+        np.testing.assert_allclose(reverse, expected, rtol=_STIRLING_SLOPE_RTOL)
 
 
 class StudentTQuantileDerivativeTest(parameterized.TestCase):
