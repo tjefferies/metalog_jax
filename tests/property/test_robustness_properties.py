@@ -9,11 +9,14 @@ scenario, over the same dimensions and types. The others hold one dimension
 and term order, which FR-047a does not ask them to vary:
 
 - P-X1: evaluating a joint model's or a scenario's log density, density and
-  cumulative probability, and a metalog's cumulative probability and survival
-  function, never raises for any float query: not-a-number, the infinities, the
-  largest finite number and the subnormal numbers included. Every cumulative
-  probability that reads no not-a-number coordinate lies in [0, 1] (FR-040).
-  What a not-a-number coordinate gives is P-X2's to state.
+  cumulative probability, and a metalog's cumulative probability, survival
+  function and density at a value, never raises for any float query:
+  not-a-number, the infinities, the largest finite number and the subnormal
+  numbers included. Every cumulative probability that reads no not-a-number
+  coordinate lies in [0, 1] (FR-040). What a not-a-number coordinate gives is
+  P-X2's to state. A metalog's pdf and logpdf take a probability in (0, 1) and
+  raise outside it, and FR-040 states no rule for a probability query, so they
+  aren't P-X1's.
 - P-X2: a joint model's or a scenario's log density, density or cumulative
   probability is NaN exactly when a coordinate it reads is NaN, and every
   other cumulative probability lies in [0, 1] (FR-040). A joint result reads
@@ -826,10 +829,15 @@ class SpecialFloatQueryTest(RobustnessTestCase):
 
     @given(m=fixed_marginals(), data=st.data())
     def test_metalog_queries_never_raise(self, m, data):
-        """A metalog's cdf and sf accept any float and lie in [0, 1]."""
+        """A metalog's cdf, sf and d accept any float; cdf and sf lie in [0, 1].
+
+        Far in a tail the density underflows, and d returns it rather than
+        raising (FR-040).
+        """
         q = data.draw(queries(np.asarray(m.ppf(jnp.asarray(QUERY_LEVELS)))))
 
         cdf, sf = m.cdf(jnp.asarray(q)), m.sf(jnp.asarray(q))
+        m.d(jnp.asarray(q))
 
         self.assert_probabilities(cdf, np.isnan(q), "cdf")
         self.assert_probabilities(sf, np.isnan(q), "sf")
