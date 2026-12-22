@@ -1069,12 +1069,16 @@ def _kernel_with_jacobian_jvp(
     evaluated again inside the rule for the Jacobians, so a second derivative
     differentiates the rule's forward passes, again in forward mode.
 
-    The tangents of the model's other leaves (a copula's ranks, correlation or
-    degrees of freedom, a scenario's other cached leaves) are a plain
-    forward-mode term: right in forward mode; in reverse mode JAX transposes it
-    where the kernel reads the leaf without a loop, and raises its own error
-    for a loop where it doesn't, rather than returning a silent 0. A tangent
-    that is symbolically 0 adds no term.
+    The tangents of the model's other leaves make one more term, in forward
+    mode (``_leaf_term``), which is right for every leaf. Reverse mode depends
+    on which leaves move. If any is a copula parameter (the ranks, the
+    correlation, the degrees of freedom or what is cached from them, in a
+    joint model or in a scenario's parent), the whole term is forward-only:
+    reverse mode raises JAX's ``ValueError`` for a loop. If only a scenario's
+    own cached leaves move, as they do with the marginal coefficients and the
+    conditions, the term is a plain ``jax.jvp``, which reverse mode transposes,
+    unless the kernel reads a moving leaf through a loop, where JAX raises the
+    same error. A tangent that is symbolically 0 adds no term.
 
     Args:
         kernel: The kernel, called as kernel(model, t).
