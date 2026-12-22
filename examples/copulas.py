@@ -559,6 +559,82 @@ def _(ConditionMode, jax_draws, jnp, share_q90, t_model):
 def _(mo):
     mo.md(r"""
     ---
+    ## Derivatives
+
+    `logpdf`, `pdf` and `cdf`, of a model and of a scenario, can be differentiated
+    with JAX in the values and in the marginals' coefficients, once or twice. The
+    docstrings of `MetalogCopula` and `ConditionalMetalogCopula` state the whole
+    contract: what holds at the edges of the support, what isn't promised, and what
+    a derivative costs.
+
+    One function is different: the Student-t model's joint `cdf` has forward mode
+    only. Use `jax.jacfwd` there. `jax.grad` raises an error.
+
+    With one variable left free, the derivative of its conditional CDF is the
+    scenario's density. Here a model of cost and share alone, fitted to the first 200
+    rows, is conditioned on a cost of 25 million.
+    """)
+    return
+
+
+@app.cell
+def _(
+    ConditionMode,
+    cost_params,
+    data,
+    fit_copula,
+    jax,
+    jnp,
+    share_params,
+    variable_ids,
+):
+    pair_model = fit_copula(
+        data[:200, :2], [cost_params, share_params], variable_ids[:2]
+    )
+    pair_point = jnp.array([25.0, 0.4])
+
+    def given_cost(model):
+        """The scenario where cost is 25 and share is free."""
+        return model.condition(
+            modes=[ConditionMode.EQUAL, ConditionMode.FREE],
+            lower=[25.0, -jnp.inf],
+            upper=[jnp.inf, jnp.inf],
+        )
+
+    _scenario = given_cost(pair_model)
+    _slope = jax.grad(lambda point: _scenario.cdf(point)[1])(pair_point)
+    print(f"d P(share <= 0.4 | cost = 25) / d share: {_slope[1]:.6f}")
+    print(f"Conditional density of share at 0.4:     {_scenario.pdf(pair_point):.6f}")
+    return given_cost, pair_model, pair_point
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    To differentiate in a marginal's coefficients, build the model and its scenario
+    from them inside the function. A scenario stores what `condition` computed, so
+    the condition has to be computed again for the derivative to include it. Here is
+    how the same probability moves with each coefficient of the cost marginal.
+    """)
+    return
+
+
+@app.cell
+def _(given_cost, jax, pair_model, pair_point):
+    def share_probability(cost_coefficients):
+        """P(share <= 0.4 | cost = 25), from the cost marginal's coefficients."""
+        cost, share = pair_model.marginals
+        moved = pair_model.replace(marginals=(cost.replace(a=cost_coefficients), share))
+        return given_cost(moved).cdf(pair_point)[1]
+
+    print(jax.grad(share_probability)(pair_model.marginals[0].a))
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ---
     ## Saving and loading
 
     `dumps` writes a model or a scenario to a JSON string, and `loads` reads it
@@ -999,6 +1075,8 @@ def _(mo):
       stream of its ID. `logpdf`, `pdf`, `cdf` and the `copula_*` methods evaluate
       the model.
     - `condition` returns a scenario with `rvs`, `ppf`, `cdf` and `logpdf`.
+    - `logpdf`, `pdf` and `cdf` can be differentiated in the values and in the
+      marginals' coefficients, for a model and for a scenario.
     - `dumps`/`loads` and `save`/`load` round-trip models and scenarios exactly,
       without the data.
     - A $(B, n, d)$ array fits $B$ datasets in one call.

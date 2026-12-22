@@ -2285,6 +2285,41 @@ class MetalogCopula:
     "Identical" is bit for bit, on one backend, platform and set of library
     versions.
 
+    Derivatives. ``logpdf``, ``pdf`` and ``cdf`` can be differentiated in the
+    values and in each marginal's coefficients ``a``, with ``jax.grad``,
+    ``jax.jacfwd``, ``jax.jacrev`` and ``jax.hessian``:
+
+    - Orders: first and second, the mixed second derivatives included, in the
+      compositions of modes that ``MetalogBase.cdf`` lists. Higher orders
+      aren't promised.
+    - Modes: forward and reverse, with one exception: the Student-t joint
+      ``cdf`` has forward mode only (see ``StudentTMetalogCopula.cdf``).
+    - Where: at every coefficient vector ``MetalogBase.cdf`` allows for each
+      marginal, fitted or not; under ``jax.jit``; for a batch of points; and
+      for a batch of models under ``jax.vmap``. Under ``jax.jit`` a derivative
+      in the coefficients needs ``checkify.checkify``, as every call on a
+      traced model does (see the module docstring).
+    - Where a value is outside its marginal's support, exactly on a bound or
+      infinite, ``cdf`` is constant in it, and its derivatives in that value
+      and in that marginal's coefficients are 0. On a bound this is the
+      derivative from outside the support. The derivative of ``logpdf`` or
+      ``pdf`` at such a point isn't promised, but asking for it doesn't raise.
+    - At a point with a NaN value every derivative is NaN, those in the other
+      values and marginals included, even where another value is outside its
+      support.
+    - Cost: a derivative runs d forward passes of the copula's kernel, one per
+      variable, besides the value. A gradient in every marginal's coefficients
+      runs the same d passes. The Student-t joint ``cdf`` differs here too.
+    - Not promised: a derivative in a marginal's bound, and any derivative of
+      the copula-scale functions (``copula_logpdf``, ``copula_pdf``,
+      ``copula_cdf``).
+    - Not promised either, but never silently wrong: a derivative in the
+      copula's own parameters (the ranks, the correlation or the degrees of
+      freedom). Forward mode gives the right value. Reverse mode raises JAX's
+      ``ValueError`` for reverse-mode differentiation through a loop. A model
+      caches constants computed from its parameters, so a function that moves
+      a parameter must replace those too: each family's class says which.
+
     Attributes:
         marginals: The d fitted metalog marginals, one per variable, in column
             order. A list is stored as a tuple.
@@ -2714,7 +2749,7 @@ class MetalogCopula:
         its marginal's support gives -inf, without raising. The conversions and
         the kernel run through query tiles of ``_Blocks.QUERY`` points, so
         working memory doesn't grow with the number of points. A new shape of x
-        compiles anew.
+        compiles anew. The class docstring says how it can be differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
@@ -2738,7 +2773,7 @@ class MetalogCopula:
         """Return the joint density at values x, ``exp(logpdf(x))``.
 
         Computed tile by tile, as ``logpdf`` is. A new shape of x compiles
-        anew.
+        anew. The class docstring says how it can be differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
@@ -2761,7 +2796,8 @@ class MetalogCopula:
         Each value goes to the copula as its marginal's CDF logit. Below a
         marginal's support its u is 0, so the CDF is 0; above it, u is 1. The
         conversions and the kernel run through query tiles of
-        ``_Blocks.CDF_QUERY`` points. A new shape of x compiles anew.
+        ``_Blocks.CDF_QUERY`` points. A new shape of x compiles anew. The class
+        docstring says how it can be differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
@@ -3620,6 +3656,32 @@ class ConditionalMetalogCopula:
     an ``EQUAL`` variable's stream or ID. Only the uniform streams are
     guaranteed under a reordering of the variables, not the samples.
 
+    Derivatives. ``logpdf``, ``pdf`` and the per-variable ``cdf`` can be
+    differentiated in the values and in the marginals' coefficients, as
+    ``MetalogCopula`` describes for the model: the same orders, places, cost
+    and copula parameters. Every scenario function has both modes, those of a
+    Student-t scenario included. What differs:
+
+    - Where only one variable isn't ``EQUAL``, the derivative of its ``cdf`` in
+      its value, inside its support, is the scenario's density, ``pdf``.
+    - A scenario caches what ``condition`` computed from the coefficients. So
+      a function of the coefficients must call ``condition`` itself, on the
+      model with the coefficients replaced. Replacing them in ``parent``
+      alone leaves out how the conditions move with them.
+    - The support of a variable is the part of its marginal's support that its
+      ``INTERVAL`` allows. Outside it, on one of its ends and at an infinite
+      value, that variable's ``cdf`` is constant, and its derivatives in the
+      value and in every marginal's coefficients are 0.
+    - A variable's ``cdf`` reads its own value only, so its derivative in
+      another variable's value is 0. So is every derivative in the value given
+      for an ``EQUAL`` variable, a NaN there included.
+    - At a NaN value of a variable that isn't ``EQUAL``, the derivatives of
+      what reads it, its own ``cdf`` or the density, are NaN in that value and
+      in the coefficients. JAX multiplies that NaN by 0 elsewhere, so a
+      derivative between that variable and another may be NaN instead of 0.
+    - Not promised: a derivative in a condition (``lower`` or ``upper``), and
+      any derivative of ``ppf``.
+
     Attributes:
         parent: The conditioned model, of the family's ``MetalogCopula``
             subclass.
@@ -3930,7 +3992,8 @@ class ConditionalMetalogCopula:
         included) and -inf outside it, without raising; NaN where a used value
         is NaN. It is 0 when every variable is ``EQUAL``, and the model's
         ``logpdf`` when every one is ``FREE``. Runs through query tiles of
-        ``_Blocks.QUERY`` points. A new shape of x compiles anew.
+        ``_Blocks.QUERY`` points. A new shape of x compiles anew. The class
+        docstring says how it can be differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
@@ -3951,6 +4014,8 @@ class ConditionalMetalogCopula:
 
     def pdf(self, x: ArrayLike) -> jax.Array:
         """Return the conditional density, ``exp(logpdf(x))``.
+
+        The class docstring says how it can be differentiated.
 
         Args:
             x: The (..., d) values; the ``EQUAL`` columns are ignored.
@@ -3975,7 +4040,8 @@ class ConditionalMetalogCopula:
         Column j is variable j's CDF given the conditions: 0 at or below its
         interval or support, 1 at or above it, and a step at the value for an
         ``EQUAL`` variable (1 from the value up). Runs through query tiles of
-        ``_Blocks.CDF_QUERY`` points. A new shape of x compiles anew.
+        ``_Blocks.CDF_QUERY`` points. A new shape of x compiles anew. The class
+        docstring says how it can be differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.

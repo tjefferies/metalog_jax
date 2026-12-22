@@ -2014,6 +2014,11 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
     ``condition`` returns an ``EmpiricalBetaConditionalMetalogCopula``, whose
     docstring warns that conditions in the data's tails rest on few rows.
 
+    ``MetalogCopula`` says how the model can be differentiated. To
+    differentiate in ``ranks``, replace ``log_beta_norm`` with them. The joint
+    CDF reads the ranks only as positions on a lattice, so its derivative in a
+    rank is 0, in both modes.
+
     Attributes:
         num_padded_rows: The padded row count n_pad, a power of two at or above
             ``_RankPadding.MIN_ROWS``. Static.
@@ -2577,6 +2582,12 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
     stream. The samples themselves aren't promised under a reordering: the row
     weights are summed over the variables in column order, so a rounding
     difference can move a row choice.
+
+    ``ConditionalMetalogCopula`` says how a scenario can be differentiated.
+    A derivative of ``cdf`` in the marginals' coefficients runs 2 d forward
+    passes more than the d of one in the values, since the ends of the
+    intervals move with the coefficients. A derivative of
+    ``log_interval_probability`` isn't promised.
 
     Attributes:
         log_weights: The (n_pad,) log row weights given every condition:

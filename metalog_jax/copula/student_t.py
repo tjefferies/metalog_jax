@@ -1090,6 +1090,11 @@ class StudentTMetalogCopula(MetalogCopula):
     d = 20; ``cdf_with_error`` and ``copula_cdf_with_error`` return each
     probability with its integration error estimate.
 
+    ``MetalogCopula`` says how the model can be differentiated, and ``cdf``
+    what differs for the joint CDF. To differentiate in ``correlation``,
+    replace ``cholesky`` with it: the densities read the factor and the CDF
+    reads the matrix.
+
     Attributes:
         correlation: The (d, d) float64 correlation matrix P: symmetric, unit
             diagonal and positive definite.
@@ -1574,6 +1579,22 @@ class StudentTMetalogCopula(MetalogCopula):
         ``cdf_with_error`` returns, bit for bit. A new shape of x compiles
         anew.
 
+        Its derivatives, and those of the probability ``cdf_with_error``
+        returns, are the ones ``MetalogCopula`` describes, except that:
+
+        - They have forward mode only: ``jax.jacfwd`` for the first
+          derivatives, and ``jax.jacfwd`` of ``jax.jacfwd`` for the second.
+          ``jax.grad``, ``jax.jacrev`` and ``jax.hessian`` raise JAX's
+          ``ValueError`` for reverse-mode differentiation through a loop as
+          the derivative is built.
+        - They are derivatives of a numerical integral. Where the CDF is within
+          its 1e-4 and each value's marginal CDF is from 0.001 to 0.999, a
+          first derivative is within a relative 1e-3 plus an absolute 1e-4 of
+          the exact one, and a second derivative within a relative 1e-2 plus an
+          absolute 1e-4.
+        - ``jax.jacfwd`` differentiates the integration once per value or
+          coefficient, not once per variable.
+
         Args:
             x: The (..., d) values, each column on its variable's scale.
 
@@ -1607,6 +1628,10 @@ class StudentTMetalogCopula(MetalogCopula):
             ... )
             >>> print(round(float(model.cdf(jnp.zeros(2))), 3))
             0.25
+            >>> # The first marginal's density, 1/4, times P(X_2 <= 0 | X_1 = 0)
+            >>> import jax
+            >>> print(jnp.round(jax.jacfwd(model.cdf)(jnp.zeros(2)), 3))
+            [0.125 0.125]
 
         References:
             Genz, A., & Bretz, F. (2009). Computation of Multivariate Normal
@@ -1671,8 +1696,8 @@ class StudentTMetalogCopula(MetalogCopula):
         are shared by all the points of a call, so one call with every point is
         faster than a call per point. A new shape of x compiles the whole tiled
         integration anew, once per shape, whatever the number of tiles; new
-        values, a new correlation or a new nu compile nothing. Reverse-mode
-        gradients aren't supported.
+        values, a new correlation or a new nu compile nothing. ``cdf`` says how
+        ``p`` can be differentiated: in forward mode only.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.

@@ -771,6 +771,8 @@ can be differentiated with ``jax.grad``, ``jax.jacfwd``, ``jax.jacrev`` and
   than the value: for 10,000 values of a 10-term metalog under ``jax.jit``, about a
   tenth more.
 
+A joint model and its scenarios can be differentiated too: see :doc:`copulas`.
+
 Module Structure
 ----------------
 
