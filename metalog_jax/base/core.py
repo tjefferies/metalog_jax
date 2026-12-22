@@ -44,6 +44,7 @@ import jax.numpy as jnp
 import numpy as np
 import plotly.graph_objects as go
 from flax import struct
+from jax.custom_batching import custom_vmap
 from jax.experimental import checkify
 from jax.scipy.special import logit
 
@@ -963,30 +964,144 @@ class _DensityFlag(Enum):
     NAN = 2
 
 
+def _or_over(bits: chex.Array, axes: tuple[int, ...]) -> chex.Array:
+    """Return the bitwise or of bits over the axes.
+
+    Args:
+        bits: ``_DensityFlag`` bits, uint8.
+        axes: The axes to reduce.
+
+    Returns:
+        chex.Array: The flags found, uint8, with the other axes of bits.
+    """
+    return jax.lax.reduce(bits, np.uint8(0), jax.lax.bitwise_or, axes)
+
+
+@custom_vmap
+def _found_flags(bits: chex.Array) -> tuple[chex.Array, chex.Array]:
+    """Return the bitwise or of the ``_DensityFlag`` bits, twice.
+
+    The second copy is the flags found anywhere in a ``jax.vmap`` batch
+    (``_found_flags_batched``), so a ``jax.lax.cond`` on it stays a cond under
+    ``jax.vmap``, and doesn't become a select that computes both branches.
+
+    Args:
+        bits: ``_DensityFlag`` bits, uint8, of any shape.
+
+    Returns:
+        tuple[chex.Array, chex.Array]: The flags found, a uint8 scalar, and the
+        flags found anywhere, the same scalar outside ``jax.vmap``.
+    """
+    found = _or_over(bits, tuple(range(jnp.ndim(bits))))
+    return found, found
+
+
+@_found_flags.def_vmap
+def _found_flags_batched(
+    axis_size: int,
+    in_batched: list[bool],
+    bits: chex.Array,
+) -> tuple[tuple[chex.Array, chex.Array], tuple[bool, bool]]:
+    """Batch ``_found_flags``: the flags of each member, and of the whole batch.
+
+    The flags found anywhere come from ``_found_flags`` of the members' flags,
+    so under nested ``jax.vmap`` they cover every batch, and stay unbatched.
+
+    Args:
+        axis_size: The size of the batch.
+        in_batched: Whether bits is batched, on its leading axis.
+        bits: ``_DensityFlag`` bits, uint8.
+
+    Returns:
+        tuple: The flags of each member and the flags found anywhere, and
+        whether each is batched.
+    """
+    if not in_batched[0]:
+        return _found_flags(bits), (False, False)
+    found = _or_over(bits, tuple(range(1, jnp.ndim(bits))))
+    _, anywhere = _found_flags(found)
+    return (found, anywhere), (True, False)
+
+
+def _flag_bits(m: chex.Numeric) -> chex.Array:
+    """Return the ``_DensityFlag`` bits of each density.
+
+    Args:
+        m: Densities from the density's formula, of any shape.
+
+    Returns:
+        chex.Array: uint8 bits, with the shape of m.
+    """
+    nan = jnp.isnan(m)
+    invalid = ~((m >= 0) & ~jnp.signbit(m)) & ~nan
+    bits = invalid.astype(jnp.uint8) * jnp.uint8(_DensityFlag.INVALID.value)
+    return bits | nan.astype(jnp.uint8) * jnp.uint8(_DensityFlag.NAN.value)
+
+
+def _flags_found(
+    found: chex.Array, anywhere: chex.Array
+) -> tuple[chex.Array, chex.Array]:
+    """Return whether the flags found say negative, and say NaN anywhere.
+
+    Args:
+        found: The flags found in m.
+        anywhere: The flags found anywhere m's NaNs are looked for.
+
+    Returns:
+        tuple[chex.Array, chex.Array]: Two booleans.
+    """
+    return (
+        (found & _DensityFlag.INVALID.value) != 0,
+        (anywhere & _DensityFlag.NAN.value) != 0,
+    )
+
+
+@jax.custom_jvp
 def _density_flags(m: chex.Numeric) -> tuple[chex.Numeric, chex.Numeric]:
     """Return whether any m is negative or -0, and whether any m is NaN.
 
     One reduction finds both: XLA on CPU makes a pass over m for each
-    reduction, and a second pass would cost ``pdf`` several percent.
+    reduction, and a second pass would cost ``pdf`` several percent. Under
+    ``jax.vmap`` whether any m is NaN covers the whole batch
+    (``_found_flags``), while whether any m is negative stays per member;
+    where m is being differentiated, both stay per member
+    (``_density_flags_jvp``).
 
     Args:
         m: Densities from the density's formula, of any shape.
 
     Returns:
         tuple[chex.Numeric, chex.Numeric]: Two boolean scalars: whether any m is
-        negative or -0, and whether any m is NaN.
+        negative or -0, and whether any m is NaN, in the batch under
+        ``jax.vmap``.
     """
-    nan = jnp.isnan(m)
-    invalid = ~((m >= 0) & ~jnp.signbit(m)) & ~nan
-    bits = invalid.astype(jnp.uint8) * jnp.uint8(_DensityFlag.INVALID.value)
-    bits = bits | nan.astype(jnp.uint8) * jnp.uint8(_DensityFlag.NAN.value)
-    found = jax.lax.reduce(
-        bits, np.uint8(0), jax.lax.bitwise_or, tuple(range(jnp.ndim(bits)))
-    )
-    return (
-        (found & _DensityFlag.INVALID.value) != 0,
-        (found & _DensityFlag.NAN.value) != 0,
-    )
+    return _flags_found(*_found_flags(_flag_bits(m)))
+
+
+@_density_flags.defjvp
+def _density_flags_jvp(
+    primals: tuple[chex.Numeric],
+    tangents: tuple[chex.Numeric],
+) -> tuple[tuple[chex.Numeric, chex.Numeric], tuple[np.ndarray, np.ndarray]]:
+    """Find the flags of each member alone where m is being differentiated.
+
+    Under ``jax.vmap`` the cond on them then becomes a select, as it was before
+    the whole-batch flags: a cond in a batched derivative changes how XLA
+    compiles the formula's derivative, in its last bits.
+
+    Args:
+        primals: m.
+        tangents: Its tangent, unused: the flags are booleans.
+
+    Returns:
+        tuple: The two flags, and their float0 tangents.
+    """
+    (m,) = primals
+    bits = _flag_bits(m)
+    found = _or_over(bits, tuple(range(jnp.ndim(bits))))
+    flags = _flags_found(found, found)
+    no_tangent = np.zeros((), dtype=jax.dtypes.float0)
+    return flags, (no_tangent, no_tangent)
 
 
 def _identity(values: chex.Numeric) -> chex.Numeric:
@@ -1873,8 +1988,10 @@ class MetalogBase:
         A feasible fit's formula is almost never NaN, so a ``jax.lax.cond``
         evaluates ``_logpdf_logit`` only when some m is, and otherwise returns
         filled itself: the query then costs what the formula alone costs. Under
-        ``jax.vmap`` with a batched m the cond becomes a select, which computes
-        both branches. Callers take the derivative of filled alone, with
+        ``jax.vmap`` the cond's predicate covers the whole batch
+        (``_found_flags``), so the cond stays a cond: it evaluates the log path
+        for every member when some member's m is NaN, and for none otherwise.
+        Callers take the derivative of filled alone, with
         ``_with_derivative_of``, so every value that isn't NaN, and its
         derivative, is the formula's, bit for bit.
 
