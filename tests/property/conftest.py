@@ -1,7 +1,8 @@
 """Hypothesis profiles for the property-based tests.
 
-Choose a profile with the HYPOTHESIS_PROFILE environment variable; CI uses the
-default, ``ci``. The first call of each shape spends seconds compiling, so no
+Choose a profile with the HYPOTHESIS_PROFILE environment variable. CI uses the
+default, ``ci``, in the Property Tests workflow; ``make test-property`` runs the
+same tests locally. The first call of each shape spends seconds compiling, so no
 profile has a deadline, and strategies that fit metalogs are slow by design.
 """
 # Copyright: Travis Jefferies 2026

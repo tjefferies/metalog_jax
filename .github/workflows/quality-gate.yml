@@ -6,6 +6,9 @@
 # `gh workflow run quality-gate.yml --ref <branch>`. Actions are pinned to commit
 # hashes; Dependabot updates them. Every setup-uv step installs the uv version that
 # uv.lock records for the ci dependency group, which Dependabot's uv entry updates.
+#
+# The property-based tests aren't part of the gate: property-tests.yml runs them, as a
+# required check of its own.
 name: Quality Gate
 
 on:
@@ -23,6 +26,8 @@ permissions:
 
 env:
   UV_CACHE_DIR: .uv-cache
+  # Left out of the pytest and lowest-deps jobs; property-tests.yml runs them
+  PROPERTY_TESTS: tests/property
 
 jobs:
   # === SETUP ===
@@ -202,8 +207,9 @@ jobs:
 
   pytest:
     # Equivalent to: stages/test.yml → pytest job
-    # Every supported Python. Coverage is measured on one version, the one that
-    # uploads to Codecov (settings in [tool.coverage] in pyproject.toml).
+    # Every test but the property-based ones, on every supported Python. Coverage is
+    # measured on one version, the one that uploads to Codecov (settings in
+    # [tool.coverage] in pyproject.toml).
     needs: python-versions
     runs-on: ubuntu-latest
     # A runner that runs out of memory stalls instead of failing; without a
@@ -249,7 +255,7 @@ jobs:
       - name: Run tests with coverage
         if: matrix.python-version == env.COVERAGE_PYTHON
         run: |
-          uv run pytest tests/ -n auto --dist loadfile --durations=30 \
+          uv run pytest tests/ --ignore="$PROPERTY_TESTS" -n auto --dist loadfile --durations=30 \
             --cov=metalog_jax \
             --cov-report=term \
             --cov-report=xml:coverage.xml \
@@ -263,7 +269,7 @@ jobs:
 
       - name: Run tests
         if: matrix.python-version != env.COVERAGE_PYTHON
-        run: uv run pytest tests/ -n auto --dist loadfile --durations=30
+        run: uv run pytest tests/ --ignore="$PROPERTY_TESTS" -n auto --dist loadfile --durations=30
 
       - name: Upload coverage to Codecov
         if: matrix.python-version == env.COVERAGE_PYTHON
@@ -299,7 +305,7 @@ jobs:
     # The oldest supported Python with the lowest versions pyproject.toml allows for
     # direct dependencies (jax, flax, chex, plotly, and the test tools)
     runs-on: ubuntu-latest
-    # One process runs the whole suite here, which takes close to two hours;
+    # One process runs the suite here, which takes close to two hours;
     # the limit stops a stalled runner from waiting out GitHub's six
     timeout-minutes: 180
     steps:
@@ -311,7 +317,7 @@ jobs:
           version-file: uv.lock
 
       - name: Test with the lowest allowed dependency versions
-        run: uv run --isolated --resolution lowest-direct --python 3.12 --group test pytest tests/ --durations=30
+        run: uv run --isolated --resolution lowest-direct --python 3.12 --group test pytest tests/ --ignore="$PROPERTY_TESTS" --durations=30
 
   # === DOCS STAGE ===
 

@@ -24,6 +24,11 @@ RUN := uv run --locked
 
 PACKAGE := metalog_jax
 TESTS := tests
+# The property-based tests, which `make test-property` runs on their own
+PROPERTY_TESTS := tests/property
+# What test, test-quick and lowest-deps give pytest: the suite without the property
+# tests, or exactly the path that TESTS names (`make test-quick TESTS=tests/property`)
+SUITE = $(TESTS)/ $(if $(filter tests tests/,$(TESTS)),--ignore=$(PROPERTY_TESTS))
 # The copula subpackage, held to its own floor below
 COPULA := $(PACKAGE)/copula
 # The oldest supported Python, from requires-python in pyproject.toml
@@ -89,8 +94,8 @@ AUDIT_REVIEW_BY :=
 
 .PHONY: help install format format-check lint typecheck interrogate \
         copula-interrogate pydoclint zizmor zizmor-online radon radon-mi radon-cc \
-        xenon test copula-coverage test-quick doctest coverage-html lowest-deps \
-        semgrep semgrep-registry bandit audit-deps sbom \
+        xenon test copula-coverage test-quick test-property doctest coverage-html \
+        lowest-deps semgrep semgrep-registry bandit audit-deps sbom \
         security license-check build docs docs-html docs-serve docs-live docs-clean \
         docs-rebuild notebooks check-fast quality-gate check monitor ci ci-list \
         ci-local clean
@@ -103,8 +108,8 @@ help: ## Show this help.
 	  /^[a-zA-Z0-9_-]+:.*## / {printf "  %-17s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@printf '\nTypical workflows\n'
 	@printf '  %-17s %s\n' "After a change" "make check-fast" "Before pushing" "make quality-gate" \
-	  "Before a PR" "make check" "Full CI run" "make ci" "Daily, in CI" "make monitor" \
-	  "Docs work" "make docs-live"
+	  "Before a PR" "make check" "Numerics changes" "make test-property" "Full CI run" "make ci" \
+	  "Daily, in CI" "make monitor" "Docs work" "make docs-live"
 
 ##@ Setup
 
@@ -158,8 +163,8 @@ xenon: ## Fail when complexity exceeds the budget (block B, module A, average A)
 COPULA_COVERAGE = $(RUN) coverage report --include='$(COPULA)/*' \
 	--fail-under=$(COPULA_COVERAGE_MIN)
 
-test: ## Tests with branch coverage, on TEST_WORKERS processes; fails under the floor in pyproject.toml or the copula's.
-	$(RUN) pytest $(TESTS)/ $(XDIST_FLAGS) \
+test: ## Tests but the property tests, with branch coverage, on TEST_WORKERS processes; fails under the floor in pyproject.toml or the copula's.
+	$(RUN) pytest $(SUITE) $(XDIST_FLAGS) \
 		--cov=$(PACKAGE) \
 		--cov-report=term \
 		--cov-report=xml:coverage.xml \
@@ -169,8 +174,11 @@ test: ## Tests with branch coverage, on TEST_WORKERS processes; fails under the 
 copula-coverage: ## The copula's own branch coverage, from the last coverage run's data.
 	$(COPULA_COVERAGE)
 
-test-quick: ## Tests without coverage (faster iteration), on TEST_WORKERS processes.
-	$(RUN) pytest $(TESTS)/ $(XDIST_FLAGS)
+test-quick: ## The same tests without coverage (faster iteration), on TEST_WORKERS processes.
+	$(RUN) pytest $(SUITE) $(XDIST_FLAGS)
+
+test-property: ## Property-based tests, on TEST_WORKERS processes: run before a PR that touches numerics.
+	$(RUN) pytest $(PROPERTY_TESTS)/ $(XDIST_FLAGS)
 
 doctest: ## Run the examples in docstrings.
 	$(RUN) pytest --doctest-modules $(PACKAGE)/
@@ -295,9 +303,9 @@ semgrep-registry: ## SAST with the public registry rulesets.
 		$(addprefix --config=,$(SEMGREP_REGISTRY_RULESETS)) \
 		$(addprefix --exclude-rule=,$(SEMGREP_EXCLUDED_RULES)) $(PACKAGE)/
 
-lowest-deps: ## Tests against the lowest allowed versions on the oldest Python.
+lowest-deps: ## Tests but the property tests, against the lowest allowed versions on the oldest Python.
 	uv run --isolated --resolution lowest-direct --python $(PYTHON_MIN) \
-		--group $(TEST_GROUP) pytest $(TESTS)/ $(XDIST_FLAGS)
+		--group $(TEST_GROUP) pytest $(SUITE) $(XDIST_FLAGS)
 
 zizmor-online: ## Workflow audit including online checks (needs GH_TOKEN).
 	$(RUN) zizmor .github/

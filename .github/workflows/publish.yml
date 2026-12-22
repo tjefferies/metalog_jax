@@ -3,6 +3,10 @@
 #
 #   Quality Gate → Build → Publish (PyPI)
 #                        → Documentation (GitHub Pages)
+#   Property Tests
+#
+# The property tests run beside the other stages, and no stage needs them: if they
+# fail, this run is marked as failed, but it still publishes.
 #
 # Every stage is a job in this one run, so all of them use the commit pushed to main
 # (github.sha). The stages used to be separate workflows chained by workflow_run. A
@@ -34,14 +38,22 @@ concurrency:
 # that's running, so every stage runs the definitions pushed to main.
 jobs:
   quality-gate:
-    # workflow_dispatch can run on any branch; release only from main. Every other
-    # job needs this one, so they're skipped too.
+    # workflow_dispatch can run on any branch; release only from main. The build,
+    # publish and docs jobs need this one, so they're skipped too.
     if: github.ref == 'refs/heads/main'
     uses: $/.github/workflows/quality-gate.yml
     permissions:
       contents: read
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  property-tests:
+    # No stage waits for this job, so don't add it to another job's needs. It needs
+    # none itself, so it repeats the main-only condition.
+    if: github.ref == 'refs/heads/main'
+    uses: $/.github/workflows/property-tests.yml
+    permissions:
+      contents: read
 
   build:
     needs: quality-gate

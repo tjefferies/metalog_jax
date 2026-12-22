@@ -45,9 +45,10 @@ reproduction and add a test that fails on `development` and passes with this PR.
 
 Environment: <!-- OS, Python, jax/jaxlib versions, CPU or GPU -->
 
-- [ ] New or updated tests cover the change (`tests/unit`, `tests/integration`, or `tests/feasibility`)
+- [ ] New or updated tests cover the change (`tests/unit`, `tests/integration`, `tests/feasibility`, or `tests/property`)
 - [ ] A bug fix includes a test that fails without the fix
 - [ ] `make quality-gate` passes locally (ruff format and lint, ty, interrogate, pydoclint, zizmor, xenon, pytest with at least 95% branch coverage, doctests, license check, semgrep, bandit)
+- [ ] If the change touches numerics: `make test-property` passes locally (`make quality-gate` and `make ci` leave the property tests out; CI requires them)
 
 ## Numerical correctness (if applicable)
 
@@ -131,7 +132,7 @@ checked the numerical results.
 <details>
 <summary>Release PRs only (<code>development</code> → <code>main</code>)</summary>
 
-Merging runs the Release workflow on `main` (Quality Gate → Build → Publish to PyPI and the docs), then resets `development` to `main`.
+Merging runs the Release workflow on `main` (Quality Gate → Build → Publish to PyPI and the docs, with the property tests beside them), then resets `development` to `main`.
 
 - [ ] Version in `pyproject.toml` is bumped (PyPI rejects a version that already exists): patch for fixes, minor for features, major for breaking changes
 - [ ] `uv.lock` is refreshed (`uv lock`)
