@@ -646,10 +646,12 @@ def hdr_streams(draw):
 
 
 class CopulaDataset(NamedTuple):
-    """One draw of copula_datasets(): data, its marginal settings and its IDs.
+    """One draw of copula_datasets() or tied_copula_datasets(): data and settings.
 
     Attributes:
-        data: Shape (n, d) float64 sample, tie-free in every column.
+        data: Shape (n, d) float64 sample: tie-free in every column from
+            copula_datasets(), with ties in every column from
+            tied_copula_datasets().
         boundedness: Each column's MetalogBoundedness, length d.
         lower_bounds: Each column's lower bound; 0 where the type doesn't use it.
         upper_bounds: Each column's upper bound; 0 where the type doesn't use it.
