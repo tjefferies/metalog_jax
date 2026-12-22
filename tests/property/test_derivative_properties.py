@@ -29,6 +29,7 @@ import contextlib
 import dataclasses
 import enum
 import functools
+import gc
 import itertools
 import sys
 from collections.abc import Callable
@@ -38,7 +39,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
-from hypothesis import assume, event, example, given
+from hypothesis import assume, event, example, given, settings
 from hypothesis import strategies as st
 from jax.experimental import checkify
 
@@ -342,6 +343,12 @@ def _compiled(derivative):
         return result
 
     return run
+
+
+def _drop_compiled_programs():
+    """Drop every function JAX compiled, which it otherwise keeps for good."""
+    jax.clear_caches()
+    gc.collect()
 
 
 def _pointwise(derivative, values):
@@ -1160,6 +1167,12 @@ _TRIPLET_PARAMS = SPTMetalogParameters(
 class MetalogDerivativePropertiesTest(parameterized.TestCase):
     """Derivatives of a metalog's cdf, sf, logsf and density at a value."""
 
+    @classmethod
+    def tearDownClass(cls):
+        """Drop the class's compiled functions, 2 GB of them, before the next."""
+        super().tearDownClass()
+        _drop_compiled_programs()
+
     @given(m=_metalogs(), y=_probabilities())
     def test_derivative_of_cdf_in_the_value_is_the_density(self, m, y):
         """P-D1: d cdf/dx is the density, in both modes (FR-007; SC-006)."""
@@ -1378,17 +1391,109 @@ _JOINT_MIXES = {
 _THREE_QUANTILE_COLUMN = 0
 # The three-quantile entry's percentiles: the 10th, 50th and 90th
 _THREE_QUANTILE_ALPHA = 0.1
-# One number of points, so each derivative compiles once per family, dimension
-# and term order
+# One number of points, so each derivative compiles once per _JointShape
 _NUM_POINTS = 4
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _JointShape:
+    """What a joint case's compiled functions depend on, and the data it draws.
+
+    Attributes:
+        family: The model's CopulaFamily.
+        dim: Its number of variables, a key of _JOINT_MIXES.
+        term_order: Its fitted marginals' TermOrder.
+        scenario: Whether the case is a scenario of the model.
+        dependence: The suite's dependence cases, the one Hypothesis's first
+            and simplest example takes first.
+    """
+
+    family: CopulaFamily
+    dim: int
+    term_order: TermOrder
+    scenario: bool
+    dependence: tuple
+
+    def __str__(self):
+        """The shape as a test's name ends in it."""
+        kind = "scenario" if self.scenario else "joint"
+        return f"{self.family.name}_{self.dim}_{self.term_order.name}_{kind}".lower()
+
+
+def _joint_shapes():
+    """Every family and dimension, as a joint model and as a scenario of one.
+
+    A joint model of two variables takes Keelin's term order and one of four
+    the Metalog 2.0 order, and a scenario the other way round, so each family
+    and dimension has both. Each half of the list has both families, both
+    dimensions and both orders among its joint models, and among its scenarios
+    (FR-047a). The dependence cases are rotated from shape to shape, so that
+    the simplest examples of any three consecutive shapes cover all three.
+    """
+    beta, student_t = CopulaFamily.EMPIRICAL_BETA, CopulaFamily.STUDENT_T
+    keelin, metalog_2 = TermOrder.KEELIN_2016, TermOrder.METALOG_2
+    kinds = [
+        (beta, 2, keelin, False),
+        (student_t, 4, metalog_2, False),
+        (beta, 4, keelin, True),
+        (student_t, 2, metalog_2, True),
+        (beta, 4, metalog_2, False),
+        (student_t, 2, keelin, False),
+        (beta, 2, metalog_2, True),
+        (student_t, 4, keelin, True),
+    ]
+    cases = strategies.DEPENDENCE
+    shapes = []
+    for i, kind in enumerate(kinds):
+        first = i % len(cases)
+        shapes.append(_JointShape(*kind, dependence=cases[first:] + cases[:first]))
+    return tuple(shapes)
+
+
+_JOINT_SHAPES = _joint_shapes()
+# A property of joint models and scenarios alike takes one half or the other: a
+# shape costs up to six minutes, most of it compiling, whatever its examples
+_FIRST_HALF, _SECOND_HALF = _JOINT_SHAPES[:4], _JOINT_SHAPES[4:]
+_JOINT = tuple(shape for shape in _JOINT_SHAPES if not shape.scenario)
+_SCENARIOS = tuple(shape for shape in _JOINT_SHAPES if shape.scenario)
+_STUDENT_T_FOUR, _STUDENT_T_TWO = (
+    shape for shape in _JOINT if shape.family is CopulaFamily.STUDENT_T
+)
+# The shapes of P-D10: the empirical beta joint models, whose cdf has a reverse
+# mode, and a scenario of each family
+_WITH_REVERSE_CDF = tuple(
+    shape
+    for shape in _JOINT_SHAPES
+    if (shape in _JOINT and shape.family is CopulaFamily.EMPIRICAL_BETA)
+    or (shape in _SCENARIOS and shape in _FIRST_HALF)
+)
+
+
+def _each(shapes):
+    """The shapes as absl's named parameters: one test each."""
+    return parameterized.named_parameters(*((f"_{shape}", shape) for shape in shapes))
+
+
+def _each_with_modes(shapes):
+    """The shapes, each with each _Mode."""
+    return parameterized.named_parameters(
+        *((f"_{s}_{mode.value}", s, mode) for s in shapes for mode in _Mode)
+    )
+
+
+# Examples per shape. A property's examples used to be FEW over all the shapes
+# together; three for each of a property's four shapes are more.
+_PER_SHAPE = settings(FEW, max_examples=max(3, FEW.max_examples * 3 // 10))
+# The same for a property of the Student-t joint cdf, which has two shapes
+_PER_STUDENT_T_SHAPE = settings(FEW, max_examples=max(5, FEW.max_examples // 2))
 # SC-006: the Student-t joint cdf's own error can reach 1e-4, so its first and
 # second derivatives are held to a relative 1e-3 and 1e-2 of the exact
 # formula's, plus that error
 _STUDENT_T_FIRST_ORDER = _Tolerance(relative=1e-3, absolute=1e-4)
 _STUDENT_T_SECOND_ORDER = _Tolerance(relative=1e-2, absolute=1e-4)
 # Its derivatives in a bound or a copula parameter have no such formula here:
-# P-D13 compares them with central differences of the cdf, which share its
-# error, so they need no absolute term of that size
+# P-D13 compares them with central differences of the cdf, with no absolute
+# term for its error
 _STUDENT_T_PARAMETER = _Tolerance(relative=1e-3, absolute=1e-8)
 
 
@@ -1564,24 +1669,19 @@ def _joint_value_differences(function, case, size):
     return np.stack(columns, axis=-1)
 
 
-def _joint_first_differences(function, case):
-    """Central differences in the shapes _joint_first_derivatives returns.
-
-    An example where one can't decide the match is rejected (_resolved).
+def _joint_first_order_pairs(function, case, size):
+    """Differences, with their errors, in _joint_first_derivatives' shapes.
 
     Args:
         function: The function, called as function(subject, values).
         case: The _JointCase.
+        size: The step, relative to the model's scales (_Steps).
 
     Returns:
-        tuple: The differences in the values, then in each marginal's
-        coefficients.
+        list: In the values, then in each marginal's coefficients: the
+        differences and their estimated error, stacked.
     """
-    pairs = [
-        _joint_value_differences(
-            _in_joint_values(function, case), case, _FIRST_ORDER_STEP
-        )
-    ]
+    pairs = [_joint_value_differences(_in_joint_values(function, case), case, size)]
     of_coefficients = _in_marginal_coefficients(function, case)
     coefficients = _coefficients(case.model)
     for k, m in enumerate(case.model.marginals):
@@ -1594,9 +1694,37 @@ def _joint_first_differences(function, case):
                 _coefficient_differences,
                 in_marginal,
                 coefficients[k],
-                _FIRST_ORDER_STEP * _size(m),
+                size * _size(m),
             )
         )
+    return pairs
+
+
+def _joint_first_differences(function, case):
+    """Central differences in the shapes _joint_first_derivatives returns.
+
+    An example where one can't decide the match is rejected (_resolved). An
+    empirical beta function sums a term for each row, and its rounding, over
+    research R12's first-order step, left 1 of 12 examples of a four-variable
+    scenario. So each of its entries is the difference at that step or at
+    R12's second-order step, ten times as large, whichever has the smaller
+    estimated error.
+
+    Args:
+        function: The function, called as function(subject, values).
+        case: The _JointCase.
+
+    Returns:
+        tuple: The differences in the values, then in each marginal's
+        coefficients.
+    """
+    pairs = _joint_first_order_pairs(function, case, _FIRST_ORDER_STEP)
+    if case.model.family is CopulaFamily.EMPIRICAL_BETA:
+        wider = _joint_first_order_pairs(function, case, _SECOND_ORDER_STEP)
+        pairs = [
+            np.where(np.abs(other[1]) < np.abs(pair[1]), other, pair)
+            for pair, other in zip(pairs, wider, strict=True)
+        ]
     return tuple(
         _resolved(pair, _FIRST_ORDER, f"a first derivative {of}")
         for pair, of in zip(pairs, _joint_labels(case), strict=True)
@@ -1750,7 +1878,75 @@ def _joint_second_differences(function, case, inner):
     )
 
 
-def _assert_joint_second_derivatives_match(name, function, case, *, inner):
+def _compiled_second_derivative(function):
+    """The second derivative of a joint function along two moves, compiled.
+
+    Forward over forward, one jax.jvp in another, with no jax.vmap over the
+    moves: the Student-t joint cdf's integration, differentiated twice, takes
+    0.4 to 0.9 GB to compile, and one program serves every case of a shape.
+
+    Returns:
+        A function of (model, values, first, then), where a move is a pair:
+        one of the (P, d) values, and one of each marginal's coefficients. It
+        gives the (P,) derivative along first, then along then.
+    """
+
+    def second(model, values, first, then):
+        coefficients = _coefficients(model)
+
+        def moved(s, t):
+            shifted = tuple(
+                a + s * f + t * g
+                for a, f, g in zip(coefficients, first[1], then[1], strict=True)
+            )
+            at = values + s * first[0] + t * then[0]
+            return function(_with_coefficients(model, shifted), at)
+
+        zero, one = jnp.zeros(()), jnp.ones(())
+
+        def slope(t):
+            return jax.jvp(lambda s: moved(s, t), (zero,), (one,))[1]
+
+        return jax.jvp(slope, (zero,), (one,))[1]
+
+    return _compiled(second)
+
+
+def _second_derivatives_by_moves(compiled, case):
+    """_joint_second_derivatives of a joint model, one pair of moves at a time.
+
+    Args:
+        compiled: _compiled_second_derivative of the function.
+        case: The _JointCase of a joint model.
+
+    Returns:
+        tuple: One for each of _JOINT_SECOND_DERIVATIVES.
+    """
+    model, values = case.model, case.values
+    still = jax.tree.map(jnp.zeros_like, (values, _coefficients(model)))
+    in_values = [
+        (jnp.broadcast_to(e, values.shape), still[1]) for e in jnp.eye(case.model.dim)
+    ]
+    in_coefficients = [
+        (still[0], (*still[1][:k], e, *still[1][k + 1 :]))
+        for k, a in enumerate(still[1])
+        for e in jnp.eye(a.shape[0])
+    ]
+    along = (still[0], case.direction)
+
+    def columns(firsts, then):
+        return np.stack([compiled(model, values, f, then) for f in firsts], axis=-1)
+
+    return (
+        np.stack([columns(in_values, then) for then in in_values], axis=-1),
+        columns(in_coefficients, along),
+        columns(in_values, along),
+    )
+
+
+def _assert_joint_second_derivatives_match(
+    name, function, case, *, inner, compiled=True
+):
     """Assert P-D7 or P-D10 for one function, as forward over inner.
 
     An example whose oracle can't resolve a second derivative is rejected
@@ -1761,10 +1957,19 @@ def _assert_joint_second_derivatives_match(name, function, case, *, inner):
         function: The function, called as function(subject, values).
         case: The _JointCase, inside SC-006's region.
         inner: The _Mode of the first derivatives.
+        compiled: Whether the second derivatives run compiled. If not, they
+            run operation by operation, with every compiled function dropped
+            before and after. The differences run compiled either way.
     """
+    if not compiled:
+        _drop_compiled_programs()
+    with jax.disable_jit(disable=not compiled):
+        second = _joint_second_derivatives(function, case, inner)
+    if not compiled:
+        _drop_compiled_programs()
     for of, automatic, extrapolated in zip(
         _JOINT_SECOND_DERIVATIVES,
-        _joint_second_derivatives(function, case, inner),
+        second,
         _joint_second_differences(function, case, inner),
         strict=True,
     ):
@@ -1805,25 +2010,25 @@ def _joint_entries(dataset):
 
 
 @st.composite
-def _joint_models(draw, families):
-    """A model of a family, dimension 2 or 4, fitted to Gaussian copula data.
+def _joint_models(draw, shape):
+    """A model of the shape, fitted to Gaussian copula data.
 
-    The data draw the dependence case, term order and IDs (FR-047a). A model
-    whose coefficients the central differences would move out of the feasible
-    set is rejected.
+    The data draw the dependence case and the IDs (FR-047a). A model whose
+    coefficients the central differences would move out of the feasible set is
+    rejected.
     """
-    family = draw(st.sampled_from(families))
-    dim = draw(st.sampled_from(strategies.COPULA_DIMS))
     dataset = draw(
         strategies.copula_datasets(
-            num_rows=_JOINT_NUM_ROWS, boundedness=_JOINT_MIXES[dim]
+            num_rows=_JOINT_NUM_ROWS,
+            dependence=draw(st.sampled_from(shape.dependence)),
+            boundedness=_JOINT_MIXES[shape.dim],
         )
-    )
+    )._replace(term_order=shape.term_order)
     model = fit_copula(
         jnp.asarray(dataset.data),
         _joint_entries(dataset),
         list(dataset.variable_ids),
-        family=family,
+        family=shape.family,
     )
     stays = all(_differences_stay_feasible(m) for m in model.marginals)
     if not stays:
@@ -1866,9 +2071,9 @@ def _directions(draw, model):
 
 
 @st.composite
-def _joint_cases(draw, families=strategies.COPULA_FAMILIES):
+def _joint_cases(draw, shape):
     """A joint model at values inside SC-006's region, and a direction."""
-    model = draw(_joint_models(families))
+    model = draw(_joint_models(shape))
     y = draw(_probability_grid(model.dim))
     values = jnp.stack(
         [_interior_values(m, y[:, j]) for j, m in enumerate(model.marginals)],
@@ -1950,9 +2155,9 @@ def _scenario_values(model, condition, p):
 
 
 @st.composite
-def _scenario_cases(draw, families=strategies.COPULA_FAMILIES):
+def _scenario_cases(draw, shape):
     """A scenario at values inside SC-006's region, and a direction."""
-    model = draw(_joint_models(families))
+    model = draw(_joint_models(shape))
     condition = draw(_scenario_conditions(model))
     p = draw(_probability_grid(model.dim))
     return _JointCase(
@@ -1962,6 +2167,11 @@ def _scenario_cases(draw, families=strategies.COPULA_FAMILIES):
         free=condition[0] != ConditionMode.EQUAL,
         direction=draw(_directions(model)),
     )
+
+
+def _cases(shape):
+    """The _JointCases of a shape."""
+    return _scenario_cases(shape) if shape.scenario else _joint_cases(shape)
 
 
 # The functions of FR-008 for a joint model of either family and for a
@@ -1978,18 +2188,46 @@ _STUDENT_T_CDFS = {
 }
 
 
+_COMPILED_STUDENT_T_SECOND_DERIVATIVES = {
+    name: _compiled_second_derivative(function)
+    for name, function in _STUDENT_T_CDFS.items()
+}
+
+
 def _joint_first_order_functions(case):
-    """The functions P-D4 checks: the densities, and the empirical beta cdf."""
-    if case.model.family is CopulaFamily.EMPIRICAL_BETA:
-        return {**_DENSITIES, **_CDF}
-    return dict(_DENSITIES)
+    """The functions P-D4 differences: the densities, and the empirical beta cdf.
+
+    Not the log density of four variables' empirical beta model: it sums terms
+    of a few hundred, whose rounding, over research R12's steps, is past
+    SC-006's absolute 1e-8. The differences resolved it in 2 of 12 examples
+    (_resolved), and an example is rejected whole.
+    _assert_log_density_slopes_match checks it.
+    """
+    if case.model.family is not CopulaFamily.EMPIRICAL_BETA:
+        return dict(_DENSITIES)
+    if case.model.dim > min(_JOINT_MIXES):
+        return {"pdf": _DENSITIES["pdf"], **_CDF}
+    return {**_DENSITIES, **_CDF}
+
+
+def _assert_log_density_slopes_match(case):
+    """Assert the log density's first derivatives times the density are its own.
+
+    In both modes, within SC-006's first-order tolerance.
+    """
+    density = np.asarray(_DENSITIES["pdf"](case.model, case.values))[:, None]
+    for mode in _Mode:
+        slopes = _joint_first_derivatives(_DENSITIES["pdf"], case, mode)
+        of_log = _joint_first_derivatives(_DENSITIES["logpdf"], case, mode)
+        for own, of, expected in zip(of_log, _joint_labels(case), slopes, strict=True):
+            what = f"logpdf times pdf, {mode.value} mode, {of}"
+            _assert_matches(own * density, expected, _FIRST_ORDER, what)
 
 
 # How many of a joint case's edge rows an example checks, drawn from all of
 # them, besides the row with a NaN beside a value outside its support: a fixed
-# number, so their derivatives compile once per family, dimension and term
-# order, and few, since each row's derivatives in the coefficients condition a
-# scenario anew
+# number, so their derivatives compile once per _JointShape, and few, since each
+# row's derivatives in the coefficients condition a scenario anew
 _NUM_EDGE_PICKS = 4
 # Draws an edge row's index, taken modulo the number of rows
 _EDGE_PICKS = st.lists(
@@ -2072,6 +2310,33 @@ def _edge_points(case, distance, picks):
     return jnp.stack(rows), kinds
 
 
+def _is_student_t_joint(case):
+    """Whether the case is a Student-t joint model itself, not a scenario of it."""
+    return case.condition is None and case.model.family is CopulaFamily.STUDENT_T
+
+
+def _is_beta_scenario(case):
+    """Whether the case is a scenario of the empirical beta copula.
+
+    Its per-variable cdf reads the incomplete beta function, whose derivatives
+    in the coefficients are the largest programs of this file: a first one
+    takes XLA over 1 GB, and a second one over 5 GB, with two variables as with
+    four.
+    """
+    beta = case.model.family is CopulaFamily.EMPIRICAL_BETA
+    return beta and case.condition is not None
+
+
+def _make_room_for_cdf(case):
+    """Drop every compiled function if the case is a _is_beta_scenario.
+
+    Called before its cdf's derivatives, so that one of their programs is held
+    at a time.
+    """
+    if _is_beta_scenario(case):
+        _drop_compiled_programs()
+
+
 def _pointwise_joint_derivatives(function, case, points, mode):
     """The derivatives of function at each point alone, in one mode.
 
@@ -2079,6 +2344,16 @@ def _pointwise_joint_derivatives(function, case, points, mode):
         tuple: (N, *out, d) in the values, then (N, *out, K) for each marginal,
         where function gives (*out) for one point.
     """
+    if _is_student_t_joint(case) and mode is _Mode.FORWARD:
+        # Under jax.vmap over the points the Student-t joint cdf would run every
+        # stage of its integration for each, for minutes, so they run in turn
+        rows = [
+            _joint_first_derivatives(
+                function, dataclasses.replace(case, values=point[None]), mode
+            )
+            for point in points
+        ]
+        return tuple(jnp.concatenate(columns) for columns in zip(*rows, strict=True))
     subject = _subject(case.model, case.condition)
     coefficients = _coefficients(case.model)
 
@@ -2160,11 +2435,6 @@ def _assert_other_free_values_unread(in_values, case, what):
     off = np.asarray(in_values)[:, across]
     if not np.all(off == 0):
         raise AssertionError(f"{what}: expected 0 across free variables, got\n{off}")
-
-
-def _is_student_t_joint(case):
-    """Whether the case is a Student-t joint model itself, not a scenario of it."""
-    return case.condition is None and case.model.family is CopulaFamily.STUDENT_T
 
 
 def _cdf_modes(case):
@@ -2402,18 +2672,18 @@ _COMPILED_JOINT_DERIVATIVES = {
 
 
 def _compiled_functions_of(case):
-    """The functions P-D12 and P-D13 check for the case, with FR-009's modes.
+    """The functions P-D13 checks for the case, with FR-009's modes.
 
-    The cdfs come first: a case whose density no difference resolves is
-    rejected there (_resolved), with its cdfs checked by then.
+    The densities come first: a case whose density no difference resolves is
+    rejected there (_resolved), before a cdf's programs compile.
 
     Returns:
         dict: Each function's modes, by its name in _JOINT_COMPILED_FUNCTIONS.
     """
     cdfs = _STUDENT_T_CDFS if _is_student_t_joint(case) else _CDF
     return {
-        **dict.fromkeys(cdfs, _cdf_modes(case)),
         **dict.fromkeys(_DENSITIES, tuple(_Mode)),
+        **dict.fromkeys(cdfs, _cdf_modes(case)),
     }
 
 
@@ -2427,16 +2697,71 @@ def _another_joint_model(model):
     return model.replace(marginals=marginals)
 
 
+def _batch_of_two_models(case):
+    """The case's model stacked with _another_joint_model, and values for each.
+
+    Returns:
+        tuple: The batched model and the (2, P, d) values, the case's twice.
+    """
+    other = _another_joint_model(case.model)
+    models = jax.tree.map(lambda *leaves: jnp.stack(leaves), case.model, other)
+    return models, jnp.stack([case.values, case.values])
+
+
+def _derivatives_by_marginal(function):
+    """A joint function's forward derivatives, two for each marginal.
+
+    Returns:
+        A function of (model, values) that gives (P, 2 d): the derivative in
+        each of the d values, then with each marginal's coefficients moved
+        together. They share one evaluation of the function.
+    """
+
+    def along(model, values):
+        point = (values, _coefficients(model))
+
+        def push(value_move, coefficient_move):
+            moves = tuple(
+                jnp.full_like(a, move)
+                for a, move in zip(point[1], coefficient_move, strict=True)
+            )
+            return jax.jvp(
+                lambda v, a: function(_with_coefficients(model, a), v),
+                point,
+                (jnp.broadcast_to(value_move, values.shape), moves),
+            )[1]
+
+        each, still = jnp.eye(model.dim), jnp.zeros((model.dim, model.dim))
+        return jax.vmap(push, out_axes=-1)(
+            jnp.concatenate([each, still]), jnp.concatenate([still, each])
+        )
+
+    return along
+
+
 # The joint and scenario functions whose derivatives must have the same bits
-# alone as in a batch (FR-008c, FR-045), but the Student-t joint cdf's in a
-# batch of models: XLA compiles its integration differently for one model and
-# for a batch, and its derivatives differ in the last digits (3.4e-16 of their
-# size, measured), with or without the library's derivative rule, so FR-008c
-# compares them at SC-006's first-order tolerance for that function. The
-# densities read their marginals' densities, whose derivatives FR-008c lets
-# differ in the last digits (see _IDENTICAL_IN_A_BATCH), so they are compared
-# at SC-006's first-order tolerance
+# alone as in a batch (FR-008c, FR-045), for the Student-t family, but its joint
+# cdf's in a batch of models: XLA compiles its integration differently for one
+# model and for a batch, and its derivatives differ in the last digits (3.4e-16
+# of their size, measured), with or without the library's derivative rule, so
+# FR-008c compares them at SC-006's first-order tolerance. It compares the
+# empirical beta cdfs' at that tolerance in a batch of points and of models: they
+# differ as little (6.9e-16 of their size, measured). The densities read their
+# marginals' densities, whose derivatives FR-008c lets differ in the last digits
+# (see _IDENTICAL_IN_A_BATCH), so they are compared at it too
 _JOINT_IDENTICAL_IN_A_BATCH = ("cdf", "cdf_with_error")
+
+
+def _batch_tolerance(case, name):
+    """The _Tolerance of a function's derivatives alone against in a batch.
+
+    Returns:
+        _Tolerance | None: None where they must have the same bits
+        (_JOINT_IDENTICAL_IN_A_BATCH).
+    """
+    beta = case.model.family is CopulaFamily.EMPIRICAL_BETA
+    identical = name in _JOINT_IDENTICAL_IN_A_BATCH and not beta
+    return None if identical else _FIRST_ORDER
 
 
 def _assert_joint_same_in_a_batch(alone, batch, i, what, *, tolerance=None):
@@ -2479,7 +2804,7 @@ def _assert_points_alone_match(name, mode, case, batch, tolerance):
         )
 
 
-def _assert_models_alone_match(name, mode, case, own, tolerance):
+def _assert_models_alone_match(name, mode, case, tolerance):
     """Assert a model's compiled derivatives alone are its row of a batch of models'.
 
     The batch is the case's model and _another_joint_model, each at the case's
@@ -2489,19 +2814,16 @@ def _assert_models_alone_match(name, mode, case, own, tolerance):
         name: The function's name in _JOINT_COMPILED_FUNCTIONS.
         mode: The _Mode of the derivatives.
         case: The _JointCase.
-        own: The compiled derivatives of the case's model alone.
         tolerance: As _assert_joint_same_in_a_batch takes it.
     """
-    other = _another_joint_model(case.model)
-    models = jax.tree.map(lambda *leaves: jnp.stack(leaves), case.model, other)
-    values = jnp.stack([case.values, case.values])
+    models, values = _batch_of_two_models(case)
     batch = _COMPILED_JOINT_DERIVATIVES[name, mode, True](
         models, case.condition, values, case.free
     )
-    of_other = _COMPILED_JOINT_DERIVATIVES[name, mode, False](
-        other, case.condition, case.values, case.free
-    )
-    for i, alone in enumerate((own, of_other)):
+    for i, model in enumerate((case.model, _another_joint_model(case.model))):
+        alone = _COMPILED_JOINT_DERIVATIVES[name, mode, False](
+            model, case.condition, case.values, case.free
+        )
         _assert_joint_same_in_a_batch(
             alone,
             batch,
@@ -2636,50 +2958,163 @@ def _bound_parameters(case):
     return parameters
 
 
-class JointDerivativePropertiesTest(parameterized.TestCase):
-    """Derivatives of a joint model's and a scenario's functions (FR-008)."""
+def _assert_student_t_cdf_matches_the_formula(case):
+    """P-D5: the Student-t joint cdf's forward derivatives match the exact ones.
 
-    @FEW
-    @given(case=_joint_cases())
-    def test_first_derivatives_match_differences(self, case):
+    With and without its error estimate, in the values and in every marginal's
+    coefficients (FR-008, FR-009). The derivative in a value is that marginal's
+    density times the conditional Student-t cdf of the other variables, and
+    those in its coefficients follow by the chain rule. The reference reads no
+    derivative rule of the library and is within 1e-9 of that formula
+    (student_t_cdf_reference), against SC-006's relative 1e-3 plus 1e-4.
+    Forward mode only: reverse mode is P-D11's.
+    """
+    expected = exact_first_derivatives(case.model, case.values)
+    for name, function in _STUDENT_T_CDFS.items():
+        _assert_each_first_derivative_matches(
+            _joint_first_derivatives(function, case, _Mode.FORWARD),
+            expected,
+            _STUDENT_T_FIRST_ORDER,
+            case,
+            name,
+        )
+
+
+def _assert_student_t_cdf_second_derivatives_match_the_formula(case):
+    """P-D11: the Student-t joint cdf's second derivatives match the exact ones.
+
+    With and without its error estimate, forward over forward: twice in the
+    values, in the coefficients and mixed, they match the derivative of P-D5's
+    exact formula, to a relative 1e-2 plus 1e-4 (FR-009a; SC-006). Central
+    differences of the first derivatives would difference the integration's
+    own error. They are compiled, and taken one pair of moves at a time
+    (_compiled_second_derivative).
+    """
+    expected = exact_second_derivatives(case.model, case.values, case.direction)
+    for name, compiled in _COMPILED_STUDENT_T_SECOND_DERIVATIVES.items():
+        automatic = _second_derivatives_by_moves(compiled, case)
+        for of, derivative, reference in zip(
+            _JOINT_SECOND_DERIVATIVES, automatic, expected, strict=True
+        ):
+            what = f"{name}, forward over forward, {of}"
+            _assert_matches(derivative, reference, _STUDENT_T_SECOND_ORDER, what)
+
+
+def _assert_compiled_derivatives_hold(case, names, modes):
+    """P-D12: derivatives hold under jax.jit, alone as in a batch (FR-008c).
+
+    Compiled first derivatives of every function of FR-008, in every mode
+    FR-009 supports, match central differences, and the Student-t joint cdf's
+    match P-D5's exact formula. Each point's derivatives alone are its row of
+    the batch's: with the same bits for the Student-t family's cdfs, and within
+    SC-006's tolerance for the empirical beta ones and the densities (FR-045;
+    see _JOINT_IDENTICAL_IN_A_BATCH). A batch of models is
+    _assert_batch_of_models_holds'.
+
+    Args:
+        case: The _JointCase.
+        names: The names of the functions to check.
+        modes: The _Modes to check, each one FR-009 supports for these names.
+            Each has a test of its own, and so do the densities, the cdfs and
+            the batches of models: together they compile over 4 GB of programs.
+    """
+    arguments = (case.condition, case.values, case.free)
+    for name in names:
+        in_a_batch = _batch_tolerance(case, name)
+        if _is_student_t_joint(case) and name in _STUDENT_T_CDFS:
+            tolerance = _STUDENT_T_FIRST_ORDER
+            expected = exact_first_derivatives(case.model, case.values)
+        else:
+            tolerance = _FIRST_ORDER
+            expected = _joint_first_differences(_JOINT_COMPILED_FUNCTIONS[name], case)
+        for mode in modes:
+            what = f"compiled {name}, {mode.value} mode"
+            if name in _CDF:
+                _make_room_for_cdf(case)
+            batch = _COMPILED_JOINT_DERIVATIVES[name, mode, False](
+                case.model, *arguments
+            )
+            _assert_each_first_derivative_matches(
+                batch, expected, tolerance, case, what
+            )
+            if name in _CDF:
+                _make_room_for_cdf(case)
+            _assert_points_alone_match(name, mode, case, batch, in_a_batch)
+
+
+def _assert_batch_of_models_holds(case, names, modes=tuple(_Mode)):
+    """P-D12: a model's compiled derivatives are the same in a batch of models.
+
+    In a batch of two models under jax.vmap, each with its own values and the
+    condition shared, each model's first derivatives are the ones it has alone,
+    in every mode FR-009 supports: with the same bits for a Student-t scenario's
+    cdf, and within SC-006's tolerance for the empirical beta cdfs and the
+    densities (FR-008c; see _JOINT_IDENTICAL_IN_A_BATCH). Not for the Student-t
+    joint cdf, which has a test of its own.
+
+    Args:
+        case: The _JointCase.
+        names: The names of the functions to check.
+        modes: The _Modes to check.
+    """
+    for name in names:
+        tolerance = _batch_tolerance(case, name)
+        for mode in modes:
+            _assert_models_alone_match(name, mode, case, tolerance)
+
+
+class JointDerivativePropertiesTest(parameterized.TestCase):
+    """Derivatives of a joint model's and a scenario's functions (FR-008).
+
+    Each property runs once per _JointShape it applies to, as a test of its
+    own, and JAX's compiled functions are dropped after each test. JAX keeps
+    them for the life of the process: properties that drew the shape with each
+    example held several shapes' at once, and grew a process past 20 GB over
+    the class. A test here peaks at about 3 GB, alone in its process.
+    """
+
+    def tearDown(self):
+        """Drop the functions this test compiled: no other test has its shape."""
+        super().tearDown()
+        _drop_compiled_programs()
+
+    @_each(_JOINT)
+    @_PER_SHAPE
+    @given(data=st.data())
+    def test_first_derivatives_match_differences(self, shape, data):
         """P-D4: first derivatives match central differences; the modes agree.
 
         The log density and density of either family, and the empirical beta
         joint cdf, in the values and in every marginal's coefficients, in
         forward and in reverse mode, which agree to a relative 1e-10 (FR-008,
         FR-009). The differences are extrapolated, and an example they can't
-        resolve is rejected.
+        resolve is rejected. A log density they rarely resolve is
+        checked against its density's derivatives instead.
         """
-        for name, function in _joint_first_order_functions(case).items():
+        case = data.draw(_cases(shape))
+        functions = _joint_first_order_functions(case)
+        for name, function in functions.items():
             _assert_joint_first_derivatives_match(name, function, case)
+        if "logpdf" not in functions:
+            _assert_log_density_slopes_match(case)
 
-    @FEW
-    @given(case=_joint_cases(families=(CopulaFamily.STUDENT_T,)))
+    @_PER_STUDENT_T_SHAPE
+    @given(case=_cases(_STUDENT_T_TWO))
     @example(case=_SMALL_JOINT_PROBABILITY)
-    def test_student_t_cdf_forward_derivatives_match_the_exact_formula(self, case):
-        """P-D5: the Student-t joint cdf's forward derivatives match the exact ones.
+    def test_student_t_cdf_derivatives_match_the_exact_formula_for_two(self, case):
+        """P-D5 for two variables: see _assert_student_t_cdf_matches_the_formula."""
+        _assert_student_t_cdf_matches_the_formula(case)
 
-        With and without its error estimate, in the values and in every
-        marginal's coefficients (FR-008, FR-009). The derivative in a value is
-        that marginal's density times the conditional Student-t cdf of the
-        other variables, and those in its coefficients follow by the chain
-        rule. The reference reads no derivative rule of the library and is
-        within 1e-9 of that formula (student_t_cdf_reference), against SC-006's
-        relative 1e-3 plus 1e-4. Forward mode only: reverse mode is P-D11's.
-        """
-        expected = exact_first_derivatives(case.model, case.values)
-        for name, function in _STUDENT_T_CDFS.items():
-            _assert_each_first_derivative_matches(
-                _joint_first_derivatives(function, case, _Mode.FORWARD),
-                expected,
-                _STUDENT_T_FIRST_ORDER,
-                case,
-                name,
-            )
+    @_PER_STUDENT_T_SHAPE
+    @given(case=_cases(_STUDENT_T_FOUR))
+    def test_student_t_cdf_derivatives_match_the_exact_formula_for_four(self, case):
+        """P-D5 for four variables: see _assert_student_t_cdf_matches_the_formula."""
+        _assert_student_t_cdf_matches_the_formula(case)
 
-    @FEW
-    @given(case=st.one_of(_joint_cases(), _scenario_cases()))
-    def test_density_second_derivatives_match_differences(self, case):
+    @_each(_FIRST_HALF)
+    @_PER_SHAPE
+    @given(data=st.data())
+    def test_density_second_derivatives_match_differences(self, shape, data):
         """P-D7: the densities' second derivatives match central differences.
 
         The log density and density of a joint model or of a scenario, twice
@@ -2687,15 +3122,17 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
         and as forward over reverse (FR-009a). An example whose oracle can't
         resolve a second derivative is rejected.
         """
+        case = data.draw(_cases(shape))
         for name, function in _DENSITIES.items():
             for inner in _Mode:
                 _assert_joint_second_derivatives_match(
                     name, function, case, inner=inner
                 )
 
-    @FEW
-    @given(case=_scenario_cases())
-    def test_scenario_first_derivatives_match_differences(self, case):
+    @_each(_SCENARIOS)
+    @_PER_SHAPE
+    @given(data=st.data())
+    def test_scenario_first_derivatives_match_differences(self, shape, data):
         """P-D6: a scenario's first derivatives match differences; the modes agree.
 
         Its log density, density and per-variable cdf, in the free variables'
@@ -2705,7 +3142,10 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
         the derivative of its cdf in its value is the scenario's density, to
         SC-006's first-order tolerance, in both modes (FR-032).
         """
+        case = data.draw(_cases(shape))
         for name, function in {**_DENSITIES, **_CDF}.items():
+            if name in _CDF:
+                _make_room_for_cdf(case)
             _assert_joint_first_derivatives_match(name, function, case)
         free = np.flatnonzero(np.asarray(case.free))
         if free.size != 1:
@@ -2718,13 +3158,12 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
             what = f"d cdf/dx of the free variable, {mode.value} mode, against pdf"
             _assert_matches(slope, density, _FIRST_ORDER, what)
 
-    @FEW
-    @given(
-        case=st.one_of(_joint_cases(), _scenario_cases()),
-        distance=_DISTANCES,
-        picks=_EDGE_PICKS,
-    )
-    def test_values_are_those_without_the_derivative_rules(self, case, distance, picks):
+    @_each(_SECOND_HALF)
+    @_PER_SHAPE
+    @given(data=st.data(), distance=_DISTANCES, picks=_EDGE_PICKS)
+    def test_values_are_those_without_the_derivative_rules(
+        self, shape, data, distance, picks
+    ):
         """P-D8: values are identical with the derivative rules removed (FR-010).
 
         Every function of FR-008 for a joint model or a scenario, inside
@@ -2733,6 +3172,7 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
         derivatives of the joint samples in every marginal's coefficients, which
         the rules aren't meant to touch, are identical too, in both modes.
         """
+        case = data.draw(_cases(shape))
         edges, _ = _edge_points(case, distance, picks)
         values = jnp.concatenate([case.values, edges])
         functions = _all_functions(case)
@@ -2755,13 +3195,10 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
                     err_msg=f"samples in marginal {k}'s coefficients, {mode.value}",
                 )
 
-    @FEW
-    @given(
-        case=st.one_of(_joint_cases(), _scenario_cases()),
-        distance=_DISTANCES,
-        picks=_EDGE_PICKS,
-    )
-    def test_edge_points_have_their_outcomes(self, case, distance, picks):
+    @_each_with_modes(_FIRST_HALF)
+    @_PER_SHAPE
+    @given(data=st.data(), distance=_DISTANCES, picks=_EDGE_PICKS)
+    def test_edge_points_have_their_outcomes(self, shape, mode, data, distance, picks):
         """P-D9: at FR-008b's edge points the cdfs have the outcomes it gives.
 
         A joint cdf, coordinate by coordinate: at a value outside its
@@ -2773,77 +3210,83 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
         derivative 0 in its value and in every marginal's coefficients, and
         NaN where its value is NaN. A scenario's results have derivative 0 in
         an exact value, NaN or not, and each free variable's cdf has 0 in
-        another's value. Each in every mode FR-009 supports, each point alone;
+        another's value. Each in every mode FR-009 supports, one test for
+        each, and each point alone;
         the densities' derivatives there aren't promised, but asking for them
         doesn't raise (FR-008b).
         """
+        case = data.draw(_cases(shape))
         edges, kinds = _edge_points(case, distance, picks)
-        for name, function in {**_DENSITIES, **_CDF}.items():
-            modes = _cdf_modes(case) if name in _CDF else tuple(_Mode)
-            for mode in modes:
-                derivatives = _pointwise_joint_derivatives(function, case, edges, mode)
-                if name in _CDF:
-                    what = f"{name}, {mode.value} mode"
-                    _assert_cdf_edge_outcomes(derivatives, kinds, case, what)
+        what = f"cdf, {mode.value} mode"
+        for function in _DENSITIES.values():
+            _pointwise_joint_derivatives(function, case, edges, mode)
+        if mode in _cdf_modes(case):
+            _make_room_for_cdf(case)
+            derivatives = _pointwise_joint_derivatives(_CDF["cdf"], case, edges, mode)
+            _assert_cdf_edge_outcomes(derivatives, kinds, case, what)
         if case.condition is None:
             return
         exact = ~case.free
         unread = jnp.concatenate([case.values, jnp.where(exact, jnp.nan, case.values)])
-        for name, function in {**_DENSITIES, **_CDF}.items():
-            for mode in _Mode:
-                in_values = _pointwise_joint_derivatives(function, case, unread, mode)[
-                    0
-                ]
-                what = f"{name}, {mode.value} mode"
-                if name in _CDF:
-                    _assert_other_free_values_unread(in_values, case, what)
-                    in_values = in_values[:, np.asarray(case.free)]
-                _assert_exact_columns_unread(in_values, case, what)
+        for name, function in _DENSITIES.items():
+            in_values = _pointwise_joint_derivatives(function, case, unread, mode)[0]
+            _assert_exact_columns_unread(in_values, case, f"{name}, {mode.value} mode")
+        _make_room_for_cdf(case)
+        in_values = _pointwise_joint_derivatives(_CDF["cdf"], case, unread, mode)[0]
+        _assert_other_free_values_unread(in_values, case, what)
+        in_values = in_values[:, np.asarray(case.free)]
+        _assert_exact_columns_unread(in_values, case, what)
 
-    @FEW
-    @given(
-        case=st.one_of(
-            _joint_cases(families=(CopulaFamily.EMPIRICAL_BETA,)), _scenario_cases()
-        )
-    )
-    def test_cdf_second_derivatives_match_differences(self, case):
+    @_each_with_modes(_WITH_REVERSE_CDF)
+    @_PER_SHAPE
+    @given(data=st.data())
+    def test_cdf_second_derivatives_match_differences(self, shape, inner, data):
         """P-D10: the cdfs' second derivatives match central differences.
 
         The empirical beta joint cdf and either family's per-variable scenario
         cdf, twice in the values, in the coefficients and mixed, as forward
-        over forward and as forward over reverse (FR-009a). An example whose
-        oracle can't resolve a second derivative is rejected.
-        """
-        for inner in _Mode:
-            _assert_joint_second_derivatives_match(
-                "cdf", _CDF["cdf"], case, inner=inner
-            )
+        over forward and as forward over reverse (FR-009a), each in a test of
+        its own. An example whose oracle can't resolve a second derivative is
+        rejected.
 
-    @FEW
-    @given(case=_joint_cases(families=(CopulaFamily.STUDENT_T,)))
+        The empirical beta scenario's run operation by operation, since they
+        take too much memory to compile (_is_beta_scenario).
+        """
+        case = data.draw(_cases(shape))
+        _assert_joint_second_derivatives_match(
+            "cdf",
+            _CDF["cdf"],
+            case,
+            inner=inner,
+            compiled=not _is_beta_scenario(case),
+        )
+
+    @_PER_STUDENT_T_SHAPE
+    @given(case=_cases(_STUDENT_T_TWO))
     @example(case=_SMALL_JOINT_PROBABILITY)
     @example(case=_NEARLY_INDEPENDENT)
-    def test_student_t_cdf_second_derivatives_and_reverse_mode(self, case):
-        """P-D11: the Student-t joint cdf's second derivatives, and its reverse mode.
+    def test_student_t_cdf_second_derivatives_and_reverse_mode_for_two(self, case):
+        """P-D11 for two variables: see the two assertions it makes."""
+        _assert_student_t_cdf_second_derivatives_match_the_formula(case)
+        self._assert_student_t_cdf_reverse_mode_raises(case)
 
-        With and without its error estimate: forward over forward, twice in
-        the values, in the coefficients and mixed, matches the derivative of
-        P-D5's exact formula, to a relative 1e-2 plus 1e-4 (FR-009a; SC-006).
-        Central differences of the first derivatives would difference the
-        integration's own error. Its reverse-mode derivative, in
-        the values or in the coefficients, raises JAX's ValueError for a loop
-        and returns nothing (FR-009). The reverse-mode derivative is only
-        built, with jax.eval_shape, as FR-009 asks the error then: run, its
-        linearization of a 4-variable cdf took over 30 GB before the error.
+    @_PER_STUDENT_T_SHAPE
+    @given(case=_cases(_STUDENT_T_FOUR))
+    def test_student_t_cdf_second_derivatives_and_reverse_mode_for_four(self, case):
+        """P-D11 for four variables: see the two assertions it makes."""
+        _assert_student_t_cdf_second_derivatives_match_the_formula(case)
+        self._assert_student_t_cdf_reverse_mode_raises(case)
+
+    def _assert_student_t_cdf_reverse_mode_raises(self, case):
+        """P-D11: the Student-t joint cdf's reverse-mode derivative raises (FR-009).
+
+        With and without its error estimate, in the values or in the
+        coefficients, it raises JAX's ValueError for a loop and returns
+        nothing. The derivative is only built, with jax.eval_shape, as FR-009
+        asks the error then: run, its linearization of a 4-variable cdf took
+        over 30 GB before the error.
         """
-        expected = exact_second_derivatives(case.model, case.values, case.direction)
         for name, function in _STUDENT_T_CDFS.items():
-            automatic = _joint_second_derivatives(function, case, _Mode.FORWARD)
-            for of, derivative, reference in zip(
-                _JOINT_SECOND_DERIVATIVES, automatic, expected, strict=True
-            ):
-                what = f"{name}, forward over forward, {of}"
-                _assert_matches(derivative, reference, _STUDENT_T_SECOND_ORDER, what)
             reverse = {
                 "in the values": lambda f=function: _joint_value_derivative(
                     _in_joint_values(f, case), case.values, _Mode.REVERSE
@@ -2860,55 +3303,99 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
                 ):
                     jax.eval_shape(derivative)
 
-    @FEW
-    @given(case=st.one_of(_joint_cases(), _scenario_cases()))
-    @example(case=_FOUR_VARIABLES)
-    def test_compiled_derivatives_are_right_alone_and_in_a_batch(self, case):
-        """P-D12: derivatives hold under jax.jit, alone as in a batch (FR-008c).
+    @_each_with_modes(_FIRST_HALF)
+    @_PER_SHAPE
+    @given(data=st.data())
+    def test_compiled_density_derivatives_are_right_alone_and_in_a_batch(
+        self, shape, mode, data
+    ):
+        """P-D12 for the densities: see _assert_compiled_derivatives_hold."""
+        _assert_compiled_derivatives_hold(data.draw(_cases(shape)), _DENSITIES, (mode,))
 
-        Compiled first derivatives of every function of FR-008, in every mode
-        FR-009 supports, match central differences, and the Student-t joint
-        cdf's match P-D5's exact formula. Each point's derivatives alone are
-        its row of the batch's, and in a batch of two models under jax.vmap,
-        each with its own values and the condition shared, each model's are the
-        ones it has alone: with the same bits for the cdfs, and within SC-006's
-        tolerance for the densities and for the Student-t joint cdf in a batch
-        of models (FR-045; see _JOINT_IDENTICAL_IN_A_BATCH).
+    @_each_with_modes(_FIRST_HALF)
+    @_PER_SHAPE
+    @given(data=st.data())
+    def test_density_derivatives_of_a_batch_of_models_match_each_alone(
+        self, shape, mode, data
+    ):
+        """P-D12 for the densities: see _assert_batch_of_models_holds."""
+        _assert_batch_of_models_holds(data.draw(_cases(shape)), _DENSITIES, (mode,))
+
+    @_each_with_modes(shape for shape in _SECOND_HALF if shape is not _STUDENT_T_TWO)
+    @_PER_SHAPE
+    @given(data=st.data())
+    def test_compiled_cdf_derivatives_are_right_alone_and_in_a_batch(
+        self, shape, mode, data
+    ):
+        """P-D12 for the cdfs: see _assert_compiled_derivatives_hold."""
+        _assert_compiled_derivatives_hold(data.draw(_cases(shape)), _CDF, (mode,))
+
+    @parameterized.named_parameters(
+        *(
+            (f"_{name}_{shape.dim}", name, shape)
+            for name in _STUDENT_T_CDFS
+            for shape in (_STUDENT_T_TWO, _STUDENT_T_FOUR)
+        )
+    )
+    @_PER_SHAPE
+    @given(data=st.data())
+    def test_compiled_student_t_cdf_derivatives_are_right_alone_and_in_a_batch(
+        self, name, shape, data
+    ):
+        """P-D12 for the Student-t joint cdf: see _assert_compiled_derivatives_hold."""
+        case = data.draw(_cases(shape))
+        _assert_compiled_derivatives_hold(case, (name,), _cdf_modes(case))
+
+    @_each(shape for shape in _SECOND_HALF if shape is not _STUDENT_T_TWO)
+    @_PER_SHAPE
+    @given(data=st.data())
+    def test_cdf_derivatives_of_a_batch_of_models_match_each_alone(self, shape, data):
+        """P-D12 for the cdfs: see _assert_batch_of_models_holds."""
+        _assert_batch_of_models_holds(data.draw(_cases(shape)), _CDF)
+
+    @parameterized.named_parameters(
+        ("_cdf_for_two", "cdf", _SMALL_JOINT_PROBABILITY),
+        ("_cdf_with_error_for_four", "cdf_with_error", _FOUR_VARIABLES),
+    )
+    def test_student_t_cdf_derivatives_of_a_batch_of_models_match_each_alone(
+        self, name, case
+    ):
+        """P-D12: the Student-t joint cdf's derivatives in a batch of models.
+
+        Under jax.vmap over two models, each one's forward derivatives are the
+        ones it has alone, within SC-006's first-order tolerance for this
+        function (FR-008c): in each value, and in each marginal's coefficients
+        moved together. Fixed cases, one for each function and dimension: a
+        batch of models runs every stage of the integration, which takes 40
+        seconds or more where one model takes 0.04.
         """
-        arguments = (case.condition, case.values, case.free)
-        for name, modes in _compiled_functions_of(case).items():
-            of_points = None if name in _JOINT_IDENTICAL_IN_A_BATCH else _FIRST_ORDER
-            if _is_student_t_joint(case) and name in _STUDENT_T_CDFS:
-                tolerance = of_models = _STUDENT_T_FIRST_ORDER
-                expected = exact_first_derivatives(case.model, case.values)
-            else:
-                tolerance, of_models = _FIRST_ORDER, of_points
-                expected = _joint_first_differences(
-                    _JOINT_COMPILED_FUNCTIONS[name], case
-                )
-            for mode in modes:
-                what = f"compiled {name}, {mode.value} mode"
-                batch = _COMPILED_JOINT_DERIVATIVES[name, mode, False](
-                    case.model, *arguments
-                )
-                _assert_each_first_derivative_matches(
-                    batch, expected, tolerance, case, what
-                )
-                _assert_points_alone_match(name, mode, case, batch, of_points)
-                _assert_models_alone_match(name, mode, case, batch, of_models)
+        along = _derivatives_by_marginal(_STUDENT_T_CDFS[name])
+        both, values = _batch_of_two_models(case)
+        error, batch = jax.vmap(checkify.checkify(jax.jit(along)))(both, values)
+        error.throw()
+        alone = _compiled(along)
+        for i, model in enumerate((case.model, _another_joint_model(case.model))):
+            _assert_matches(
+                alone(model, case.values),
+                batch[i],
+                _STUDENT_T_FIRST_ORDER,
+                f"{name}, model {i} alone and in a batch",
+            )
 
-    @FEW
-    @given(case=st.one_of(_joint_cases(), _scenario_cases()))
-    def test_parameter_derivatives_are_right_or_raise(self, case):
+    @_each_with_modes(_SECOND_HALF)
+    @_PER_SHAPE
+    @given(data=st.data())
+    def test_parameter_derivatives_are_right_or_raise(self, shape, mode, data):
         """P-D13: a derivative in a bound, copula parameter or condition is right.
 
         Or it raises (FR-010a). Each bound a marginal uses, the copula's own
         parameters, and a scenario's condition values, for every function of
-        FR-008, in every mode FR-009 supports: a derivative JAX returns
-        matches central differences, so it is never 0, nor NaN, where they
-        aren't. Forward mode is one jax.jvp. The differences are extrapolated,
-        and an example they can't resolve is rejected.
+        FR-008, in every mode FR-009 supports, one test for each: a derivative
+        JAX returns matches central differences, so it is never 0, nor NaN,
+        where they aren't. Forward mode is one jax.jvp. The differences are
+        extrapolated, and an example they can't resolve is rejected.
         """
+        case = data.draw(_cases(shape))
         built = [
             (
                 name,
@@ -2922,8 +3409,15 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
         ]
         parameters = _bound_parameters(case) + built + _condition_parameters(case)
         for name, modes in _compiled_functions_of(case).items():
+            if mode not in modes:
+                continue
+            # A cdf's programs, one for each parameter, take over 4 GB with
+            # another function's
+            is_cdf = name in _STUDENT_T_CDFS
+            if is_cdf:
+                _drop_compiled_programs()
             function = _JOINT_COMPILED_FUNCTIONS[name]
-            is_t_cdf = _is_student_t_joint(case) and name in _STUDENT_T_CDFS
+            is_t_cdf = is_cdf and _is_student_t_joint(case)
             tolerance = _STUDENT_T_PARAMETER if is_t_cdf else _FIRST_ORDER
             for parameter, value, step, subject in parameters:
 
@@ -2934,17 +3428,10 @@ class JointDerivativePropertiesTest(parameterized.TestCase):
                 difference = _scalar_differences(
                     in_parameter, value, step, tolerance, what
                 )
-                for mode in modes:
-                    derivative = _scalar_derivative_or_refusal(
-                        in_parameter, value, mode
-                    )
-                    if derivative is not None:
-                        _assert_matches(
-                            derivative,
-                            difference,
-                            tolerance,
-                            f"{what}, {mode.value} mode",
-                        )
+                derivative = _scalar_derivative_or_refusal(in_parameter, value, mode)
+                if derivative is not None:
+                    what = f"{what}, {mode.value} mode"
+                    _assert_matches(derivative, difference, tolerance, what)
 
 
 if __name__ == "__main__":
