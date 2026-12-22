@@ -89,12 +89,12 @@ Functions:
     _mask_log_density: -inf outside the support, NaN where a logit is NaN.
     _safe_logits: Replace the infinite and NaN logits by 0 (private).
     _cdf_from_logits: Run the copula CDF kernel on logits that may be infinite.
+    _forward_only: A function whose derivatives JAX takes in forward mode only
+    (private).
     _kernel_with_jacobian: A pointwise kernel with a derivative rule of d forward
     passes, which reverse mode can run (private).
     _differentiable_kernel: Run a kernel through _kernel_with_jacobian, with
     Jacobians in the logits and in a scenario's condition logits (private).
-    _forward_only: A function whose derivatives JAX takes in forward mode only
-    (private).
     _clamp_bound: The safe-range clamp on the logit scale (private).
     _map_members: Run a sampler on each member of a batch, one at a time (private).
     _each_member_alone: Make jax.vmap of a sampler map each batch member alone (private).
@@ -677,6 +677,70 @@ def _copula_cdf_kernel(model: "MetalogCopula", t: jax.Array) -> jax.Array:
     return model._copula_cdf_logits(t)
 
 
+@functools.partial(jax.custom_jvp, nondiff_argnums=(0,))
+def _forward_only(function: Callable[..., Any], *args: Any) -> Any:
+    """Return function(*args), with derivatives in forward mode only.
+
+    For a function whose reverse pass would keep more than it can afford:
+    the Student-t joint cdf's would keep every stage of its integration,
+    for which XLA plans 15 GiB of temporaries for one point at d = 2 and
+    44 GiB at d = 4. The derivative rule, ``_forward_only_jvp``, runs JAX's
+    own forward derivative of the function inside a ``lax.while_loop`` of
+    one pass. Forward mode, to any order, gets the derivative it would get
+    without the rule, and reverse mode raises JAX's ``ValueError`` for a
+    loop when the derivative is built. Callers read this function from the
+    module each time they are traced, and ``_forward_only.fun`` runs the
+    function without the rule, so a test can remove the rule.
+
+    Args:
+        function: The function. Static.
+        *args: Its arguments, any pytrees.
+
+    Returns:
+        Any: function(*args).
+    """
+    return function(*args)
+
+
+def _forward_only_jvp(
+    function: Callable[..., Any],
+    primals: tuple[Any, ...],
+    tangents: tuple[Any, ...],
+) -> tuple[Any, Any]:
+    """The derivative rule of ``_forward_only``: one forward pass in a loop.
+
+    JAX can transpose neither a ``lax.while_loop`` nor what runs inside it,
+    so the loop is what makes reverse mode raise. Its predicate is not
+    traced, so it runs the pass once under ``jax.vmap`` too.
+
+    Args:
+        function: The function.
+        primals: Its arguments.
+        tangents: Their tangents.
+
+    Returns:
+        tuple[Any, Any]: function(*primals) and its forward derivative along
+        the tangents.
+    """
+
+    def one_pass(state: tuple[jax.Array, Any, Any]) -> tuple[jax.Array, Any, Any]:
+        del state
+        value, tangent = jax.jvp(function, primals, tangents)
+        return jnp.asarray(True), value, tangent
+
+    shapes = jax.eval_shape(function, *primals)
+    zeros = jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype), shapes)
+    _, value, tangent = lax.while_loop(
+        lambda state: jnp.logical_not(state[0]),
+        one_pass,
+        (jnp.asarray(False), zeros, zeros),
+    )
+    return value, tangent
+
+
+_forward_only.defjvp(_forward_only_jvp)
+
+
 @functools.partial(jax.custom_jvp, nondiff_argnums=(0, 1, 2))
 def _kernel_with_jacobian(
     kernel: Callable[[Any, jax.Array], jax.Array],
@@ -818,6 +882,12 @@ def _leaf_term(
 ) -> jax.Array | None:
     """Return the forward-mode term of the model's moving leaves, if any.
 
+    Where a copula parameter moves (``_copula_leaves``), the term runs
+    through ``_forward_only_jvp``: forward mode gets its derivative, and
+    reverse mode raises JAX's ``ValueError`` for a loop instead of giving a
+    derivative the library does not promise (FR-010a). Otherwise it is a
+    plain ``jax.jvp``, which reverse mode can transpose.
+
     Args:
         kernel: The kernel, called as kernel(model, t).
         model: The model, its fields set to the rule's values.
@@ -840,12 +910,37 @@ def _leaf_term(
             own[i] = leaf
         return kernel(jax.tree.unflatten(structure, own), t)
 
-    _, term = jax.jvp(
+    copula = _copula_leaves(model)
+    forward = _forward_only_jvp if any(copula[i] for i in moving) else jax.jvp
+    _, term = forward(
         in_moving,
         tuple(leaves[i] for i in moving),
         tuple(leaf_dots[i] for i in moving),
     )
     return term
+
+
+def _copula_leaves(model: Any) -> list[bool]:
+    """Mark which of the model's leaves are the copula's own parameters.
+
+    They are the joint model's leaves, or a scenario's parent's: the ranks,
+    the correlation, the degrees of freedom and what is cached from them.
+    The marginals are among them, but ``_with_marginals_held`` keeps their
+    tangents from reaching the rule. A scenario's own leaves are not: they
+    move with the marginal coefficients, whose derivatives reverse mode
+    must give.
+
+    Args:
+        model: The joint model or scenario.
+
+    Returns:
+        list[bool]: For each leaf, in ``jax.tree.flatten`` order, whether it
+        is a copula parameter.
+    """
+    paths = [path for path, _ in jax.tree_util.tree_flatten_with_path(model)[0]]
+    if not isinstance(model, ConditionalMetalogCopula):
+        return [True] * len(paths)
+    return [getattr(path[0], "name", None) == "parent" for path in paths]
 
 
 def _kernel_with_jacobian_jvp(
@@ -955,70 +1050,6 @@ def _differentiable_kernel(
         )
     leaves, structure = jax.tree.flatten(held)
     return _kernel_with_jacobian(kernel, structure, fields, t, *values, *leaves)
-
-
-@functools.partial(jax.custom_jvp, nondiff_argnums=(0,))
-def _forward_only(function: Callable[..., Any], *args: Any) -> Any:
-    """Return function(*args), with derivatives in forward mode only.
-
-    For a function whose reverse pass would keep more than it can afford:
-    the Student-t joint cdf's would keep every stage of its integration,
-    for which XLA plans 15 GiB of temporaries for one point at d = 2 and
-    44 GiB at d = 4. The derivative rule, ``_forward_only_jvp``, runs JAX's
-    own forward derivative of the function inside a ``lax.while_loop`` of
-    one pass. Forward mode, to any order, gets the derivative it would get
-    without the rule, and reverse mode raises JAX's ``ValueError`` for a
-    loop when the derivative is built. Callers read this function from the
-    module each time they are traced, and ``_forward_only.fun`` runs the
-    function without the rule, so a test can remove the rule.
-
-    Args:
-        function: The function. Static.
-        *args: Its arguments, any pytrees.
-
-    Returns:
-        Any: function(*args).
-    """
-    return function(*args)
-
-
-def _forward_only_jvp(
-    function: Callable[..., Any],
-    primals: tuple[Any, ...],
-    tangents: tuple[Any, ...],
-) -> tuple[Any, Any]:
-    """The derivative rule of ``_forward_only``: one forward pass in a loop.
-
-    JAX can transpose neither a ``lax.while_loop`` nor what runs inside it,
-    so the loop is what makes reverse mode raise. Its predicate is not
-    traced, so it runs the pass once under ``jax.vmap`` too.
-
-    Args:
-        function: The function.
-        primals: Its arguments.
-        tangents: Their tangents.
-
-    Returns:
-        tuple[Any, Any]: function(*primals) and its forward derivative along
-        the tangents.
-    """
-
-    def one_pass(state: tuple[jax.Array, Any, Any]) -> tuple[jax.Array, Any, Any]:
-        del state
-        value, tangent = jax.jvp(function, primals, tangents)
-        return jnp.asarray(True), value, tangent
-
-    shapes = jax.eval_shape(function, *primals)
-    zeros = jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype), shapes)
-    _, value, tangent = lax.while_loop(
-        lambda state: jnp.logical_not(state[0]),
-        one_pass,
-        (jnp.asarray(False), zeros, zeros),
-    )
-    return value, tangent
-
-
-_forward_only.defjvp(_forward_only_jvp)
 
 
 def _differentiable_copula_cdf(model: "MetalogCopula", t: jax.Array) -> jax.Array:

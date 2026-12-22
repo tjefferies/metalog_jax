@@ -28,6 +28,7 @@ from metalog_jax.base import (
     MetalogParameters,
     SPTMetalogParameters,
 )
+from metalog_jax.copula import empirical_beta
 from metalog_jax.copula.enums import ConditionMode, CopulaFamily
 from metalog_jax.copula.fit import fit_copula
 from metalog_jax.feasibility import TermOrder
@@ -72,6 +73,9 @@ _ABSOLUTE = 1e-8
 _MODES_AGREE = 1e-10
 # The start of JAX's error for reverse-mode differentiation through a loop
 _REVERSE_THROUGH_A_LOOP = "Reverse-mode differentiation does not work"
+# The step in the Student-t degrees of freedom, relative to them: the quantile
+# solves for them to rounding, which differences at _STEP would amplify
+_DF_STEP = 1e-4
 
 
 def _correlation(dim, rho):
@@ -413,6 +417,129 @@ class StudentTJointCdfReverseModeTest(parameterized.TestCase):
                     jax.eval_shape(jax.grad(scalar), argument)
         with self.assertRaisesRegex(ValueError, _REVERSE_THROUGH_A_LOOP):
             jax.eval_shape(jax.grad(lambda w: jnp.sum(model.copula_cdf(w))), u)
+
+
+def _copula_parameters(model):
+    """The copula's own parameters, as (name, value, step, model of it).
+
+    The Student-t family's degrees of freedom, whose step is _DF_STEP of their
+    size, and the correlation of its first two variables; the empirical beta
+    family's rank of the first row in the first column, which its kernels
+    read only through the lattice, so no difference resolves it.
+    """
+    if model.family is CopulaFamily.STUDENT_T:
+
+        def with_correlation(rho):
+            correlation = model.correlation.at[0, 1].set(rho).at[1, 0].set(rho)
+            return model.replace(
+                correlation=correlation, cholesky=jnp.linalg.cholesky(correlation)
+            )
+
+        return [
+            ("df", model.df, _DF_STEP * model.df, lambda df: model.replace(df=df)),
+            ("correlation", model.correlation[0, 1], _STEP, with_correlation),
+        ]
+
+    def with_rank(rank):
+        ranks = model.ranks.at[0, 0].set(rank)
+        norm = empirical_beta._log_beta_norm(ranks, model.mask, model.num_rows)
+        return model.replace(ranks=ranks, log_beta_norm=norm)
+
+    return [("rank", model.ranks[0, 0], None, with_rank)]
+
+
+class CopulaParameterDerivativeTest(parameterized.TestCase):
+    """Regression test: derivatives in the copula's own parameters (FR-010a).
+
+    Forward mode gives them, and reverse mode raises JAX's loop error. Reverse
+    mode gave a number for the Student-t log densities' derivative in the
+    correlation. The empirical beta joint cdf reads the ranks only as lattice
+    indices, so its derivative in a rank is 0 in both modes, as are the
+    differences: JAX finds no tangent to transpose there.
+    """
+
+    @parameterized.named_parameters(
+        *[case for case in _CASES if case[2] == min(_MIXES)]
+    )
+    def test_forward_mode_is_right_and_reverse_mode_raises(
+        self, family, dim, term_order, rho
+    ):
+        """The joint and scenario log densities, and the scenario's free cdf."""
+        model = _model(family, dim, term_order, rho)
+        x = _points(model)
+        condition = _condition(model)
+        free = jnp.asarray(condition[0] != ConditionMode.EQUAL.value)
+
+        functions = {
+            "logpdf": lambda m: m.logpdf(x),
+            "scenario logpdf": lambda m: m.condition(*condition).logpdf(x),
+            "scenario cdf": lambda m: jnp.where(
+                free, m.condition(*condition).cdf(x), 0.0
+            ),
+        }
+        if family is CopulaFamily.EMPIRICAL_BETA:
+            _, rank, _, with_rank = _copula_parameters(model)[0]
+            in_rank = jax.jacrev(lambda r: with_rank(r).cdf(x))(rank)
+            np.testing.assert_array_equal(in_rank, np.zeros(x.shape[0]))
+        for parameter, value, step, with_parameter in _copula_parameters(model):
+            for name, function in functions.items():
+                what = f"{name} in the {parameter}"
+
+                def in_parameter(p, function=function, with_parameter=with_parameter):
+                    return function(with_parameter(p))
+
+                if step is not None:
+                    _, forward = jax.jvp(
+                        in_parameter, (value,), (jnp.ones_like(value),)
+                    )
+                    difference = _central_difference(in_parameter, value, step, step)
+                    _assert_matches_differences(forward, difference, what)
+                with self.assertRaisesRegex(
+                    ValueError, _REVERSE_THROUGH_A_LOOP, msg=what
+                ):
+                    jax.eval_shape(jax.jacrev(in_parameter), value)
+
+    @parameterized.named_parameters(
+        *[case for case in _CASES if case[2] == min(_MIXES)]
+    )
+    def test_condition_derivatives_are_right_in_both_modes(
+        self, family, dim, term_order, rho
+    ):
+        """A scenario's derivatives in its condition values match differences.
+
+        Each finite end of an interval and each exact value, with a step of
+        _STEP over its marginal's density there (FR-010a).
+        """
+        model = _model(family, dim, term_order, rho)
+        x = _points(model)
+        condition = _condition(model)
+        free = jnp.asarray(condition[0] != ConditionMode.EQUAL.value)
+        functions = {
+            "scenario logpdf": lambda s: s.logpdf(x),
+            "scenario cdf": lambda s: jnp.where(free, s.cdf(x), 0.0),
+        }
+        mode = int(condition[0][1])
+        ends = (1, 2) if mode == ConditionMode.INTERVAL.value else (1,)
+        for index in ends:
+            value = condition[index][1]
+            step = _STEP / float(model.marginals[1].d(value))
+            for name, function in functions.items():
+
+                def in_end(v, function=function, index=index):
+                    moved = list(condition)
+                    moved[index] = moved[index].at[1].set(v)
+                    return function(model.condition(*moved))
+
+                difference = _central_difference(in_end, value, step, step)
+                for mode_name, derivative in (
+                    ("forward", jax.jvp(in_end, (value,), (jnp.ones_like(value),))[1]),
+                    ("reverse", jax.jacrev(in_end)(value)),
+                ):
+                    _assert_matches_differences(
+                        derivative,
+                        difference,
+                        f"{name} in condition array {index}, {mode_name} mode",
+                    )
 
 
 if __name__ == "__main__":

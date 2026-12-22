@@ -60,6 +60,8 @@ Functions:
     _reject_intervals: Reject every INTERVAL mode, at condition and at load (private).
     _check_saved_correlation: Read a saved correlation: d x d finite numbers (private).
     _check_saved_scalars: Read a saved df, df_method and projected by kind (private).
+    _conditional_log_density_kernel: A scenario's conditional copula log density kernel (private).
+    _conditional_cdf_kernel: A scenario's per-variable conditional CDF kernel (private).
 
 See Also:
     metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
@@ -118,6 +120,7 @@ from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
     _assert_columns,
+    _differentiable_kernel,
     _forward_only,
     _stream_uniforms,
     _uniform_logits,
@@ -1892,21 +1895,17 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
         ``_Blocks.QUERY`` tile at a time, so working memory is O(T d + d^2),
         whatever the number of points.
 
+        It runs through ``_differentiable_kernel``, as the empirical beta
+        scenario's does: a derivative in the logits comes from d forward
+        passes, and one in the copula's parameters is forward-only.
+
         Args:
             t: The (T, d) finite logits; the ``EQUAL`` columns are ignored.
 
         Returns:
             jax.Array: The (T,) conditional copula log densities.
         """
-        free = self._free()
-        parent_df = self.parent.df
-        quantiles = t_ppf_logit(parent_df, t)
-        centered = jnp.where(free, quantiles - self.location, 0.0)
-        joint = _multivariate_t_log_density(
-            centered, self.scale_cholesky, self.df, jnp.sum(free)
-        )
-        margins = jax.scipy.stats.t.logpdf(quantiles, parent_df)
-        return joint - jnp.sum(jnp.where(free, margins, 0.0), axis=-1)
+        return _differentiable_kernel(_conditional_log_density_kernel, self, t)
 
     def _conditional_cdf_logits(self, t: jax.Array) -> jax.Array:
         """Return each variable's conditional CDF at one tile of logits.
@@ -1920,11 +1919,13 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
             t: The (T, d) logits, capped to +-``_LogitScale.BOUND``; the
                 ``EQUAL`` columns are ignored.
 
+        It runs through ``_differentiable_kernel``, as
+        ``_conditional_logpdf_logits`` does.
+
         Returns:
             jax.Array: The (T, d) conditional CDFs.
         """
-        quantiles = t_ppf_logit(self.parent.df, t)
-        return t_cdf(self.df, (quantiles - self.location) / self._scales())
+        return _differentiable_kernel(_conditional_cdf_kernel, self, t)
 
     def _conditional_ppf_logits(self, p: jax.Array) -> jax.Array:
         """Return each variable's conditional quantile at one tile, as logits.
@@ -2057,3 +2058,43 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
         variates = _sequential_t_variates(uniforms, self.df, active=self._free())
         values = self.location + variates @ self.scale_cholesky.T
         return t_cdf_logit(self.parent.df, values)
+
+
+def _conditional_log_density_kernel(
+    scenario: "StudentTConditionalMetalogCopula", t: jax.Array
+) -> jax.Array:
+    """The kernel of ``_conditional_logpdf_logits``, which documents it.
+
+    Args:
+        scenario: The Student-t scenario.
+        t: The (T, d) finite logits; the ``EQUAL`` columns are ignored.
+
+    Returns:
+        jax.Array: The (T,) conditional copula log densities.
+    """
+    free = scenario._free()
+    parent_df = scenario.parent.df
+    quantiles = t_ppf_logit(parent_df, t)
+    centered = jnp.where(free, quantiles - scenario.location, 0.0)
+    joint = _multivariate_t_log_density(
+        centered, scenario.scale_cholesky, scenario.df, jnp.sum(free)
+    )
+    margins = jax.scipy.stats.t.logpdf(quantiles, parent_df)
+    return joint - jnp.sum(jnp.where(free, margins, 0.0), axis=-1)
+
+
+def _conditional_cdf_kernel(
+    scenario: "StudentTConditionalMetalogCopula", t: jax.Array
+) -> jax.Array:
+    """The kernel of ``_conditional_cdf_logits``, which documents it.
+
+    Args:
+        scenario: The Student-t scenario.
+        t: The (T, d) logits, capped to +-``_LogitScale.BOUND``; the
+            ``EQUAL`` columns are ignored.
+
+    Returns:
+        jax.Array: The (T, d) conditional CDFs.
+    """
+    quantiles = t_ppf_logit(scenario.parent.df, t)
+    return t_cdf(scenario.df, (quantiles - scenario.location) / scenario._scales())
