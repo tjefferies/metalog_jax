@@ -70,6 +70,9 @@ _EXACT_PROBABILITY = 0.4
 _STEP = 1e-6
 _RELATIVE = 1e-5
 _ABSOLUTE = 1e-8
+# SC-006's second-order tolerance, against differences of the first derivatives
+_SECOND_RELATIVE = 1e-4
+_SECOND_ABSOLUTE = 1e-6
 # SC-006: forward and reverse mode agree to a relative 1e-10 of the largest entry
 _MODES_AGREE = 1e-10
 # The start of JAX's error for reverse-mode differentiation through a loop
@@ -612,6 +615,61 @@ class BatchedScenarioDerivativeTest(parameterized.TestCase):
             np.testing.assert_allclose(
                 own, derivative(model, a)[1], rtol=_RELATIVE, atol=_ABSOLUTE
             )
+
+
+class IntervalSecondDerivativeTest(parameterized.TestCase):
+    """Regression test: second derivatives of an interval scenario (FR-009a).
+
+    The interval masses' log tails had their derivative rule inside a loop over
+    the variables. Forward over reverse, JAX drops a rule inside a loop and
+    differentiates the running log sums themselves, whose derivative is NaN, so
+    the second derivatives that jax.hessian gives were NaN.
+    """
+
+    @parameterized.named_parameters(
+        ("equal_two_sided", (ConditionMode.INTERVAL, ConditionMode.EQUAL), -0.6, 0.9),
+        ("equal_below", (ConditionMode.INTERVAL, ConditionMode.EQUAL), -jnp.inf, 0.9),
+        ("equal_above", (ConditionMode.INTERVAL, ConditionMode.EQUAL), -0.6, jnp.inf),
+        ("free_two_sided", (ConditionMode.INTERVAL, ConditionMode.FREE), -0.6, 0.9),
+    )
+    def test_hessian_matches_forward_over_forward(self, modes, lower, upper):
+        """Forward over reverse equals forward over forward, which differences check.
+
+        Args:
+            modes: The two variables' modes, the first ``INTERVAL``.
+            lower: The interval's lower end.
+            upper: The interval's upper end.
+        """
+        model = _small_model(0)
+        coefficients = jnp.stack(_coefficients(model))
+        exact = _SMALL_POINT[0, 1]
+        condition = (
+            jnp.array(modes),
+            jnp.array([lower, exact]),
+            jnp.array([upper, exact]),
+        )
+        for name in ("logpdf", "pdf"):
+            function = functools.partial(
+                _scenario_in_coefficients(name, condition, _SMALL_POINT), model
+            )
+
+            hessian = jax.hessian(function)(coefficients)
+
+            forward = jax.jacfwd(jax.jacfwd(function))(coefficients)
+            np.testing.assert_allclose(
+                hessian, forward, rtol=_MODES_AGREE, atol=_ABSOLUTE, err_msg=name
+            )
+            slope = jax.jacfwd(function)
+            for i, j in np.ndindex(coefficients.shape):
+                shift = jnp.zeros_like(coefficients).at[i, j].set(_STEP)
+                difference = _central_difference(slope, coefficients, shift, _STEP)
+                np.testing.assert_allclose(
+                    forward[..., i, j],
+                    difference,
+                    rtol=_SECOND_RELATIVE,
+                    atol=_SECOND_ABSOLUTE,
+                    err_msg=name,
+                )
 
 
 def _modes_of(model, name):
