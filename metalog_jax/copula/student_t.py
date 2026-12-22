@@ -118,6 +118,7 @@ from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
     _assert_columns,
+    _forward_only,
     _stream_uniforms,
     _uniform_logits,
     _validate_stream_ids,
@@ -1010,7 +1011,10 @@ def _cdf_with_error(
     (``to_logits``), then to its t quantiles, and the tile is integrated. So no
     temporary grows with the number of points, the chi quantiles of the lattice
     are shared by every point of the call, and a point goes through the same
-    compiled steps, on a tile of the same shape, alone as in a batch.
+    compiled steps, on a tile of the same shape, alone as in a batch. The
+    integration runs through ``_forward_only``: its derivatives exist in
+    forward mode only, and reverse mode raises JAX's ``ValueError`` for a
+    loop (FR-009), since a reverse pass would keep every stage of it.
 
     Args:
         model: The Student-t model.
@@ -1024,11 +1028,16 @@ def _cdf_with_error(
         (...) error estimates, at least 0; both NaN where a point has a NaN.
     """
 
-    def to_limits(block: jax.Array) -> jax.Array:
-        return _limits_from_logits(model.df, to_logits(model, block))
+    def integrated(
+        model: "StudentTMetalogCopula", flat: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        def to_limits(block: jax.Array) -> jax.Array:
+            return _limits_from_logits(model.df, to_logits(model, block))
+
+        return mvt_cdf_mapped(model.df, model.correlation, flat, to_limits)
 
     flat = points.reshape(-1, points.shape[-1])
-    p, error = mvt_cdf_mapped(model.df, model.correlation, flat, to_limits)
+    p, error = _forward_only(integrated, model, flat)
     shape = points.shape[:-1]
     return p.reshape(shape), error.reshape(shape)
 

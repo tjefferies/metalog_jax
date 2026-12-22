@@ -93,6 +93,8 @@ Functions:
     passes, which reverse mode can run (private).
     _differentiable_kernel: Run a kernel through _kernel_with_jacobian, with
     Jacobians in the logits and in a scenario's condition logits (private).
+    _forward_only: A function whose derivatives JAX takes in forward mode only
+    (private).
     _clamp_bound: The safe-range clamp on the logit scale (private).
     _map_members: Run a sampler on each member of a batch, one at a time (private).
     _each_member_alone: Make jax.vmap of a sampler map each batch member alone (private).
@@ -953,6 +955,70 @@ def _differentiable_kernel(
         )
     leaves, structure = jax.tree.flatten(held)
     return _kernel_with_jacobian(kernel, structure, fields, t, *values, *leaves)
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(0,))
+def _forward_only(function: Callable[..., Any], *args: Any) -> Any:
+    """Return function(*args), with derivatives in forward mode only.
+
+    For a function whose reverse pass would keep more than it can afford:
+    the Student-t joint cdf's would keep every stage of its integration,
+    for which XLA plans 15 GiB of temporaries for one point at d = 2 and
+    44 GiB at d = 4. The derivative rule, ``_forward_only_jvp``, runs JAX's
+    own forward derivative of the function inside a ``lax.while_loop`` of
+    one pass. Forward mode, to any order, gets the derivative it would get
+    without the rule, and reverse mode raises JAX's ``ValueError`` for a
+    loop when the derivative is built. Callers read this function from the
+    module each time they are traced, and ``_forward_only.fun`` runs the
+    function without the rule, so a test can remove the rule.
+
+    Args:
+        function: The function. Static.
+        *args: Its arguments, any pytrees.
+
+    Returns:
+        Any: function(*args).
+    """
+    return function(*args)
+
+
+def _forward_only_jvp(
+    function: Callable[..., Any],
+    primals: tuple[Any, ...],
+    tangents: tuple[Any, ...],
+) -> tuple[Any, Any]:
+    """The derivative rule of ``_forward_only``: one forward pass in a loop.
+
+    JAX can transpose neither a ``lax.while_loop`` nor what runs inside it,
+    so the loop is what makes reverse mode raise. Its predicate is not
+    traced, so it runs the pass once under ``jax.vmap`` too.
+
+    Args:
+        function: The function.
+        primals: Its arguments.
+        tangents: Their tangents.
+
+    Returns:
+        tuple[Any, Any]: function(*primals) and its forward derivative along
+        the tangents.
+    """
+
+    def one_pass(state: tuple[jax.Array, Any, Any]) -> tuple[jax.Array, Any, Any]:
+        del state
+        value, tangent = jax.jvp(function, primals, tangents)
+        return jnp.asarray(True), value, tangent
+
+    shapes = jax.eval_shape(function, *primals)
+    zeros = jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype), shapes)
+    _, value, tangent = lax.while_loop(
+        lambda state: jnp.logical_not(state[0]),
+        one_pass,
+        (jnp.asarray(False), zeros, zeros),
+    )
+    return value, tangent
+
+
+_forward_only.defjvp(_forward_only_jvp)
 
 
 def _differentiable_copula_cdf(model: "MetalogCopula", t: jax.Array) -> jax.Array:

@@ -70,6 +70,8 @@ _RELATIVE = 1e-5
 _ABSOLUTE = 1e-8
 # SC-006: forward and reverse mode agree to a relative 1e-10 of the largest entry
 _MODES_AGREE = 1e-10
+# The start of JAX's error for reverse-mode differentiation through a loop
+_REVERSE_THROUGH_A_LOOP = "Reverse-mode differentiation does not work"
 
 
 def _correlation(dim, rho):
@@ -365,6 +367,52 @@ class JointDerivativeTest(parameterized.TestCase):
             return free_cdf(m, jnp.where(free, v, x))
 
         self._assert_derivatives(model, cdf, x, "scenario cdf")
+
+
+class StudentTJointCdfReverseModeTest(parameterized.TestCase):
+    """Regression test: the Student-t joint cdf has no reverse-mode derivative.
+
+    Its reverse pass would keep every stage of the integration: XLA plans 15
+    GiB of temporaries for one point at dimension 2 and 44 GiB at dimension 4.
+    Once the Student-t quantile and cdf had derivative rules, no loop was left
+    to stop JAX from building it, and FR-009 asks for JAX's loop error.
+    """
+
+    @parameterized.named_parameters(
+        *[case for case in _CASES if case[1] is CopulaFamily.STUDENT_T]
+    )
+    def test_reverse_mode_raises_the_loop_error(self, family, dim, term_order, rho):
+        """Reverse mode of cdf, cdf_with_error and copula_cdf raises (FR-009).
+
+        In the values and in the marginal coefficients; the derivative is only
+        built, with jax.eval_shape, as FR-009 asks for the error then.
+        """
+        model = _model(family, dim, term_order, rho)
+        x = _points(model)
+        u = jnp.asarray(_PROBABILITIES[:, :dim])
+        coefficients = _coefficients(model)
+        functions = {
+            "cdf": lambda m, v: m.cdf(v),
+            "cdf_with_error": lambda m, v: m.cdf_with_error(v)[0],
+        }
+        for name, function in functions.items():
+            derivatives = {
+                "in the values": (
+                    lambda v, f=function: jnp.sum(f(model, v)),
+                    x,
+                ),
+                "in the coefficients": (
+                    lambda c, f=function: jnp.sum(f(_with_coefficients(model, c), x)),
+                    coefficients,
+                ),
+            }
+            for of, (scalar, argument) in derivatives.items():
+                with self.assertRaisesRegex(
+                    ValueError, _REVERSE_THROUGH_A_LOOP, msg=f"{name}, {of}"
+                ):
+                    jax.eval_shape(jax.grad(scalar), argument)
+        with self.assertRaisesRegex(ValueError, _REVERSE_THROUGH_A_LOOP):
+            jax.eval_shape(jax.grad(lambda w: jnp.sum(model.copula_cdf(w))), u)
 
 
 if __name__ == "__main__":
