@@ -91,7 +91,8 @@ Functions:
     _cdf_from_logits: Run the copula CDF kernel on logits that may be infinite.
     _kernel_with_jacobian: A pointwise kernel with a derivative rule of d forward
     passes, which reverse mode can run (private).
-    _differentiable_kernel: Run a kernel through _kernel_with_jacobian (private).
+    _differentiable_kernel: Run a kernel through _kernel_with_jacobian, with
+    Jacobians in the logits and in a scenario's condition logits (private).
     _clamp_bound: The safe-range clamp on the logit scale (private).
     _map_members: Run a sampler on each member of a batch, one at a time (private).
     _each_member_alone: Make jax.vmap of a sampler map each batch member alone (private).
@@ -674,12 +675,13 @@ def _copula_cdf_kernel(model: "MetalogCopula", t: jax.Array) -> jax.Array:
     return model._copula_cdf_logits(t)
 
 
-@functools.partial(jax.custom_jvp, nondiff_argnums=(0, 1))
+@functools.partial(jax.custom_jvp, nondiff_argnums=(0, 1, 2))
 def _kernel_with_jacobian(
     kernel: Callable[[Any, jax.Array], jax.Array],
     structure: jax.tree_util.PyTreeDef,
+    fields: tuple[str, ...],
     t: jax.Array,
-    *leaves: jax.Array,
+    *arrays: jax.Array,
 ) -> jax.Array:
     """Run a pointwise kernel, with a derivative rule JAX can reverse.
 
@@ -695,13 +697,36 @@ def _kernel_with_jacobian(
         kernel: The kernel, called as kernel(model, t). Static.
         structure: The model's tree structure, from ``jax.tree.flatten``.
             Static.
+        fields: The names of the model's fields passed as the first arrays,
+            which the rule differentiates through Jacobians too. Static.
         t: The (T, d) logits.
-        *leaves: The model's leaves.
+        *arrays: The fields' values, then the model's leaves.
 
     Returns:
         jax.Array: kernel(model, t).
     """
-    return kernel(jax.tree.unflatten(structure, leaves), t)
+    return kernel(_rebuilt_model(structure, fields, arrays), t)
+
+
+def _rebuilt_model(
+    structure: jax.tree_util.PyTreeDef,
+    fields: tuple[str, ...],
+    arrays: Sequence[jax.Array],
+) -> Any:
+    """Return the model of ``_kernel_with_jacobian``'s arrays.
+
+    Args:
+        structure: The model's tree structure.
+        fields: The names of the fields the first arrays replace.
+        arrays: The fields' values, then the model's leaves.
+
+    Returns:
+        The model, with each field set to its value.
+    """
+    model = jax.tree.unflatten(structure, arrays[len(fields) :])
+    if not fields:
+        return model
+    return model.replace(**dict(zip(fields, arrays[: len(fields)], strict=True)))
 
 
 def _logit_jacobian(
@@ -711,7 +736,10 @@ def _logit_jacobian(
 
     Moving column j of every row at once gives each row's derivative in its
     own logit j, since a row's result reads its own logits only. The d
-    columns are d forward passes of the kernel, batched together.
+    columns are d forward passes of the kernel, one after another through
+    ``lax.map``: ``jax.vmap`` of a forward pass through the empirical beta
+    lattice's half-integer ends, a ``jax.custom_batching.custom_vmap``
+    function, gives its tangents a spurious batch axis.
 
     Args:
         kernel: The kernel, called as kernel(model, t).
@@ -728,67 +756,147 @@ def _logit_jacobian(
         moved = jnp.broadcast_to(direction, t.shape)
         return jax.jvp(lambda logits: kernel(model, logits), (t,), (moved,))[1]
 
-    return jax.vmap(column)(jnp.eye(dim, dtype=t.dtype))
+    return lax.map(column, jnp.eye(dim, dtype=t.dtype))
+
+
+def _field_jacobian(
+    kernel: Callable[[Any, jax.Array], jax.Array],
+    model: Any,
+    field: str,
+    t: jax.Array,
+) -> jax.Array:
+    """Return a kernel's derivatives in each entry of one of the model's fields.
+
+    One forward pass per entry of the field, one after another through
+    ``lax.map``, as in ``_logit_jacobian``.
+
+    Args:
+        kernel: The kernel, called as kernel(model, t).
+        model: The model.
+        field: The name of the field, a small array every row reads.
+        t: The (T, d) logits.
+
+    Returns:
+        jax.Array: (size, T, ...): entry e is the derivative of every result in
+        the field's flattened entry e.
+    """
+    value = getattr(model, field)
+
+    def entry(direction: jax.Array) -> jax.Array:
+        return jax.jvp(
+            lambda moved: kernel(model.replace(**{field: moved}), t),
+            (value,),
+            (direction.reshape(value.shape),),
+        )[1]
+
+    return lax.map(entry, jnp.eye(value.size, dtype=value.dtype))
+
+
+def _contracted(jacobian: jax.Array, factors: jax.Array) -> jax.Array:
+    """Contract a Jacobian's leading axis with the tangent's entries.
+
+    Args:
+        jacobian: (k, T, ...) derivatives, entry e in the tangent's entry e.
+        factors: The tangent's entries along the leading axis: (k, T) for
+            the logits' tangent, whose row i moves row i of the results, or
+            (k,) for a field's, which moves every row.
+
+    Returns:
+        jax.Array: (T, ...), the sum over e of entry e times its factor.
+    """
+    padding = (1,) * (jacobian.ndim - factors.ndim)
+    return jnp.sum(jacobian * factors.reshape(factors.shape + padding), axis=0)
+
+
+def _leaf_term(
+    kernel: Callable[[Any, jax.Array], jax.Array],
+    model: Any,
+    t: jax.Array,
+    leaf_dots: Sequence[jax.Array | SymbolicZero],
+) -> jax.Array | None:
+    """Return the forward-mode term of the model's moving leaves, if any.
+
+    Args:
+        kernel: The kernel, called as kernel(model, t).
+        model: The model, its fields set to the rule's values.
+        t: The (T, d) logits.
+        leaf_dots: The tangents of the model's leaves, in ``jax.tree.flatten``
+            order, a ``SymbolicZero`` for one not differentiated.
+
+    Returns:
+        jax.Array | None: JAX's forward derivative of the kernel along the
+        leaves' tangents, or None where no leaf moves.
+    """
+    leaves, structure = jax.tree.flatten(model)
+    moving = [i for i, dot in enumerate(leaf_dots) if not isinstance(dot, SymbolicZero)]
+    if not moving:
+        return None
+
+    def in_moving(*moved: jax.Array) -> jax.Array:
+        own = list(leaves)
+        for i, leaf in zip(moving, moved, strict=True):
+            own[i] = leaf
+        return kernel(jax.tree.unflatten(structure, own), t)
+
+    _, term = jax.jvp(
+        in_moving,
+        tuple(leaves[i] for i in moving),
+        tuple(leaf_dots[i] for i in moving),
+    )
+    return term
 
 
 def _kernel_with_jacobian_jvp(
     kernel: Callable[[Any, jax.Array], jax.Array],
     structure: jax.tree_util.PyTreeDef,
+    fields: tuple[str, ...],
     primals: tuple[jax.Array, ...],
     tangents: tuple[jax.Array | SymbolicZero, ...],
 ) -> tuple[jax.Array, jax.Array]:
-    """Differentiate ``_kernel_with_jacobian`` by a Jacobian of d forward passes.
+    """Differentiate ``_kernel_with_jacobian`` by Jacobians of forward passes.
 
     The derivative in the logits is the kernel's Jacobian in them
-    (``_logit_jacobian``), contracted with their tangent. The Jacobian is a
-    function of the primal values only, and the contraction is linear in the
-    tangent, so reverse mode transposes the contraction and runs the kernel's
-    loops forward only. The kernel is evaluated again inside the rule for
-    the Jacobian, so a second derivative differentiates the rule's forward
-    passes, again in forward mode.
+    (``_logit_jacobian``, d forward passes), contracted with their tangent;
+    the derivative in each field the caller names is the Jacobian in that
+    field's entries (``_field_jacobian``, one pass per entry), contracted the
+    same way. A Jacobian is a function of the primal values only, and the
+    contraction is linear in the tangent, so reverse mode transposes the
+    contraction and runs the kernel's loops forward only. The kernel is
+    evaluated again inside the rule for the Jacobians, so a second derivative
+    differentiates the rule's forward passes, again in forward mode.
 
-    The tangents of the model's own leaves (a copula's ranks, correlation or
-    degrees of freedom, and a scenario's cached condition leaves) are a plain
-    forward-mode term: right in forward mode, and in reverse mode JAX's own
-    error for a loop wherever the kernel loops, rather than a silent 0. A
-    tangent that is symbolically 0 adds no term.
+    The tangents of the model's other leaves (a copula's ranks, correlation or
+    degrees of freedom, a scenario's other cached leaves) are a plain
+    forward-mode term: right in forward mode; in reverse mode JAX transposes it
+    where the kernel reads the leaf without a loop, and raises its own error
+    for a loop where it doesn't, rather than returning a silent 0. A tangent
+    that is symbolically 0 adds no term.
 
     Args:
         kernel: The kernel, called as kernel(model, t).
         structure: The model's tree structure.
-        primals: The logits, then the model's leaves.
+        fields: The names of the fields given as the first arrays.
+        primals: The logits, the fields' values, then the model's leaves.
         tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
 
     Returns:
         tuple[jax.Array, jax.Array]: The kernel's results and their tangents.
     """
-    t, *leaves = primals
-    t_dot, *leaf_dots = tangents
-    results = _kernel_with_jacobian(kernel, structure, t, *leaves)
-    model = jax.tree.unflatten(structure, leaves)
+    t, *arrays = primals
+    t_dot, *dots = tangents
+    results = _kernel_with_jacobian(kernel, structure, fields, t, *arrays)
+    model = _rebuilt_model(structure, fields, arrays)
     terms = []
     if not isinstance(t_dot, SymbolicZero):
-        jacobian = _logit_jacobian(kernel, model, t)
-        # One factor per column, broadcast over the axes of a row's results
-        factors = jnp.moveaxis(t_dot, -1, 0).reshape(
-            jacobian.shape[:2] + (1,) * (jacobian.ndim - 2)
-        )
-        terms.append(jnp.sum(jacobian * factors, axis=0))
-    moving = [i for i, dot in enumerate(leaf_dots) if not isinstance(dot, SymbolicZero)]
-    if moving:
-
-        def in_moving(*moved: jax.Array) -> jax.Array:
-            own = list(leaves)
-            for i, leaf in zip(moving, moved, strict=True):
-                own[i] = leaf
-            return kernel(jax.tree.unflatten(structure, own), t)
-
-        _, term = jax.jvp(
-            in_moving,
-            tuple(leaves[i] for i in moving),
-            tuple(leaf_dots[i] for i in moving),
-        )
-        terms.append(term)
+        factors = jnp.moveaxis(t_dot, -1, 0)
+        terms.append(_contracted(_logit_jacobian(kernel, model, t), factors))
+    for field, dot in zip(fields, dots, strict=False):
+        if not isinstance(dot, SymbolicZero):
+            jacobian = _field_jacobian(kernel, model, field, t)
+            terms.append(_contracted(jacobian, dot.reshape(-1)))
+    leaf_term = _leaf_term(kernel, model, t, dots[len(fields) :])
+    if leaf_term is not None:
+        terms.append(leaf_term)
     tangent = sum(terms[1:], terms[0]) if terms else jnp.zeros_like(results)
     return results, tangent
 
@@ -816,7 +924,11 @@ def _with_marginals_held(model: Any) -> Any:
 
 
 def _differentiable_kernel(
-    kernel: Callable[[Any, jax.Array], jax.Array], model: Any, t: jax.Array
+    kernel: Callable[[Any, jax.Array], jax.Array],
+    model: Any,
+    t: jax.Array,
+    *,
+    fields: tuple[str, ...] = (),
 ) -> jax.Array:
     """Run kernel(model, t) through ``_kernel_with_jacobian``'s derivative rule.
 
@@ -824,12 +936,23 @@ def _differentiable_kernel(
         kernel: A pointwise kernel, called as kernel(model, t).
         model: The joint model or scenario.
         t: The (T, d) logits.
+        fields: The names of small fields of the model, read by every row,
+            whose derivatives the rule takes through Jacobians, as it does the
+            logits', so that reverse mode can run them: a scenario's cached
+            condition logits, which move with the marginals' coefficients.
 
     Returns:
         jax.Array: kernel(model, t), bit for bit.
     """
-    leaves, structure = jax.tree.flatten(_with_marginals_held(model))
-    return _kernel_with_jacobian(kernel, structure, t, *leaves)
+    held = _with_marginals_held(model)
+    values = tuple(getattr(held, field) for field in fields)
+    if fields:
+        # Each field's tangent reaches the rule once, as its own argument
+        held = held.replace(
+            **{field: lax.stop_gradient(getattr(held, field)) for field in fields}
+        )
+    leaves, structure = jax.tree.flatten(held)
+    return _kernel_with_jacobian(kernel, structure, fields, t, *values, *leaves)
 
 
 def _differentiable_copula_cdf(model: "MetalogCopula", t: jax.Array) -> jax.Array:

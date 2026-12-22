@@ -63,6 +63,7 @@ from metalog_jax.base import (
 )
 from metalog_jax.base.core import _LogitScale
 from metalog_jax.copula import base, empirical_beta
+from metalog_jax.copula._lattice import lattice_log_norm
 from metalog_jax.copula.base import _stream_uniforms
 from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
 from metalog_jax.copula.enums import ConditionMode, _Floors, _UniformClamp
@@ -3350,6 +3351,66 @@ class ConditionalMarginalDensityTest(parameterized.TestCase):
                     rtol=0,
                     atol=_LOG_DENSITY_ATOL,
                 )
+
+
+# The lattice tails' derivative in the logit, at a lower tail, the middle and an
+# upper tail, for a row count whose half-integer chain's ends underflow in the
+# middle. Before the tails' derivative rule the forward derivative was NaN,
+# from the running log sums' -inf, and reverse mode raised.
+_TAIL_NUM_ROWS = 200
+_TAIL_LOGITS = (-3.0, 0.0, 2.5)
+# SC-006's first-order tolerance, |a - f| <= 1e-5 max(|a|, |f|) + 1e-8, against
+# five-point central differences of step 1e-4, whose truncation error is of
+# order step**4 and rounding about 1e-16 / step
+_TAIL_RTOL, _TAIL_ATOL = 1e-5, 1e-8
+_TAIL_STEP = 1e-4
+
+
+class LatticeTailDerivativeTest(parameterized.TestCase):
+    """Tests the derivatives of the rank lattice's log tails in the logit."""
+
+    @parameterized.parameters(*_TAIL_LOGITS)
+    def test_derivative_matches_differences_in_both_modes(self, logit):
+        """Both tails' derivatives match differences, at every real lattice point.
+
+        Args:
+            logit: The query's logit.
+        """
+        log_norm = lattice_log_norm(_TAIL_NUM_ROWS, _TAIL_NUM_ROWS)
+        real = slice(0, 2 * _TAIL_NUM_ROWS - 1)
+
+        def tails(t):
+            return jnp.stack(
+                empirical_beta._log_lattice_tails(t, _TAIL_NUM_ROWS, log_norm)
+            )[:, real]
+
+        step = _TAIL_STEP
+        near = tails(logit + step) - tails(logit - step)
+        far = tails(logit + 2 * step) - tails(logit - 2 * step)
+        expected = (8 * near - far) / (12 * step)
+        forward = jax.jvp(tails, (logit,), (1.0,))[1]
+        reverse = jax.jacrev(tails)(logit)
+
+        for automatic in (forward, reverse):
+            np.testing.assert_allclose(
+                automatic, expected, rtol=_TAIL_RTOL, atol=_TAIL_ATOL
+            )
+
+    def test_log_difference_of_equal_terms_has_finite_gradients(self):
+        """At equal terms the log difference is -inf, and its gradient isn't NaN.
+
+        Reverse mode sends the branch not taken a cotangent of 0, which the
+        log's infinite derivative at 0 had turned into a NaN.
+        """
+        big = jnp.log(jnp.array([0.5, 0.25]))
+
+        def kept(terms):
+            difference = empirical_beta._log_diff_exp(terms, big)
+            return jnp.sum(jnp.where(jnp.isfinite(difference), difference, 0.0))
+
+        gradient = jax.grad(kept)(big)
+
+        np.testing.assert_array_equal(gradient, np.zeros(2))
 
 
 if __name__ == "__main__":

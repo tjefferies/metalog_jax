@@ -1194,6 +1194,62 @@ class StudentTQuantileDerivativeTest(parameterized.TestCase):
             jax.grad(lambda n: t_ppf_logit(n, 0.5))(5.0)
 
 
+# The CDF's derivatives: at 0, next to it and into both tails. Before its
+# derivative rule the derivative in x was NaN at 0, and reverse mode raised.
+_T_CDF_DERIVATIVE_POINTS = (0.0, 1e-12, -1e-9, 0.3, -2.0, 8.0)
+# The derivative in x is the density; scipy's density and the rule's agree to
+# rounding
+_T_DENSITY_RTOL = 1e-12
+
+
+class StudentTCdfDerivativeTest(parameterized.TestCase):
+    """Tests the derivatives of the Student-t CDF."""
+
+    @parameterized.parameters(*_T_DERIVATIVE_DF)
+    def test_derivative_in_x_is_the_density_in_both_modes(self, df):
+        """dF/dx is the t density, at 0 too, in forward and reverse mode.
+
+        Args:
+            df: Degrees of freedom.
+        """
+        for x in _T_CDF_DERIVATIVE_POINTS:
+            forward = jax.jvp(lambda v: t_cdf(df, v), (x,), (1.0,))[1]
+            reverse = jax.grad(lambda v: t_cdf(df, v))(x)
+
+            with self.subTest(x=x):
+                expected = stats.t.pdf(x, df)
+                np.testing.assert_allclose(forward, expected, rtol=_T_DENSITY_RTOL)
+                np.testing.assert_allclose(reverse, expected, rtol=_T_DENSITY_RTOL)
+
+    @parameterized.parameters(*_T_DERIVATIVE_DF)
+    def test_forward_derivative_in_df_matches_differences(self, df):
+        """The forward derivative in df matches differences, and is 0 at 0.
+
+        Args:
+            df: Degrees of freedom.
+        """
+        for x in _T_CDF_DERIVATIVE_POINTS:
+
+            def in_df(n, x=x):
+                return t_cdf(n, x)
+
+            automatic = float(jax.jvp(in_df, (df,), (1.0,))[1])
+
+            with self.subTest(x=x):
+                _assert_matches(
+                    automatic, _five_point(in_df, df, _T_STEP * df), _T_FIRST_ORDER
+                )
+                if x == 0.0:
+                    self.assertEqual(automatic, 0.0)
+
+    def test_reverse_derivative_in_df_raises_the_loop_error(self):
+        """Reverse mode in df raises JAX's loop error rather than a number."""
+        with self.assertRaisesRegex(
+            ValueError, "Reverse-mode differentiation does not work"
+        ):
+            jax.grad(lambda n: t_cdf(n, 0.5))(5.0)
+
+
 # The multivariate t CDF's target is an absolute error of at most 1e-4 for 2 to
 # 20 dimensions, correlations up to 0.95 in size and 2 to 50 degrees of freedom.
 # The same number bounds the error estimate the function returns. Against

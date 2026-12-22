@@ -1641,8 +1641,123 @@ def t_cdf(df: chex.Array, x: chex.Array) -> chex.Array:
         Abramowitz, M., & Stegun, I. A. (Eds.). (1964). Handbook of
         Mathematical Functions, 26.7.1. National Bureau of Standards.
     """
-    (probability,) = _map_tiles(_t_cdf_tile, _t_arguments(df, x), (1.0, -1.0))
+    return _t_probability(*_t_arguments(df, x))
+
+
+def _t_log_density(df: chex.Array, t: chex.Array) -> chex.Array:
+    """Returns the Student-t log density, smooth in t and df.
+
+    log f(t) = log Gamma((df + 1) / 2) - log Gamma(df / 2) - log(df pi) / 2
+    - (df + 1) / 2 log(1 + t^2 / df). Below |t| = sqrt(df) the last log is
+    log1p(t^2 / df), with t^2 formed from t, not |t|, so its derivatives at
+    t = 0 are right; above it, 2 log|t| - log df + log1p(df / t^2), so t^2
+    never overflows. Each branch sees only arguments where it is finite, so
+    neither mode of differentiation meets a NaN from the branch not taken.
+
+    Args:
+        df: Degrees of freedom.
+        t: Points.
+
+    Returns:
+        log f(t), elementwise.
+    """
+    near = t * t <= df
+    inner = jnp.where(near, t, 0.0)
+    outer = jnp.abs(jnp.where(near, df, t))
+    log_ratio = jnp.where(
+        near,
+        jnp.log1p(inner * inner * (1.0 / df)),
+        2.0 * jnp.log(outer) - jnp.log(df) + jnp.log1p(df / outer / outer),
+    )
+    return (
+        lax.lgamma(0.5 * (df + 1.0))
+        - lax.lgamma(0.5 * df)
+        - 0.5 * jnp.log(df * math.pi)
+        - 0.5 * (df + 1.0) * log_ratio
+    )
+
+
+@jax.custom_jvp
+def _t_probability(df: chex.Array, x: chex.Array) -> chex.Array:
+    """Evaluates the Student-t CDF; ``t_cdf``'s kernel.
+
+    The small side runs the incomplete beta function's loops on |x|, and
+    JAX's derivative of |x| at 0 is 0, so its derivative of this function is
+    NaN at x = 0 and can't run in reverse mode anywhere. This function has a
+    derivative rule of its own, ``_t_probability_jvp``. ``t_cdf`` reads it
+    from the module each time it is traced, and ``_t_probability.fun`` is the
+    evaluation without the rule, so a test can remove the rule.
+
+    Args:
+        df: Degrees of freedom, float64.
+        x: Points, float64.
+
+    Returns:
+        F(x), of the broadcast shape of the arguments.
+    """
+    (probability,) = _map_tiles(_t_cdf_tile, (df, x), (1.0, -1.0))
     return probability
+
+
+def _small_side_in_df(df: chex.Array, x: chex.Array, df_dot: chex.Array) -> chex.Array:
+    """Returns the derivative of the small side F(-|x|; df) along df_dot.
+
+    It is JAX's forward derivative of the incomplete beta function's loops, so
+    reverse mode raises JAX's loop error rather than returning a number. At
+    x = 0, where F(0; df) = 1/2 for every df and the derivative is 0, the
+    small side is read at 1 instead, where its derivative is finite; a
+    caller's factor sign(x) makes the term 0 there.
+
+    Args:
+        df: Degrees of freedom.
+        x: Points, of the result's shape.
+        df_dot: The tangent of df.
+
+    Returns:
+        The derivative, of the shape of x.
+    """
+    off_median = jnp.where(x == 0.0, 1.0, x)
+    _, small_dot = jax.jvp(
+        lambda n: _t_small_side(n, off_median),
+        (jnp.broadcast_to(df, x.shape),),
+        (jnp.broadcast_to(df_dot, x.shape),),
+    )
+    return small_dot
+
+
+def _t_probability_jvp(
+    primals: tuple[chex.Array, chex.Array],
+    tangents: tuple[chex.Array | SymbolicZero, chex.Array | SymbolicZero],
+) -> tuple[chex.Array, chex.Array]:
+    """Differentiates the Student-t CDF.
+
+    In x the derivative is the density, exp(``_t_log_density``), smooth at 0.
+    In df, with s(df) = F(-|x|; df) the small side, dF/ddf = -sign(x) ds/ddf
+    (``_small_side_in_df``): forward mode only, as for ``t_ppf_logit``. A
+    tangent that is symbolically 0 adds no term.
+
+    Args:
+        primals: df and the points.
+        tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
+
+    Returns:
+        tuple[chex.Array, chex.Array]: F(x) and its tangent.
+    """
+    df, x = primals
+    df_dot, x_dot = tangents
+    probability = _t_probability(df, x)
+    shape = probability.shape
+    terms = []
+    if not isinstance(x_dot, SymbolicZero):
+        terms.append(jnp.exp(_t_log_density(df, x)) * x_dot)
+    if not isinstance(df_dot, SymbolicZero):
+        at = jnp.broadcast_to(x, shape)
+        terms.append(-jnp.sign(at) * _small_side_in_df(df, at, df_dot))
+    tangent = sum(terms[1:], terms[0]) if terms else jnp.zeros(shape)
+    return probability, jnp.broadcast_to(tangent, shape)
+
+
+_t_probability.defjvp(_t_probability_jvp, symbolic_zeros=True)
 
 
 @jax.jit
@@ -1734,39 +1849,6 @@ def t_ppf_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
     return _t_quantile_at_logit(*_t_arguments(df, logit))
 
 
-def _t_log_density(df: chex.Array, t: chex.Array) -> chex.Array:
-    """Returns the Student-t log density, smooth in t and df.
-
-    log f(t) = log Gamma((df + 1) / 2) - log Gamma(df / 2) - log(df pi) / 2
-    - (df + 1) / 2 log(1 + t^2 / df). Below |t| = sqrt(df) the last log is
-    log1p(t^2 / df), with t^2 formed from t, not |t|, so its derivatives at
-    t = 0 are right; above it, 2 log|t| - log df + log1p(df / t^2), so t^2
-    never overflows. Each branch sees only arguments where it is finite, so
-    neither mode of differentiation meets a NaN from the branch not taken.
-
-    Args:
-        df: Degrees of freedom.
-        t: Points.
-
-    Returns:
-        log f(t), elementwise.
-    """
-    near = t * t <= df
-    inner = jnp.where(near, t, 0.0)
-    outer = jnp.abs(jnp.where(near, df, t))
-    log_ratio = jnp.where(
-        near,
-        jnp.log1p(inner * inner * (1.0 / df)),
-        2.0 * jnp.log(outer) - jnp.log(df) + jnp.log1p(df / outer / outer),
-    )
-    return (
-        lax.lgamma(0.5 * (df + 1.0))
-        - lax.lgamma(0.5 * df)
-        - 0.5 * jnp.log(df * math.pi)
-        - 0.5 * (df + 1.0) * log_ratio
-    )
-
-
 @jax.custom_jvp
 def _t_quantile_at_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
     """Solves for the Student-t quantile at a logit; ``t_ppf_logit``'s kernel.
@@ -1826,14 +1908,7 @@ def _t_quantile_at_logit_jvp(
         )
         terms.append(in_logit * logit_dot)
     if not isinstance(df_dot, SymbolicZero):
-        # The small side is read off the median, where its own derivative in df
-        # is finite; sign(q) makes the term 0 at the median
-        off_median = jnp.where(quantile == 0.0, 1.0, quantile)
-        _, small_dot = jax.jvp(
-            lambda n: _t_small_side(n, off_median),
-            (jnp.broadcast_to(df, quantile.shape),),
-            (jnp.broadcast_to(df_dot, quantile.shape),),
-        )
+        small_dot = _small_side_in_df(df, quantile, df_dot)
         terms.append(jnp.sign(quantile) * small_dot * jnp.exp(-log_density))
     tangent = sum(terms[1:], terms[0]) if terms else jnp.zeros_like(quantile)
     return quantile, jnp.broadcast_to(tangent, quantile.shape)

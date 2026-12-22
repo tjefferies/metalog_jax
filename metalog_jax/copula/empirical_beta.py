@@ -94,6 +94,7 @@ import jax
 import jax.numpy as jnp
 from flax import struct
 from jax import lax
+from jax.custom_derivatives import SymbolicZero
 from jax.scipy.special import logsumexp
 from jax.typing import ArrayLike
 
@@ -121,6 +122,8 @@ from metalog_jax.copula._special import betaincinv
 from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
+    _copula_log_density_kernel,
+    _differentiable_kernel,
     _map_query_tiles,
     _stream_uniforms,
     _validate_stream_ids,
@@ -542,7 +545,12 @@ def _log_diff_exp(big: jax.Array, small: jax.Array) -> jax.Array:
     shift = jnp.where(finite, big, 0.0)
     # A rounding that puts small above big gives -inf, not a NaN
     gap = jnp.where(finite, jnp.minimum(small - big, 0.0), -1.0)
-    return jnp.where(finite, shift + jnp.log(-jnp.expm1(gap)), -jnp.inf)
+    # Where the terms are equal the log is -inf, and its derivative there would
+    # turn reverse mode's zero cotangent of the branch not taken into a NaN, so
+    # the log is taken of a gap of -1 there instead
+    apart = gap < 0.0
+    log_mass = jnp.log(-jnp.expm1(jnp.where(apart, gap, -1.0)))
+    return jnp.where(finite & apart, shift + log_mass, -jnp.inf)
 
 
 def _equal_log_weights(
@@ -607,6 +615,7 @@ def _equal_log_weights(
     return jnp.where(model.mask, row_terms - jnp.log(n), -jnp.inf)
 
 
+@jax.custom_jvp
 def _log_lattice_tails(
     t: jax.Array, num_rows: jax.Array, log_norm: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
@@ -620,6 +629,12 @@ def _log_lattice_tails(
     relative accuracy however small it is, even at ranks a window would read as
     exactly 0 or 1. The terms cost a few nanoseconds each, so the whole lattice
     costs about as much as one incomplete beta per row.
+
+    JAX's derivative of the chain's running log sums is NaN wherever a sum is
+    still -inf, and the chain's ends come from loops, so this function has a
+    derivative rule of its own, ``_log_lattice_tails_jvp``. Callers read it
+    from the module each time they are traced, and ``_log_lattice_tails.fun``
+    is the chain without the rule, so a test can remove the rule.
 
     Args:
         t: The query's logit, finite.
@@ -662,6 +677,65 @@ def _log_lattice_tails(
         jnp.logaddexp(above, tops).reshape(-1),
         jnp.logaddexp(below, bottoms).reshape(-1),
     )
+
+
+def _log_lattice_tails_jvp(
+    primals: tuple[jax.Array, jax.Array, jax.Array],
+    tangents: tuple[jax.Array | SymbolicZero, ...],
+) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
+    """Differentiate ``_log_lattice_tails`` in the logit, in closed form.
+
+    With u = sigmoid(t) and b = n + 1 - a, dI_u(a, b)/dt is the beta density
+    times du/dt, u^a (1 - u)^b / B(a, b), which is the chain term T_a times
+    a (1 - u). So d log I_u / dt = exp(log T_a + log a + log(1 - u) - log I_u),
+    and d log(1 - I_u) / dt is minus the same over 1 - I_u: smooth functions
+    of t and of the tails themselves, which come from ``_log_lattice_tails``,
+    so JAX differentiates the rule again for a second derivative. The
+    padding past a = n has a tangent of 0. A tangent of the row count or of the
+    constants, which a model holds fixed, is JAX's forward derivative of the
+    chain.
+
+    Args:
+        primals: The logit, the row count and the constants.
+        tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
+
+    Returns:
+        tuple: The two tails and their tangents.
+    """
+    t, num_rows, log_norm = primals
+    t_dot, _, log_norm_dot = tangents
+    log_lower, log_upper = _log_lattice_tails(t, num_rows, log_norm)
+    terms = []
+    if not isinstance(t_dot, SymbolicZero):
+        n = jnp.asarray(num_rows, dtype=jnp.float64)
+        a = 1.0 + 0.5 * jnp.arange(log_norm.shape[0], dtype=jnp.float64)
+        real = a <= n
+        log_v = jax.nn.log_sigmoid(-t)
+        log_slope = (
+            a * jax.nn.log_sigmoid(t) + (n - a) * log_v - log_norm + jnp.log(a) + log_v
+        )
+        lower_slope = jnp.exp(jnp.where(real, log_slope - log_lower, -jnp.inf))
+        upper_slope = jnp.exp(jnp.where(real, log_slope - log_upper, -jnp.inf))
+        terms.append((lower_slope * t_dot, -upper_slope * t_dot))
+    if not isinstance(log_norm_dot, SymbolicZero):
+        _, moved = jax.jvp(
+            lambda constants: _log_lattice_tails.fun(t, num_rows, constants),
+            (log_norm,),
+            (log_norm_dot,),
+        )
+        terms.append(moved)
+    if not terms:
+        return (log_lower, log_upper), (
+            jnp.zeros_like(log_lower),
+            jnp.zeros_like(log_upper),
+        )
+    lower_dot, upper_dot = (
+        sum(parts[1:], parts[0]) for parts in zip(*terms, strict=True)
+    )
+    return (log_lower, log_upper), (lower_dot, upper_dot)
+
+
+_log_lattice_tails.defjvp(_log_lattice_tails_jvp, symbolic_zeros=True)
 
 
 def _lattice_index(model: "EmpiricalBetaMetalogCopula", ranks: jax.Array) -> jax.Array:
@@ -840,7 +914,11 @@ def _log_mass_from_tails(
     lower_tails = _log_diff_exp(log_below_upper, log_below_lower)
     upper_tails = _log_diff_exp(log_above_lower, log_above_upper)
     small_tails = jnp.exp(log_below_lower) + jnp.exp(log_above_upper)
-    middle = jnp.log1p(-jnp.minimum(small_tails, 1.0))
+    # As in _log_diff_exp, the log of 0 is taken as -inf without its derivative
+    some_left = small_tails < 1.0
+    middle = jnp.where(
+        some_left, jnp.log1p(-jnp.where(some_left, small_tails, 0.0)), -jnp.inf
+    )
     log_small_side = jnp.log(_SMALL_SIDE)
     return jnp.where(
         log_below_upper <= log_small_side,
@@ -2416,6 +2494,35 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         )
 
 
+# The fields of a scenario that hold its interval ends' logits, which move with
+# the marginals' coefficients
+_INTERVAL_LOGIT_FIELDS: Final = ("lower_logit", "upper_logit")
+
+
+def _conditional_cdf_kernel(
+    scenario: "EmpiricalBetaConditionalMetalogCopula", t: jax.Array
+) -> jax.Array:
+    """Return each variable's conditional CDF at one tile of logits.
+
+    The kernel of ``EmpiricalBetaConditionalMetalogCopula._conditional_cdf_logits``,
+    which describes it.
+
+    Args:
+        scenario: The empirical beta scenario.
+        t: The (T, d) logits, capped to +-``_LogitScale.BOUND``.
+
+    Returns:
+        jax.Array: The (T, d) conditional CDFs.
+    """
+
+    def column_cdf(column: jax.Array) -> jax.Array:
+        ends = _column_ends(scenario, column)
+        tails = _column_tails(scenario, column, ends, t[:, column])
+        return jnp.where(tails.below <= _SMALL_SIDE, tails.below, 1.0 - tails.above)
+
+    return lax.map(column_cdf, jnp.arange(t.shape[-1])).T
+
+
 # repr=False keeps the base class's repr, which names the modes
 @struct.dataclass(repr=False)
 class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
@@ -2581,6 +2688,10 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         rounding. The base class masks the points outside the intervals and
         supports.
 
+        The model's kernel runs through ``_differentiable_kernel``, so its
+        derivative in the logits, the ``EQUAL`` values' among them, is a
+        Jacobian of d forward passes, which reverse mode can run.
+
         Args:
             t: The (T, d) finite logits; the ``EQUAL`` columns are ignored.
 
@@ -2591,8 +2702,10 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         equal = self.modes == ConditionMode.EQUAL
         values = jnp.clip(jnp.where(equal, self.lower_logit, 0.0), -bound, bound)
         full = jnp.where(equal, values, t)
-        log_density = self.parent._copula_logpdf_logits(full) - self.log_normalizer
-        return jnp.where(jnp.any(~equal), log_density, 0.0)
+        log_copula = _differentiable_kernel(
+            _copula_log_density_kernel, self.parent, full
+        )
+        return jnp.where(jnp.any(~equal), log_copula - self.log_normalizer, 0.0)
 
     def _conditional_cdf_logits(self, t: jax.Array) -> jax.Array:
         """Return each variable's conditional CDF at one tile of logits.
@@ -2614,6 +2727,11 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         runs the same code. The base class sets the ``EQUAL`` columns and the
         points outside each interval or support.
 
+        The sums run through ``_differentiable_kernel``: the derivatives in the
+        logits and in the interval ends' logits, which move with the marginals'
+        coefficients, are Jacobians of forward passes, d and 2 d of them, which
+        reverse mode can run.
+
         Args:
             t: The (T, d) logits, capped to +-``_LogitScale.BOUND``; the
                 ``EQUAL`` columns are ignored.
@@ -2621,13 +2739,9 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         Returns:
             jax.Array: The (T, d) conditional CDFs.
         """
-
-        def column_cdf(column: jax.Array) -> jax.Array:
-            ends = _column_ends(self, column)
-            tails = _column_tails(self, column, ends, t[:, column])
-            return jnp.where(tails.below <= _SMALL_SIDE, tails.below, 1.0 - tails.above)
-
-        return lax.map(column_cdf, jnp.arange(t.shape[-1])).T
+        return _differentiable_kernel(
+            _conditional_cdf_kernel, self, t, fields=_INTERVAL_LOGIT_FIELDS
+        )
 
     def _conditional_ppf_logits(self, p: jax.Array) -> jax.Array:
         """Return each variable's conditional quantile at one tile, as logits.
