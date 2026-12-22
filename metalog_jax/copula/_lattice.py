@@ -213,8 +213,23 @@ def _betainc_tile(
     return _betainc_pair(a, b, u, v, jnp.zeros_like(a))
 
 
+def _half_integer_shapes(
+    n: chex.Array,
+) -> tuple[tuple[chex.Array, chex.Array], tuple[chex.Array, chex.Array]]:
+    """Returns the beta shapes (a, b) of the half-integer chain's two ends.
+
+    Args:
+        n: The true row counts, float64.
+
+    Returns:
+        (n + 1/2, 1/2) for the top end I_u(a, b), and (3/2, n - 1/2) for the
+        bottom end 1 - I_u(a, b), each of the shape of n.
+    """
+    return (n + 0.5, jnp.full_like(n, 0.5)), (jnp.full_like(n, 1.5), n - 0.5)
+
+
 def _half_integer_ends_of_batch(
-    n: chex.Array, logit: chex.Array
+    queries: chex.Array,
 ) -> tuple[chex.Array, chex.Array]:
     """Returns the half-integer chain's top and bottom ends for a batch of queries.
 
@@ -227,15 +242,15 @@ def _half_integer_ends_of_batch(
     batch.
 
     Args:
-        n: The (B,) true row counts, float64.
-        logit: The (B,) query logits.
+        queries: The (B, 2) true row counts n and query logits, float64.
 
     Returns:
         The (B,) top ends I_u(n + 1/2, 1/2) and bottom ends
         1 - I_u(3/2, n - 1/2).
     """
-    a = jnp.stack([n + 0.5, jnp.full_like(n, 1.5)], axis=-1)
-    b = jnp.stack([jnp.full_like(n, 0.5), n - 0.5], axis=-1)
+    n, logit = queries[:, 0], queries[:, 1]
+    top, bottom = _half_integer_shapes(n)
+    a, b = (jnp.stack(shapes, axis=-1) for shapes in zip(top, bottom, strict=True))
     u = jnp.broadcast_to(jax.nn.sigmoid(logit)[:, None], a.shape)
     v = jnp.broadcast_to(jax.nn.sigmoid(-logit)[:, None], a.shape)
     lower, upper = _map_tiles(_betainc_tile, (a, b, u, v), (1.0, 1.0, 0.5, 0.5))
@@ -243,14 +258,72 @@ def _half_integer_ends_of_batch(
 
 
 @jax.custom_batching.custom_vmap
+def _half_integer_ends_of_query(query: chex.Array) -> tuple[chex.Array, chex.Array]:
+    """Returns the half-integer chain's top and bottom ends for one packed query.
+
+    Under ``jax.vmap`` the batching rule ``_half_integer_ends_batched`` passes
+    the batch whole to ``_half_integer_ends_of_batch``, so B queries share
+    tiles and cost about 2B evaluations, not B tiles.
+
+    JAX differentiates this function, not ``_half_integer_ends``, for a
+    second derivative forward over reverse inside a loop, where it drops that
+    function's derivative rule. It batches such a derivative by running the
+    batching rule for the arguments whose value and tangent both carry the
+    batch, and mapping over the arguments of which only one does. Where one
+    argument is of the first kind and another of the second, the results get
+    the batch axis twice: a batched row count, whose tangent is a constant 0,
+    next to a logit that moves is such a pair. So the query is one array.
+
+    Args:
+        query: The true row count n and the query's logit, a (2,) float64
+            array.
+
+    Returns:
+        The top end I_u(n + 1/2, 1/2) and the bottom end 1 - I_u(3/2, n - 1/2).
+    """
+    top, bottom = _half_integer_ends_of_batch(query[None])
+    return top[0], bottom[0]
+
+
+@_half_integer_ends_of_query.def_vmap
+def _half_integer_ends_batched(
+    axis_size: int, in_batched: list[bool], query: chex.Array
+) -> tuple[tuple[chex.Array, chex.Array], tuple[bool, bool]]:
+    """The batching rule of ``_half_integer_ends_of_query``.
+
+    JAX also calls it with a query that isn't batched, for a derivative of
+    which only the value or only the tangent is: the ends are then one
+    query's, and the rule says so. Ends broadcast to the batch would get its
+    axis a second time when JAX maps over the other one.
+
+    Args:
+        axis_size: The batch size B.
+        in_batched: Whether the query carries the batch axis.
+        query: The (B, 2) queries, or the (2,) query.
+
+    Returns:
+        The (B,) top and bottom ends, or one query's, and whether each is
+        batched.
+    """
+    del axis_size
+    (batched,) = in_batched
+    if batched:
+        return _half_integer_ends_of_batch(query), (True, True)
+    top, bottom = _half_integer_ends_of_batch(query[None])
+    return (top[0], bottom[0]), (False, False)
+
+
+@jax.custom_jvp
 def _half_integer_ends(
     n: chex.Array, logit: chex.Array
 ) -> tuple[chex.Array, chex.Array]:
     """Returns the half-integer chain's top and bottom ends for one query.
 
-    Under ``jax.vmap`` the batching rule ``_half_integer_ends_batched`` passes
-    the batch whole to ``_half_integer_ends_of_batch``, so B queries share
-    tiles and cost about 2B evaluations, not B tiles.
+    A batch of queries under ``jax.vmap`` shares tiles
+    (``_half_integer_ends_of_query``). JAX's second derivative of a function
+    with a batching rule fails where only some of its tangents are batched, so
+    this function has a derivative rule of its own, ``_half_integer_ends_jvp``.
+    ``_half_integer_ends.fun`` is the evaluation without the rule.
 
     Args:
         n: The true row count, a float64 scalar.
@@ -259,30 +332,39 @@ def _half_integer_ends(
     Returns:
         The top end I_u(n + 1/2, 1/2) and the bottom end 1 - I_u(3/2, n - 1/2).
     """
-    top, bottom = _half_integer_ends_of_batch(n[None], logit[None])
-    return top[0], bottom[0]
+    return _half_integer_ends_of_query(jnp.stack([n, logit]))
 
 
-@_half_integer_ends.def_vmap
-def _half_integer_ends_batched(
-    axis_size: int, in_batched: list[bool], n: chex.Array, logit: chex.Array
-) -> tuple[tuple[chex.Array, chex.Array], tuple[bool, bool]]:
-    """The batching rule of ``_half_integer_ends``.
+@_half_integer_ends.defjvp
+def _half_integer_ends_jvp(
+    primals: tuple[chex.Array, chex.Array], tangents: tuple[chex.Array, chex.Array]
+) -> tuple[tuple[chex.Array, chex.Array], tuple[chex.Array, chex.Array]]:
+    """Differentiates the half-integer chain's ends in the logit, in closed form.
+
+    With u = sigmoid(t), dI_u(a, b)/dt is the beta density times du/dt,
+    u^a (1 - u)^b / B(a, b), and the bottom end is a complement, so its
+    derivative has the other sign. Both are smooth and elementwise. The row
+    count is an integer cast to float64, so it has no tangent to read.
 
     Args:
-        axis_size: The batch size B.
-        in_batched: Whether each of n and logit carries the batch axis.
-        n: The true row count, batched or not.
-        logit: The query logits, batched or not.
+        primals: The row count n and the logit.
+        tangents: Their tangents; n's is ignored.
 
     Returns:
-        The (B,) top and bottom ends, and that both are batched.
+        The two ends and their tangents.
     """
-    n, logit = (
-        value if batched else jnp.broadcast_to(value, (axis_size,))
-        for value, batched in zip((n, logit), in_batched, strict=True)
+    n, logit = primals
+    _, logit_dot = tangents
+    log_u = jax.nn.log_sigmoid(logit)
+    log_v = jax.nn.log_sigmoid(-logit)
+    top_slope, bottom_slope = (
+        jnp.exp(a * log_u + b * log_v - _log_beta(a, b))
+        for a, b in _half_integer_shapes(n)
     )
-    return _half_integer_ends_of_batch(n, logit), (True, True)
+    return _half_integer_ends(n, logit), (
+        top_slope * logit_dot,
+        -bottom_slope * logit_dot,
+    )
 
 
 def _chain_sums(

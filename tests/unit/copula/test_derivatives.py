@@ -21,6 +21,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
+from jax.experimental import checkify
 
 from metalog_jax.base import (
     MetalogBoundedness,
@@ -540,6 +541,77 @@ class CopulaParameterDerivativeTest(parameterized.TestCase):
                         difference,
                         f"{name} in condition array {index}, {mode_name} mode",
                     )
+
+
+# A small empirical beta model for the derivatives of its scenarios: enough rows
+# for ranks on both of the lattice's sides, and two-term marginals
+_SMALL_ROWS = 12
+_SMALL_POINT = jnp.array([[0.2, -0.3]])
+
+
+@functools.cache
+def _small_model(seed):
+    """A two-variable empirical beta model of _SMALL_ROWS rows."""
+    rng = np.random.default_rng(seed)
+    z = rng.multivariate_normal(np.zeros(2), _correlation(2, 0.5), size=_SMALL_ROWS)
+    entry = MetalogParameters(
+        boundedness=MetalogBoundedness.UNBOUNDED,
+        method=MetalogFitMethod.OLS,
+        lower_bound=0.0,
+        upper_bound=0.0,
+        num_terms=2,
+    )
+    family = CopulaFamily.EMPIRICAL_BETA
+    return fit_copula(jnp.asarray(z), [entry] * 2, [0, 1], family=family)
+
+
+def _scenario_in_coefficients(name, condition, x):
+    """An evaluator of a scenario, as a function of (model, coefficients).
+
+    The model is conditioned inside the function, so the conditions' logits
+    move with the coefficients, a (2, 2) array with a row for each marginal.
+    """
+
+    def function(model, coefficients):
+        moved = _with_coefficients(model, tuple(coefficients))
+        return getattr(moved.condition(*condition), name)(x)
+
+    return function
+
+
+class BatchedScenarioDerivativeTest(parameterized.TestCase):
+    """Regression tests: batched tangents through the lattice's shared ends.
+
+    The ends of the lattice's half-integer chain have a batching rule of their
+    own, whose derivative gave results with the batch axis twice when a row
+    count was batched, so these derivatives of an empirical beta scenario
+    raised a shape error.
+    """
+
+    _INTERVAL = (
+        jnp.array([ConditionMode.INTERVAL, ConditionMode.FREE]),
+        jnp.array([-0.6, -jnp.inf]),
+        jnp.array([0.9, jnp.inf]),
+    )
+
+    @parameterized.named_parameters(
+        ("forward", jax.jacfwd),
+        ("reverse", jax.jacrev),
+    )
+    def test_cdf_derivatives_of_a_batch_of_models_match_each_alone(self, jacobian):
+        """Under jax.vmap over models, each model's derivatives are its own."""
+        models = [_small_model(seed) for seed in (0, 1)]
+        coefficients = [jnp.stack(_coefficients(m)) for m in models]
+        cdf = _scenario_in_coefficients("cdf", self._INTERVAL, _SMALL_POINT)
+        derivative = checkify.checkify(jax.jit(jacobian(cdf, argnums=1)))
+        batch = jax.tree.map(lambda *leaves: jnp.stack(leaves), *models)
+
+        _, batched = jax.vmap(derivative)(batch, jnp.stack(coefficients))
+
+        for own, model, a in zip(batched, models, coefficients, strict=True):
+            np.testing.assert_allclose(
+                own, derivative(model, a)[1], rtol=_RELATIVE, atol=_ABSOLUTE
+            )
 
 
 def _modes_of(model, name):

@@ -38,11 +38,13 @@ checks against 40-digit mpmath, ends and window centres included, agree within
 import math
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
 from scipy import special, stats
 
 from metalog_jax.copula._lattice import (
+    _half_integer_ends,
     beta_cdf_window,
     gather_ranks,
     lattice_log_norm,
@@ -315,6 +317,110 @@ class ChainEndsTest(parameterized.TestCase):
                 _assert_matches_scipy(
                     np.asarray(cdf), np.asarray(complement), ranks, n, logit
                 )
+
+
+# The derivatives of the half-integer chain's ends, for a batch of row counts,
+# logits and tangents. Each end's slope is scipy's beta density times u (1 - u),
+# which agrees with the closed form to rounding: a few ulps of its log.
+_END_NUM_ROWS = np.array([10.0, 12.0, 15.0])
+_END_LOGITS = np.array([-0.4, 0.2, 1.1])
+_END_TANGENTS = np.array([1.0, 2.0, -1.0])
+_END_SLOPE_RTOL = 1e-12
+
+
+def _end_slopes(num_rows, logit):
+    """The top and bottom ends' exact derivatives in the logit."""
+    u, v = special.expit(logit), special.expit(-logit)
+    top = stats.beta.pdf(u, num_rows + 0.5, 0.5)
+    bottom = -stats.beta.pdf(u, 1.5, num_rows - 0.5)
+    return top * u * v, bottom * u * v
+
+
+def _end_curvatures(num_rows, logit):
+    """The ends' exact second derivatives in the logit.
+
+    The derivative of u^a (1 - u)^b in the logit is itself times a - (a + b) u,
+    and a + b is n + 1 at both ends.
+    """
+    top, bottom = _end_slopes(num_rows, logit)
+    shift = (num_rows + 1) * special.expit(logit)
+    return top * (num_rows + 0.5 - shift), bottom * (1.5 - shift)
+
+
+class ChainEndsDerivativeTest(parameterized.TestCase):
+    """The half-integer chain's ends differentiate whatever part is batched.
+
+    The ends' batching rule said its results were batched when only the logit
+    or only its tangent was, and a batched row count's tangent never is, so a
+    derivative's results had the batch axis twice.
+    """
+
+    @parameterized.named_parameters(
+        ("everything", (0, 0, 0)),
+        ("row_counts", (0, None, None)),
+        ("logits", (None, 0, None)),
+        ("tangents", (None, None, 0)),
+    )
+    def test_batched_derivatives_are_exact(self, in_axes):
+        """Under jax.vmap each member's derivative is the exact slope.
+
+        Args:
+            in_axes: Which of the row count, logit and tangent are batched.
+        """
+        arrays = (_END_NUM_ROWS, _END_LOGITS, _END_TANGENTS)
+        arguments = [
+            values if axis == 0 else values[0]
+            for values, axis in zip(arrays, in_axes, strict=True)
+        ]
+
+        def derivative(num_rows, logit, tangent):
+            return jax.jvp(
+                lambda t: _half_integer_ends(num_rows, t), (logit,), (tangent,)
+            )[1]
+
+        derivatives = jax.vmap(derivative, in_axes)(*arguments)
+
+        num_rows, logits, tangents = np.broadcast_arrays(*arguments)
+        for end, slopes in zip(derivatives, _end_slopes(num_rows, logits), strict=True):
+            np.testing.assert_allclose(end, slopes * tangents, rtol=_END_SLOPE_RTOL)
+
+    def test_second_derivative_along_batched_directions_is_exact(self):
+        """Forward over forward, the logit held and both its tangents batched."""
+        num_rows, logit = _END_NUM_ROWS[0], _END_LOGITS[0]
+
+        def curvature(direction):
+            def slopes(t):
+                return jax.jvp(
+                    lambda s: _half_integer_ends(num_rows, s), (t,), (direction,)
+                )[1]
+
+            return jax.jvp(slopes, (logit,), (direction,))[1]
+
+        batched = jax.vmap(curvature)(_END_TANGENTS)
+
+        for end, expected in zip(
+            batched, _end_curvatures(num_rows, logit), strict=True
+        ):
+            np.testing.assert_allclose(
+                end, expected * _END_TANGENTS**2, rtol=_END_SLOPE_RTOL
+            )
+
+    def test_second_derivative_in_a_loop_of_a_batch_is_exact(self):
+        """Forward over reverse through lax.map, where JAX drops the ends' rule."""
+
+        def curvature(num_rows, logit):
+            def total(t):
+                tops, bottoms = jax.lax.map(
+                    lambda point: _half_integer_ends(num_rows, point), t[None]
+                )
+                return jnp.sum(tops - bottoms)
+
+            return jax.jvp(jax.grad(total), (logit,), (1.0,))[1]
+
+        batched = jax.vmap(curvature)(_END_NUM_ROWS, _END_LOGITS)
+
+        top, bottom = _end_curvatures(_END_NUM_ROWS, _END_LOGITS)
+        np.testing.assert_allclose(batched, top - bottom, rtol=_END_SLOPE_RTOL)
 
 
 class OutsideWindowTest(parameterized.TestCase):

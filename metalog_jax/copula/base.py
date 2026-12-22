@@ -911,9 +911,7 @@ def _logit_jacobian(
     Moving column j of every row at once gives each row's derivative in its
     own logit j, since a row's result reads its own logits only. The d
     columns are d forward passes of the kernel, one after another through
-    ``lax.map``: ``jax.vmap`` of a forward pass through the empirical beta
-    lattice's half-integer ends, a ``jax.custom_batching.custom_vmap``
-    function, gives its tangents a spurious batch axis.
+    ``lax.map``, so they need the working memory of one.
 
     Args:
         kernel: The kernel, called as kernel(model, t).
