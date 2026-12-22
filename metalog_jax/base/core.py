@@ -36,7 +36,7 @@ from collections.abc import Callable
 from enum import Enum, unique
 from functools import partial
 from pathlib import Path
-from typing import ClassVar, TextIO, TypeGuard, TypeVar
+from typing import ClassVar, NamedTuple, TextIO, TypeGuard, TypeVar
 
 import chex
 import jax
@@ -909,42 +909,147 @@ def _cdf_logit_from_leaves_jvp(
 
 
 @jax.custom_jvp
-def _nan_replaced(m: chex.Numeric, replacement: chex.Numeric) -> chex.Numeric:
-    """Return m with each NaN replaced by replacement.
+def _with_derivative_of(values: chex.Numeric, filled: chex.Numeric) -> chex.Numeric:
+    """Return values, with the derivative of filled.
 
-    Its derivative is m's alone, everywhere: where m isn't NaN, it is computed
-    exactly as m's own, with no select of tangents around it.
+    values equals filled wherever filled isn't NaN, and the derivative is
+    filled's alone, everywhere: computed exactly as filled's own, with no select
+    of tangents around it.
 
     Args:
-        m: Values, some of them NaN.
-        replacement: Values for the NaNs, with the shape of m.
+        values: A density query's values.
+        filled: The values from the density's formula, NaN where it fails.
 
     Returns:
-        chex.Numeric: m where it isn't NaN, and replacement where it is.
+        chex.Numeric: values.
     """
-    return jnp.where(jnp.isnan(m), replacement, m)
+    return values
 
 
-@_nan_replaced.defjvp
-def _nan_replaced_jvp(
+@_with_derivative_of.defjvp
+def _with_derivative_of_jvp(
     primals: tuple[chex.Numeric, chex.Numeric],
     tangents: tuple[chex.Numeric, chex.Numeric],
 ) -> tuple[chex.Numeric, chex.Numeric]:
-    """Pass m's tangent through unchanged, and drop the replacement's.
+    """Pass filled's tangent through unchanged, and drop the values'.
 
-    A plain ``jnp.where`` would select between the two tangents, and under
-    ``jax.jit`` that select changes how XLA compiles m's derivative, in its
-    last bits.
+    A select between the two tangents, or the tangents of the
+    ``jax.lax.cond`` that computes the values, would change how XLA compiles
+    filled's derivative under ``jax.jit``, in its last bits.
 
     Args:
-        primals: m and the replacement.
+        primals: The values and filled.
         tangents: Their tangents.
 
     Returns:
-        tuple[chex.Numeric, chex.Numeric]: The result and m's tangent.
+        tuple[chex.Numeric, chex.Numeric]: The values and filled's tangent.
     """
-    m, replacement = primals
-    return _nan_replaced(m, replacement), tangents[0]
+    values, filled = primals
+    return _with_derivative_of(values, filled), tangents[1]
+
+
+@unique
+class _DensityFlag(Enum):
+    """Bits of the one reduction that checks the density formula's values.
+
+    ``@unique`` stops two members with equal values from becoming aliases.
+
+    Attributes:
+        INVALID: Some density is negative or -0, the sign of an infeasible fit.
+        NAN: Some density is NaN, so the query computes it from its log.
+    """
+
+    INVALID = 1
+    NAN = 2
+
+
+def _density_flags(m: chex.Numeric) -> tuple[chex.Numeric, chex.Numeric]:
+    """Return whether any m is negative or -0, and whether any m is NaN.
+
+    One reduction finds both: XLA on CPU makes a pass over m for each
+    reduction, and a second pass would cost ``pdf`` several percent.
+
+    Args:
+        m: Densities from the density's formula, of any shape.
+
+    Returns:
+        tuple[chex.Numeric, chex.Numeric]: Two boolean scalars: whether any m is
+        negative or -0, and whether any m is NaN.
+    """
+    nan = jnp.isnan(m)
+    invalid = ~((m >= 0) & ~jnp.signbit(m)) & ~nan
+    bits = invalid.astype(jnp.uint8) * jnp.uint8(_DensityFlag.INVALID.value)
+    bits = bits | nan.astype(jnp.uint8) * jnp.uint8(_DensityFlag.NAN.value)
+    found = jax.lax.reduce(
+        bits, np.uint8(0), jax.lax.bitwise_or, tuple(range(jnp.ndim(bits)))
+    )
+    return (
+        (found & _DensityFlag.INVALID.value) != 0,
+        (found & _DensityFlag.NAN.value) != 0,
+    )
+
+
+def _identity(values: chex.Numeric) -> chex.Numeric:
+    """Return values unchanged.
+
+    Args:
+        values: Any values.
+
+    Returns:
+        chex.Numeric: values.
+    """
+    return values
+
+
+def _logit_where_nan(x: chex.Numeric, m: chex.Numeric) -> chex.Numeric:
+    """Return logit(x) where m is NaN, and 0, the median's logit, elsewhere.
+
+    Args:
+        x: Probability values in (0, 1), in the dtype of m.
+        m: The densities ``_unchecked_pdf`` gives at x.
+
+    Returns:
+        chex.Numeric: Logits, with the shape of x.
+    """
+    return jnp.where(jnp.isnan(m), jnp.log(x) - jnp.log1p(-x), 0.0)
+
+
+def _given_logits(t: chex.Numeric, m: chex.Numeric) -> chex.Numeric:
+    """Return the logits t, computed already: ``_logit_where_nan``'s stand-in.
+
+    Args:
+        t: Logits.
+        m: The densities from the formula, unused.
+
+    Returns:
+        chex.Numeric: t.
+    """
+    return t
+
+
+class _LogPath(NamedTuple):
+    """How a density query computes its values where the density's formula is NaN.
+
+    Attributes:
+        logits: From the query's probabilities, or logits, and the formula's
+            densities m, the logits at which ``_logpdf_logit`` gives the log
+            density where m is NaN.
+        from_log: The query's values from log densities: exp, or the identity.
+        fill: The query's values from m: the identity, or log.
+    """
+
+    logits: Callable[[chex.Numeric, chex.Numeric], chex.Numeric]
+    from_log: Callable[[chex.Numeric], chex.Numeric]
+    fill: Callable[[chex.Numeric], chex.Numeric]
+
+
+_PDF_PATH = _LogPath(logits=_logit_where_nan, from_log=jnp.exp, fill=_identity)
+_LOGPDF_PATH = _LogPath(logits=_logit_where_nan, from_log=_identity, fill=jnp.log)
+# d computes the logits outside the jax.lax.cond, at every point: there they
+# leave XLA's compiled arithmetic of d's jitted forward derivatives as it was,
+# bit for bit, where computing them inside the cond changed those derivatives in
+# their last bits. Two logarithms a point cost d little beside cdf's bisection.
+_D_PATH = _LogPath(logits=_given_logits, from_log=jnp.exp, fill=_identity)
 
 
 @struct.dataclass
@@ -1289,9 +1394,7 @@ class MetalogBase:
         )
 
     @staticmethod
-    def _assert_density_not_negative(
-        m: chex.Numeric, log_density: chex.Numeric
-    ) -> None:
+    def _assert_density_not_negative(valid: chex.Numeric) -> None:
         """Validate that density values are not negative or NaN, as a query needs.
 
         ``assert_fit_valid`` without its rejection of 0: far in a tail a
@@ -1299,24 +1402,22 @@ class MetalogBase:
         and ``d`` return. A feasible density underflows to +0; -0 is a negative
         density that underflowed, so it is rejected like one. Where the
         formula's density is NaN, the query returns the density's log from the
-        logit scale instead (``_pdf_and_log_where_nan``), so that log must not
-        be NaN. The check reads m itself, not m with its NaNs replaced, so that
-        it leaves the compiled arithmetic of m, and of its derivatives, as it was.
+        logit scale instead, so that log must not be NaN.
+        ``_density_where_nan_from_log`` decides this from the formula's values
+        and the log path's, not from the replaced values, so that it leaves the
+        compiled arithmetic of the densities, and of their derivatives, as it
+        was.
 
         Args:
-            m: Array of density values to validate, from the density's formula.
-                Each must be >= 0 and not -0, or NaN with a log density that
-                isn't.
-            log_density: The log densities on the logit scale where m is NaN,
-                with the shape of m.
+            valid: A boolean scalar: whether every density from the formula is
+                >= 0 and not -0, or NaN with a log density that isn't.
 
         Raises:
             checkify.JaxRuntimeError: If any density value is negative, -0 or
                 NaN, indicating an infeasible metalog fit.
         """  # noqa: DOC502 -- checkify.check raises it once the caller functionalizes it
-        from_log = jnp.isnan(m) & ~jnp.isnan(log_density)
         checkify.check(
-            jnp.all(((m >= 0) & ~jnp.signbit(m)) | from_log),
+            valid,
             "Metalog PDF returned a negative value! "
             "This is a theoretically invalid PDF.",
         )
@@ -1694,18 +1795,19 @@ class MetalogBase:
             NotFittedError: If the distribution has not been fitted.
             checkify.JaxRuntimeError: If the PDF contains negative or NaN values,
                 indicating an infeasible metalog fit.
-        """  # noqa: DOC502 -- _checked_pdf raises them
-        m, log_density = self._checked_pdf(x)
-        return _nan_replaced(m, jnp.exp(log_density))
+        """  # noqa: DOC502 -- _checked_density raises them
+        return self._checked_density(x, _PDF_PATH)
 
-    def _checked_pdf(self, x: chex.Numeric) -> tuple[chex.Numeric, chex.Numeric]:
-        """Check x, compute ``_pdf_and_log_where_nan`` and check the density.
+    def _checked_density(self, x: chex.Numeric, path: _LogPath) -> chex.Numeric:
+        """Check x, compute a density query's values and check the density.
 
         Args:
             x: Probability values in (0, 1) at which to evaluate the PDF.
+            path: The query's ``_LogPath``: ``_PDF_PATH`` or ``_LOGPDF_PATH``.
 
         Returns:
-            tuple[chex.Numeric, chex.Numeric]: ``_pdf_and_log_where_nan(x)``.
+            chex.Numeric: ``path.fill`` of the densities, with the shape of x,
+            computed from the log density where the formula fails.
 
         Raises:
             ValueError: If x contains values outside (0, 1).
@@ -1716,11 +1818,15 @@ class MetalogBase:
         assert_float_array(x)
         assert_probability_range(x)
         self._assert_has_coefficients()
-        m, log_density = self._pdf_and_log_where_nan(x)
+        m = self._unchecked_pdf(x)
+        filled = path.fill(m)
+        values, valid = self._density_where_nan_from_log(
+            jnp.asarray(x, dtype=m.dtype), m, filled, path
+        )
         # Not assert_fit_valid, which would also reject a density that
         # underflows to 0 at a valid probability (FR-040)
-        self._assert_density_not_negative(m, log_density)
-        return m, log_density
+        self._assert_density_not_negative(valid)
+        return _with_derivative_of(values, filled)
 
     def _unchecked_pdf(self, x: chex.Numeric) -> chex.Numeric:
         """Compute ``pdf`` without checking its argument or its values.
@@ -1750,10 +1856,11 @@ class MetalogBase:
                 )
         return m
 
-    def _pdf_and_log_where_nan(
-        self, x: chex.Numeric
+    @partial(jax.jit, static_argnums=4)
+    def _density_where_nan_from_log(
+        self, x: chex.Numeric, m: chex.Numeric, filled: chex.Numeric, path: _LogPath
     ) -> tuple[chex.Numeric, chex.Numeric]:
-        """Compute ``_unchecked_pdf``, and the log density where it is NaN.
+        """Replace filled's NaNs from the log density, and check the densities.
 
         The density's formula can be NaN where the density is a number. At the
         smallest normal probabilities the slope 1 / M'(y) of a lower-bounded or
@@ -1761,35 +1868,41 @@ class MetalogBase:
         overflows to inf, and next to the upper bound of a steep bounded metalog
         (1 + e^M)^2 and e^M both overflow: 0 times inf and inf over inf are NaN.
         There the log density is ``_logpdf_logit``, which is NaN too only where
-        the slope is negative or NaN, as an infeasible fit's is. Callers replace
-        the formula's NaNs by it with ``_nan_replaced``, so every value that
-        isn't NaN, and its derivative, is the formula's, bit for bit.
+        the slope is negative or NaN, as an infeasible fit's is.
+
+        A feasible fit's formula is almost never NaN, so a ``jax.lax.cond``
+        evaluates ``_logpdf_logit`` only when some m is, and otherwise returns
+        filled itself: the query then costs what the formula alone costs. Under
+        ``jax.vmap`` with a batched m the cond becomes a select, which computes
+        both branches. Callers take the derivative of filled alone, with
+        ``_with_derivative_of``, so every value that isn't NaN, and its
+        derivative, is the formula's, bit for bit.
 
         Args:
-            x: Probability values in (0, 1) at which to evaluate the PDF.
+            x: The query's probabilities in (0, 1), in the dtype of m, or the
+                logits ``path.logits`` takes.
+            m: The densities ``_unchecked_pdf`` gives.
+            filled: ``path.fill(m)``.
+            path: How the query computes its values where m is NaN.
 
         Returns:
-            tuple[chex.Numeric, chex.Numeric]: The formula's densities m, and
-            the log densities on the logit scale where m is NaN (at the median
-            elsewhere), each with the shape of x.
+            tuple[chex.Numeric, chex.Numeric]: filled with its NaNs replaced by
+            ``path.from_log`` of the log densities, and a boolean scalar:
+            whether no m is negative or -0, and no log density is NaN where m
+            is.
         """
-        m = self._unchecked_pdf(x)
-        return m, self._log_density_where_nan(jnp.asarray(x, dtype=m.dtype), m)
+        invalid, any_nan = _density_flags(m)
 
-    @jax.jit
-    def _log_density_where_nan(self, x: chex.Numeric, m: chex.Numeric) -> chex.Numeric:
-        """Return ``_logpdf_logit`` at logit(x) where m is NaN, at 0 elsewhere.
+        def from_log() -> tuple[chex.Numeric, chex.Numeric]:
+            nan = jnp.isnan(m)
+            log_density = self._logpdf_logit(path.logits(x, m))
+            logs = jnp.all(~nan | ~jnp.isnan(log_density))
+            return jnp.where(nan, path.from_log(log_density), filled), logs
 
-        Args:
-            x: Probability values in (0, 1), in the dtype of m.
-            m: The densities ``_unchecked_pdf`` gives at x.
-
-        Returns:
-            chex.Numeric: Log densities, with the shape of x.
-        """
-        # The median where m is a number: the log density there is unused
-        t = jnp.where(jnp.isnan(m), jnp.log(x) - jnp.log1p(-x), 0.0)
-        return self._logpdf_logit(t)
+        values, logs = jax.lax.cond(
+            any_nan, from_log, lambda: (filled, jnp.asarray(True))
+        )
+        return values, ~invalid & logs
 
     def _logit_parts(self) -> tuple[Engine, chex.Array, chex.Array]:
         """The engine and the location and scale polynomials of the coefficients.
@@ -2095,9 +2208,8 @@ class MetalogBase:
             NotFittedError: If the distribution has not been fitted.
             checkify.JaxRuntimeError: If the PDF contains negative or NaN values,
                 indicating an infeasible metalog fit.
-        """  # noqa: DOC502 -- _checked_pdf raises them
-        m, log_density = self._checked_pdf(x)
-        return _nan_replaced(jnp.log(m), log_density)
+        """  # noqa: DOC502 -- _checked_density raises them
+        return self._checked_density(x, _LOGPDF_PATH)
 
     def logppf(self, x: chex.Numeric) -> chex.Numeric:
         """Compute the natural logarithm of the percent point function.
@@ -2690,11 +2802,14 @@ class MetalogBase:
         """
         y = self.cdf(q)
         inside = (y > 0) & (y < 1)
-        m, log_density = self._pdf_and_log_where_nan(jnp.where(inside, y, 0.5))
+        x = jnp.where(inside, y, 0.5)
+        m = self._unchecked_pdf(x)
+        t = _logit_where_nan(jnp.asarray(x, dtype=m.dtype), m)
+        values, valid = self._density_where_nan_from_log(t, m, m, _D_PATH)
         # cdf has checked the fit; this is pdf's check of the density, which
         # rejects a negative or NaN one but not one that underflows to 0
-        self._assert_density_not_negative(m, log_density)
-        density = _nan_replaced(m, jnp.exp(log_density))
+        self._assert_density_not_negative(valid)
+        density = _with_derivative_of(values, m)
         # y itself where it is NaN, so that the NaN and its tangent pass through
         outside = jnp.where(jnp.isnan(y), y, 0.0)
         return jnp.where(inside, density, outside)
