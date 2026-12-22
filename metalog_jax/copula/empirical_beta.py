@@ -547,8 +547,9 @@ def _log_diff_exp(big: jax.Array, small: jax.Array) -> jax.Array:
     gap = jnp.where(finite, jnp.minimum(small - big, 0.0), -1.0)
     # Where the terms are equal the log is -inf, and its derivative there would
     # turn reverse mode's zero cotangent of the branch not taken into a NaN, so
-    # the log is taken of a gap of -1 there instead
-    apart = gap < 0.0
+    # the log is taken of a gap of -1 there instead. Written so that a NaN gap
+    # stays in the log, and the result stays NaN
+    apart = ~(gap >= 0.0)
     log_mass = jnp.log(-jnp.expm1(jnp.where(apart, gap, -1.0)))
     return jnp.where(finite & apart, shift + log_mass, -jnp.inf)
 
@@ -914,8 +915,9 @@ def _log_mass_from_tails(
     lower_tails = _log_diff_exp(log_below_upper, log_below_lower)
     upper_tails = _log_diff_exp(log_above_lower, log_above_upper)
     small_tails = jnp.exp(log_below_lower) + jnp.exp(log_above_upper)
-    # As in _log_diff_exp, the log of 0 is taken as -inf without its derivative
-    some_left = small_tails < 1.0
+    # As in _log_diff_exp, the log of 0 is taken as -inf without its derivative,
+    # and a NaN stays in the log
+    some_left = ~(small_tails >= 1.0)
     middle = jnp.where(
         some_left, jnp.log1p(-jnp.where(some_left, small_tails, 0.0)), -jnp.inf
     )

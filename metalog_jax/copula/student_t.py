@@ -1914,13 +1914,12 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
         freedom, location ``location[j]`` and scale ``_scales()[j]``, so its
         CDF at sigmoid(t) is t_(nu+k)((q - location) / scale) with
         q = t_nu^-1(sigmoid(t)). The base class sets the ``EQUAL`` columns.
+        It runs through ``_differentiable_kernel``, as
+        ``_conditional_logpdf_logits`` does.
 
         Args:
             t: The (T, d) logits, capped to +-``_LogitScale.BOUND``; the
                 ``EQUAL`` columns are ignored.
-
-        It runs through ``_differentiable_kernel``, as
-        ``_conditional_logpdf_logits`` does.
 
         Returns:
             jax.Array: The (T, d) conditional CDFs.

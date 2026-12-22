@@ -53,11 +53,11 @@ _BOUNDS = {
     MetalogBoundedness.BOUNDED: (0.0, 1.0),
 }
 # Each point's marginal probabilities, one row per point, inside SC-006's
-# [0.001, 0.999]; column j of a point is read up to the model's dimension. None
-# is 0.5: there the Student-t quantile's derivative is wrong, a defect apart
-# from D3, which this file doesn't test.
+# [0.001, 0.999]; column j of a point is read up to the model's dimension. The
+# second point's first value is its marginal's median, at logit 0, where the
+# Student-t quantile's derivative rule has a case of its own.
 _PROBABILITIES = np.array(
-    [[0.2, 0.6, 0.35, 0.8], [0.55, 0.3, 0.7, 0.45], [0.85, 0.75, 0.15, 0.6]]
+    [[0.2, 0.6, 0.35, 0.8], [0.5, 0.3, 0.7, 0.45], [0.85, 0.75, 0.15, 0.6]]
 )
 # The marginal probability of the Student-t scenario's exact value
 _EXACT_PROBABILITY = 0.4
