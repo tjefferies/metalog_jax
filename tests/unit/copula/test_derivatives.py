@@ -542,5 +542,99 @@ class CopulaParameterDerivativeTest(parameterized.TestCase):
                     )
 
 
+def _modes_of(model, name):
+    """The modes FR-009 supports: forward only for the Student-t joint cdf."""
+    if name == "cdf" and model.family is CopulaFamily.STUDENT_T:
+        return ("forward",)
+    return ("forward", "reverse")
+
+
+def _point_derivatives(function, model, point, mode):
+    """The derivatives of function(model, point[None])[0] at one point.
+
+    Returns:
+        tuple: (*out, d) in the values, then (*out, K) for each marginal.
+    """
+    jacobian = jax.jacfwd if mode == "forward" else jax.jacrev
+    in_values = jacobian(lambda v: function(model, v[None])[0])(point)
+    in_coefficients = jacobian(
+        lambda c: function(_with_coefficients(model, c), point[None])[0]
+    )(_coefficients(model))
+    return (in_values, *in_coefficients)
+
+
+class EdgeDerivativeTest(parameterized.TestCase):
+    """Regression test: FR-008b's outcomes at a joint model's edge points.
+
+    The empirical beta joint cdf's reverse mode gave 0, not NaN, in a value
+    beside a NaN one, and in its marginal's coefficients; a scenario's cdf
+    gave 0 in both modes at a NaN free value, and the Student-t scenario's
+    reverse mode gave NaN in an exact value that was NaN. The Student-t joint
+    cdf gave NaN at any value off its marginal's support, from a zero tangent
+    of the correlation times an infinite integration limit.
+    """
+
+    @parameterized.named_parameters(
+        *[case for case in _CASES if case[2] == min(_MIXES)]
+    )
+    def test_joint_cdf_outcomes(self, family, dim, term_order, rho):
+        """0 at an edge value of a coordinate, NaN everywhere beside a NaN."""
+        model = _model(family, dim, term_order, rho)
+        base = _points(model)[0]
+
+        def cdf(m, v):
+            return m.cdf(v)
+
+        # Column 0 is bounded on [0, 1]: below it, on its bounds, above it
+        for value in (-0.5, 0.0, 1.0, 1.5, -jnp.inf, jnp.inf):
+            point = base.at[0].set(value)
+            for mode in _modes_of(model, "cdf"):
+                in_values, first, _ = _point_derivatives(cdf, model, point, mode)
+                np.testing.assert_array_equal(
+                    np.concatenate([in_values[:1], first]),
+                    0.0,
+                    err_msg=f"{mode} mode at {value}",
+                )
+        point = base.at[0].set(-0.5).at[1].set(jnp.nan)
+        for mode in _modes_of(model, "cdf"):
+            derivatives = _point_derivatives(cdf, model, point, mode)
+            flat = np.concatenate([np.ravel(d) for d in derivatives])
+            self.assertTrue(np.all(np.isnan(flat)), msg=f"{mode} mode: {flat}")
+
+    @parameterized.named_parameters(
+        *[case for case in _CASES if case[2] == min(_MIXES)]
+    )
+    def test_scenario_outcomes(self, family, dim, term_order, rho):
+        """NaN at a NaN free value; 0 in an exact value, NaN or not."""
+        model = _model(family, dim, term_order, rho)
+        condition = _condition(model)
+        scenario = model.condition(*condition)
+        base = _points(model)[0]
+
+        def cdf(m, v):
+            return m.condition(*condition).cdf(v)
+
+        def logpdf(m, v):
+            return m.condition(*condition).logpdf(v)
+
+        # Variable 0 is free
+        point = base.at[0].set(jnp.nan)
+        for mode in ("forward", "reverse"):
+            in_values, *in_coefficients = _point_derivatives(cdf, model, point, mode)
+            flat = np.concatenate(
+                [np.ravel(in_values[0, 0]), *(np.ravel(c[0]) for c in in_coefficients)]
+            )
+            self.assertTrue(np.all(np.isnan(flat)), msg=f"cdf, {mode} mode: {flat}")
+        if scenario.modes[1] != ConditionMode.EQUAL.value:
+            return
+        point = base.at[1].set(jnp.nan)
+        for name, function in (("cdf", cdf), ("logpdf", logpdf)):
+            for mode in ("forward", "reverse"):
+                in_values = _point_derivatives(function, model, point, mode)[0]
+                np.testing.assert_array_equal(
+                    np.asarray(in_values)[..., 1], 0.0, err_msg=f"{name}, {mode} mode"
+                )
+
+
 if __name__ == "__main__":
     absltest.main()

@@ -87,10 +87,14 @@ Functions:
     _map_query_tiles: Run a kernel over fixed-size tiles of the queries (private).
     _uniform_logits: Logits of uniforms, -inf at or below 0, +inf at or above 1.
     _mask_log_density: -inf outside the support, NaN where a logit is NaN.
+    _nan_derivative: 0, with NaN derivatives where a result reads a NaN (private).
+    _read_values: The values plus the marginal coefficients' sum (private).
     _safe_logits: Replace the infinite and NaN logits by 0 (private).
     _cdf_from_logits: Run the copula CDF kernel on logits that may be infinite.
     _forward_only: A function whose derivatives JAX takes in forward mode only
     (private).
+    _one_pass_jvp: jax.jvp in a one-pass lax.while_loop, which reverse mode can't
+    run (private).
     _kernel_with_jacobian: A pointwise kernel with a derivative rule of d forward
     passes, which reverse mode can run (private).
     _differentiable_kernel: Run a kernel through _kernel_with_jacobian, with
@@ -639,6 +643,70 @@ def _mask_log_density(log_density: jax.Array, t: jax.Array) -> jax.Array:
     return jnp.where(jnp.any(jnp.isnan(t), axis=-1), jnp.nan, masked)
 
 
+@jax.custom_jvp
+def _nan_derivative(nan: jax.Array, reads: jax.Array) -> jax.Array:
+    """Return 0, with a derivative that is NaN where nan is true.
+
+    FR-008b: a result that reads a NaN value has NaN derivatives in the
+    values it reads and in the marginal coefficients, ahead of every zero
+    outcome. A NaN result alone doesn't give them: it comes from a
+    ``jnp.where`` whose branch is a constant, and the marginal logits are
+    constant at a value off the support, so their derivatives are 0. Adding
+    this function's 0 leaves every value as it is, bit for bit, and its rule,
+    ``_nan_derivative_jvp``, gives the derivative NaN times the tangent of
+    ``reads`` where nan is true and 0 elsewhere. Reverse mode transposes it,
+    so the NaN reaches every value and coefficient that ``reads`` adds up.
+    Forward mode multiplies the NaN by the whole tangent, so there a
+    derivative in a value the result does not read is NaN too.
+
+    Args:
+        nan: Booleans, where the result reads a NaN.
+        reads: What the result reads, of the shape of nan: the sum of the
+            values it reads and of the marginal coefficients
+            (``_read_values``).
+
+    Returns:
+        jax.Array: Zeros of the shape of reads.
+    """
+    del nan
+    return jnp.zeros_like(reads)
+
+
+@_nan_derivative.defjvp
+def _nan_derivative_jvp(
+    primals: tuple[jax.Array, jax.Array], tangents: tuple[jax.Array, jax.Array]
+) -> tuple[jax.Array, jax.Array]:
+    """The derivative rule of ``_nan_derivative``.
+
+    Args:
+        primals: nan and reads.
+        tangents: Their tangents; nan's is ignored.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The zeros, and NaN times the tangent of
+        reads where nan is true, 0 elsewhere.
+    """
+    nan, reads = primals
+    _, reads_dot = tangents
+    return jnp.zeros_like(reads), jnp.where(nan, jnp.nan, 0.0) * reads_dot
+
+
+def _read_values(model: "MetalogCopula", x: jax.Array) -> jax.Array:
+    """Each value plus the sum of every marginal's coefficients.
+
+    ``_nan_derivative``'s reads: a value's entry moves with that value and
+    with every coefficient, so a NaN derivative reaches all of them.
+
+    Args:
+        model: The joint model whose marginals' coefficients are read.
+        x: The (T, d) values.
+
+    Returns:
+        jax.Array: The (T, d) sums.
+    """
+    return x + sum(jnp.sum(m.a) for m in model.marginals)
+
+
 def _safe_logits(t: jax.Array) -> jax.Array:
     """Replace the infinite and NaN logits by 0, so a kernel never sees them.
 
@@ -709,6 +777,46 @@ def _forward_only_jvp(
 ) -> tuple[Any, Any]:
     """The derivative rule of ``_forward_only``: one forward pass in a loop.
 
+    Only the leaves that move are differentiated: a leaf held still, such
+    as the copula's correlation in a derivative in the values, stays out of
+    the pass, as it would without the rule. Differentiated with a zero
+    tangent, the integration's terms at an infinite limit would give
+    infinity times 0, which is NaN.
+
+    Args:
+        function: The function.
+        primals: Its arguments.
+        tangents: Their tangents, a ``SymbolicZero`` for a leaf that does not
+            move.
+
+    Returns:
+        tuple[Any, Any]: function(*primals) and its forward derivative along
+        the tangents.
+    """
+    leaves, structure = jax.tree.flatten(primals)
+    dots = jax.tree.leaves(tangents, is_leaf=lambda v: isinstance(v, SymbolicZero))
+    moving = [i for i, dot in enumerate(dots) if not isinstance(dot, SymbolicZero)]
+
+    def in_moving(*moved: Any) -> Any:
+        own = list(leaves)
+        for i, leaf in zip(moving, moved, strict=True):
+            own[i] = leaf
+        return function(*jax.tree.unflatten(structure, own))
+
+    return _one_pass_jvp(
+        in_moving,
+        tuple(leaves[i] for i in moving),
+        tuple(dots[i] for i in moving),
+    )
+
+
+def _one_pass_jvp(
+    function: Callable[..., Any],
+    primals: tuple[Any, ...],
+    tangents: tuple[Any, ...],
+) -> tuple[Any, Any]:
+    """Return ``jax.jvp(function, primals, tangents)``, in a one-pass loop.
+
     JAX can transpose neither a ``lax.while_loop`` nor what runs inside it,
     so the loop is what makes reverse mode raise. Its predicate is not
     traced, so it runs the pass once under ``jax.vmap`` too.
@@ -738,7 +846,7 @@ def _forward_only_jvp(
     return value, tangent
 
 
-_forward_only.defjvp(_forward_only_jvp)
+_forward_only.defjvp(_forward_only_jvp, symbolic_zeros=True)
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(0, 1, 2))
@@ -883,7 +991,7 @@ def _leaf_term(
     """Return the forward-mode term of the model's moving leaves, if any.
 
     Where a copula parameter moves (``_copula_leaves``), the term runs
-    through ``_forward_only_jvp``: forward mode gets its derivative, and
+    through ``_one_pass_jvp``: forward mode gets its derivative, and
     reverse mode raises JAX's ``ValueError`` for a loop instead of giving a
     derivative the library does not promise (FR-010a). Otherwise it is a
     plain ``jax.jvp``, which reverse mode can transpose.
@@ -911,7 +1019,7 @@ def _leaf_term(
         return kernel(jax.tree.unflatten(structure, own), t)
 
     copula = _copula_leaves(model)
-    forward = _forward_only_jvp if any(copula[i] for i in moving) else jax.jvp
+    forward = _one_pass_jvp if any(copula[i] for i in moving) else jax.jvp
     _, term = forward(
         in_moving,
         tuple(leaves[i] for i in moving),
@@ -2522,7 +2630,8 @@ class MetalogCopula:
             x: The (T, d) values.
 
         Returns:
-            jax.Array: The (T,) log densities, -inf outside the support.
+            jax.Array: The (T,) log densities, -inf outside the support;
+            NaN, with NaN derivatives (``_nan_derivative``), where a value is NaN.
         """
         t = self._marginal_logits(x)
         safe = _safe_logits(t)
@@ -2530,7 +2639,9 @@ class MetalogCopula:
             m._logpdf_logit(safe[:, j]) for j, m in enumerate(self.marginals)
         )
         log_copula = _differentiable_kernel(_copula_log_density_kernel, self, safe)
-        return _mask_log_density(log_copula + log_marginals, t)
+        reads = jnp.sum(_read_values(self, x), axis=-1)
+        nan = _nan_derivative(jnp.any(jnp.isnan(x), axis=-1), reads)
+        return _mask_log_density(log_copula + log_marginals, t) + nan
 
     def _joint_density_tile(self, x: jax.Array) -> jax.Array:
         """The joint density of one tile of values.
@@ -2550,11 +2661,14 @@ class MetalogCopula:
             x: The (T, d) values.
 
         Returns:
-            jax.Array: The (T,) CDF values, in [0, 1].
+            jax.Array: The (T,) CDF values, in [0, 1]. Where a value is NaN,
+            the derivatives are NaN (``_nan_derivative``).
         """
-        return _cdf_from_logits(
+        cdf = _cdf_from_logits(
             self, self._marginal_logits(x), _differentiable_copula_cdf
         )
+        reads = jnp.sum(_read_values(self, x), axis=-1)
+        return cdf + _nan_derivative(jnp.any(jnp.isnan(x), axis=-1), reads)
 
     def _copula_log_density_tile(self, u: jax.Array) -> jax.Array:
         """The copula log density of one tile of uniforms.
@@ -3733,10 +3847,13 @@ class ConditionalMetalogCopula:
 
         Returns:
             jax.Array: The (T,) log densities, -inf outside the conditioned
-            support.
+            support; NaN, with NaN derivatives (``_nan_derivative``), where a
+            free value is NaN.
         """
         free = self.modes != ConditionMode.EQUAL
-        t = jnp.where(free, self.parent._marginal_logits(x), 0.0)
+        # An EQUAL column's value isn't read, so not even its NaN reaches a
+        # derivative (FR-008b)
+        t = jnp.where(free, self.parent._marginal_logits(jnp.where(free, x, 0.0)), 0.0)
         safe = _safe_logits(t)
         log_marginals = sum(
             jnp.where(free[j], m._logpdf_logit(safe[:, j]), 0.0)
@@ -3749,7 +3866,9 @@ class ConditionalMetalogCopula:
             self._conditional_logpdf_logits(safe) + log_marginals,
             -jnp.inf,
         )
-        return _mask_log_density(log_density, t)
+        reads = jnp.sum(jnp.where(free, _read_values(self.parent, x), 0.0), axis=-1)
+        nan = _nan_derivative(jnp.any(jnp.isnan(x) & free, axis=-1), reads)
+        return _mask_log_density(log_density, t) + nan
 
     def _density_tile(self, x: jax.Array) -> jax.Array:
         """The conditional density of one tile of values.
@@ -3769,10 +3888,13 @@ class ConditionalMetalogCopula:
             x: The (T, d) values.
 
         Returns:
-            jax.Array: The (T, d) CDFs, in [0, 1]; NaN where x is NaN.
+            jax.Array: The (T, d) CDFs, in [0, 1]; NaN where x is NaN, and
+            with NaN derivatives (``_nan_derivative``) where a free value is.
         """
         free = self.modes != ConditionMode.EQUAL
-        t = self.parent._marginal_logits(x)
+        # An EQUAL column's value isn't read, so not even its NaN reaches a
+        # derivative (FR-008b)
+        t = self.parent._marginal_logits(jnp.where(free, x, 0.0))
         bound = _LogitScale.BOUND.value
         kernel_t = jnp.where(free, _safe_logits(jnp.clip(t, -bound, bound)), 0.0)
         cdf = jnp.clip(self._conditional_cdf_logits(kernel_t), 0.0, 1.0)
@@ -3781,7 +3903,9 @@ class ConditionalMetalogCopula:
         above = (t == jnp.inf) | (interval & (x >= self.upper))
         cdf = jnp.where(below, 0.0, jnp.where(above, 1.0, cdf))
         step = jnp.where(x >= self.lower, 1.0, 0.0)
-        return jnp.where(jnp.isnan(x), jnp.nan, jnp.where(free, cdf, step))
+        cdf = jnp.where(jnp.isnan(x), jnp.nan, jnp.where(free, cdf, step))
+        nan = jnp.isnan(x) & free
+        return cdf + _nan_derivative(nan, _read_values(self.parent, x))
 
     def _ppf_tile(self, p: jax.Array) -> jax.Array:
         """Each variable's conditional quantile at one tile of probabilities.
