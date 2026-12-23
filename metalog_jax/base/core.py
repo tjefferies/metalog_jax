@@ -36,7 +36,7 @@ from collections.abc import Callable
 from enum import Enum, unique
 from functools import partial
 from pathlib import Path
-from typing import Any, ClassVar, NamedTuple, TextIO, TypeGuard, TypeVar
+from typing import ClassVar, NamedTuple, TextIO, TypeGuard, TypeVar
 
 import chex
 import jax
@@ -46,8 +46,6 @@ import plotly.graph_objects as go
 from flax import struct
 from jax.custom_batching import custom_vmap
 from jax.experimental import checkify
-from jax.extend.core import Primitive
-from jax.interpreters import ad, batching, mlir
 from jax.scipy.special import logit
 
 from metalog_jax.base.data import MetalogInputData
@@ -782,139 +780,6 @@ def _unbounded_ppf_at_logit(
     return _horner(mu, x) + _horner(s, x) * t
 
 
-def _with_derivative_of(value: chex.Array, source: chex.Array) -> chex.Array:
-    """Return value, with the derivative of source.
-
-    The derivative is source's alone, everywhere: computed exactly as source's
-    own, with no select of tangents around it. A ``jax.jit`` that isn't
-    differentiated drops source, and what computes it, so it costs nothing.
-
-    This is a JAX primitive rather than a ``jax.custom_jvp``, because JAX before
-    0.12.0 drops a ``jax.custom_jvp`` rule inside a loop and never drops a
-    primitive's (``_tied_to_inputs``).
-
-    Args:
-        value: The result.
-        source: What to differentiate, of the shape and dtype of value.
-
-    Returns:
-        chex.Array: value.
-    """
-    return _WITH_DERIVATIVE_OF.bind(value, source)
-
-
-def _with_derivative_of_jvp(
-    primals: tuple[chex.Array, chex.Array],
-    tangents: tuple[chex.Array | ad.Zero, chex.Array | ad.Zero],
-) -> tuple[chex.Array, chex.Array | ad.Zero]:
-    """Pass source's tangent through unchanged, and drop the value's.
-
-    Args:
-        primals: The value and source.
-        tangents: Their tangents.
-
-    Returns:
-        tuple[chex.Array, chex.Array | ad.Zero]: The value and source's tangent.
-    """
-    return _with_derivative_of(*primals), tangents[1]
-
-
-def _with_derivative_of_batched(
-    arguments: tuple[chex.Array, chex.Array], axes: tuple[int | None, int | None]
-) -> tuple[chex.Array, int]:
-    """Batch ``_with_derivative_of``, repeating an argument that isn't batched.
-
-    Args:
-        arguments: The value and source.
-        axes: The batch axis of each, None where it has none.
-
-    Returns:
-        tuple[chex.Array, int]: The values and their batch axis.
-    """
-    (size,) = {
-        argument.shape[axis]
-        for argument, axis in zip(arguments, axes, strict=True)
-        if axis is not None
-    }
-    value, source = (
-        jnp.broadcast_to(argument, (size, *argument.shape))
-        if axis is None
-        else jnp.moveaxis(argument, axis, 0)
-        for argument, axis in zip(arguments, axes, strict=True)
-    )
-    return _with_derivative_of(value, source), 0
-
-
-_WITH_DERIVATIVE_OF = Primitive("metalog_with_derivative_of")
-_WITH_DERIVATIVE_OF.def_impl(lambda value, source: value)
-_WITH_DERIVATIVE_OF.def_abstract_eval(lambda value, source: value)
-mlir.register_lowering(_WITH_DERIVATIVE_OF, lambda context, value, source: [value])
-ad.primitive_jvps[_WITH_DERIVATIVE_OF] = _with_derivative_of_jvp
-batching.primitive_batchers[_WITH_DERIVATIVE_OF] = _with_derivative_of_batched
-
-
-def _still_tangent(x: chex.Array) -> chex.Array | np.ndarray:
-    """Return a tangent of x that is 0, and whose own derivative is that of x.
-
-    Args:
-        x: An input of a derivative rule.
-
-    Returns:
-        chex.Array | np.ndarray: Zeros of the shape of x: float0 zeros, which JAX
-        takes as the tangent of an integer or a boolean, where x is one.
-    """
-    if not jnp.issubdtype(x.dtype, jnp.inexact):
-        return np.zeros(x.shape, dtype=jax.dtypes.float0)
-    return _with_derivative_of(jnp.zeros_like(x), x)
-
-
-def _tied_to_inputs(
-    evaluate: Callable[..., Any], tangent: Callable[..., Any], *inputs: chex.Array
-) -> Any:
-    """Evaluate a function whose derivative rule JAX may drop, keeping the derivative.
-
-    Before 0.12.0, JAX drops the ``jax.custom_jvp`` rules called inside a
-    ``jax.lax.scan``, and so inside ``jax.lax.map`` and a ``jax.lax.fori_loop``
-    of a fixed length, forward over reverse (``jax.hessian``) and reverse over
-    reverse. To move what doesn't change between steps out of the loop
-    (``_scan_known_hoisting``), JAX traces the first derivative's body again,
-    and that trace calls each function in place of its rule. The first
-    derivative is right, because its rules have run by then. The second
-    differentiates the function itself wherever the first reads its result: a
-    bisection's derivative is 0, and a second derivative that should come
-    through its result is silently lost. JAX 0.12.0 keeps the rules, so this
-    can go, and each function can call ``evaluate`` alone, when the oldest JAX
-    the library supports is 0.12.0.
-
-    So each function here whose own derivative isn't the right one gives itself
-    its rule's: this evaluates the function on inputs held still, and attaches
-    the rule's tangent along ``_still_tangent`` of the inputs. That is 0 and its
-    derivative is the rule's, to first order, which is all JAX asks of a
-    function whose rule it dropped to give a second derivative. Where JAX keeps
-    the rule, nothing reads this derivative, and every order is the rule's. The
-    result's bits don't change, and an evaluation that isn't differentiated
-    doesn't compute the tangent.
-
-    A correction in the rule itself, a step that is 0 and moves with the inputs,
-    would not be enough. A mixed derivative, first in one input and then in
-    another, calls the function outside its rule where only the second moves.
-
-    Args:
-        evaluate: The function without its rule, called as ``evaluate(*inputs)``.
-        tangent: The rule's tangent, called as ``tangent(inputs, result,
-            tangents)`` with a tangent for every input. It has the structure,
-            shapes and dtypes of the result.
-        *inputs: The function's inputs.
-
-    Returns:
-        Any: ``evaluate(*inputs)``, with the derivative of the rule.
-    """
-    held = tuple(jax.lax.stop_gradient(x) for x in inputs)
-    result = evaluate(*held)
-    moves = tangent(held, result, tuple(_still_tangent(x) for x in inputs))
-    return jax.tree.map(_with_derivative_of, result, moves)
-
-
 @partial(jax.custom_jvp, nondiff_argnums=(0,))
 def _cdf_logit_from_leaves(
     structure: jax.tree_util.PyTreeDef, q: chex.Numeric, *leaves: chex.Numeric
@@ -927,8 +792,7 @@ def _cdf_logit_from_leaves(
 
     The bisection is a loop of comparisons, which JAX differentiates to zero,
     so this function has a derivative rule of its own,
-    ``_cdf_logit_from_leaves_jvp``, and keeps its derivative where JAX drops the
-    rule (``_tied_to_inputs``).
+    ``_cdf_logit_from_leaves_jvp``.
 
     Args:
         structure: The metalog's tree structure, from ``jax.tree.flatten``.
@@ -939,27 +803,6 @@ def _cdf_logit_from_leaves(
     Returns:
         chex.Numeric: logit(P(X <= q)): -inf at or below the support, +inf at
         or above it, and NaN where q is NaN.
-    """
-    return _tied_to_inputs(
-        partial(_bisected_cdf_logit, structure),
-        partial(_cdf_logit_tangent, structure),
-        q,
-        *leaves,
-    )
-
-
-def _bisected_cdf_logit(
-    structure: jax.tree_util.PyTreeDef, q: chex.Numeric, *leaves: chex.Numeric
-) -> chex.Numeric:
-    """Bisect for ``_cdf_logit_from_leaves``.
-
-    Args:
-        structure: The metalog's tree structure.
-        q: Quantile values.
-        *leaves: The metalog's leaves.
-
-    Returns:
-        chex.Numeric: logit(P(X <= q)), with the shape of q.
     """
     model = jax.tree.unflatten(structure, leaves)
     _, mu, s = model._logit_parts()
@@ -998,31 +841,7 @@ def _cdf_logit_from_leaves_jvp(
     primals: tuple[chex.Numeric, ...],
     tangents: tuple[chex.Numeric, ...],
 ) -> tuple[chex.Numeric, chex.Numeric]:
-    """Differentiate ``_cdf_logit_from_leaves``; see ``_cdf_logit_tangent``.
-
-    The rule takes t from ``_cdf_logit_from_leaves`` itself, so JAX
-    differentiates the rule again for a second derivative.
-
-    Args:
-        structure: The metalog's tree structure.
-        primals: The value q, then the metalog's leaves.
-        tangents: Their tangents, in the same order.
-
-    Returns:
-        tuple[chex.Numeric, chex.Numeric]: t and its tangent, with the shape of
-        q.
-    """
-    t = _cdf_logit_from_leaves(structure, *primals)
-    return t, _cdf_logit_tangent(structure, primals, t, tangents)
-
-
-def _cdf_logit_tangent(
-    structure: jax.tree_util.PyTreeDef,
-    primals: tuple[chex.Numeric, ...],
-    t: chex.Numeric,
-    tangents: tuple[chex.Numeric, ...],
-) -> chex.Numeric:
-    """Return the tangent of logit(cdf(q)) by the implicit function theorem.
+    """Differentiate ``_cdf_logit_from_leaves`` by the implicit function theorem.
 
     The result t solves M(t; leaves) = z(q; leaves), where M is the unbounded
     quantile function at a logit (``_unbounded_ppf_at_logit``) and z is the
@@ -1032,7 +851,9 @@ def _cdf_logit_tangent(
         t' = (z' - dM/dleaves . leaves') / (dM/dt),
 
     which needs only derivatives of M and z, smooth functions, and none of the
-    bisection. dM/dt is positive for a feasible metalog.
+    bisection. dM/dt is positive for a feasible metalog. The rule takes t from
+    ``_cdf_logit_from_leaves`` itself, so JAX differentiates the rule again for
+    a second derivative.
 
     z' is taken from q and the bounds, not from the quantile at t. Next to the
     upper bound of a BOUNDED metalog the quantile's derivative in M is
@@ -1052,14 +873,15 @@ def _cdf_logit_tangent(
     Args:
         structure: The metalog's tree structure.
         primals: The value q, then the metalog's leaves.
-        t: logit(cdf(q)).
-        tangents: The tangents of primals, in the same order.
+        tangents: Their tangents, in the same order.
 
     Returns:
-        chex.Numeric: The tangent of t, with the shape of q.
+        tuple[chex.Numeric, chex.Numeric]: t and its tangent, with the shape of
+        q.
     """
     q, *leaves = primals
     q_dot, *leaf_dots = tangents
+    t = _cdf_logit_from_leaves(structure, q, *leaves)
     constant = jnp.isinf(t)
     at_finite = jnp.where(constant, 0.0, t)
     model = jax.tree.unflatten(structure, leaves)
@@ -1084,7 +906,47 @@ def _cdf_logit_tangent(
     # derivative alone identical to its derivative in a batch. Under jax.jit a
     # batch of cotangents divided by slope is compiled as this multiplication,
     # and one cotangent alone as a division, and the two round differently.
-    return jnp.where(constant, 0.0, (z_dot - moved) * (1.0 / slope))
+    return t, jnp.where(constant, 0.0, (z_dot - moved) * (1.0 / slope))
+
+
+@jax.custom_jvp
+def _with_derivative_of(values: chex.Numeric, filled: chex.Numeric) -> chex.Numeric:
+    """Return values, with the derivative of filled.
+
+    values equals filled wherever filled isn't NaN, and the derivative is
+    filled's alone, everywhere: computed exactly as filled's own, with no select
+    of tangents around it.
+
+    Args:
+        values: A density query's values.
+        filled: The values from the density's formula, NaN where it fails.
+
+    Returns:
+        chex.Numeric: values.
+    """
+    return values
+
+
+@_with_derivative_of.defjvp
+def _with_derivative_of_jvp(
+    primals: tuple[chex.Numeric, chex.Numeric],
+    tangents: tuple[chex.Numeric, chex.Numeric],
+) -> tuple[chex.Numeric, chex.Numeric]:
+    """Pass filled's tangent through unchanged, and drop the values'.
+
+    A select between the two tangents, or the tangents of the
+    ``jax.lax.cond`` that computes the values, would change how XLA compiles
+    filled's derivative under ``jax.jit``, in its last bits.
+
+    Args:
+        primals: The values and filled.
+        tangents: Their tangents.
+
+    Returns:
+        tuple[chex.Numeric, chex.Numeric]: The values and filled's tangent.
+    """
+    values, filled = primals
+    return _with_derivative_of(values, filled), tangents[1]
 
 
 @unique

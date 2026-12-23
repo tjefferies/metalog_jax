@@ -302,8 +302,8 @@ def _summed_by_map(function, values):
 class MetalogSecondDerivativeInALoopTest(parameterized.TestCase):
     """Regression test: second derivatives of a metalog called in a caller's loop.
 
-    Forward over reverse and reverse over reverse, JAX drops a derivative rule
-    called inside a loop and differentiates the function without it. The
+    Forward over reverse and reverse over reverse, JAX before 0.12.0 dropped a
+    derivative rule called inside a loop and differentiated the function. The
     bisection's derivative is 0, so these second derivatives were 0, or wrong,
     where forward over forward was right (FR-009a).
     """

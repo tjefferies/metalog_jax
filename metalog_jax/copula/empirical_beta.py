@@ -107,7 +107,6 @@ from metalog_jax.base.core import (
     _LogitScale,
     _saved_reals,
     _saved_whole,
-    _tied_to_inputs,
 )
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula._lattice import (
@@ -627,8 +626,7 @@ def _log_lattice_tails(
     Each logit runs ``_log_lattice_chain``, one after another through
     ``lax.map``. JAX's derivative of the chain's running log sums is NaN
     wherever a sum is still -inf, and the chain's ends come from loops, so this
-    function has a derivative rule of its own, ``_log_lattice_tails_jvp``, and
-    keeps its derivative where JAX drops the rule (``_tied_to_inputs``). The
+    function has a derivative rule of its own, ``_log_lattice_tails_jvp``. The
     loop over the logits is inside the rule, not around it. Callers read this
     function from the module each time they are traced, and
     ``_log_lattice_tails.fun`` runs the chains without the rule, so a test can
@@ -656,27 +654,7 @@ def _log_lattice_tails(
         >>> [round(float(v), 12) for v in jnp.exp(log_upper[jnp.array([0, 2])])]
         [0.25, 0.75]
     """
-    return _tied_to_inputs(
-        _log_lattice_chains,
-        _log_lattice_tails_tangent,
-        *(jnp.asarray(x) for x in (t, num_rows, log_norm)),
-    )
-
-
-def _log_lattice_chains(
-    t: jax.Array, num_rows: jax.Array, log_norm: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    """Run ``_log_lattice_chain`` on each logit, for ``_log_lattice_tails``.
-
-    Args:
-        t: The queries' logits, finite, of any shape.
-        num_rows: The true row count n.
-        log_norm: The (2 n_pad,) constants from ``lattice_log_norm``.
-
-    Returns:
-        tuple[jax.Array, jax.Array]: The log lower tails and log upper tails,
-        each of the shape of t with a last axis of 2 n_pad.
-    """
+    t = jnp.asarray(t)
     tails = lax.map(
         lambda logit: _log_lattice_chain(logit, num_rows, log_norm), t.reshape(-1)
     )
@@ -731,10 +709,17 @@ def _log_lattice_tails_jvp(
     primals: tuple[jax.Array, jax.Array, jax.Array],
     tangents: tuple[jax.Array | SymbolicZero, ...],
 ) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
-    """Differentiate ``_log_lattice_tails``; see ``_log_lattice_tails_tangent``.
+    """Differentiate ``_log_lattice_tails`` in the logit, in closed form.
 
-    The tails come from ``_log_lattice_tails`` itself, so JAX differentiates
-    the rule again for a second derivative.
+    With u = sigmoid(t) and b = n + 1 - a, dI_u(a, b)/dt is the beta density
+    times du/dt, u^a (1 - u)^b / B(a, b), which is the chain term T_a times
+    a (1 - u). So d log I_u / dt = exp(log T_a + log a + log(1 - u) - log I_u),
+    and d log(1 - I_u) / dt is minus the same over 1 - I_u: smooth functions
+    of t and of the tails themselves, which come from ``_log_lattice_tails``,
+    so JAX differentiates the rule again for a second derivative. The
+    padding past a = n has a tangent of 0. A tangent of the row count or of the
+    constants, which a model holds fixed, is JAX's forward derivative of the
+    chain.
 
     Args:
         primals: The logits, the row count and the constants.
@@ -743,37 +728,9 @@ def _log_lattice_tails_jvp(
     Returns:
         tuple: The two tails and their tangents.
     """
-    tails = _log_lattice_tails(*primals)
-    return tails, _log_lattice_tails_tangent(primals, tails, tangents)
-
-
-def _log_lattice_tails_tangent(
-    primals: tuple[jax.Array, jax.Array, jax.Array],
-    tails: tuple[jax.Array, jax.Array],
-    tangents: tuple[jax.Array | SymbolicZero, ...],
-) -> tuple[jax.Array, jax.Array]:
-    """Return the log lattice tails' tangents: in the logit, in closed form.
-
-    With u = sigmoid(t) and b = n + 1 - a, dI_u(a, b)/dt is the beta density
-    times du/dt, u^a (1 - u)^b / B(a, b), which is the chain term T_a times
-    a (1 - u). So d log I_u / dt = exp(log T_a + log a + log(1 - u) - log I_u),
-    and d log(1 - I_u) / dt is minus the same over 1 - I_u: smooth functions
-    of t and of the tails themselves. The padding past a = n has a tangent of
-    0. A tangent of the row count or of the constants, which a model holds
-    fixed, is JAX's forward derivative of the chain.
-
-    Args:
-        primals: The logits, the row count and the constants.
-        tails: The log lower tails and log upper tails.
-        tangents: The tangents of primals, a ``SymbolicZero`` for one not
-            differentiated.
-
-    Returns:
-        tuple[jax.Array, jax.Array]: The tangents of the two tails.
-    """
     t, num_rows, log_norm = primals
     t_dot, _, log_norm_dot = tangents
-    log_lower, log_upper = tails
+    log_lower, log_upper = _log_lattice_tails(t, num_rows, log_norm)
     terms = []
     if not isinstance(t_dot, SymbolicZero):
         n = jnp.asarray(num_rows, dtype=jnp.float64)
@@ -788,17 +745,20 @@ def _log_lattice_tails_tangent(
         terms.append((lower_slope * t_dot, -upper_slope * t_dot))
     if not isinstance(log_norm_dot, SymbolicZero):
         _, moved = jax.jvp(
-            lambda constants: _log_lattice_chains(t, num_rows, constants),
+            lambda constants: _log_lattice_tails.fun(t, num_rows, constants),
             (log_norm,),
             (log_norm_dot,),
         )
         terms.append(moved)
     if not terms:
-        return jnp.zeros_like(log_lower), jnp.zeros_like(log_upper)
+        return (log_lower, log_upper), (
+            jnp.zeros_like(log_lower),
+            jnp.zeros_like(log_upper),
+        )
     lower_dot, upper_dot = (
         sum(parts[1:], parts[0]) for parts in zip(*terms, strict=True)
     )
-    return lower_dot, upper_dot
+    return (log_lower, log_upper), (lower_dot, upper_dot)
 
 
 _log_lattice_tails.defjvp(_log_lattice_tails_jvp, symbolic_zeros=True)

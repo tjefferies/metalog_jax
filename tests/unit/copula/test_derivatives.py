@@ -620,8 +620,8 @@ class IntervalSecondDerivativeTest(parameterized.TestCase):
     """Regression test: second derivatives of an interval scenario (FR-009a).
 
     The interval masses' log tails had their derivative rule inside a loop over
-    the variables. Forward over reverse, JAX drops a rule inside a loop and
-    differentiates the running log sums themselves, whose derivative is NaN, so
+    the variables. Forward over reverse, JAX before 0.12.0 dropped a rule inside a
+    loop and differentiated the running log sums, whose derivative is NaN, so
     the second derivatives that jax.hessian gives were NaN.
     """
 
@@ -719,8 +719,8 @@ class SecondDerivativeInALoopTest(parameterized.TestCase):
     """Regression test: second derivatives where a derivative rule is in a loop.
 
     More points than a tile run through a loop over the tiles, and a caller's
-    lax.map is a loop too. Forward over reverse, JAX drops the derivative
-    rules called there and differentiates the functions without them, so
+    lax.map is a loop too. Forward over reverse, JAX before 0.12.0 dropped the
+    derivative rules called there and differentiated the functions themselves, so
     jax.hessian of a joint log density was 0 at 257 points and right at 256
     (FR-009a).
     """

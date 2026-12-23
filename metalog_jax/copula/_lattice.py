@@ -265,16 +265,14 @@ def _half_integer_ends_of_query(query: chex.Array) -> tuple[chex.Array, chex.Arr
     the batch whole to ``_half_integer_ends_of_batch``, so B queries share
     tiles and cost about 2B evaluations, not B tiles.
 
-    JAX differentiates this function, not ``_half_integer_ends``, for a
-    second derivative forward over reverse inside a loop, where it drops that
-    function's derivative rule (``_tied_to_inputs``, in
-    ``metalog_jax.base.core``, says why). This function's own derivative is right
-    there, in forward mode. JAX batches such a derivative by running the
-    batching rule for the arguments whose value and tangent both carry the
-    batch, and mapping over the arguments of which only one does. Where one
-    argument is of the first kind and another of the second, the results get
-    the batch axis twice: a batched row count, whose tangent is a constant 0,
-    next to a logit that moves is such a pair. So the query is one array.
+    The query is one array so that this function has a batched derivative of
+    its own, in forward mode, without the rule of ``_half_integer_ends``. JAX
+    batches the derivative of a function with a batching rule by running that
+    rule for the arguments whose value and tangent both carry the batch, and
+    mapping over the arguments of which only one does. Where one argument is of
+    the first kind and another of the second, the results get the batch axis
+    twice: a batched row count, whose tangent is a constant 0, next to a logit
+    that moves is such a pair.
 
     Args:
         query: The true row count n and the query's logit, a (2,) float64

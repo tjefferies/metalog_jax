@@ -91,7 +91,6 @@ from jax.custom_derivatives import SymbolicZero
 from jax.scipy.special import erfc, log_ndtr, ndtr, ndtri
 from jax.scipy.stats import norm
 
-from metalog_jax.base.core import _tied_to_inputs
 from metalog_jax.copula.enums import (
     _Blocks,
     _ContinuedFraction,
@@ -1911,9 +1910,8 @@ def _t_probability(df: chex.Array, x: chex.Array) -> chex.Array:
     The small side runs the incomplete beta function's loops on |x|, and
     JAX's derivative of |x| at 0 is 0, so its derivative of this function is
     NaN at x = 0 and can't run in reverse mode anywhere. This function has a
-    derivative rule of its own, ``_t_probability_jvp``, and keeps its
-    derivative where JAX drops the rule (``_tied_to_inputs``). ``t_cdf`` reads
-    it from the module each time it is traced, and ``_t_probability.fun`` is the
+    derivative rule of its own, ``_t_probability_jvp``. ``t_cdf`` reads it
+    from the module each time it is traced, and ``_t_probability.fun`` is the
     evaluation without the rule, so a test can remove the rule.
 
     Args:
@@ -1923,12 +1921,8 @@ def _t_probability(df: chex.Array, x: chex.Array) -> chex.Array:
     Returns:
         F(x), of the broadcast shape of the arguments.
     """
-
-    def evaluate(df: chex.Array, x: chex.Array) -> chex.Array:
-        (probability,) = _map_tiles(_t_cdf_tile, (df, x), (1.0, -1.0))
-        return probability
-
-    return _tied_to_inputs(evaluate, _t_probability_tangent, df, x)
+    (probability,) = _map_tiles(_t_cdf_tile, (df, x), (1.0, -1.0))
+    return probability
 
 
 def _small_side_in_df(df: chex.Array, x: chex.Array, df_dot: chex.Array) -> chex.Array:
@@ -1961,25 +1955,7 @@ def _t_probability_jvp(
     primals: tuple[chex.Array, chex.Array],
     tangents: tuple[chex.Array | SymbolicZero, chex.Array | SymbolicZero],
 ) -> tuple[chex.Array, chex.Array]:
-    """Differentiates the Student-t CDF; see ``_t_probability_tangent``.
-
-    Args:
-        primals: df and the points.
-        tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
-
-    Returns:
-        tuple[chex.Array, chex.Array]: F(x) and its tangent.
-    """
-    probability = _t_probability(*primals)
-    return probability, _t_probability_tangent(primals, probability, tangents)
-
-
-def _t_probability_tangent(
-    primals: tuple[chex.Array, chex.Array],
-    probability: chex.Array,
-    tangents: tuple[chex.Array | SymbolicZero, chex.Array | SymbolicZero],
-) -> chex.Array:
-    """Returns the tangent of the Student-t CDF.
+    """Differentiates the Student-t CDF.
 
     In x the derivative is the density, exp(``_t_log_density``), smooth at 0.
     In df, with s(df) = F(-|x|; df) the small side, dF/ddf = -sign(x) ds/ddf
@@ -1988,15 +1964,14 @@ def _t_probability_tangent(
 
     Args:
         primals: df and the points.
-        probability: F(x).
-        tangents: The tangents of primals, a ``SymbolicZero`` for one not
-            differentiated.
+        tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
 
     Returns:
-        chex.Array: The tangent of F(x).
+        tuple[chex.Array, chex.Array]: F(x) and its tangent.
     """
     df, x = primals
     df_dot, x_dot = tangents
+    probability = _t_probability(df, x)
     shape = probability.shape
     terms = []
     if not isinstance(x_dot, SymbolicZero):
@@ -2005,7 +1980,7 @@ def _t_probability_tangent(
         at = jnp.broadcast_to(x, shape)
         terms.append(-jnp.sign(at) * _small_side_in_df(df, at, df_dot))
     tangent = sum(terms[1:], terms[0]) if terms else jnp.zeros(shape)
-    return jnp.broadcast_to(tangent, shape)
+    return probability, jnp.broadcast_to(tangent, shape)
 
 
 _t_probability.defjvp(_t_probability_jvp, symbolic_zeros=True)
@@ -2107,8 +2082,7 @@ def _t_quantile_at_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
     The solve is a bracketed iteration that ends at the median by a branch,
     so JAX's derivative of it is wrong at and next to logit 0: 0 at 0 and
     NaN next to it. This function has a derivative rule of its own,
-    ``_t_quantile_at_logit_jvp``, and keeps its derivative where JAX drops the
-    rule (``_tied_to_inputs``). ``t_ppf_logit`` reads this function from the
+    ``_t_quantile_at_logit_jvp``. ``t_ppf_logit`` reads this function from the
     module each time it is traced, and ``_t_quantile_at_logit.fun`` is the
     solve without the rule, so a test can remove the rule.
 
@@ -2119,40 +2093,15 @@ def _t_quantile_at_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
     Returns:
         The quantiles, of the broadcast shape of the arguments.
     """
-
-    def solve(df: chex.Array, logit: chex.Array) -> chex.Array:
-        (quantile,) = _map_tiles(_t_ppf_logit_tile, (df, logit), (1.0, -1.0))
-        return quantile
-
-    return _tied_to_inputs(solve, _t_quantile_tangent, df, logit)
+    (quantile,) = _map_tiles(_t_ppf_logit_tile, (df, logit), (1.0, -1.0))
+    return quantile
 
 
 def _t_quantile_at_logit_jvp(
     primals: tuple[chex.Array, chex.Array],
     tangents: tuple[chex.Array | SymbolicZero, chex.Array | SymbolicZero],
 ) -> tuple[chex.Array, chex.Array]:
-    """Differentiates the t quantile at a logit; see ``_t_quantile_tangent``.
-
-    The quantile comes from ``_t_quantile_at_logit`` itself, so JAX
-    differentiates the rule again for a second derivative.
-
-    Args:
-        primals: df and the logits.
-        tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
-
-    Returns:
-        tuple[chex.Array, chex.Array]: The quantiles and their tangents.
-    """
-    quantile = _t_quantile_at_logit(*primals)
-    return quantile, _t_quantile_tangent(primals, quantile, tangents)
-
-
-def _t_quantile_tangent(
-    primals: tuple[chex.Array, chex.Array],
-    quantile: chex.Array,
-    tangents: tuple[chex.Array | SymbolicZero, chex.Array | SymbolicZero],
-) -> chex.Array:
-    """Returns the t quantile's tangent by the implicit function theorem.
+    """Differentiates the t quantile at a logit by the implicit function theorem.
 
     The quantile q solves F(q; df) = p with p = sigmoid(logit). In the logit,
     dq/dlogit = p (1 - p) / f(q), taken as exp(log p + log(1 - p) - log f(q))
@@ -2163,19 +2112,20 @@ def _t_quantile_tangent(
     reverse mode in df raises JAX's loop error rather than returning a number
     (FR-010a). A tangent that is symbolically 0 adds no term, so a df that
     isn't differentiated costs nothing and leaves reverse mode in the logit
-    free of loops. Both slopes are smooth functions of q, df and the logit.
+    free of loops. Both slopes are smooth functions of q, df and the logit,
+    and q comes from ``_t_quantile_at_logit`` itself, so JAX differentiates
+    the rule again for a second derivative.
 
     Args:
         primals: df and the logits.
-        quantile: The quantiles.
-        tangents: The tangents of primals, a ``SymbolicZero`` for one not
-            differentiated.
+        tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
 
     Returns:
-        chex.Array: The quantiles' tangents.
+        tuple[chex.Array, chex.Array]: The quantiles and their tangents.
     """
     df, logit = primals
     df_dot, logit_dot = tangents
+    quantile = _t_quantile_at_logit(df, logit)
     log_density = _t_log_density(df, quantile)
     terms = []
     if not isinstance(logit_dot, SymbolicZero):
@@ -2187,7 +2137,7 @@ def _t_quantile_tangent(
         small_dot = _small_side_in_df(df, quantile, df_dot)
         terms.append(jnp.sign(quantile) * small_dot * jnp.exp(-log_density))
     tangent = sum(terms[1:], terms[0]) if terms else jnp.zeros_like(quantile)
-    return jnp.broadcast_to(tangent, quantile.shape)
+    return quantile, jnp.broadcast_to(tangent, quantile.shape)
 
 
 _t_quantile_at_logit.defjvp(_t_quantile_at_logit_jvp, symbolic_zeros=True)

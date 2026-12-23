@@ -406,7 +406,7 @@ class ChainEndsDerivativeTest(parameterized.TestCase):
             )
 
     def test_second_derivative_in_a_loop_of_a_batch_is_exact(self):
-        """Forward over reverse through lax.map, where JAX drops the ends' rule."""
+        """Forward over reverse through lax.map is right in a batch too."""
 
         def curvature(num_rows, logit):
             def total(t):
