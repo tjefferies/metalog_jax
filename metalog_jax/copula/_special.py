@@ -1597,6 +1597,10 @@ def _t_beta_pair(df: chex.Array, t: chex.Array) -> tuple[chex.Array, chex.Array]
     # unbatched XLA can rewrite that division into this product, so writing it
     # so keeps a point's result the same in a batch.
     s = jnp.where(near, magnitude * magnitude * (1.0 / df), 1.0)
+    # The barrier keeps XLA from rounding that product and the 1 + s below once,
+    # as one fused multiply-add. It did so in a batch with df unbatched and not
+    # for a point alone.
+    s = lax.optimization_barrier(s)
     r = jnp.where(near, 1.0, df / magnitude / magnitude)
     x = jnp.where(near, 1.0 / (1.0 + s), r / (1.0 + r))
     y = jnp.where(near, s / (1.0 + s), 1.0 / (1.0 + r))
