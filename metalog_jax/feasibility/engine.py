@@ -286,7 +286,11 @@ class Engine:
         pm, ps = _poly_der(mu, j), _poly_der(s, j)
         rows_y, rows_z = self._rational[j]
         hy, hz = _dot_in_order(s, rows_y), _dot_in_order(s, rows_z)
-        trans = _horner(pm, x) + _horner(ps, x) * u
+        # The barrier keeps XLA from rounding this product and the sum below once,
+        # as one fused multiply-add. It does so for a vector alone and not in a
+        # batch, or the reverse, and the two then differ in the last bits.
+        scale_part = jax.lax.optimization_barrier(_horner(ps, x) * u)
+        trans = _horner(pm, x) + scale_part
         trans_mag = _horner_abs(pm, x) + _horner_abs(ps, x) * jnp.abs(u)
         rat = jnp.where(y < 0.5, _horner(hy, y), _horner(hz, z))
         # Rounding bound of the rational part: |s| @ |rows| keeps the size of the
