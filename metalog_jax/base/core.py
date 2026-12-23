@@ -1446,7 +1446,7 @@ class MetalogBase:
         ``jax.experimental.checkify``, as ``assert_fitted`` does. The first call
         for a number of terms and a term order in a process compiles the
         certificate, and every certifying step shares that compilation: on an
-        Apple M3 CPU it adds about 0.6 s at 5 terms, 1.5 s at 9 and 3.2 s at 16
+        Apple M3 CPU it adds about 0.7 s at 5 terms, 1.6 s at 9 and 3.4 s at 16
         to the first fit or load. Later calls reuse it whatever the coefficients,
         the data, the number of samples and the bounds.
 

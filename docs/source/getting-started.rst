@@ -402,10 +402,11 @@ no coefficients. It works under ``jax.jit`` and ``jax.vmap``:
    hand_built.assert_certified()  # returns None: it passes
 
 The first certifying step at a number of terms and term order in a process compiles
-the certificate. On an Apple M3 CPU that adds about 0.6 s at 5 terms, 1.5 s at 9
-and 3.2 s at 16 to the first fit or load. Later fits and loads at that number of
+the certificate. On an Apple M3 CPU that adds about 0.7 s at 5 terms, 1.6 s at 9
+and 3.4 s at 16 to the first fit or load. Later fits and loads at that number of
 terms and term order reuse the compilation, whatever the data, the number of samples
-or the bounds.
+or the bounds. To each of those, the certificate adds about 0.1 ms at 5 terms, 0.3 ms
+at 9 and 0.8 ms at 16.
 
 Ordinary Least Squares (OLS)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -644,6 +645,12 @@ Save and load fitted metalog distributions:
 Loading certifies the model, as a fit does (see `Certified Fits`_): a file that
 holds a metalog the feasibility certificate rejects raises
 ``checkify.JaxRuntimeError``, whichever release saved it. Saving doesn't certify.
+
+A damaged file raises ``ValueError``: one with a repeated key, a number of terms that
+doesn't match its coefficients, or a value that is of the wrong type or not finite. A
+missing top-level field raises ``KeyError``. ``save`` replaces the file in one step, so
+a save that fails leaves the old file as it was. The file keeps its permissions, and a
+symbolic link still points to it.
 
 Load a model with the class that saved it. An ``SPTMetalog``'s JSON stores
 ``alpha`` and no fit method, so ``Metalog.load`` rejects it with a ``ValueError``:

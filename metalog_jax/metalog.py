@@ -620,8 +620,8 @@ def fit(
           unflattening it is not certified until ``assert_certified()`` is called
           on it (see MetalogBase.assert_certified).
         - The first fit at a number of terms and term order in a process compiles
-          the feasibility certificate: about 0.6 s at 5 terms, 1.5 s at 9 and
-          3.2 s at 16 on an Apple M3 CPU. Later fits at that number of terms and
+          the feasibility certificate: about 0.7 s at 5 terms, 1.6 s at 9 and
+          3.4 s at 16 on an Apple M3 CPU. Later fits at that number of terms and
           term order reuse it, whatever the data.
         - The regression_hyperparams parameter is only applicable for LASSO method.
           Passing it with OLS or Feasible raises a TypeError.
