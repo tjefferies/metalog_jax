@@ -299,6 +299,45 @@ def _summed_by_map(function, values):
     return jnp.sum(jax.lax.map(function, values), axis=0)
 
 
+class VmappedDerivativeTest(parameterized.TestCase):
+    """Regression test: the derivative of a function mapped over metalogs.
+
+    Under ``jax.vmap`` the density's check for a NaN covers the whole batch, but
+    in a derivative of the mapped function it was one flag for each metalog, and
+    pdf, logpdf and d raised a shape error (FR-008c).
+    """
+
+    @parameterized.product(
+        boundedness=tuple(MetalogBoundedness),
+        name=("pdf", "logpdf", "cdf", "d"),
+        jacobian=(jax.jacfwd, jax.jacrev),
+    )
+    def test_derivatives_match_each_metalog_alone(self, boundedness, name, jacobian):
+        """Each metalog's derivatives in its coefficients are its own.
+
+        Args:
+            boundedness: The metalog's boundedness type.
+            name: The function.
+            jacobian: The mode of differentiation.
+        """
+        m = _three_quantile(boundedness)
+        y = jnp.asarray(_PROBABILITIES)
+        points = y if name in ("pdf", "logpdf") else m.ppf(y)
+
+        def evaluate(a):
+            return getattr(m.replace(a=a), name)(points)
+
+        coefficients = jnp.stack([m.a, 1.01 * m.a])
+
+        batch = jacobian(jax.vmap(evaluate))(coefficients)
+
+        for k, a in enumerate(coefficients):
+            np.testing.assert_allclose(
+                batch[k, :, k], jacobian(evaluate)(a), rtol=_MODES_AGREE, atol=_ABSOLUTE
+            )
+            np.testing.assert_array_equal(batch[k, :, 1 - k], 0.0)
+
+
 class CheckedDerivativeTest(parameterized.TestCase):
     """Regression test: the derivative of a function checkify has transformed.
 

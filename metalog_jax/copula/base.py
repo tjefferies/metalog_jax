@@ -668,8 +668,9 @@ def _nan_derivative(nan: jax.Array, reads: jax.Array) -> jax.Array:
     Returns:
         jax.Array: Zeros of the shape of reads.
     """
-    del nan
-    return jnp.zeros_like(reads)
+    # A constant 0 would have no batch axis under jax.vmap, where the rule's
+    # results have one, and JAX takes the axes of both from this function
+    return jnp.where(nan | jnp.isnan(reads), 0.0, 0.0)
 
 
 @_nan_derivative.defjvp

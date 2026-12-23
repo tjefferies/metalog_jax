@@ -1065,16 +1065,13 @@ def _flags_found(
     )
 
 
-@jax.custom_jvp
 def _density_flags(m: chex.Numeric) -> tuple[chex.Numeric, chex.Numeric]:
     """Return whether any m is negative or -0, and whether any m is NaN.
 
     One reduction finds both: XLA on CPU makes a pass over m for each
     reduction, and a second pass would cost ``pdf`` several percent. Under
     ``jax.vmap`` whether any m is NaN covers the whole batch
-    (``_found_flags``), while whether any m is negative stays per member;
-    where m is being differentiated, both stay per member
-    (``_density_flags_jvp``).
+    (``_found_flags``), while whether any m is negative stays per member.
 
     Args:
         m: Densities from the density's formula, of any shape.
@@ -1085,32 +1082,6 @@ def _density_flags(m: chex.Numeric) -> tuple[chex.Numeric, chex.Numeric]:
         ``jax.vmap``.
     """
     return _flags_found(*_found_flags(_flag_bits(m)))
-
-
-@_density_flags.defjvp
-def _density_flags_jvp(
-    primals: tuple[chex.Numeric],
-    tangents: tuple[chex.Numeric],
-) -> tuple[tuple[chex.Numeric, chex.Numeric], tuple[np.ndarray, np.ndarray]]:
-    """Find the flags of each member alone where m is being differentiated.
-
-    Under ``jax.vmap`` the cond on them then becomes a select, as it was before
-    the whole-batch flags: a cond in a batched derivative changes how XLA
-    compiles the formula's derivative, in its last bits.
-
-    Args:
-        primals: m.
-        tangents: Its tangent, unused: the flags are booleans.
-
-    Returns:
-        tuple: The two flags, and their float0 tangents.
-    """
-    (m,) = primals
-    bits = _flag_bits(m)
-    found = _or_over(bits, tuple(range(jnp.ndim(bits))))
-    flags = _flags_found(found, found)
-    no_tangent = np.zeros((), dtype=jax.dtypes.float0)
-    return flags, (no_tangent, no_tangent)
 
 
 def _identity(values: chex.Numeric) -> chex.Numeric:

@@ -16,6 +16,7 @@ differences of the functions themselves, with the step and tolerance of SC-006
 """
 
 import functools
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -679,6 +680,57 @@ def _exact_first(values):
 
 
 _MODES = (jax.jacfwd, jax.jacrev)
+
+
+class VmappedModelDerivativeTest(parameterized.TestCase):
+    """Regression test: derivatives of an evaluator mapped over models.
+
+    ``jax.vmap`` of a derivative worked, but the derivative of a ``jax.vmap``
+    raised a shape error in the coefficients (FR-008c): in two functions with a
+    derivative rule the rule's results had the batch axis and the function's
+    didn't.
+    """
+
+    # Every combination but the Student-t joint cdf in reverse mode, which raises
+    @parameterized.parameters(
+        case
+        for case in itertools.product(
+            CopulaFamily, ("joint", "scenario"), ("logpdf", "cdf"), _MODES
+        )
+        if case != (CopulaFamily.STUDENT_T, "joint", "cdf", jax.jacrev)
+    )
+    def test_derivatives_match_each_model_alone(self, family, kind, name, jacobian):
+        """Each model's derivatives in its coefficients are its own.
+
+        Args:
+            family: The copula family.
+            kind: Whether the function is the joint model's or a scenario's.
+            name: The function.
+            jacobian: The mode of differentiation.
+        """
+        model = _small_model(0, family)
+        scenario = model.condition(*_exact_first(jnp.array(0.2)))
+
+        def evaluate(own, x):
+            moved = _with_coefficients(model, tuple(own))
+            if kind == "scenario":
+                moved = scenario.replace(parent=moved)
+            return getattr(moved, name)(x[None])[0]
+
+        own = jnp.stack(_coefficients(model))
+        coefficients = jnp.stack([own, 1.1 * own])
+        points = jnp.array([[0.2, -0.3], [-0.5, 0.4]])
+
+        batch = jacobian(jax.vmap(evaluate))(coefficients, points)
+
+        for k, (a, x) in enumerate(zip(coefficients, points, strict=True)):
+            np.testing.assert_allclose(
+                batch[k, ..., k, :, :],
+                jacobian(evaluate)(a, x),
+                rtol=_RELATIVE,
+                atol=_ABSOLUTE,
+            )
+            np.testing.assert_array_equal(batch[k, ..., 1 - k, :, :], 0.0)
 
 
 class ConditionBatchDerivativeTest(parameterized.TestCase):
