@@ -177,6 +177,11 @@ copula-coverage: ## The copula's own branch coverage, from the last coverage run
 test-quick: ## The same tests without coverage (faster iteration), on TEST_WORKERS processes.
 	$(RUN) pytest $(SUITE) $(XDIST_FLAGS)
 
+# Most of the time of the property tests goes into compiling, so they keep JAX's
+# compiled programs in this git-ignored folder, as CI does: later runs take about
+# half the time. `make clean` removes it.
+test-property: export JAX_COMPILATION_CACHE_DIR ?= .jax-cache
+test-property: export JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS ?= 0
 test-property: ## Property-based tests, on TEST_WORKERS processes: run before a PR that touches numerics.
 	$(RUN) pytest $(PROPERTY_TESTS)/ $(XDIST_FLAGS)
 
@@ -331,6 +336,7 @@ clean: ## Delete build artifacts and caches.
 	rm -rf coverage_html/
 	rm -rf .pytest_cache/
 	rm -rf .ruff_cache/
+	rm -rf .jax-cache/
 	rm -rf .coverage
 	rm -rf coverage.xml
 	rm -rf sbom-cyclonedx.json
