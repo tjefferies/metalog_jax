@@ -1969,15 +1969,15 @@ def bimodal_five_term_metalogs(draw):
 
     The start is the uniform metalog a = (a1, 0, 0, 1, 0), which is feasible. The
     direction is d = (0, 1, a3, 0, |a5| / a2) with the ratio from
-    BIMODAL_CURVATURE_RATIOS, and with the tail at probability 1 almost closed:
-    s(1) = 1 + a3 / 2 is a drawn fraction of a2^2 / (2 |a5|), about the size below
-    which M'' has three roots, from BIMODAL_TAIL_FRACTIONS. Along a + t d, M' at the modes of d falls in
-    proportion to t, while M'' keeps the roots of d, so the feasible boundary is at
-    t = -1 / min M'_d over the modes of d. The drawn metalog sits at a fraction of
-    that distance from BIMODAL_BOUNDARY_FRACTIONS, is scaled by a size from
-    A2_SIZE_RANGE, and in half the draws is mirrored, which puts the second mode
-    near probability 0 instead of 1. A draw is kept when M'' has two modes, from
-    the closed form of five_term_inflections.
+    BIMODAL_CURVATURE_RATIOS, and with the tail at probability 1 almost closed: s(1) = 1
+    + a3 / 2 is a drawn fraction of a2^2 / (2 |a5|), about the size below which M'' has
+    three roots, from BIMODAL_TAIL_FRACTIONS. Along a + t d, M' at the modes of d falls
+    in proportion to t, while M'' keeps the roots of d, so the feasible boundary is at t
+    = -1 / min M'_d over the modes of d. The drawn metalog sits at a fraction of that
+    distance from BIMODAL_BOUNDARY_FRACTIONS, is scaled by a size from A2_SIZE_RANGE,
+    and in half the draws is mirrored, which puts the second mode near probability 0
+    instead of 1. A draw is kept when M'' has two modes, from the closed form of
+    five_term_inflections.
 
     Args:
         draw: Hypothesis's draw function.

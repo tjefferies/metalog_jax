@@ -10,6 +10,8 @@ written apart from it:
   compared as certificate_agreement.py does for every P-F1 test.
 - P-F2 and P-F3: for 3 and for 4 terms, the closed-form feasible sets of
   Baucells et al. (2025), Proposition 6, on both sides of their boundary.
+- P-F4: for 5 terms with a2 = a3 = 0, the closed form a4 > |a5| of Baucells et al.
+  (2025), Proposition 8.
 - P-F5: every model an OLS, Lasso or Feasible fit of heavy-tailed data returns
   passes the certificate and isn't one the monotonicity check decides
   infeasible, and every fit refused as infeasible is one the certificate
@@ -19,10 +21,21 @@ written apart from it:
 - P-F7: a grid search's feasible mark is true exactly when a single fit of the
   same data and settings returns, and false exactly when it is refused as
   infeasible (constitution II).
+- P-F8, P-F9 and P-F10: how many modes a metalog's density has, and where, from
+  the certificate report's roots (Baucells et al. 2025, Section 4.3 and
+  Proposition 1). A 3-term metalog has one mode, near the middle; with both tails
+  open, modes outnumber anti-modes by one; and a fixed point separates the two
+  modes of a bimodal 5-term metalog.
+- P-F11: where the OLS fit is infeasible, a 3-term Feasible fit lies on the
+  feasible boundary and no feasible alternative fits better (Baucells et al. 2025,
+  Proposition 7).
 - P-F13: a metalog built by hand from coefficients is not certified. It
   evaluates as today, with only the grid check, and each certifying step
   (``assert_certified()``, ``fit_copula`` and ``loads(dumps())``) raises the
   infeasibility error exactly when the certificate rejects the coefficients.
+
+P-F12, the limits on the number of terms, is a fixed list of cases in
+tests/unit/base/test_parameters.py and tests/unit/copula/test_loaders_term_count.py.
 
 The property names follow contracts/property-catalogue.md, section F, of the
 property-contracts spec. A failure shrinks to a minimal counterexample; pin it
