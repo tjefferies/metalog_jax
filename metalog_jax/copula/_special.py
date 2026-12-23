@@ -78,6 +78,7 @@ References:
     Report LA-1342, Los Alamos Scientific Laboratory.
 """
 
+import functools
 import math
 from collections.abc import Callable, Sequence
 from typing import Final, NamedTuple
@@ -93,6 +94,7 @@ from jax.scipy.stats import norm
 from metalog_jax.base.core import _tied_to_inputs
 from metalog_jax.copula.enums import (
     _Blocks,
+    _ContinuedFraction,
     _InverseBeta,
     _InverseGamma,
     _InverseT,
@@ -119,6 +121,8 @@ _STIRLING_COEFFICIENTS: Final = tuple(
 _HALF_LOG_TWO_PI: Final = 0.5 * math.log(2 * math.pi)
 _TINY: Final = float(jnp.finfo(jnp.float64).tiny)
 _EPS: Final = float(jnp.finfo(jnp.float64).eps)
+# Legendre's fraction starts from an infinite c, the ratio of 1 to a numerator of 0
+_GAMMA_FIRST_RATIO: Final = 1.0 / _TINY
 _HUGE: Final = float(jnp.finfo(jnp.float64).max)
 _LOG_TINY: Final = math.log(_TINY)
 _HALF_LOG_PI: Final = 0.5 * math.log(math.pi)  # log Gamma(1/2)
@@ -279,15 +283,142 @@ def _lentz_update(
         d: The ratio of successive denominators so far.
 
     Returns:
-        The updated (c, d) and the factor this step multiplies the value by.
+        The updated (c, d) and the factor this step multiplies the value by,
+        not settled (``_settled``).
     """
     d = 1.0 + numerator * d
     d = 1.0 / jnp.where(jnp.abs(d) < _TINY, _TINY, d)
     c = 1.0 + numerator / c
     c = jnp.where(jnp.abs(c) < _TINY, _TINY, c)
-    return c, d, _settled(c * d)
+    return c, d, c * d
 
 
+def _fraction_log_tangent(
+    step: Callable[..., tuple[chex.Array, chex.Array, tuple[chex.Array, ...]]],
+    first: Callable[..., chex.Array],
+    inputs: tuple[chex.Array, ...],
+    tangents: tuple[chex.Array, ...],
+    active: chex.Array,
+    terms: int,
+    *,
+    first_c: float = 1.0,
+) -> chex.Array:
+    """Returns the tangent of a continued fraction's log, until it has settled.
+
+    A continued fraction whose value has settled may not have settled in its
+    derivative. A partial numerator with the factor m - b is 0 at an integer
+    b = m: the fraction ends there and its value is exact, while the
+    numerator's derivative isn't 0 and neither are those of the terms after it.
+    So the derivative runs its own loop, on the same steps. The value is the
+    first partial fraction times every step's factors, and the log's tangent
+    the sum of each factor's tangent over the factor.
+
+    At convergence c = 1 / d, so a factor's tangent over the factor,
+    c' / c + d' / d, is a difference of equal numbers that rounds to a few ulps
+    of them and never to 0. A point stops at the first step whose factors are
+    all 1 and whose terms are all at most ``_ContinuedFraction.TANGENT_SETTLED``
+    of those numbers and of the sum.
+
+    It is forward mode only, like the value's loop: reverse mode raises JAX's
+    loop error.
+
+    Args:
+        step: One step, called as ``step(index, c, d, *inputs)``; it returns
+            the updated (c, d) and the factors it multiplies the value by.
+        first: The first partial fraction, called as ``first(*inputs)``; it is
+            the first d.
+        inputs: The fraction's inputs.
+        tangents: Their tangents.
+        active: Which points take steps; the others are the first partial
+            fraction.
+        terms: The most steps.
+        first_c: The first c.
+
+    Returns:
+        The tangent of the log of the fraction, elementwise.
+    """
+
+    def keep_going(state):
+        index, _, _, _, running = state
+        return (index < terms) & jnp.any(running)
+
+    def body(state):
+        index, ratios, ratio_dots, total, running = state
+        (c, d, factors), (c_dot, d_dot, factor_dots) = jax.jvp(
+            lambda c, d, *own: step(index, c, d, *own),
+            (*ratios, *inputs),
+            (*ratio_dots, *tangents),
+        )
+        changes = [
+            factor_dot / factor
+            for factor, factor_dot in zip(factors, factor_dots, strict=True)
+        ]
+        total = jnp.where(running, total + sum(changes), total)
+        scale = jnp.abs(total) + jnp.abs(c_dot / c) + jnp.abs(d_dot / d)
+        negligible = _ContinuedFraction.TANGENT_SETTLED.value * scale
+        moving = jnp.zeros_like(running)
+        for factor, change in zip(factors, changes, strict=True):
+            moving |= (_settled(factor) != 1.0) | (jnp.abs(change) > negligible)
+        return index + 1, (c, d), (c_dot, d_dot), total, running & moving
+
+    d, d_dot = jax.jvp(first, inputs, tangents)
+    start = (
+        jnp.zeros((), dtype=jnp.int32),
+        (jnp.full_like(d, first_c), d),
+        (jnp.zeros_like(d), d_dot),
+        d_dot / d,
+        active,
+    )
+    _, _, _, total, _ = lax.while_loop(keep_going, body, start)
+    return total
+
+
+def _beta_fraction_first(a: chex.Array, b: chex.Array, x: chex.Array) -> chex.Array:
+    """Returns the first partial fraction of ``_beta_continued_fraction``.
+
+    Args:
+        a: First shape parameter.
+        b: Second shape parameter.
+        x: Points.
+
+    Returns:
+        1 / (1 - (a + b) x / (a + 1)), elementwise.
+    """
+    first = 1.0 - (a + b) * x / (a + 1.0)
+    return 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
+
+
+def _beta_fraction_step(
+    index: chex.Array,
+    c: chex.Array,
+    d: chex.Array,
+    a: chex.Array,
+    b: chex.Array,
+    x: chex.Array,
+) -> tuple[chex.Array, chex.Array, tuple[chex.Array, chex.Array]]:
+    """Takes the even and the odd term of ``_beta_continued_fraction``'s step.
+
+    Args:
+        index: The number of steps taken.
+        c: The ratio of successive numerators so far.
+        d: The ratio of successive denominators so far.
+        a: First shape parameter.
+        b: Second shape parameter.
+        x: Points.
+
+    Returns:
+        The updated (c, d) and the even and the odd term's factors.
+    """
+    m = index + 1.0
+    two_m = 2.0 * m
+    even = m * (b - m) * x / ((a + two_m - 1.0) * (a + two_m))
+    c, d, even_factor = _lentz_update(even, c, d)
+    odd = -(a + m) * (a + b + m) * x / ((a + two_m) * (a + two_m + 1.0))
+    c, d, odd_factor = _lentz_update(odd, c, d)
+    return c, d, (even_factor, odd_factor)
+
+
+@jax.custom_jvp
 def _beta_continued_fraction(
     a: chex.Array, b: chex.Array, x: chex.Array, active: chex.Array
 ) -> chex.Array:
@@ -301,6 +432,9 @@ def _beta_continued_fraction(
     only on its own terms, so it is the same alone as in a batch, and a tile
     whose points converge quickly doesn't pay for the slowest point anywhere
     else.
+
+    Its derivative rule, ``_beta_continued_fraction_jvp``, takes as many terms
+    as the derivative needs (``_fraction_log_tangent``).
 
     Args:
         a: First shape parameter.
@@ -318,21 +452,42 @@ def _beta_continued_fraction(
 
     def body(state):
         index, c, d, value, running = state
-        m = index + 1.0
-        two_m = 2.0 * m
-        even = m * (b - m) * x / ((a + two_m - 1.0) * (a + two_m))
-        c, d, even_factor = _lentz_update(even, c, d)
-        odd = -(a + m) * (a + b + m) * x / ((a + two_m) * (a + two_m + 1.0))
-        c, d, odd_factor = _lentz_update(odd, c, d)
+        c, d, factors = _beta_fraction_step(index, c, d, a, b, x)
+        even_factor, odd_factor = (_settled(factor) for factor in factors)
         value = jnp.where(running, value * even_factor * odd_factor, value)
         settled = (even_factor == 1.0) & (odd_factor == 1.0)
         return index + 1, c, d, value, running & ~settled
 
-    first = 1.0 - (a + b) * x / (a + 1.0)
-    d = 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
+    d = _beta_fraction_first(a, b, x)
     start = (jnp.zeros((), dtype=jnp.int32), jnp.ones_like(x), d, d, active)
     _, _, _, value, _ = lax.while_loop(keep_going, body, start)
     return value
+
+
+@_beta_continued_fraction.defjvp
+def _beta_continued_fraction_jvp(
+    primals: tuple[chex.Array, ...], tangents: tuple[chex.Array, ...]
+) -> tuple[chex.Array, chex.Array]:
+    """Differentiates ``_beta_continued_fraction``, in forward mode.
+
+    Args:
+        primals: a, b, x and which points are active.
+        tangents: Their tangents; the last is ignored.
+
+    Returns:
+        The continued fraction and its tangent.
+    """
+    *inputs, active = primals
+    value = _beta_continued_fraction(*primals)
+    log_tangent = _fraction_log_tangent(
+        _beta_fraction_step,
+        _beta_fraction_first,
+        tuple(inputs),
+        tuple(tangents[:-1]),
+        active,
+        _InverseBeta.CONTINUED_FRACTION_TERMS.value,
+    )
+    return value, value * log_tangent
 
 
 def _log_gamma_prefactor(a: chex.Array, x: chex.Array) -> chex.Array:
@@ -403,6 +558,46 @@ def _gamma_series(
     return total
 
 
+def _gamma_fraction_first(a: chex.Array, x: chex.Array) -> chex.Array:
+    """Returns the first partial fraction of ``_gamma_continued_fraction``.
+
+    Args:
+        a: Shape parameters.
+        x: Points.
+
+    Returns:
+        1 / (x + 1 - a), elementwise.
+    """
+    first = x + 1.0 - a
+    return 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
+
+
+def _gamma_fraction_step(
+    index: chex.Array, c: chex.Array, d: chex.Array, a: chex.Array, x: chex.Array
+) -> tuple[chex.Array, chex.Array, tuple[chex.Array]]:
+    """Takes one step of ``_gamma_continued_fraction``.
+
+    Args:
+        index: The number of steps taken.
+        c: The ratio of successive numerators so far.
+        d: The ratio of successive denominators so far.
+        a: Shape parameters.
+        x: Points.
+
+    Returns:
+        The updated (c, d) and the step's one factor.
+    """
+    n = index + 1.0
+    numerator = -n * (n - a)
+    denominator = x + 2.0 * n + 1.0 - a
+    d = numerator * d + denominator
+    d = 1.0 / jnp.where(jnp.abs(d) < _TINY, _TINY, d)
+    c = denominator + numerator / c
+    c = jnp.where(jnp.abs(c) < _TINY, _TINY, c)
+    return c, d, (c * d,)
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
 def _gamma_continued_fraction(
     a: chex.Array, x: chex.Array, terms: int, active: chex.Array
 ) -> chex.Array:
@@ -416,6 +611,9 @@ def _gamma_continued_fraction(
     within one ulp of 1 (``_settled``), and the loop ends when every point of
     the tile has stopped, or after ``terms`` steps. A point's value depends
     only on its own steps, so it is the same alone as in a batch.
+
+    Its derivative rule, ``_gamma_continued_fraction_jvp``, takes as many steps
+    as the derivative needs (``_fraction_log_tangent``).
 
     Args:
         a: Shape parameters.
@@ -434,29 +632,50 @@ def _gamma_continued_fraction(
 
     def body(state):
         index, c, d, value, running = state
-        n = index + 1.0
-        numerator = -n * (n - a)
-        denominator = x + 2.0 * n + 1.0 - a
-        d = numerator * d + denominator
-        d = 1.0 / jnp.where(jnp.abs(d) < _TINY, _TINY, d)
-        c = denominator + numerator / c
-        c = jnp.where(jnp.abs(c) < _TINY, _TINY, c)
-        factor = _settled(c * d)
+        c, d, (raw_factor,) = _gamma_fraction_step(index, c, d, a, x)
+        factor = _settled(raw_factor)
         value = jnp.where(running, value * factor, value)
         # A factor that isn't finite has nothing left to settle; it stops too.
         return index + 1, c, d, value, running & (jnp.abs(factor - 1.0) > 0.0)
 
-    first = x + 1.0 - a
-    d = 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
+    d = _gamma_fraction_first(a, x)
     start = (
         jnp.zeros((), dtype=jnp.int32),
-        jnp.full_like(x, 1.0 / _TINY),
+        jnp.full_like(x, _GAMMA_FIRST_RATIO),
         d,
         d,
         active,
     )
     _, _, _, value, _ = lax.while_loop(keep_going, body, start)
     return value
+
+
+@_gamma_continued_fraction.defjvp
+def _gamma_continued_fraction_jvp(
+    terms: int, primals: tuple[chex.Array, ...], tangents: tuple[chex.Array, ...]
+) -> tuple[chex.Array, chex.Array]:
+    """Differentiates ``_gamma_continued_fraction``, in forward mode.
+
+    Args:
+        terms: The most partial fractions after the first.
+        primals: a, x and which points are active.
+        tangents: Their tangents; the last is ignored.
+
+    Returns:
+        The continued fraction and its tangent.
+    """
+    a, x, active = primals
+    value = _gamma_continued_fraction(a, x, terms, active)
+    log_tangent = _fraction_log_tangent(
+        _gamma_fraction_step,
+        _gamma_fraction_first,
+        (a, x),
+        (tangents[0], tangents[1]),
+        active,
+        terms,
+        first_c=_GAMMA_FIRST_RATIO,
+    )
+    return value, value * log_tangent
 
 
 def _complements(

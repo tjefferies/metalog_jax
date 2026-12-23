@@ -59,7 +59,7 @@ from unittest import mock
 import jax
 import numpy as np
 from absl.testing import absltest, parameterized
-from scipy import special, stats
+from scipy import integrate, special, stats
 
 from metalog_jax.copula import _special
 from metalog_jax.copula._special import (
@@ -1149,6 +1149,99 @@ class StirlingCorrectionDerivativeTest(parameterized.TestCase):
 
         np.testing.assert_allclose(forward, expected, rtol=_STIRLING_SLOPE_RTOL)
         np.testing.assert_allclose(reverse, expected, rtol=_STIRLING_SLOPE_RTOL)
+
+
+# At an integer shape a continued fraction ends early for the value: the
+# incomplete beta's at an even df, whose half is a shape, and the incomplete
+# gamma's at an integer a.
+_SHAPE_DF = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 19.0, 20.0)
+_SHAPE_A = (0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 10.0)
+_SHAPE_POINTS = (-40.0, -3.0, -1.0, -0.5, 0.2, 1.0, 5.0)
+_SHAPE_PROBABILITIES = (0.01, 0.3, 0.5, 0.9, 0.99, 0.9999)
+_SHAPE_RTOL = 1e-9
+_SHAPE_QUADRATURE = {"epsabs": 0.0, "epsrel": 1e-12, "limit": 500}
+
+
+def _t_cdf_in_df(df, x):
+    """dF(x; df)/ddf: the integral of the density's derivative in df, in closed form.
+
+    The small side is integrated, below -|x|, and the other is its negative.
+    """
+
+    def slope(t):
+        in_df = 0.5 * (
+            special.digamma(0.5 * (df + 1))
+            - special.digamma(0.5 * df)
+            - 1 / df
+            - np.log1p(t * t / df)
+            + (df + 1) * t * t / (df * (df + t * t))
+        )
+        return stats.t.pdf(t, df) * in_df
+
+    below = integrate.quad(slope, -np.inf, -abs(x), **_SHAPE_QUADRATURE)[0]
+    return -np.sign(x) * below
+
+
+def _gammaincinv_in_a(a, p):
+    """dx/da where P(a, x) = p: minus the integral dP/da over the density at x.
+
+    dP/da is the integral up to x of the density times log t - digamma(a), and
+    minus the same integral from x on, which is the one that is taken: it has no
+    singularity.
+    """
+    x = special.gammaincinv(a, p)
+    above = integrate.quad(
+        lambda t: stats.gamma.pdf(t, a) * (np.log(t) - special.digamma(a)),
+        x,
+        np.inf,
+        **_SHAPE_QUADRATURE,
+    )[0]
+    return above / stats.gamma.pdf(x, a)
+
+
+class ShapeDerivativeTest(parameterized.TestCase):
+    """Regression test: forward derivatives in df and in a at whole shapes.
+
+    There a term of the continued fraction is 0, so its value ends at that
+    term, and its derivative ended with it: d t_cdf/ddf was off by a third at
+    df = 2. The derivative of that term isn't 0, nor are the ones after it
+    (FR-010a).
+    """
+
+    @parameterized.parameters(*_SHAPE_DF)
+    def test_student_t_derivatives_in_df_match_quadrature(self, df):
+        """D t_cdf/ddf and d t_ppf_logit/ddf match the integral of the density's.
+
+        Args:
+            df: Degrees of freedom.
+        """
+        x = np.array(_SHAPE_POINTS)
+        expected = np.array([_t_cdf_in_df(df, point) for point in x])
+        logits = np.log(special.stdtr(df, x)) - np.log(special.stdtr(df, -x))
+        q = np.asarray(t_ppf_logit(df, logits))
+        in_q = np.array([_t_cdf_in_df(df, point) for point in q])
+
+        _, cdf_dot = jax.jvp(lambda n: t_cdf(n, x), (df,), (1.0,))
+        _, quantile_dot = jax.jvp(lambda n: t_ppf_logit(n, logits), (df,), (1.0,))
+
+        np.testing.assert_allclose(cdf_dot, expected, rtol=_SHAPE_RTOL)
+        np.testing.assert_allclose(
+            quantile_dot, -in_q / stats.t.pdf(q, df), rtol=_SHAPE_RTOL
+        )
+
+    @parameterized.parameters(*_SHAPE_A)
+    def test_inverse_gamma_derivative_in_a_matches_quadrature(self, a):
+        """D gammaincinv/da matches the integral of the density's derivative.
+
+        Args:
+            a: The shape parameter.
+        """
+        p = np.array(_SHAPE_PROBABILITIES)
+        expected = [_gammaincinv_in_a(a, probability) for probability in p]
+
+        _, automatic = jax.jvp(lambda shape: gammaincinv(shape, p), (a,), (1.0,))
+
+        np.testing.assert_allclose(automatic, expected, rtol=_SHAPE_RTOL)
 
 
 class StudentTQuantileDerivativeTest(parameterized.TestCase):

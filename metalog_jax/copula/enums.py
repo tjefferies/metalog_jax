@@ -389,6 +389,20 @@ class _InverseT(Enum):
 
 
 @unique
+class _ContinuedFraction(Enum):
+    """When a continued fraction's derivative stops taking terms.
+
+    Attributes:
+        TANGENT_SETTLED: A step's change to the tangent of the fraction's log
+            counts as 0 at most this share of the two numbers it is the
+            difference of, and of the sum so far. It is 16 ulps, above the few
+            that difference rounds to.
+    """
+
+    TANGENT_SETTLED = 2.0**-48
+
+
+@unique
 class _InverseGamma(Enum):
     """Iteration counts of the inverse regularized lower incomplete gamma function.
 
