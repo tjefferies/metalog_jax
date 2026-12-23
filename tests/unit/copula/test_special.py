@@ -48,12 +48,15 @@ against Dunnett & Sobel's (1954) closed form at two dimensions, against
 limit, for identical results on repeated calls and alone against inside a batch,
 for what a query returns when it stops early, late or at the largest lattice,
 and for working memory that doesn't grow with the queries. The normal CDF of its
-integrand, ``_normal_cdf``, is checked against ``scipy.special.ndtr``.
+integrand, ``_normal_cdf``, is checked against ``scipy.special.erfcx``, scaled in
+high precision.
 """
 
 import contextlib
+import decimal
 import functools
 import itertools
+import math
 from unittest import mock
 
 import jax
@@ -1453,8 +1456,8 @@ _COMONOTONE_CASES = tuple(
 # The integrand's normal CDF is checked from the far lower tail, where the
 # CDF is about 1e-300, to the far upper tail, where it rounds to 1, and at
 # both infinities. The tolerance is relative, so the lower tail is held to
-# the same number of digits as the centre: 16 float64 spacings, above the 2
-# measured against scipy over this grid.
+# the same number of digits as the centre: 16 float64 spacings, above the 3
+# measured over this grid.
 _NORMAL_CDF_EXTENT = 37.0
 _NORMAL_CDF_POINTS = 14_801
 _NORMAL_CDF_RTOL = 16 * np.finfo(np.float64).eps
@@ -1795,17 +1798,29 @@ class MvtCdfTest(parameterized.TestCase):
             p, stats.t.cdf(upper.min(axis=-1), df), rtol=0, atol=_MVT_ATOL
         )
 
-    def test_integrand_normal_cdf_matches_scipy_into_both_tails(self):
-        """The integrand's normal CDF matches scipy.special.ndtr to a few ulps."""
+    def test_integrand_normal_cdf_is_right_into_both_tails(self):
+        """The integrand's normal CDF is right to a few ulps.
+
+        The reference is erfc(z) / 2 = exp(-z^2) erfcx(z) / 2 at z = |x| / sqrt(2),
+        with exp(-z^2) taken in decimal: ``scipy.special.ndtr`` rounds z^2 first,
+        which costs up to 6e-14 of the result in the far tail.
+        """
         finite = np.linspace(
             -_NORMAL_CDF_EXTENT, _NORMAL_CDF_EXTENT, _NORMAL_CDF_POINTS
         )
-        x = np.concatenate([[-np.inf], finite, [np.inf]])
+        z = math.sqrt(0.5) * np.abs(finite)
+        decay = np.array(
+            [float((-(decimal.Decimal(v) ** 2)).exp()) for v in z.tolist()]
+        )
+        small = 0.5 * decay * special.erfcx(z)
+        expected = np.where(finite > 0, 1 - small, small)
 
-        cdf = np.asarray(_special._normal_cdf(x))
+        cdf = np.asarray(_special._normal_cdf(np.array([-np.inf, *finite, np.inf])))
 
         # A few float64 spacings of the result; see _NORMAL_CDF_RTOL.
-        np.testing.assert_allclose(cdf, special.ndtr(x), rtol=_NORMAL_CDF_RTOL, atol=0)
+        np.testing.assert_allclose(
+            cdf, [0.0, *expected, 1.0], rtol=_NORMAL_CDF_RTOL, atol=0
+        )
 
     def test_repeated_calls_give_identical_results(self):
         """A second call returns bit-for-bit the same CDF and error estimate.

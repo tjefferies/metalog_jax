@@ -29,13 +29,13 @@ classifiers = [
 dependencies = [
     "chex>=0.1.91",
     "flax>=0.12.0",
-    "jax>=0.11.1",
+    "jax>=0.12.2",
     "plotly>=6.4.0",
 ]
 
 [project.optional-dependencies]
 gpu = [
-    "jax[cuda12]>=0.11.1",
+    "jax[cuda12]>=0.12.2",
 ]
 
 [project.urls]

@@ -156,8 +156,8 @@ def lattice_log_norm(num_rows: ArrayLike, num_padded_rows: int) -> jax.Array:
     Example:
         >>> from metalog_jax.copula._lattice import lattice_log_norm
         >>> log_norm = lattice_log_norm(10, 64)
-        >>> print(round(float(log_norm[0]), 12), round(float(log_norm[18]), 12))
-        -2.302585092994 0.0
+        >>> round(float(log_norm[0]), 12), abs(float(log_norm[18])) < 1e-12
+        (-2.302585092994, True)
 
     References:
         DiDonato, A. R., & Morris, A. H. (1992). Algorithm 708: Significant
