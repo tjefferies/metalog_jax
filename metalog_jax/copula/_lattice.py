@@ -267,7 +267,9 @@ def _half_integer_ends_of_query(query: chex.Array) -> tuple[chex.Array, chex.Arr
 
     JAX differentiates this function, not ``_half_integer_ends``, for a
     second derivative forward over reverse inside a loop, where it drops that
-    function's derivative rule. It batches such a derivative by running the
+    function's derivative rule (``_tied_to_inputs``, in
+    ``metalog_jax.base.core``, says why). This function's own derivative is right
+    there, in forward mode. JAX batches such a derivative by running the
     batching rule for the arguments whose value and tangent both carry the
     batch, and mapping over the arguments of which only one does. Where one
     argument is of the first kind and another of the second, the results get

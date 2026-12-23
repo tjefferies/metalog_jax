@@ -22,6 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
+from jax.experimental import checkify
 
 from metalog_jax.base import (
     MetalogBoundedness,
@@ -269,6 +270,85 @@ class MetalogCdfDerivativeNearABoundTest(parameterized.TestCase):
             np.testing.assert_allclose(
                 slope, reference, rtol=_DENSITY_RTOL, err_msg=mode
             )
+
+
+# SC-006's second-order tolerance, against differences of the first derivatives,
+# and how closely the two modes agree
+_SECOND_RELATIVE = 1e-4
+_SECOND_ABSOLUTE = 1e-6
+_MODES_AGREE = 1e-10
+
+
+def _checked(function):
+    """The function, compiled, with the fit's checks a loop needs checkify for."""
+    checked = checkify.checkify(jax.jit(function))
+    return lambda inputs: checked(inputs)[1]
+
+
+def _summed_by_scan(function, values):
+    """The sum of function over the values, in the carry of a lax.scan."""
+
+    def add(total, value):
+        return total + function(value), None
+
+    return jax.lax.scan(add, jnp.zeros_like(function(values[0])), values)[0]
+
+
+def _summed_by_map(function, values):
+    """The sum of function over the values, through lax.map."""
+    return jnp.sum(jax.lax.map(function, values), axis=0)
+
+
+class MetalogSecondDerivativeInALoopTest(parameterized.TestCase):
+    """Regression test: second derivatives of a metalog called in a caller's loop.
+
+    Forward over reverse and reverse over reverse, JAX drops a derivative rule
+    called inside a loop and differentiates the function without it. The
+    bisection's derivative is 0, so these second derivatives were 0, or wrong,
+    where forward over forward was right (FR-009a).
+    """
+
+    @parameterized.product(
+        boundedness=tuple(MetalogBoundedness),
+        summed=(_summed_by_map, _summed_by_scan),
+    )
+    def test_second_derivatives_match_forward_over_forward(self, boundedness, summed):
+        """Every second derivative of cdf, sf, logsf and d in a loop is right.
+
+        Args:
+            boundedness: The metalog's boundedness type.
+            summed: The loop.
+        """
+        m = _three_quantile(boundedness)
+        values = m.ppf(jnp.asarray(_PROBABILITIES))
+
+        def functions(inputs):
+            own = m.replace(a=inputs[:-1])
+            return summed(
+                lambda x: jnp.stack(
+                    [f(x + inputs[-1]) for f in (own.cdf, own.sf, own.logsf, own.d)]
+                ),
+                values,
+            )
+
+        # The coefficients, then a shift of every value
+        inputs = jnp.append(m.a, 0.0)
+        forward = _checked(jax.jacfwd(jax.jacfwd(functions)))(inputs)
+        for name, second in (
+            ("forward over reverse", jax.hessian(functions)),
+            ("reverse over reverse", jax.jacrev(jax.jacrev(functions))),
+        ):
+            np.testing.assert_allclose(
+                _checked(second)(inputs),
+                forward,
+                rtol=_MODES_AGREE,
+                atol=_ABSOLUTE,
+                err_msg=name,
+            )
+        differences = _coefficient_differences(_checked(jax.jacfwd(functions)), inputs)
+        np.testing.assert_allclose(
+            forward, differences, rtol=_SECOND_RELATIVE, atol=_SECOND_ABSOLUTE
+        )
 
 
 if __name__ == "__main__":

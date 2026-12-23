@@ -553,8 +553,8 @@ _SMALL_POINT = jnp.array([[0.2, -0.3]])
 
 
 @functools.cache
-def _small_model(seed):
-    """A two-variable empirical beta model of _SMALL_ROWS rows."""
+def _small_model(seed, family=CopulaFamily.EMPIRICAL_BETA):
+    """A two-variable model of the family, fitted to _SMALL_ROWS rows."""
     rng = np.random.default_rng(seed)
     z = rng.multivariate_normal(np.zeros(2), _correlation(2, 0.5), size=_SMALL_ROWS)
     entry = MetalogParameters(
@@ -564,7 +564,6 @@ def _small_model(seed):
         upper_bound=0.0,
         num_terms=2,
     )
-    family = CopulaFamily.EMPIRICAL_BETA
     return fit_copula(jnp.asarray(z), [entry] * 2, [0, 1], family=family)
 
 
@@ -670,6 +669,155 @@ class IntervalSecondDerivativeTest(parameterized.TestCase):
                     atol=_SECOND_ABSOLUTE,
                     err_msg=name,
                 )
+
+
+# One point more than a tile of the log density, and than one of the joint cdf
+_DENSITY_POINTS = 257
+_CDF_POINTS = 65
+
+_FREE_AFTER_EXACT = (
+    jnp.array([ConditionMode.EQUAL, ConditionMode.FREE]),
+    jnp.array([0.2, 0.0]),
+    jnp.array([0.2, 0.0]),
+)
+_FREE_AFTER_INTERVAL = (
+    jnp.array([ConditionMode.INTERVAL, ConditionMode.FREE]),
+    jnp.array([-0.6, 0.0]),
+    jnp.array([0.9, 0.0]),
+)
+
+# (label, family, the scenario's conditions or None for the joint model)
+_LOOP_MODELS = [
+    ("empirical_beta_joint", CopulaFamily.EMPIRICAL_BETA, None),
+    ("student_t_joint", CopulaFamily.STUDENT_T, None),
+    ("empirical_beta_exact", CopulaFamily.EMPIRICAL_BETA, _FREE_AFTER_EXACT),
+    ("empirical_beta_interval", CopulaFamily.EMPIRICAL_BETA, _FREE_AFTER_INTERVAL),
+    ("student_t_exact", CopulaFamily.STUDENT_T, _FREE_AFTER_EXACT),
+]
+_JOINT, _STUDENT_T_JOINT, _EXACT, _, _STUDENT_T_EXACT = _LOOP_MODELS
+# (test name, family, conditions, function, a point more than its tile holds).
+# The cdfs compile slowly, so each kernel's is here once, in one of the lists.
+_TILE_CASES = [
+    (f"{label}_{name}", family, condition, name, points)
+    for name, points, models in (
+        ("logpdf", _DENSITY_POINTS, _LOOP_MODELS),
+        ("cdf", _CDF_POINTS, (_JOINT,)),
+        ("cdf", _DENSITY_POINTS, (_EXACT,)),
+    )
+    for label, family, condition in models
+]
+# (test name, family, conditions, function). pdf is the exponential of logpdf,
+# which reads logpdf's value again in its second derivative.
+_CALLER_CASES = [
+    (f"{label}_{name}", family, condition, name)
+    for name, models in (("pdf", _LOOP_MODELS), ("cdf", (_JOINT, _STUDENT_T_EXACT)))
+    for label, family, condition in models
+]
+
+
+class SecondDerivativeInALoopTest(parameterized.TestCase):
+    """Regression test: second derivatives where a derivative rule is in a loop.
+
+    More points than a tile run through a loop over the tiles, and a caller's
+    lax.map is a loop too. Forward over reverse, JAX drops the derivative
+    rules called there and differentiates the functions without them, so
+    jax.hessian of a joint log density was 0 at 257 points and right at 256
+    (FR-009a).
+    """
+
+    def _assert_second_derivatives_are_right(self, function, coefficients):
+        """Check forward over reverse against forward over forward and differences.
+
+        The mixed derivatives, in the first marginal's coefficients and then in
+        the second's, are checked apart: there the first derivative holds the
+        second marginal still, so what moves next is outside every rule.
+
+        Args:
+            function: A scalar function of a (2, 2) array of coefficients.
+            coefficients: Where to differentiate it.
+        """
+
+        def compiled(derivative):
+            # A model's checks inside a loop need checkify to functionalize them
+            checked = checkify.checkify(jax.jit(derivative))
+            return lambda *own: checked(*own)[1]
+
+        slope = compiled(jax.jacfwd(function))
+        forward = compiled(jax.jacfwd(jax.jacfwd(function)))(coefficients)
+
+        def split(first, second):
+            return function(jnp.stack([first, second]))
+
+        hessian = compiled(jax.hessian(function))(coefficients)
+        mixed = compiled(jax.jacfwd(jax.jacrev(split), argnums=1))(*coefficients)
+
+        agrees = {"rtol": _MODES_AGREE, "atol": _ABSOLUTE}
+        np.testing.assert_allclose(hessian, forward, **agrees)
+        np.testing.assert_allclose(mixed, forward[0, :, 1, :], **agrees)
+        for i, j in np.ndindex(coefficients.shape):
+            shift = jnp.zeros_like(coefficients).at[i, j].set(_STEP)
+            np.testing.assert_allclose(
+                forward[..., i, j],
+                _central_difference(slope, coefficients, shift, _STEP),
+                rtol=_SECOND_RELATIVE,
+                atol=_SECOND_ABSOLUTE,
+            )
+
+    def _evaluator(self, family, condition, name):
+        """The function of (coefficients, points) a case names, at a small model."""
+        model = _small_model(0, family)
+
+        def evaluate(coefficients, x):
+            moved = _with_coefficients(model, tuple(coefficients))
+            if condition is not None:
+                moved = moved.condition(*condition)
+            return getattr(moved, name)(x)
+
+        return evaluate, jnp.stack(_coefficients(model))
+
+    @parameterized.named_parameters(*_TILE_CASES)
+    def test_past_one_tile(self, family, condition, name, points):
+        """The second derivatives of one point more than a tile are right."""
+        evaluate, coefficients = self._evaluator(family, condition, name)
+        x = jnp.asarray(np.random.default_rng(1).normal(size=(points, 2)) * 0.5)
+
+        def total(own):
+            return jnp.sum(evaluate(own, x)) / points
+
+        self._assert_second_derivatives_are_right(total, coefficients)
+
+    @parameterized.named_parameters(*_CALLER_CASES)
+    def test_inside_a_callers_loop(self, family, condition, name):
+        """The second derivatives inside a caller's lax.map are right."""
+        evaluate, coefficients = self._evaluator(family, condition, name)
+        x = jnp.array([[0.2, -0.3], [-0.5, 0.4]])
+
+        def total(own):
+            rows = jax.lax.map(lambda point: evaluate(own, point[None]), x)
+            return jnp.sum(rows)
+
+        self._assert_second_derivatives_are_right(total, coefficients)
+
+    def test_student_t_joint_cdf_past_one_tile(self):
+        """Its second derivative, which has forward mode only, matches differences."""
+        family, condition = _STUDENT_T_JOINT[1:]
+        evaluate, coefficients = self._evaluator(family, condition, "cdf")
+        points = np.random.default_rng(1).normal(size=(_CDF_POINTS, 2)) * 0.5
+        x = jnp.asarray(points)
+        direction = jnp.array([[1.0, 0.3], [-0.5, 0.7]])
+
+        def along(function):
+            return lambda own: jax.jvp(function, (own,), (direction,))[1]
+
+        slope = along(lambda own: jnp.sum(evaluate(own, x)) / _CDF_POINTS)
+        checked = checkify.checkify(jax.jit(slope))
+
+        _, second = checkify.checkify(jax.jit(along(slope)))(coefficients)
+
+        difference = _central_difference(
+            lambda own: checked(own)[1], coefficients, _DF_STEP * direction, _DF_STEP
+        )
+        np.testing.assert_allclose(second, difference, rtol=1e-2, atol=1e-4)
 
 
 def _modes_of(model, name):

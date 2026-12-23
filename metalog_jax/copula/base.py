@@ -863,9 +863,13 @@ def _kernel_with_jacobian(
     row from its own row of logits alone. Its loops (the empirical beta
     copula's row tiles, the special functions' series and inversions) can be
     differentiated in forward mode only, so this function has a derivative
-    rule of its own, ``_kernel_with_jacobian_jvp``. Callers read this function
-    from the module each time they are traced, and ``_kernel_with_jacobian.fun``
-    runs the kernel without the rule, so a test can remove the rule.
+    rule of its own, ``_kernel_with_jacobian_jvp``. Where JAX drops the rule, in
+    a loop, it differentiates the kernel itself, forward, for a second
+    derivative (``_tied_to_inputs``, in ``metalog_jax.base.core``). That is the
+    Jacobians' derivative too, so nothing needs tying here. Callers read this
+    function from the module each time they are traced, and
+    ``_kernel_with_jacobian.fun`` runs the kernel without the rule, so a test can
+    remove the rule.
 
     Args:
         kernel: The kernel, called as kernel(model, t). Static.
