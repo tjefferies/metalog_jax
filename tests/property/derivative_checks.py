@@ -24,7 +24,7 @@ from unittest import mock
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hypothesis import assume, event
+from hypothesis import assume, event, reject
 from hypothesis import strategies as st
 from jax.experimental import checkify
 
@@ -467,7 +467,7 @@ def _resolved(extrapolated, tolerance, what):
 
     Where the oracle's estimated error exceeds _RESOLVED of the tolerance at
     any entry, the differences at research R12's step can't decide the
-    comparison, and the example is rejected with hypothesis.assume, after an
+    comparison, and the example is rejected with hypothesis.reject, after an
     event that names what can't be resolved. That happens next to the
     feasible boundary: in a scan of three-quantile metalogs towards it, the
     five-point difference of a second derivative and its extrapolation both
@@ -491,7 +491,7 @@ def _resolved(extrapolated, tolerance, what):
     unresolved = bool(np.any(np.abs(error) > _RESOLVED * allowed))
     if unresolved:
         event(f"rejected, the oracle can't resolve {what}")
-    assume(not unresolved)
+        reject()
     return oracle
 
 

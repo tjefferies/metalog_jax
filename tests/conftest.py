@@ -13,8 +13,8 @@ process, and the suite compiles enough of them to exhaust a 16 GB machine, so
 each process clears them after every ``_TESTS_PER_CACHE_CLEAR`` tests.
 
 The local validation tests compare values that are identical only on one
-platform and set of library versions, so they never run in continuous
-integration. Such a test carries the ``release_validation`` marker, as
+platform and set of library versions, or take too long for continuous
+integration, so they never run there. Such a test carries the ``release_validation`` marker, as
 ``@pytest.mark.release_validation`` on the test or as
 ``pytestmark = pytest.mark.release_validation`` in its module, and is skipped
 unless pytest is given ``--release-validation``, as in
@@ -63,7 +63,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         _RELEASE_VALIDATION_OPTION,
         action="store_true",
         help="Run the tests marked release_validation, which compare values "
-        "identical only on one platform and set of library versions.",
+        "identical only on one platform and set of library versions, or take too "
+        "long for continuous integration.",
     )
 
 
