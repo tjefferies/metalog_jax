@@ -46,9 +46,8 @@ Functions:
     _log_diff_exp: log(exp(big) - exp(small)) in log space (private).
     _equal_log_weights: Each row's log weight given the EQUAL conditions (private).
     _log_lattice_tails: Log beta tails at every rank-lattice point (private).
-    _log_lattice_chain: One logit's log beta tails, before their derivative rule (private).
     _lattice_index: Each rank's rank-lattice index (private).
-    _column_log_tails: Variables' log beta tails at given lattice indices (private).
+    _column_log_tails: One variable's log beta tails at given lattice indices (private).
     _log_beta_tails: Every row's log beta tails, one logit per variable (private).
     _log_mass_from_tails: A beta log mass on an interval, from its tails (private).
     _log_interval_masses: Each row's log beta mass on each interval (private).
@@ -623,24 +622,30 @@ def _log_lattice_tails(
 ) -> tuple[jax.Array, jax.Array]:
     """Return log I_u and log(1 - I_u) at every point of the rank lattice.
 
-    Each logit runs ``_log_lattice_chain``, one after another through
-    ``lax.map``. JAX's derivative of the chain's running log sums is NaN
-    wherever a sum is still -inf, and the chain's ends come from loops, so this
-    function has a derivative rule of its own, ``_log_lattice_tails_jvp``. The
-    loop over the logits is inside the rule, not around it. Callers read this
-    function from the module each time they are traced, and
-    ``_log_lattice_tails.fun`` runs the chains without the rule, so a test can
-    remove the rule.
+    The chain of ``beta_cdf_window`` summed in log space over the whole lattice
+    rather than a window: on each of the two chains, log I_u at a point is the
+    log of its own term, the terms above it and the chain's top end, and
+    log(1 - I_u) the log of the terms strictly below it and the chain's bottom
+    end. No term is dropped and nothing is subtracted, so each tail keeps its
+    relative accuracy however small it is, even at ranks a window would read as
+    exactly 0 or 1. The terms cost a few nanoseconds each, so the whole lattice
+    costs about as much as one incomplete beta per row.
+
+    JAX's derivative of the chain's running log sums is NaN wherever a sum is
+    still -inf, and the chain's ends come from loops, so this function has a
+    derivative rule of its own, ``_log_lattice_tails_jvp``. Callers read it
+    from the module each time they are traced, and ``_log_lattice_tails.fun``
+    is the chain without the rule, so a test can remove the rule.
 
     Args:
-        t: The queries' logits, finite, of any shape.
+        t: The query's logit, finite.
         num_rows: The true row count n.
         log_norm: The (2 n_pad,) constants from ``lattice_log_norm``.
 
     Returns:
-        tuple[jax.Array, jax.Array]: The log lower tails and log upper tails
-        at the lattice points a = 1 + j/2, each of the shape of t with a last
-        axis of 2 n_pad; entries past a = n are padding.
+        tuple[jax.Array, jax.Array]: The (2 n_pad,) log lower tails and log
+        upper tails at the lattice points a = 1 + j/2; entries past a = n are
+        padding.
 
     Example:
         >>> import jax.numpy as jnp
@@ -653,36 +658,6 @@ def _log_lattice_tails(
         [0.75, 0.25]
         >>> [round(float(v), 12) for v in jnp.exp(log_upper[jnp.array([0, 2])])]
         [0.25, 0.75]
-    """
-    t = jnp.asarray(t)
-    tails = lax.map(
-        lambda logit: _log_lattice_chain(logit, num_rows, log_norm), t.reshape(-1)
-    )
-    return jax.tree.map(lambda tail: tail.reshape(*t.shape, -1), tails)
-
-
-def _log_lattice_chain(
-    t: jax.Array, num_rows: jax.Array, log_norm: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    """Return one query's log I_u and log(1 - I_u) at every lattice point.
-
-    The chain of ``beta_cdf_window`` summed in log space over the whole lattice
-    rather than a window: on each of the two chains, log I_u at a point is the
-    log of its own term, the terms above it and the chain's top end, and
-    log(1 - I_u) the log of the terms strictly below it and the chain's bottom
-    end. No term is dropped and nothing is subtracted, so each tail keeps its
-    relative accuracy however small it is, even at ranks a window would read as
-    exactly 0 or 1. The terms cost a few nanoseconds each, so the whole lattice
-    costs about as much as one incomplete beta per row.
-
-    Args:
-        t: The query's logit, finite, a scalar.
-        num_rows: The true row count n.
-        log_norm: The (2 n_pad,) constants from ``lattice_log_norm``.
-
-    Returns:
-        tuple[jax.Array, jax.Array]: The (2 n_pad,) log lower tails and log
-        upper tails; entries past a = n are padding.
     """
     num_padded_rows = log_norm.shape[0] // 2
     n = jnp.asarray(num_rows, dtype=jnp.float64)
@@ -722,7 +697,7 @@ def _log_lattice_tails_jvp(
     chain.
 
     Args:
-        primals: The logits, the row count and the constants.
+        primals: The logit, the row count and the constants.
         tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
 
     Returns:
@@ -736,10 +711,10 @@ def _log_lattice_tails_jvp(
         n = jnp.asarray(num_rows, dtype=jnp.float64)
         a = 1.0 + 0.5 * jnp.arange(log_norm.shape[0], dtype=jnp.float64)
         real = a <= n
-        log_u = jax.nn.log_sigmoid(t)[..., None]
-        log_v = jax.nn.log_sigmoid(-t)[..., None]
-        log_slope = a * log_u + (n - a) * log_v - log_norm + jnp.log(a) + log_v
-        t_dot = jnp.expand_dims(t_dot, -1)
+        log_v = jax.nn.log_sigmoid(-t)
+        log_slope = (
+            a * jax.nn.log_sigmoid(t) + (n - a) * log_v - log_norm + jnp.log(a) + log_v
+        )
         lower_slope = jnp.exp(jnp.where(real, log_slope - log_lower, -jnp.inf))
         upper_slope = jnp.exp(jnp.where(real, log_slope - log_upper, -jnp.inf))
         terms.append((lower_slope * t_dot, -upper_slope * t_dot))
@@ -802,18 +777,17 @@ def _lattice_index(model: "EmpiricalBetaMetalogCopula", ranks: jax.Array) -> jax
 def _column_log_tails(
     model: "EmpiricalBetaMetalogCopula", t: jax.Array, index: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
-    """Return variables' log beta tails, one logit each, at given lattice indices.
+    """Return one variable's log beta tails at one logit, at given lattice indices.
 
-    The whole-lattice chain of ``_log_lattice_tails`` runs at each logit
-    capped to +-``_LogitScale.BOUND``, and each index reads its pair log
-    I_u(a, n + 1 - a) and log(1 - I_u). An infinite logit gives the exact
-    ends, log (0, 1) at -inf and log (1, 0) at +inf.
+    The whole-lattice chain of ``_log_lattice_tails`` runs at t capped to
+    +-``_LogitScale.BOUND``, and each index reads its pair log I_u(a,
+    n + 1 - a) and log(1 - I_u). An infinite logit gives the exact ends, log
+    (0, 1) at -inf and log (1, 0) at +inf.
 
     Args:
         model: The empirical beta model.
-        t: The variables' logits, a scalar or (d,); NaN isn't allowed.
-        index: The lattice indices to read, from ``_lattice_index``, of the
-            shape of t with one more axis.
+        t: The variable's logit, a scalar; NaN isn't allowed.
+        index: The lattice indices to read, from ``_lattice_index``.
 
     Returns:
         tuple[jax.Array, jax.Array]: The log lower tails and log upper tails,
@@ -844,16 +818,13 @@ def _column_log_tails(
         >>> _column_log_tails(model, jnp.array(jnp.inf), index)[1].tolist()
         [-inf, -inf]
     """
-    t = jnp.asarray(t)
     bound = _LogitScale.BOUND.value
     log_lower, log_upper = _log_lattice_tails(
         jnp.clip(t, -bound, bound), model.num_rows, model.lattice_log_norm
     )
-    log_lower = jnp.take_along_axis(log_lower, index, axis=-1)
-    log_upper = jnp.take_along_axis(log_upper, index, axis=-1)
-    low, high = (t == -jnp.inf)[..., None], (t == jnp.inf)[..., None]
-    log_lower = jnp.where(low, -jnp.inf, jnp.where(high, 0.0, log_lower))
-    log_upper = jnp.where(low, 0.0, jnp.where(high, -jnp.inf, log_upper))
+    low, high = (t == -jnp.inf), (t == jnp.inf)
+    log_lower = jnp.where(low, -jnp.inf, jnp.where(high, 0.0, log_lower[index]))
+    log_upper = jnp.where(low, 0.0, jnp.where(high, -jnp.inf, log_upper[index]))
     return log_lower, log_upper
 
 
@@ -864,7 +835,7 @@ def _log_beta_tails(
     """Return every row's log beta lower and upper tails, one logit per variable.
 
     Variable j's tails come from ``_column_log_tails`` at t_j, one variable
-    after another, and each row reads its pair log I_u(R_ij, n + 1 - R_ij) and
+    at a time, and each row reads its pair log I_u(R_ij, n + 1 - R_ij) and
     log(1 - I_u) at its rank's lattice index 2 (R_ij - 1). An infinite logit
     gives the exact ends, log (0, 1) at -inf and log (1, 0) at +inf; the
     chain runs at the logit capped to +-``_LogitScale.BOUND``.
@@ -907,7 +878,9 @@ def _log_beta_tails(
         [[0.25, 0.0], [0.75, 0.0]]
     """
     index = _lattice_index(model, model.ranks)
-    log_lower, log_upper = _column_log_tails(model, t, index.T)
+    log_lower, log_upper = lax.map(
+        lambda column: _column_log_tails(model, *column), (t, index.T)
+    )
     return log_lower.T, log_upper.T
 
 
