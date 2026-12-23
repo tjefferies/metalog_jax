@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""The Student-t joint cdf's derivatives by their exact formula (SC-006).
+"""The Student-t joint cdf's derivatives by their exact formula.
 
 The joint cdf F(x) is the multivariate t cdf, with nu degrees of freedom, at
 the limits t_j, the t quantiles of the marginal cdfs u_j = F_j(x_j). Its
@@ -19,11 +19,11 @@ quadrature, and the derivatives of u_j come from differentiating the marginal's
 quantile function, which has no rule (_ranks). What it takes from the library
 are values: each marginal's cdf at x_j, and its quantile function.
 
-Accuracy: at d = 2 neither order integrates anything, so both are exact to
-rounding. At d = 4 the conditional probabilities are within 1e-10, and their
-derivatives in the uniforms within 1e-8, of the same quadrature with 200 nodes
-(nu from 2 to 100, correlations from -0.75 to 0.9, uniforms from 0.002 to
-0.998). SC-006's tolerance for the library's cdf has an absolute term of 1e-4.
+Accuracy: at d = 2 neither order integrates anything, so both are exact to rounding. At
+d = 4 the conditional probabilities are within 1e-10, and their derivatives in the
+uniforms within 1e-8, of the same quadrature with 200 nodes (nu from 2 to 100,
+correlations from -0.75 to 0.9, uniforms from 0.002 to 0.998). The tests' tolerance for
+the library's cdf has an absolute term of 1e-4.
 
 References:
     Kotz, S., & Nadarajah, S. (2004). Multivariate t Distributions and Their

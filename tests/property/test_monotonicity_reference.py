@@ -1,10 +1,9 @@
 """Unit tests of the independent monotonicity check in monotonicity.py.
 
-The check is the reference the certificate, the fits and the loaders are tested
-against, so its own verdicts are pinned here on cases whose answer is known
-without it: the six-term example of the spec's first user story, metalogs known
-to be monotone, and metalogs with no logit terms, whose quantile function is the
-location polynomial alone (spec.md, Edge Cases).
+The check is the reference the certificate, the fits and the loaders are tested against,
+so its own verdicts are pinned here on cases whose answer is known without it: a
+six-term example that decreases at the median, metalogs known to be monotone, and
+metalogs with no logit terms, whose quantile function is the location polynomial alone.
 """
 # Copyright: Travis Jefferies 2026
 
@@ -23,8 +22,7 @@ from tests.property.monotonicity import (
 )
 from tests.property.strategies import term_power
 
-# spec.md, User Story 1, Acceptance Scenario 1: in the Metalog 2.0 term order its
-# quantile function decreases at the median
+# In the Metalog 2.0 term order its quantile function decreases at the median
 SIX_TERM_EXAMPLE = (-0.671875, -0.2890625, 0.828125, 0.65625, -0.65625, 2.8125)
 # The two orders hold the same functions up to 6 terms (Baucells et al. 2025,
 # footnote 2), so the example decreases in either
@@ -52,7 +50,7 @@ def location_only(location, num_terms, order):
 
 
 class TestSixTermExample(parameterized.TestCase):
-    """The spec's six-term example, which the certificate wrongly passes today."""
+    """The six-term example, which the certificate once wrongly passed."""
 
     @parameterized.parameters(*TERM_ORDERS)
     def test_decides_infeasible(self, order):

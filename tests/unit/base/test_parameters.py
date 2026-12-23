@@ -29,7 +29,7 @@ from metalog_jax.metalog import Metalog, fit
 from metalog_jax.regression import LassoParameters
 from metalog_jax.utils import DEFAULT_Y
 
-# The spec's time limit for one load, in seconds
+# The time limit for one load, in seconds
 _LOAD_TIME_LIMIT_SECONDS = 5.0
 
 # Saved term counts that hung or ended the process before the limit existed

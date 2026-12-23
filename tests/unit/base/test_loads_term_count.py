@@ -1,14 +1,13 @@
 # Copyright: Travis Jefferies 2026
-"""Regression tests: a saved term count must match the coefficients (defect D4).
+"""Regression tests: a saved term count must match the coefficients.
 
 A metalog file states its term count, ``num_terms``, beside its coefficients
 ``a``. Before the count was compared with the coefficients, a 5-coefficient
 file whose count said 3 or 7 loaded, and the model's answers depended on the
-count rather than on the coefficients (spec.md, Background, D4). A
-three-quantile file states no count: its model always has three terms, and a
-file whose ``a`` held 2 or 4 coefficients loaded too. Each is now refused with
-the invalid-file error (FR-011; data-model.md, Saved file, steps 3 and 4).
-Counts far above the 30-term limit are tested with the limit itself.
+count rather than on the coefficients. A three-quantile file states no count:
+its model always has three terms, and a file whose ``a`` held 2 or 4
+coefficients loaded too. Each is now refused with the invalid-file error. Counts
+far above the 30-term limit are tested with the limit itself.
 """
 
 from absl.testing import absltest, parameterized

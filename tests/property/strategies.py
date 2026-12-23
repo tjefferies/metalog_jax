@@ -295,13 +295,11 @@ def fit_certified(data, params):
 
 
 # The certifying steps' error says the model failed the feasibility certificate
-# (spec FR-002b)
 INFEASIBILITY_MESSAGE = "feasibility certificate"
-# A fit raises these for a reason other than infeasibility: a rank-deficient
-# basis, a Lasso solve that isn't finite or didn't converge, or a Feasible fit
-# whose exchange method stopped. The certification properties are about
-# refusals for infeasibility, so they skip them (spec FR-002: certifying adds no
-# other reason to refuse a fit).
+# A fit raises these for a reason other than infeasibility: a rank-deficient basis, a
+# Lasso solve that isn't finite or didn't converge, or a Feasible fit whose exchange
+# method stopped. The certification properties are about refusals for infeasibility, so
+# they skip them: certifying adds no other reason to refuse a fit.
 OTHER_FIT_ERRORS = re.compile(
     "|".join(
         re.escape(message)
@@ -1006,11 +1004,10 @@ def copula_plot_sampling(draw):
     return MetalogRandomVariableParameters(prng_params=prng_params, size=size)
 
 
-# The term counts an edge-zero property may ask for: 6 to 9 at the full example
-# count, 4, 5 and 16 at the reduced count, 20 and 30 in the local validation run
-# (spec SC-001)
+# The term counts an edge-zero property may ask for: 6 to 9 at the full example count,
+# 4, 5 and 16 at the reduced count, 20 and 30 in the local validation run
 EDGE_ZERO_TERM_COUNTS = (4, 5, 6, 7, 8, 9, 16, 20, 30)
-# Vectors per example: 50 examples of 40 give SC-001's 2,000
+# Vectors per example: 50 examples of 40 give 2,000 vectors
 EDGE_ZERO_BATCH_SIZE = 40
 # Coefficients are integers in [-EDGE_ZERO_NUMERATOR_MAX, EDGE_ZERO_NUMERATOR_MAX]
 # over EDGE_ZERO_DENOMINATOR, so in [-1, 1] on a 1/64 grid. Times (+-1/2)^p for p up
@@ -1026,15 +1023,14 @@ MAX_EDGE_ZERO_SEED = 2**32 - 1
 class EdgeZeroBatch(NamedTuple):
     """One draw of edge_zero_coefficients(): coefficient vectors with an edge zero.
 
-    Every vector's scale polynomial s, the polynomial that multiplies logit(y), is
-    zero at the same edge: exactly, or moved from 0 by one rounding step of the
-    vector's size (its largest absolute coefficient). The step is
-    ``np.spacing(size)``, 2^-52 to 2^-53 times the size, far inside the 1e-12 band
-    of an edge zero (spec Terms); its sign is drawn for each vector. Evaluated in
-    float64 in another order, such an edge value may round to 0 or to a few steps,
-    which is the case the certificate must also get right. Each vector's logit part
-    is nonzero, and the batch is drawn broadly: some vectors are feasible and some
-    not.
+    Every vector's scale polynomial s, the polynomial that multiplies logit(y), is zero
+    at the same edge: exactly, or moved from 0 by one rounding step of the vector's size
+    (its largest absolute coefficient). The step is ``np.spacing(size)``, 2^-52 to 2^-53
+    times the size, far inside the 1e-12 band of an edge zero; its sign is drawn for
+    each vector. Evaluated in float64 in another order, such an edge value may round to
+    0 or to a few steps, which is the case the certificate must also get right. Each
+    vector's logit part is nonzero, and the batch is drawn broadly: some vectors are
+    feasible and some not.
 
     Attributes:
         coefficients: Shape (EDGE_ZERO_BATCH_SIZE, num_terms) float64 coefficients.
@@ -1149,11 +1145,10 @@ def edge_zero_coefficients(term_counts):
     return _edge_zero_batches(term_counts)
 
 
-# The 3- and 4-term closed forms of P-F2 and P-F3 (Baucells et al. 2025,
-# Proposition 6). Both closed forms are scale-free in a2, so |a2| spans six
-# decades, and a2 takes either sign: a2 < 0 is never feasible. a1 is a shift,
-# which feasibility ignores. For 4 terms a3 / |a2| spans the tails' boundary
-# |a3| = 2 a2 with room on the far side.
+# The 3- and 4-term closed forms (Baucells et al. 2025, Proposition 6). Both closed
+# forms are scale-free in a2, so |a2| spans six decades, and a2 takes either sign:
+# a2 < 0 is never feasible. a1 is a shift, which feasibility ignores. For 4 terms
+# a3 / |a2| spans the tails' boundary |a3| = 2 a2 with room on the far side.
 A1_RANGE = (-10.0, 10.0)
 A2_SIZE_RANGE = (1e-3, 1e3)
 FOUR_TERM_RATIO_RANGE = (-2.5, 2.5)
@@ -1173,22 +1168,20 @@ SIGNED_A2 = st.one_of(
 )
 
 
-# Heavy-tailed samples (data-model.md, Generated input families): data whose
-# least-squares and Lasso fits can pass the grid check on DEFAULT_Y and still
-# decrease beyond it, the fits defect D2 of the property-contracts spec returned.
-# One sample size, so every fit compiles one shape; 200 rows put the empirical
-# quantiles at 0.001 and 0.999 on the extreme draws. On the code before every fit
-# was certified, a search of these families at shape 0, seeds 0 to 4, every
-# boundedness type, term order and term count here, found 64 of the 516 OLS and
-# Lasso fits that returned not certified.
+# Heavy-tailed samples: data whose least-squares and Lasso fits can pass the grid check
+# on DEFAULT_Y and still decrease beyond it: fits the library returned before every fit
+# was certified. One sample size, so every fit compiles one shape; 200 rows put the
+# empirical quantiles at 0.001 and 0.999 on the extreme draws. On that code a search of
+# these families at shape 0, seeds 0 to 4, every boundedness type, term order and term
+# count here, found 64 of the 516 OLS and Lasso fits that returned not certified.
 HEAVY_TAILED_FAMILIES = ("student_t", "lognormal", "mixture")
 HEAVY_TAILED_SAMPLE_SIZE = 200
-# Datasets per example, each fitted by OLS and by Lasso: 8 fits per example, so
-# the reduced count's 10 examples give SC-002's 80
+# Datasets per example, each fitted by OLS and by Lasso: 8 fits per example, so the
+# reduced count's 10 examples give 80
 HEAVY_TAILED_DATASETS = 4
 HEAVY_TAILED_TERMS = (6, 8, 10, 12)
 HEAVY_TAILED_METHODS = (MetalogFitMethod.OLS, MetalogFitMethod.Lasso)
-# Student-t with 2 degrees of freedom: infinite variance (research.md, R10)
+# Student-t with 2 degrees of freedom: infinite variance
 HEAVY_TAILED_DF = 2.0
 # A drawn shape in [0, 1] sets each family's other parameters: the lognormal's
 # sigma from 1 to 2, and the mixture's wide component, a centred normal of scale
@@ -1299,7 +1292,7 @@ class HeavyTailedSamples(NamedTuple):
 
 @st.composite
 def heavy_tailed_samples(draw):
-    """Heavy-tailed datasets for the certification properties (FR-047).
+    """Heavy-tailed datasets for the certification properties.
 
     Draws the boundedness from BOUNDEDNESS, the number of terms from
     HEAVY_TAILED_TERMS and the term order from TERM_ORDERS, all shared, then
@@ -1344,8 +1337,7 @@ def heavy_tailed_samples(draw):
     )
 
 
-# Marginal entries for a joint-model fit (data-model.md, Generated input
-# families, "Marginal entries"): fit settings, three-quantile settings, or a
+# Marginal entries for a joint-model fit: fit settings, three-quantile settings, or a
 # metalog already fitted to the column
 MARGINAL_ENTRY_KINDS = ("fit", "three_quantile", "fitted")
 # The kind of the heavy-tailed column some draws hold: least-squares or Lasso fit
@@ -1516,13 +1508,11 @@ def copula_marginal_entries(draw, dim=None, dependence=None):
     )
 
 
-# Saved-file mutations (data-model.md, Generated input families, "Saved-file
-# mutations"; research.md R13): a valid saved file changed by one operation of
-# FR-041. The files are one saved model per loader, and for the joint-model and
-# scenario loaders one per family: tests/unit/base/saved_metalogs.py and
-# tests/unit/copula/saved_models.py fit them once per process. The mutations
-# test the file's structure, not the model in it, so they don't vary term order
-# or boundedness (FR-047a).
+# Saved-file mutations: a valid saved file changed by one operation of
+# MUTATION_OPERATIONS. The files are one saved model per loader, and for the joint-model
+# and scenario loaders one per family: tests/unit/base/saved_metalogs.py and
+# tests/unit/copula/saved_models.py fit them once per process. The mutations test the
+# file's structure, not the model in it, so they don't vary term order or boundedness.
 SAVED_FILE_LOADERS = dict(saved_metalogs.METALOG_LOADERS) | {
     f"{kind}_{family.name.lower()}": loader
     for kind, loader in saved_models.LOADERS.items()
@@ -1548,9 +1538,9 @@ MUTATION_OPERATIONS = (
     "change_count",
     "truncate",
 )
-# Values of another kind (FR-041): null, a string, a boolean, a nested list, an
-# object, the non-finite numbers, a very large integer and a negative number. A
-# whole number is also replaced by the decimal equal to it.
+# Values of another kind: null, a string, a boolean, a nested list, an object, the
+# non-finite numbers, a very large integer and a negative number. A whole number is also
+# replaced by the decimal equal to it.
 OTHER_KIND_VALUES = (
     None,
     "text",
@@ -1765,7 +1755,7 @@ class SavedFileMutation(NamedTuple):
 
 @st.composite
 def saved_file_mutations(draw, names=None):
-    """A valid saved file and one mutation of FR-041 (FR-047).
+    """A valid saved file and one mutation of it.
 
     Draws the file from names, then the operation from MUTATION_OPERATIONS,
     then, for every operation but truncation, a path to a value it applies to
@@ -1792,14 +1782,13 @@ def saved_file_mutations(draw, names=None):
     return SavedFileMutation(name, operation, path, value)
 
 
-# The benchmark harness's download names (P-X11). A name is one to four parts
-# joined by "/", each part a fixed one (a plain name, ".", "..", a hidden name, a
-# subfolder, the empty part, or DOWNLOAD_LINK_NAME) or a short text that may hold
-# a dot, a backslash, a tilde, a space or a NUL. At most four parent steps, so a
-# test whose results folder is five folders inside its own temporary folder keeps
-# even a wrongly accepted name inside that folder. An absolute name starts with
-# DOWNLOAD_MISSING_ROOT, a folder that doesn't exist, so that writing to it fails
-# rather than reaching a real file.
+# The benchmark harness's download names. A name is one to four parts joined by "/",
+# each part a fixed one (a plain name, ".", "..", a hidden name, a subfolder, the empty
+# part, or DOWNLOAD_LINK_NAME) or a short text that may hold a dot, a backslash, a
+# tilde, a space or a NUL. At most four parent steps, so a test whose results folder is
+# five folders inside its own temporary folder keeps even a wrongly accepted name inside
+# that folder. An absolute name starts with DOWNLOAD_MISSING_ROOT, a folder that doesn't
+# exist, so that writing to it fails rather than reaching a real file.
 DOWNLOAD_LINK_NAME = "link"
 DOWNLOAD_MISSING_ROOT = "/metalog-jax-no-such-folder"
 DOWNLOAD_NAME_PARTS = (
@@ -1853,9 +1842,9 @@ class HomeText(NamedTuple):
     redacted: str
 
 
-# Text around the home directory (P-X12). A path follows a prefix: none, a
-# compiler flag or file://. The home directory's parent folders, and the other
-# roots a look-alike path sits under, which never equal the home directory.
+# Text around the home directory. A path follows a prefix: none, a compiler flag or
+# file://. The home directory's parent folders, and the other roots a look-alike path
+# sits under, which never equal the home directory.
 HOME_PARENTS = ("/home", "/Users")
 HOME_USER_ALPHABET = "abcdefgh"
 HOME_USER_MAX_SIZE = 8
@@ -1928,9 +1917,9 @@ BIMODAL_CURVATURE_RATIOS = (6.0, 1000.0)
 # three roots: never so small that the tail at 1 is an edge zero to rounding, nor
 # so close to the limit that the anti-mode and the second mode merge
 BIMODAL_TAIL_FRACTIONS = (0.05, 0.95)
-# A drawn metalog sits this fraction of the way from its feasible starting point
-# to the feasible boundary along its direction (research.md R10): from halfway to
-# just inside the boundary, where the density's peaks are sharpest
+# A drawn metalog sits this fraction of the way from its feasible starting point to the
+# feasible boundary along its direction: from halfway to just inside the boundary, where
+# the density's peaks are sharpest
 BIMODAL_BOUNDARY_FRACTIONS = (0.5, 0.999)
 # Roots of M'' closer than this in probability are not taken as distinct, so a
 # drawn metalog never rests on np.roots separating a near-double root

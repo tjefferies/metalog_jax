@@ -1,16 +1,14 @@
 """Property-based tests of the benchmark harness's paths.
 
-- P-X11: no generated file name makes ``Launcher.download`` write outside the
-  pod's results folder. A name is either refused with ``ValueError`` before any
-  request, or written to that name inside the folder (FR-017).
-- P-X12: no generated text keeps the home directory once ``home_as_tilde`` has
-  rewritten it, and paths that only resemble it are unchanged (FR-018).
+- No generated file name makes ``Launcher.download`` write outside the pod's
+  results folder. A name is either refused with ``ValueError`` before any
+  request, or written to that name inside the folder.
+- No generated text keeps the home directory once ``home_as_tilde`` has rewritten
+  it, and paths that only resemble it are unchanged.
 
-The property names follow contracts/property-catalogue.md, section X, of the
-property-contracts spec. Nothing here reaches the network: ``fetch`` is replaced
-by a fake that records each request. The home directories are made up. A failure
-shrinks to a minimal counterexample; pin it with ``@example`` and add a
-regression test in this folder.
+Nothing here reaches the network: ``fetch`` is replaced by a fake that records
+each request. The home directories are made up. A failure shrinks to a minimal
+counterexample; pin it with ``@example`` and add a regression test in this folder.
 """
 # Copyright: Travis Jefferies 2026
 
@@ -104,7 +102,7 @@ def launcher_and_pod(root: Path) -> tuple[launch.Launcher, launch.PodRun]:
 
 
 class DownloadNameProperties(absltest.TestCase):
-    """P-X11: the download step writes only inside the pod's results folder."""
+    """The download step writes only inside the pod's results folder."""
 
     @given(strategies.download_names())
     @example("..")
@@ -132,7 +130,7 @@ class DownloadNameProperties(absltest.TestCase):
 
 
 class HomeRedactionProperties(absltest.TestCase):
-    """P-X12: published text never keeps the home directory."""
+    """Published text never keeps the home directory."""
 
     @given(strategies.home_directory_texts())
     @example(HomeText(home="/home/a", text="/home/a,", redacted="~,"))

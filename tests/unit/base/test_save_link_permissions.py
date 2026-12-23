@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""A successful save keeps permission bits and writes through a link (FR-014a).
+"""A successful save keeps permission bits and writes through a link.
 
 A save that writes into the existing file, as ``MetalogBase.save`` did, keeps
 the file's permission bits and, when the path is a symbolic link, writes the
@@ -30,7 +30,7 @@ from tests.unit.base import saved_metalogs
 
 _FILE_NAME = "model.json"
 # A file written the ordinary way beside a new save, whose bits the save's file
-# must match: 0o666 less the process's umask (FR-014a)
+# must match: 0o666 less the process's umask
 _ORDINARY_NAME = "ordinary.json"
 _TARGET_FOLDER = "data"
 _TARGET_NAME = "target.json"

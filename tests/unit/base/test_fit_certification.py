@@ -1,28 +1,27 @@
 # Copyright: Travis Jefferies 2026
-"""Regression tests: every single fit is certified (defect D2).
+"""Regression tests: every single fit is certified.
 
 Before every fit was certified, a least-squares or Lasso fit was checked only by
 the grid check: its density had to be positive on DEFAULT_Y, from 0.001 to
 0.999. A heavy-tailed fit can pass that and still decrease beyond the grid, so
-it was returned though it isn't a valid distribution (spec.md, Background, D2).
-Every fit now ends with the full feasibility certificate and raises the
-infeasibility error, a ``checkify.JaxRuntimeError`` whose message says the
-model failed the certificate and names ``MetalogFitMethod.Feasible`` as the
-remedy (FR-002, FR-002b).
+it was returned though it isn't a valid distribution. Every fit now ends with
+the full feasibility certificate and raises the infeasibility error, a
+``checkify.JaxRuntimeError`` whose message says the model failed the certificate
+and names ``MetalogFitMethod.Feasible`` as the remedy.
 
 The cases are fixed by family, seed, shape and settings, the data coming from
-``heavy_tailed_values`` in tests/property/strategies.py, the families of
-property P-F5. One search, run on the code before every fit was certified, over
-seeds 0 to 9, every family at shape 0 and every term count of P-F5, found the
-first case for each boundedness type and term order where the least-squares and
-the Lasso fit both returned, the certificate rejected the fit, the independent
-monotonicity check decided it infeasible, and the Feasible method fitted the
-same samples. It found one for every combination. ``FIRST_CASE`` is the one the
-joint-model, grid-search and saved-text regression tests reuse.
+``heavy_tailed_values`` in tests/property/strategies.py. One search, run on the
+code before every fit was certified, over seeds 0 to 9, every family at shape 0
+and every term count in ``HEAVY_TAILED_TERMS`` there, found the first case for
+each boundedness type and term order where the least-squares and the Lasso fit
+both returned, the certificate rejected the fit, the independent monotonicity
+check decided it infeasible, and the Feasible method fitted the same samples.
+It found one for every combination. ``FIRST_CASE`` is the one the joint-model,
+grid-search and saved-text regression tests reuse.
 
 The file also tests ``assert_certified``, the call that certifies any metalog
-on request (FR-002c), and that a second fit or a load at the same number of
-terms and term order compiles nothing for the certificate (FR-006b).
+on request, and that a second fit or a load at the same number of terms and term
+order compiles nothing for the certificate.
 """
 
 import contextlib
@@ -52,7 +51,7 @@ from tests.property.monotonicity import Verdict, monotonicity_verdict
 # Each bound sits this fraction of the data's range beyond the data, so the
 # bounds contain every sample
 BOUND_MARGIN = 0.1
-# What the infeasibility error says (spec FR-002b)
+# What the infeasibility error says
 CERTIFICATE_MESSAGE = "feasibility certificate"
 REMEDY_MESSAGE = "MetalogFitMethod.Feasible"
 
@@ -245,7 +244,7 @@ def _assert_certified_compiled(a):
 
 
 class CertifyOnRequestTest(absltest.TestCase):
-    """assert_certified certifies any metalog, compiled and batched (FR-002c)."""
+    """assert_certified certifies any metalog, compiled and batched."""
 
     def setUp(self):
         """Fit the accepted coefficients and check the certificate accepts them."""

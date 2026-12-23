@@ -1,13 +1,12 @@
 # Copyright: Travis Jefferies 2026
-"""Property P-R3: single-metalog fits match the values stored from release 3.0.2.
+"""Single-metalog fits match the values stored from release 3.0.2.
 
-``release_values.json``, written by ``generate_release_values.py`` with release
-3.0.2 installed, holds 36 fits of one seeded gamma sample: each boundedness
-type, fit method and term count of the generator, with the coefficients,
-quantiles, densities, cumulative probabilities, moments, median, mode, seeded
-draws and saved text the release gave. Today's code must give every stored value
-bit for bit, and each stored saved text must load to the same model: the same
-values and the same text (FR-044a, FR-015; SC-004a, SC-009).
+``release_values.json``, written by ``generate_release_values.py`` with release 3.0.2
+installed, holds 36 fits of one seeded gamma sample: each boundedness type, fit method
+and term count of the generator, with the coefficients, quantiles, densities, cumulative
+probabilities, moments, median, mode, seeded draws and saved text the release gave.
+Today's code must give every stored value bit for bit, and each stored saved text must
+load to the same model: the same values and the same text.
 
 A fit the release returned and the feasibility certificate now refuses is not
 compared. Its stored text must raise the infeasibility error when loaded, and
@@ -142,7 +141,7 @@ def _refusal(setting: tuple) -> checkify.JaxRuntimeError | None:
 
 
 class ReleaseValuesTest(absltest.TestCase):
-    """P-R3: today's fits and loads give release 3.0.2's values bit for bit."""
+    """Today's fits and loads give release 3.0.2's values bit for bit."""
 
     @classmethod
     def setUpClass(cls):

@@ -1,12 +1,11 @@
 """The certificate against the independent monotonicity check at 20 and 30 terms.
 
-This is the local validation run of SC-001 at 20 and 30 terms (spec.md; research.md,
-R1): on coefficient vectors whose scale polynomial is zero at an edge, the
-certificate never passes a metalog the check decides infeasible, and passes every
-metalog the check decides feasible unless its report places the decrease outside
-the check's range (FR-001, FR-001a (b)). It is property P-F1 at the two highest
-term counts, which compile too slowly for continuous integration, and it compares
-the two as tests/property/certificate_agreement.py does for every P-F1 test. Run
+This is the local validation run at 20 and 30 terms: on coefficient vectors whose scale
+polynomial is zero at an edge, the certificate never passes a metalog the check decides
+infeasible, and passes every metalog the check decides feasible unless its report places
+the decrease outside the check's range. It is the edge-zero property at the two highest
+term counts, which compile too slowly for continuous integration, and it compares the
+two as tests/property/certificate_agreement.py does for every test of this property. Run
 it with::
 
     uv run pytest tests/validation --release-validation -q
@@ -35,10 +34,10 @@ from tests.property.strategies import (
 
 pytestmark = pytest.mark.release_validation
 
-# Batches per term count: the default profile's 50, which with 40 vectors a batch
-# gives SC-001's 2,000 vectors. Hypothesis loads no profile in this folder, so the
-# settings are explicit: reproducible, and with no deadline because the first batch
-# of each term order compiles the certificate (about 5 seconds at 30 terms).
+# Batches per term count: the default profile's 50, which with 40 vectors a batch gives
+# 2,000 vectors. Hypothesis loads no profile in this folder, so the settings are
+# explicit: reproducible, and with no deadline because the first batch of each term
+# order compiles the certificate (about 5 seconds at 30 terms).
 CHECKED = settings(
     max_examples=50,
     derandomize=True,
@@ -103,7 +102,7 @@ def with_every_combination(num_terms: int):
 
 
 class CertificateAtHighTermCountsTest(absltest.TestCase):
-    """P-F1 at 20 and 30 terms: the certificate agrees with the check where it decides."""
+    """At 20 and 30 terms the certificate agrees with the check where it decides."""
 
     def assert_agrees_with_the_check(self, batch: EdgeZeroBatch) -> None:
         """Fail with every vector of the batch where the certificate disagrees.

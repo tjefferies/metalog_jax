@@ -884,9 +884,9 @@ def _check_saved_correlation(correlation: object, dim: int) -> list[list[float]]
 
     ``loads`` runs this before ``jnp.asarray``, so a ragged, short or long
     matrix raises a clear ``ValueError`` and never becomes an array of the
-    wrong shape, and each entry is a real-number field (FR-013). That the
-    matrix is symmetric, with a unit diagonal and positive definite, is
-    checked later by ``_is_valid_correlation``.
+    wrong shape, and each entry is a real-number field. That the matrix is
+    symmetric, with a unit diagonal and positive definite, is checked later by
+    ``_is_valid_correlation``.
 
     Args:
         correlation: The parsed ``correlation`` value of a saved file.
@@ -923,10 +923,10 @@ def _check_saved_scalars(
 ) -> tuple[float, DegreesOfFreedomMethod, bool]:
     """Read a saved ``df``, ``df_method`` and ``projected`` by their kinds.
 
-    ``df`` is a real-number field, so a finite number (FR-013); that it is
-    above 0 is checked by ``from_correlation``. ``df_method`` is a JSON
-    integer and a ``DegreesOfFreedomMethod`` value, and ``projected`` is true
-    or false, never 0 or 1 (FR-012b).
+    ``df`` is a real-number field, so a finite number; that it is above 0 is
+    checked by ``from_correlation``. ``df_method`` is a JSON integer and a
+    ``DegreesOfFreedomMethod`` value, and ``projected`` is true or false,
+    never 0 or 1.
 
     Args:
         df: The parsed ``df`` value of a saved file.
@@ -1017,7 +1017,7 @@ def _cdf_with_error(
     compiled steps, on a tile of the same shape, alone as in a batch. The
     integration runs through ``_forward_only``: its derivatives exist in
     forward mode only, and reverse mode raises JAX's ``ValueError`` for a
-    loop (FR-009), since a reverse pass would keep every stage of it.
+    loop, since a reverse pass would keep every stage of it.
 
     Args:
         model: The Student-t model.

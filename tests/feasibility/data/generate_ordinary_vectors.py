@@ -86,7 +86,7 @@ def draw_vector(rng: np.random.Generator, num_terms: int) -> np.ndarray:
 
 
 def has_edge_zero(engine: Engine, a: np.ndarray) -> bool:
-    """Whether s(0) or s(1) is an edge zero (spec.md, Terms).
+    """Whether s(0) or s(1) is an edge zero.
 
     Args:
         engine: Engine for the term count and order.

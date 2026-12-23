@@ -1,13 +1,12 @@
 """Regression tests of the feasibility certificate at an edge zero.
 
 An edge zero is a coefficient vector whose scale polynomial s is zero at
-probability 0 or 1 (spec.md, Terms). There the certificate's search for the roots
-of M'' can converge on the edge instead of on a real root, and so certify a
-metalog whose quantile function decreases inside (0, 1) (research.md, R1). The
-six-term example of the spec's first user story is the documented counterexample
-and is held here as a fixed case (spec.md, FR-001). The metalogs with no logit
-terms have s zero everywhere, so at both edges, and the certificate must agree
-with the location polynomial's own monotonicity (spec.md, Edge Cases).
+probability 0 or 1. There the certificate's search for the roots of M'' can
+converge on the edge instead of on a real root, and so certify a metalog whose
+quantile function decreases inside (0, 1). ``SIX_TERM_EXAMPLE`` is such a metalog
+and is held here as a fixed case. The metalogs with no logit terms have s zero
+everywhere, so at both edges, and the certificate must agree with the location
+polynomial's own monotonicity.
 
 Each verdict is cross-checked against the independent monotonicity check in
 tests/property/monotonicity.py, which shares no code with the certificate.
@@ -32,9 +31,8 @@ from tests.property.monotonicity import (
     quantiles,
 )
 
-# spec.md, User Story 1, Acceptance Scenario 1, in the Metalog 2.0 term order. Its
-# scale polynomial is zero at probability 0, and its quantile function decreases
-# near the median (research.md, R1).
+# Coefficients in the Metalog 2.0 term order. The scale polynomial is zero at
+# probability 0, and the quantile function decreases near the median.
 SIX_TERM_EXAMPLE = jnp.array(
     [-0.671875, -0.2890625, 0.828125, 0.65625, -0.65625, 2.8125]
 )

@@ -649,17 +649,17 @@ def _mask_log_density(log_density: jax.Array, t: jax.Array) -> jax.Array:
 def _nan_derivative(nan: jax.Array, reads: jax.Array) -> jax.Array:
     """Return 0, with a derivative that is NaN where nan is true.
 
-    FR-008b: a result that reads a NaN value has NaN derivatives in the
-    values it reads and in the marginal coefficients, ahead of every zero
-    outcome. A NaN result alone doesn't give them: it comes from a
-    ``jnp.where`` whose branch is a constant, and the marginal logits are
-    constant at a value off the support, so their derivatives are 0. Adding
-    this function's 0 leaves every value as it is, bit for bit, and its rule,
-    ``_nan_derivative_jvp``, gives the derivative NaN times the tangent of
-    ``reads`` where nan is true and 0 elsewhere. Reverse mode transposes it,
-    so the NaN reaches every value and coefficient that ``reads`` adds up.
-    Forward mode multiplies the NaN by the whole tangent, so there a
-    derivative in a value the result does not read is NaN too.
+    A result that reads a NaN value has NaN derivatives in the values it reads
+    and in the marginal coefficients, even where they would otherwise be 0. A
+    NaN result alone doesn't give them: it comes from a ``jnp.where`` whose
+    branch is a constant, and the marginal logits are constant at a value off
+    the support, so their derivatives are 0. Adding this function's 0 leaves
+    every value as it is, bit for bit, and its rule, ``_nan_derivative_jvp``,
+    gives the derivative NaN times the tangent of ``reads`` where nan is true
+    and 0 elsewhere. Reverse mode transposes it, so the NaN reaches every
+    value and coefficient that ``reads`` adds up. Forward mode multiplies the
+    NaN by the whole tangent, so there a derivative in a value the result does
+    not read is NaN too.
 
     Args:
         nan: Booleans, where the result reads a NaN.
@@ -994,8 +994,8 @@ def _leaf_term(
     Where a copula parameter moves (``_copula_leaves``), the term runs
     through ``_one_pass_jvp``: forward mode gets its derivative, and
     reverse mode raises JAX's ``ValueError`` for a loop instead of giving a
-    derivative the library does not promise (FR-010a). Otherwise it is a
-    plain ``jax.jvp``, which reverse mode can transpose.
+    derivative the library does not promise. Otherwise it is a plain
+    ``jax.jvp``, which reverse mode can transpose.
 
     Args:
         kernel: The kernel, called as kernel(model, t).
@@ -1190,7 +1190,7 @@ def _cdf_from_logits(
     as BOUND, where u rounds to 1. A point with a coordinate at -inf (u = 0) has
     CDF 0, whatever the kernel gives. The result is clipped to [0, 1]. A point
     with a NaN coordinate has CDF NaN, even with another coordinate at -inf,
-    since the result reads every coordinate (FR-040).
+    since the result reads every coordinate.
 
     Args:
         model: The copula model.
@@ -1925,12 +1925,13 @@ def _quantile_range_ends(
 ) -> tuple[jax.Array, jax.Array]:
     """Return each variable's range ends on the copula-scale logit of a scenario.
 
-    The ends are a free variable's quantile at probabilities 0 and 1 (FR-016):
-    its clamp from ``_conditional_clamp``, narrowed to an ``INTERVAL``
-    variable's interval, which is the bracket its quantile is solved in. A
-    ``FREE`` variable's ends are +-logit(1 - ``_UniformClamp.EPS``), the values
-    a Student-t scenario returned before the rule; an ``INTERVAL`` variable's
-    are its interval's logits, capped at +-``_LogitScale.BOUND``.
+    The ends are a free variable's quantile at probabilities 0 and 1: its
+    clamp from ``_conditional_clamp``, narrowed to an ``INTERVAL`` variable's
+    interval, which is the bracket its quantile is solved in. A ``FREE``
+    variable's ends are +-logit(1 - ``_UniformClamp.EPS``), the values a
+    Student-t scenario returned before ``_quantile_range_rule``; an
+    ``INTERVAL`` variable's are its interval's logits, capped at
+    +-``_LogitScale.BOUND``.
 
     Args:
         modes: The (d,) integer modes.
@@ -1960,7 +1961,7 @@ def _quantile_range_ends(
 def _quantile_range_rule(
     p: jax.Array, t: jax.Array, ends: tuple[jax.Array, jax.Array]
 ) -> jax.Array:
-    """Give quantile logits FR-016's values at probabilities outside (0, 1).
+    """Set quantile logits at probabilities outside (0, 1) to a range end or NaN.
 
     Args:
         p: The (T, d) probabilities, any float.
@@ -2089,7 +2090,7 @@ def _load_variable_ids(saved: object) -> jax.Array:
 
     The IDs are whole numbers, at least ``_MIN_DIM`` of them, one per marginal
     (the caller compares the marginals with their count), distinct and from 0
-    to ``_StreamIds.MAX``, the stream range (FR-012b, FR-013).
+    to ``_StreamIds.MAX``, the stream range.
 
     Args:
         saved: The file's ``variable_ids``.
@@ -2140,8 +2141,8 @@ def _load_marginal(index: int, entry: object) -> MetalogBase:
     The model is rebuilt as ``Metalog.loads`` or ``SPTMetalog.loads`` rebuilds
     one, as its type tag says, with every check of that ``loads`` but the
     certificate: the loaders certify the marginals in ``_certify_marginals``,
-    once every other check of the file has passed (FR-012a). A ``ValueError``
-    of the model's fields passes through as it is.
+    once every other check of the file has passed. A ``ValueError`` of the
+    model's fields passes through as it is.
 
     Args:
         index: The marginal's position, for the messages.
@@ -2169,9 +2170,8 @@ def _certify_marginals(marginals: Sequence[MetalogBase]) -> None:
     """Certify each loaded marginal, as ``fit_copula`` certifies a supplied one.
 
     The loaders call this last, after every other check of the file, so the
-    infeasibility error is raised only for a file that passes them all
-    (FR-012a). The first marginal the certificate rejects raises, its
-    position in the message.
+    infeasibility error is raised only for a file that passes them all. The first
+    marginal the certificate rejects raises, its position in the message.
 
     Args:
         marginals: The model's marginals, in column order.
@@ -2271,9 +2271,8 @@ def _load_bounds(where: str, saved: object, infinity: float) -> list[float]:
 
     A scenario's bounds are the one place a saved file may hold ``null`` for a
     number: an open end, or an entry its mode doesn't read, as ``dumps``
-    writes them (FR-013a). Every number is finite, as in every other field: a
-    NaN or infinity token is refused, and so is an integer too large for a
-    float.
+    writes them. Every number is finite, as in every other field: a NaN or
+    infinity token is refused, and so is an integer too large for a float.
 
     Args:
         where: ``"lower"`` or ``"upper"``, for the message.
@@ -4004,7 +4003,7 @@ class ConditionalMetalogCopula:
         """
         free = self.modes != ConditionMode.EQUAL
         # An EQUAL column's value isn't read, so not even its NaN reaches a
-        # derivative (FR-008b)
+        # derivative
         t = jnp.where(free, self.parent._marginal_logits(jnp.where(free, x, 0.0)), 0.0)
         safe = _safe_logits(t)
         log_marginals = sum(
@@ -4045,7 +4044,7 @@ class ConditionalMetalogCopula:
         """
         free = self.modes != ConditionMode.EQUAL
         # An EQUAL column's value isn't read, so not even its NaN reaches a
-        # derivative (FR-008b)
+        # derivative
         t = self.parent._marginal_logits(jnp.where(free, x, 0.0))
         bound = _LogitScale.BOUND.value
         kernel_t = jnp.where(free, _safe_logits(jnp.clip(t, -bound, bound)), 0.0)
@@ -4063,8 +4062,8 @@ class ConditionalMetalogCopula:
         """Each variable's conditional quantile at one tile of probabilities.
 
         The kernel sees p clipped into [0, 1]; ``_quantile_range_rule`` then
-        sets the free columns at probabilities outside (0, 1), so the rule of
-        FR-016 is the same for every family.
+        sets the free columns at probabilities outside (0, 1), so the rule is
+        the same for every family.
 
         Args:
             p: The (T, d) probabilities, any float.
@@ -4480,7 +4479,7 @@ the dependence of its parent model
            every check it makes but the certificate.
         3. The modes must be a list of integers, and each bound list a list
            of finite numbers and nulls, ``null`` being the one value a saved
-           file may hold for a number (FR-013a).
+           file may hold for a number.
         4. The conditions go through the checks ``condition`` runs, with its
            messages: their shapes, the rules every family shares, and the
            family's own rule on the modes.

@@ -4,9 +4,9 @@
 ``d(q)`` is ``pdf(cdf(q))`` inside the support and 0 where ``cdf(q)`` is 0 or 1.
 At a NaN value ``cdf``, ``sf``, ``logsf`` and ``p`` returned NaN, but ``d``
 returned 0.0, for every boundedness type: a NaN cumulative probability isn't
-inside (0, 1), so ``d`` took the branch for a value outside the support. FR-040
-asks for a density that is NaN exactly when a coordinate it reads is NaN, and
-FR-008b for NaN derivatives there.
+inside (0, 1), so ``d`` took the branch for a value outside the support. The
+density must be NaN exactly where the value is NaN, and its derivatives must be
+NaN there.
 """
 
 import functools
@@ -111,12 +111,12 @@ class MetalogDensityAtNaNTest(parameterized.TestCase):
 
     @parameterized.named_parameters(*_CASES)
     def test_density_at_nan_alone_is_nan(self, build):
-        """The density at a NaN value alone is NaN (FR-040); it was 0.0."""
+        """The density at a NaN value alone is NaN; it was 0.0."""
         self.assertTrue(np.isnan(build().d(jnp.nan)))
 
     @parameterized.named_parameters(*_CASES)
     def test_density_in_a_batch_is_nan_exactly_at_nan(self, build):
-        """In a batch, d is NaN at each NaN value and nowhere else (FR-040).
+        """In a batch, d is NaN at each NaN value and nowhere else.
 
         Each other entry has the bits it has when the NaN values are replaced
         by finite ones, so a NaN reaches no other value. Evaluated as it is,
@@ -136,7 +136,7 @@ class MetalogDensityAtNaNTest(parameterized.TestCase):
 
     @parameterized.named_parameters(*_CASES)
     def test_derivatives_of_density_at_nan_are_nan(self, build):
-        """The derivatives of d at NaN are NaN, in both modes (FR-008b)."""
+        """The derivatives of d at NaN are NaN, in both modes."""
         m = build()
 
         def in_coefficients(a):

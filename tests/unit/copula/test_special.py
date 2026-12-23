@@ -1103,7 +1103,7 @@ _T_DERIVATIVE_LOGITS = (0.0, 1e-12, -1e-12, 1e-9, -1e-9, 1e-6, 0.5, -3.0, 30.0)
 # scipy at the quantile the function returns: the two agree to rounding, a few
 # ulps of each log, so 1e-12 leaves room and fails a derivative that is wrong.
 _T_SLOPE_RTOL = 1e-12
-# SC-006's first- and second-order tolerances, |a - f| <= rtol max(|a|, |f|) +
+# The first- and second-order tolerances, |a - f| <= rtol max(|a|, |f|) +
 # atol, against five-point central differences whose step is _T_STEP of the
 # variable's size (at least 1): their truncation error is of order step**4 and
 # their rounding about 1e-16 / step, both far below the tolerance.
@@ -1207,8 +1207,7 @@ class ShapeDerivativeTest(parameterized.TestCase):
 
     There a term of the continued fraction is 0, so its value ends at that
     term, and its derivative ended with it: d t_cdf/ddf was off by a third at
-    df = 2. The derivative of that term isn't 0, nor are the ones after it
-    (FR-010a).
+    df = 2. The derivative of that term isn't 0, nor are the ones after it.
     """
 
     @parameterized.parameters(*_SHAPE_DF)
@@ -1309,7 +1308,7 @@ class StudentTQuantileDerivativeTest(parameterized.TestCase):
         """Reverse mode in df raises JAX's loop error rather than a number.
 
         The derivative in df runs through the incomplete beta function's loops,
-        which JAX can't reverse; a wrong number is what FR-010a forbids.
+        which JAX can't reverse; it must raise, not give a wrong number.
         """
         with self.assertRaisesRegex(
             ValueError, "Reverse-mode differentiation does not work"

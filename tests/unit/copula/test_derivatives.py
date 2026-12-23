@@ -1,18 +1,18 @@
 # Copyright: Travis Jefferies 2026
-"""Regression tests: derivatives through a joint model and a scenario (D3).
+"""Regression tests: derivatives through a joint model and a scenario.
 
 The kernels of a joint model and of a scenario run ``lax.while_loop``s (the
 empirical beta copula's row tiles and the special functions' series and
 inversions), which reverse-mode differentiation can't run through: ``jax.grad``
 of the joint log density, of the empirical beta joint cumulative probability
 and of a scenario's per-variable cumulative probability raised JAX's loop
-error, where FR-009 asks for a derivative that agrees with forward mode.
+error instead of giving a derivative that agrees with forward mode.
 
 Each test runs a fixed model of each family, at dimensions 2 and 4, in both
 term orders and the suite's three dependence cases, with marginals of all four
 boundedness types, one of them a three-quantile entry. The oracles are central
-differences of the functions themselves, with the step and tolerance of SC-006
-(spec research R12), and the other mode, to a relative 1e-10.
+differences of the functions themselves, with the step and tolerance defined
+below, and the other mode, to a relative 1e-10.
 """
 
 import functools
@@ -54,27 +54,28 @@ _BOUNDS = {
     MetalogBoundedness.STRICTLY_UPPER_BOUND: (0.0, 0.0),
     MetalogBoundedness.BOUNDED: (0.0, 1.0),
 }
-# Each point's marginal probabilities, one row per point, inside SC-006's
-# [0.001, 0.999]; column j of a point is read up to the model's dimension. The
-# second point's first value is its marginal's median, at logit 0, where the
-# Student-t quantile's derivative rule has a case of its own.
+# Each point's marginal probabilities, one row per point, inside
+# [0.001, 0.999], where derivatives are compared; column j of a point is read up
+# to the model's dimension. The second point's first value is its marginal's
+# median, at logit 0, where the Student-t quantile's derivative rule has a case
+# of its own.
 _PROBABILITIES = np.array(
     [[0.2, 0.6, 0.35, 0.8], [0.5, 0.3, 0.7, 0.45], [0.85, 0.75, 0.15, 0.6]]
 )
 # The marginal probability of the Student-t scenario's exact value
 _EXACT_PROBABILITY = 0.4
 
-# SC-006 and research R12: central differences with step 1e-6 (in the values,
-# and of the coefficients' size in the coefficients) match a first derivative a
-# when |a - f| <= 1e-5 max(|a|, |f|) + 1e-8. The differences are five-point
-# ones, whose error is of order step**4.
+# A central difference f with step 1e-6 (in the values, and of the coefficients'
+# size in the coefficients) matches a first derivative a when
+# |a - f| <= 1e-5 max(|a|, |f|) + 1e-8. The differences are five-point ones,
+# whose error is of order step**4.
 _STEP = 1e-6
 _RELATIVE = 1e-5
 _ABSOLUTE = 1e-8
-# SC-006's second-order tolerance, against differences of the first derivatives
+# The second-order tolerance, against differences of the first derivatives
 _SECOND_RELATIVE = 1e-4
 _SECOND_ABSOLUTE = 1e-6
-# SC-006: forward and reverse mode agree to a relative 1e-10 of the largest entry
+# Forward and reverse mode agree to a relative 1e-10 of the largest entry
 _MODES_AGREE = 1e-10
 # The start of JAX's error for reverse-mode differentiation through a loop
 _REVERSE_THROUGH_A_LOOP = "Reverse-mode differentiation does not work"
@@ -257,7 +258,7 @@ def _coefficient_differences(function, coefficients):
 
 
 def _assert_matches_differences(automatic, differences, what):
-    """Assert |a - f| <= 1e-5 max(|a|, |f|) + 1e-8 everywhere (SC-006)."""
+    """Assert |a - f| <= 1e-5 max(|a|, |f|) + 1e-8 everywhere."""
     automatic, differences = np.asarray(automatic), np.asarray(differences)
     gap = np.abs(automatic - differences)
     bound = _RELATIVE * np.maximum(np.abs(automatic), np.abs(differences)) + _ABSOLUTE
@@ -328,7 +329,7 @@ class JointDerivativeTest(parameterized.TestCase):
     ):
         """The joint log density's derivatives match differences in both modes.
 
-        Reverse mode raised JAX's loop error (FR-008, FR-009).
+        Reverse mode raised JAX's loop error.
         """
         model = _model(family, dim, term_order, rho)
         self._assert_derivatives(
@@ -343,7 +344,7 @@ class JointDerivativeTest(parameterized.TestCase):
     ):
         """The empirical beta joint cdf's derivatives match differences in both modes.
 
-        Reverse mode raised JAX's loop error (FR-008, FR-009).
+        Reverse mode raised JAX's loop error.
         """
         model = _model(family, dim, term_order, rho)
         self._assert_derivatives(model, lambda m, v: m.cdf(v), _points(model), "cdf")
@@ -359,7 +360,7 @@ class JointDerivativeTest(parameterized.TestCase):
         it includes how the condition moves with them. Only the free columns
         are compared: an exact-value column's cdf is a step at its value. In
         the values, reverse mode raised JAX's loop error; in the coefficients,
-        both modes of the empirical beta scenario raised (FR-008, FR-009).
+        both modes of the empirical beta scenario raised.
         """
         model = _model(family, dim, term_order, rho)
         condition = _condition(model)
@@ -384,17 +385,17 @@ class StudentTJointCdfReverseModeTest(parameterized.TestCase):
     Its reverse pass would keep every stage of the integration: XLA plans 15
     GiB of temporaries for one point at dimension 2 and 44 GiB at dimension 4.
     Once the Student-t quantile and cdf had derivative rules, no loop was left
-    to stop JAX from building it, and FR-009 asks for JAX's loop error.
+    to stop JAX from building it, yet it must raise JAX's loop error.
     """
 
     @parameterized.named_parameters(
         *[case for case in _CASES if case[1] is CopulaFamily.STUDENT_T]
     )
     def test_reverse_mode_raises_the_loop_error(self, family, dim, term_order, rho):
-        """Reverse mode of cdf, cdf_with_error and copula_cdf raises (FR-009).
+        """Reverse mode of cdf, cdf_with_error and copula_cdf raises.
 
         In the values and in the marginal coefficients; the derivative is only
-        built, with jax.eval_shape, as FR-009 asks for the error then.
+        built, with jax.eval_shape, as the error must come then.
         """
         model = _model(family, dim, term_order, rho)
         x = _points(model)
@@ -454,7 +455,7 @@ def _copula_parameters(model):
 
 
 class CopulaParameterDerivativeTest(parameterized.TestCase):
-    """Regression test: derivatives in the copula's own parameters (FR-010a).
+    """Regression test: derivatives in the copula's own parameters.
 
     Forward mode gives them, and reverse mode raises JAX's loop error. Reverse
     mode gave a number for the Student-t log densities' derivative in the
@@ -513,7 +514,7 @@ class CopulaParameterDerivativeTest(parameterized.TestCase):
         """A scenario's derivatives in its condition values match differences.
 
         Each finite end of an interval and each exact value, with a step of
-        _STEP over its marginal's density there (FR-010a).
+        _STEP over its marginal's density there.
         """
         model = _model(family, dim, term_order, rho)
         x = _points(model)
@@ -618,7 +619,7 @@ class BatchedScenarioDerivativeTest(parameterized.TestCase):
 
 
 class IntervalSecondDerivativeTest(parameterized.TestCase):
-    """Regression test: second derivatives of an interval scenario (FR-009a).
+    """Regression test: second derivatives of an interval scenario.
 
     The interval masses' log tails had their derivative rule inside a loop over
     the variables. Forward over reverse, JAX before 0.12.0 dropped a rule inside a
@@ -686,9 +687,8 @@ class VmappedModelDerivativeTest(parameterized.TestCase):
     """Regression test: derivatives of an evaluator mapped over models.
 
     ``jax.vmap`` of a derivative worked, but the derivative of a ``jax.vmap``
-    raised a shape error in the coefficients (FR-008c): in two functions with a
-    derivative rule the rule's results had the batch axis and the function's
-    didn't.
+    raised a shape error in the coefficients: in two functions with a derivative
+    rule the rule's results had the batch axis and the function's didn't.
     """
 
     # Every combination but the Student-t joint cdf in reverse mode, which raises
@@ -739,8 +739,7 @@ class ConditionBatchDerivativeTest(parameterized.TestCase):
     Inside a transform a batch of conditions is checked where each one runs, so
     a derivative through it is a derivative of a function checkify has
     transformed. JAX gave the check after the marginals' cdf a wrong error
-    value there, and every such derivative raised a TypeError or a ValueError
-    (FR-008).
+    value there, and every such derivative raised a TypeError or a ValueError.
     """
 
     _VALUES = jnp.array([0.2, -0.4])
@@ -835,8 +834,7 @@ class SecondDerivativeInALoopTest(parameterized.TestCase):
     More points than a tile run through a loop over the tiles, and a caller's
     lax.map is a loop too. Forward over reverse, JAX before 0.12.0 dropped the
     derivative rules called there and differentiated the functions themselves, so
-    jax.hessian of a joint log density was 0 at 257 points and right at 256
-    (FR-009a).
+    jax.hessian of a joint log density was 0 at 257 points and right at 256.
     """
 
     def _assert_second_derivatives_are_right(self, function, coefficients):
@@ -935,7 +933,7 @@ class SecondDerivativeInALoopTest(parameterized.TestCase):
 
 
 def _modes_of(model, name):
-    """The modes FR-009 supports: forward only for the Student-t joint cdf."""
+    """The modes the function supports: forward only for the Student-t joint cdf."""
     if name == "cdf" and model.family is CopulaFamily.STUDENT_T:
         return ("forward",)
     return ("forward", "reverse")
@@ -956,7 +954,7 @@ def _point_derivatives(function, model, point, mode):
 
 
 class EdgeDerivativeTest(parameterized.TestCase):
-    """Regression test: FR-008b's outcomes at a joint model's edge points.
+    """Regression test: derivatives at a joint model's edge points are 0 or NaN.
 
     The empirical beta joint cdf's reverse mode gave 0, not NaN, in a value
     beside a NaN one, and in its marginal's coefficients; a scenario's cdf

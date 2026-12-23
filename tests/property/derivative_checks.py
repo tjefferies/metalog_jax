@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""Comparisons and oracles for the derivative tests, and a metalog's own (FR-008).
+"""Comparisons and oracles for the derivative tests, and a metalog's own.
 
 The generic tools come first: the tolerances, the comparisons and the central
 differences. A single metalog's functions, strategies and pinned examples follow.
@@ -45,37 +45,35 @@ from tests.property import strategies
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _Tolerance:
-    """SC-006's match: |a - f| <= relative * max(|a|, |f|) + absolute."""
+    """When two derivatives match: |a - f| <= relative * max(|a|, |f|) + absolute."""
 
     relative: float
     absolute: float
 
 
-# SC-006: first derivatives against central differences of the function
+# First derivatives against central differences of the function
 _FIRST_ORDER = _Tolerance(relative=1e-5, absolute=1e-8)
-# SC-006: second derivatives against central differences of first derivatives
+# Second derivatives against central differences of first derivatives
 _SECOND_ORDER = _Tolerance(relative=1e-4, absolute=1e-6)
-# SC-006: forward and reverse mode agree to a relative 1e-10, taken relative to
-# the largest entry of the derivative, since an entry that is 0 in exact
-# arithmetic is a rounding error of a different size in each mode
+# Forward and reverse mode agree to a relative 1e-10, taken relative to the largest
+# entry of the derivative, since an entry that is 0 in exact arithmetic is a rounding
+# error of a different size in each mode
 _MODES_AGREE = 1e-10
-# SC-006: d cdf/dx of a metalog equals its density to a relative 1e-9
+# d cdf/dx of a metalog equals its density to a relative 1e-9
 _DENSITY_IDENTITY = _Tolerance(relative=1e-9, absolute=0.0)
-# Research R12: the central-difference steps at first and at second order. Each
-# family takes them relative to its model's own scales (_Steps), so that they
-# suit a model in any units: an absolute step of 1e-6 is a large one for a
-# metalog whose spread is 0.01.
+# The central-difference steps at first and at second order. Each family takes them
+# relative to its model's own scales (_Steps), so that they suit a model in any units:
+# an absolute step of 1e-6 is a large one for a metalog whose spread is 0.01.
 _FIRST_ORDER_STEP = 1e-6
 _SECOND_ORDER_STEP = 1e-5
-# What _extrapolated divides research R12's step by: the step, its half and its
-# quarter
+# What _extrapolated divides the step of a derivative's order by: the step, its half and
+# its quarter
 _HALVINGS = (1, 2, 4)
-# A comparison is made only where the oracle's estimated error is at most this
-# fraction of SC-006's tolerance (_resolved). In a scan of three-quantile
-# metalogs towards the feasible boundary, the estimate of a second derivative's
-# was within 10% of the actual error wherever that exceeded 1e-3 of the
-# tolerance, up to 2e4 times it. At first order the estimate is an upper bound
-# (_first_order_oracle).
+# A comparison is made only where the oracle's estimated error is at most this fraction
+# of the tolerance (_resolved). In a scan of three-quantile metalogs towards the
+# feasible boundary, the estimate of a second derivative's was within 10% of the actual
+# error wherever that exceeded 1e-3 of the tolerance, up to 2e4 times it. At first order
+# the estimate is an upper bound (_first_order_oracle).
 _RESOLVED = 0.1
 
 
@@ -101,7 +99,7 @@ class _Mode(enum.Enum):
 
 
 def _assert_matches(automatic, expected, tolerance, what):
-    """Assert SC-006's match everywhere; a NaN on either side fails.
+    """Assert a match within the tolerance everywhere; a NaN on either side fails.
 
     Args:
         automatic: The automatic derivative.
@@ -150,9 +148,9 @@ def _jacobian(function, point, mode):
     return jacobian(function)(point)
 
 
-# Errors FR-010a accepts in place of a derivative: JAX raises a TypeError or a
-# ValueError for a derivative it can't build, and a rule may refuse one with
-# NotImplementedError
+# Errors accepted in place of a derivative in a bound, a copula parameter or a
+# condition: JAX raises a TypeError or a ValueError for a derivative it can't build, and
+# a rule may refuse one with NotImplementedError
 _REFUSALS = (TypeError, ValueError, NotImplementedError)
 
 
@@ -167,8 +165,8 @@ def _jacobian_or_refusal(function, point, mode):
 def _central_difference(function, point, shift, step):
     """The five-point central difference of function at point along shift.
 
-    Its error is of order step**4, where the three-point difference's is of
-    order step**2, which in a metalog's tails exceeds SC-006's tolerance.
+    Its error is of order step**4, where the three-point difference's is of order
+    step**2, which in a metalog's tails exceeds the tolerance.
 
     Args:
         function: The function to difference.
@@ -187,9 +185,9 @@ def _central_difference(function, point, shift, step):
 def _representable(point, step):
     """The step nearest to step that point + step represents exactly.
 
-    A value close to a bound, such as 3 + 1.5e-5 next to 3, needs a step far
-    below the bound's own rounding, which would otherwise change the step by
-    more than SC-006's tolerance.
+    A value close to a bound, such as 3 + 1.5e-5 next to 3, needs a step far below the
+    bound's own rounding, which would otherwise change the step by more than the
+    tolerance.
     """
     return (point + step) - point
 
@@ -227,13 +225,12 @@ def _extrapolated(differences, function, point, step):
     by about the first one's error. The moves reach twice the step, as the
     five-point difference's do.
 
-    Next to the feasible boundary a metalog's density peaks sharply, and there
-    the five-point difference of a second derivative at research R12's step
-    can miss by more than SC-006's tolerance: by 1.07 times it on a nightly
-    example whose density is 48.8 at its peak and 0.7 to 9 elsewhere, whose
-    automatic derivatives are symmetric to 3e-15 and agree across modes to
-    1.5e-14. Extrapolated from the same step, it misses by 1e-3 of the
-    tolerance. Closer still, no difference at R12's step resolves the
+    Next to the feasible boundary a metalog's density peaks sharply, and there the
+    five-point difference of a second derivative at the second-order step can miss by
+    more than the tolerance: by 1.07 times it on a nightly example whose density is 48.8
+    at its peak and 0.7 to 9 elsewhere, whose automatic derivatives are symmetric to
+    3e-15 and agree across modes to 1.5e-14. Extrapolated from the same step, it misses
+    by 1e-3 of the tolerance. Closer still, no difference at that step resolves the
     derivative, and the estimate says so (_resolved).
 
     Args:
@@ -264,21 +261,19 @@ def _first_order_oracle(differences, function, point, step):
     where the terms shrink as they should, the estimate exceeds the
     extrapolation's error.
 
-    At first order the extrapolation is needed where a large location a1 makes
-    the coefficients' step coarse against the shape coefficients: there the
-    five-point difference at research R12's step missed SC-006's tolerance by
-    up to 1.41 times it (_LARGE_LOCATION). A smaller step isn't the remedy:
-    the step is as small as the quantile function's rounding allows
-    (_metalog_steps), and 1e-6 of the shape coefficients' size instead let
-    rounding miss by up to half the tolerance in nightly examples. Nor is
-    _extrapolated's error estimate, which reads the difference at step / 4:
-    at first order, where SC-006's absolute tolerance is 1e-8, that
-    difference's rounding alone made the estimate exceed _RESOLVED of the
-    tolerance in 4 of 174 nightly examples whose oracle missed by 0.01 to 0.13
-    of it. Rounding is left out of this estimate, as it is of the five-point
-    difference R12 measured: the extrapolation's rounding is about that of the
-    difference at step / 2, at most 0.13 of the tolerance in the same 174
-    examples, none of which this estimate rejected.
+    At first order the extrapolation is needed where a large location a1 makes the
+    coefficients' step coarse against the shape coefficients: there the five-point
+    difference at the first-order step missed the tolerance by up to 1.41 times it
+    (_LARGE_LOCATION). A smaller step isn't the remedy: the step is as small as the
+    quantile function's rounding allows (_metalog_steps), and 1e-6 of the shape
+    coefficients' size instead let rounding miss by up to half the tolerance in nightly
+    examples. Nor is _extrapolated's error estimate, which reads the difference at
+    step / 4: at first order, where the absolute tolerance is 1e-8, that difference's
+    rounding alone made the estimate exceed _RESOLVED of the tolerance in 4 of 174
+    nightly examples whose oracle missed by 0.01 to 0.13 of it. Rounding is left out of
+    this estimate, as it is of the five-point difference: the extrapolation's rounding
+    is about that of the difference at step / 2, at most 0.13 of the tolerance in the
+    same 174 examples, none of which this estimate rejected.
 
     Args:
         differences: _value_differences or _coefficient_differences.
@@ -333,7 +328,7 @@ def _pointwise(derivative, values):
 
 
 def _assert_edge_outcomes(derivative, nan, what):
-    """Assert FR-008b's outcomes: NaN at a NaN value, and 0 everywhere else.
+    """Assert an edge point's outcomes: NaN at a NaN value, and 0 everywhere else.
 
     Args:
         derivative: A derivative, one row per value.
@@ -348,13 +343,13 @@ def _assert_edge_outcomes(derivative, nan, what):
         )
 
 
-# The library modules whose derivative rules P-D8 removes for a metalog. A rule
-# is a module-level jax.custom_jvp or jax.custom_vjp of one of them; it is
-# replaced by the function it wraps, and every function those modules compile
-# is compiled again, before and after, so that no compiled copy keeps or loses
+# The library modules whose derivative rules are removed to compare a metalog's values
+# with and without them. A rule is a module-level jax.custom_jvp or jax.custom_vjp of
+# one of them; it is replaced by the function it wraps, and every function those modules
+# compile is compiled again, before and after, so that no compiled copy keeps or loses
 # the rule.
 _RULE_MODULES = (base_core, metalog_module)
-# The copula's package: P-D8 for a joint model removes the rules of every
+# The copula's package: the same comparison for a joint model removes the rules of every
 # library module, and asserts that some are the copula's
 _COPULA_PACKAGE = "metalog_jax.copula"
 _RULE_TYPES = (jax.custom_jvp, jax.custom_vjp)
@@ -463,23 +458,22 @@ def _first_derivatives(function, mode, model, values):
 
 
 def _resolved(extrapolated, tolerance, what):
-    """The oracle of an extrapolated pair, where it can decide SC-006's match.
+    """The oracle of an extrapolated pair, where it can decide the match.
 
-    Where the oracle's estimated error exceeds _RESOLVED of the tolerance at
-    any entry, the differences at research R12's step can't decide the
-    comparison, and the example is rejected with hypothesis.reject, after an
-    event that names what can't be resolved. That happens next to the
-    feasible boundary: in a scan of three-quantile metalogs towards it, the
-    five-point difference of a second derivative and its extrapolation both
-    missed by up to 2e4 times the tolerance where the moves the differences
-    make were still feasible. It would happen too at a value so close to a
-    bound that the moves in it cross the bound (_metalog_steps). The estimate
-    doesn't read the automatic derivative.
+    Where the oracle's estimated error exceeds _RESOLVED of the tolerance at any entry,
+    the differences at that order's step can't decide the comparison, and the example is
+    rejected with hypothesis.reject, after an event that names what can't be resolved.
+    That happens next to the feasible boundary: in a scan of three-quantile metalogs
+    towards it, the five-point difference of a second derivative and its extrapolation
+    both missed by up to 2e4 times the tolerance where the moves the differences make
+    were still feasible. It would happen too at a value so close to a bound that the
+    moves in it cross the bound (_metalog_steps). The estimate doesn't read the
+    automatic derivative.
 
     Args:
         extrapolated: The oracle and its estimated error, stacked, from
             _extrapolated or _first_order_oracle.
-        tolerance: SC-006's _Tolerance for the derivative's order.
+        tolerance: The _Tolerance for the derivative's order.
         what: What the oracle is of, for the event.
 
     Returns:
@@ -498,8 +492,8 @@ def _resolved(extrapolated, tolerance, what):
 def _first_differences(function, model, values, steps):
     """Central differences in the shapes _first_derivatives returns.
 
-    Each is _first_order_oracle's extrapolation, and an example where one
-    can't decide SC-006's first-order match is rejected (_resolved).
+    Each is _first_order_oracle's extrapolation, and an example where one can't decide
+    the first-order match is rejected (_resolved).
 
     Args:
         function: The function, called as function(model, values).
@@ -542,13 +536,13 @@ def _eager_first_derivatives(function):
 def _assert_first_derivatives_match(
     name, function, model, values, steps, *, derivatives=None
 ):
-    """Assert P-D2 for one function: both modes, in the values and coefficients.
+    """Assert one function's first derivatives: both modes, in values and coefficients.
 
     Args:
         name: The function's name, for failure messages.
         function: The function, called as function(model, values).
         model: The model whose coefficients are differentiated.
-        values: The values, inside SC-006's region.
+        values: The values, inside the comparison region.
         steps: The first-order _Steps for the model and values.
         derivatives: The first derivatives to check, as _eager_first_derivatives
             returns them; by default, those.
@@ -570,7 +564,7 @@ def _assert_first_derivatives_match(
 
 
 def _assert_resolved_match(automatic, extrapolated, what):
-    """Assert SC-006's second-order match where the oracle resolves the derivative.
+    """Assert the second-order match where the oracle resolves the derivative.
 
     An example where it doesn't is rejected (_resolved).
 
@@ -587,23 +581,21 @@ def _assert_resolved_match(automatic, extrapolated, what):
 def _assert_second_derivatives_match(
     name, function, model, values, steps, *, inner, compiled
 ):
-    """Assert P-D3 for one function, as forward over the inner mode.
+    """Assert one function's second derivatives, as forward over the inner mode.
 
-    The automatic second derivatives are evaluated without jax.jit. The oracle
-    is extrapolated central differences (_extrapolated) of the
-    compiled first derivatives, so a caller checks those first (P-D2):
-    otherwise a derivative wrong at both orders would agree with itself. The
-    differences evaluate them twelve times for the values and twelve times per
-    coefficient twice over, so they are compiled once, as a user compiles
-    first derivatives (P-D12), rather than run one operation at a time. An
-    example whose oracle can't resolve a second derivative is rejected
-    (_assert_resolved_match).
+    The automatic second derivatives are evaluated without jax.jit. The oracle is
+    extrapolated central differences (_extrapolated) of the compiled first derivatives,
+    so a caller checks those first: otherwise a derivative wrong at both orders would
+    agree with itself. The differences evaluate them twelve times for the values and
+    twelve times per coefficient twice over, so they are compiled once, as a user
+    compiles first derivatives, rather than run one operation at a time. An example
+    whose oracle can't resolve a second derivative is rejected (_assert_resolved_match).
 
     Args:
         name: The function's name, for failure messages.
         function: The function, called as function(model, values).
         model: The model whose coefficients are differentiated.
-        values: The values, inside SC-006's region.
+        values: The values, inside the comparison region.
         steps: The second-order _Steps for the model and values.
         inner: The _Mode of the first derivatives.
         compiled: _first_derivatives of function in the inner mode, under
@@ -650,7 +642,8 @@ def _assert_second_derivatives_match(
 
 # --- A single metalog -------------------------------------------------------
 
-# The metalog's functions of FR-008, each called as function(model, values)
+# The metalog's functions whose derivatives are tested, each called as
+# function(model, values)
 _METALOG_FUNCTIONS = {
     "cdf": lambda m, x: m.cdf(x),
     "sf": lambda m, x: m.sf(x),
@@ -658,7 +651,7 @@ _METALOG_FUNCTIONS = {
     "density": lambda m, x: m.d(x),
 }
 
-# The functions FR-008b gives zero outcomes: those constant at an edge point
+# The functions whose derivatives are 0 at an edge point: those constant there
 _CONSTANT_AT_EDGES = ("cdf", "sf")
 # How far outside the support an edge value lies
 _DISTANCES = st.floats(1e-3, 1e3)
@@ -669,7 +662,7 @@ _NUM_TERMS = 7
 # One number of values, so each derivative compiles once per model type
 _NUM_VALUES = 8
 # The values' probabilities are kept in [0.002, 0.998], so their cumulative
-# probabilities stay in SC-006's [0.001, 0.999] after rounding
+# probabilities stay in the comparison region's [0.001, 0.999] after rounding
 _LOWEST_PROBABILITY = 0.002
 _HIGHEST_PROBABILITY = 0.998
 # A move away from a fit shifts each coefficient by up to this fraction of the
@@ -678,10 +671,10 @@ _LARGEST_MOVE = 0.05
 # The central differences move one coefficient at a time by up to twice the
 # second-order step, so a model is drawn only if those moves keep it feasible
 _DIFFERENCE_REACH = 2 * _SECOND_ORDER_STEP
-# SC-006's absolute tolerances suit derivatives of order 1. A metalog of
-# smaller spread, its shape coefficients all below this, has derivatives of
-# order 1 / spread squared and beyond, where the central differences' own
-# error at an entry that is 0 exceeds them, so it isn't drawn.
+# The absolute tolerances suit derivatives of order 1. A metalog of smaller spread, its
+# shape coefficients all below this, has derivatives of order 1 / spread squared and
+# beyond, where the central differences' own error at an entry that is 0 exceeds them,
+# so it isn't drawn.
 _SMALLEST_SPREAD = 0.1
 
 
@@ -747,8 +740,8 @@ def _differences_stay_feasible(m):
 def _moved_metalogs(draw):
     """A metalog from _metalogs(), or one moved away from it to a feasible vector.
 
-    FR-008a promises the derivatives at every feasible coefficient vector, not
-    only at fits, so that an optimiser can move the coefficients.
+    The library promises the derivatives at every feasible coefficient vector, not only
+    at fits, so that an optimiser can move the coefficients.
     """
     m = draw(_metalogs())
     if draw(st.booleans()):
@@ -759,11 +752,10 @@ def _moved_metalogs(draw):
     return m
 
 
-# A three-quantile metalog next to the feasible boundary, drawn by the nightly
-# profile: its density is 48.8 at a probability of 0.09 and 0.7 to 9 at the
-# values below. The five-point difference of its density's second derivative in
-# the coefficients missed SC-006's tolerance there, where the extrapolated one
-# meets it (_extrapolated).
+# A three-quantile metalog next to the feasible boundary, drawn by the nightly profile:
+# its density is 48.8 at a probability of 0.09 and 0.7 to 9 at the values below. The
+# five-point difference of its density's second derivative in the coefficients missed
+# the tolerance there, where the extrapolated one meets it (_extrapolated).
 _NEAR_THE_BOUNDARY = SPTMetalog(
     metalog_params=SPTMetalogParameters(
         boundedness=MetalogBoundedness.UNBOUNDED,
@@ -777,11 +769,11 @@ _NEAR_THE_BOUNDARY_Y = jnp.asarray([0.1, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0
 # The probabilities at which the nightly profile drew the next two metalogs, and
 # the ci profile _SPREAD_ON_THE_LOGIT_SCALE
 _NIGHTLY_Y = jnp.asarray([0.001, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875])
-# A three-quantile metalog drawn by the nightly profile whose first value lies
-# 4.1e-14 above its lower bound of 1, where the density is 9.1e9: research R12's
-# first-order step in that value, 1e-6 / density, is 1.1e-16, below half the
-# spacing of the floats there, 2.2e-16, so it rounded to 0 and the difference
-# was NaN. _metalog_steps takes 4 spacings there.
+# A three-quantile metalog drawn by the nightly profile whose first value lies 4.1e-14
+# above its lower bound of 1, where the density is 9.1e9: the first-order step in that
+# value, 1e-6 / density, is 1.1e-16, below half the spacing of the floats there,
+# 2.2e-16, so it rounded to 0 and the difference was NaN. _metalog_steps takes 4
+# spacings there.
 _NEXT_TO_A_BOUND = SPTMetalog(
     metalog_params=SPTMetalogParameters(
         boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
@@ -791,12 +783,11 @@ _NEXT_TO_A_BOUND = SPTMetalog(
     ),
     a=jnp.asarray([2.21672471, 3.757867, -3.13239469]),
 )
-# A three-quantile metalog drawn by the nightly profile whose location a1 is 276
-# times its largest shape coefficient. The coefficients' step, 1e-6 of a1, is
-# coarse against the shape coefficients, and close to the feasible boundary the
-# five-point difference of cdf, sf and the density in the coefficients missed
-# SC-006's tolerance by up to 1.41 times it. Extrapolated from the same step, it
-# misses by 8.3e-3 of it.
+# A three-quantile metalog drawn by the nightly profile whose location a1 is 276 times
+# its largest shape coefficient. The coefficients' step, 1e-6 of a1, is coarse against
+# the shape coefficients, and close to the feasible boundary the five-point difference
+# of cdf, sf and the density in the coefficients missed the tolerance by up to 1.41
+# times it. Extrapolated from the same step, it misses by 8.3e-3 of it.
 _LARGE_LOCATION = SPTMetalog(
     metalog_params=SPTMetalogParameters(
         boundedness=MetalogBoundedness.UNBOUNDED,
@@ -806,11 +797,10 @@ _LARGE_LOCATION = SPTMetalog(
     ),
     a=jnp.asarray([49.09972614, 0.10881109, 0.17777239]),
 )
-# A three-quantile metalog drawn by the nightly profile whose last value lies
-# 8.7e-10 below its upper bound of 8. Research R12's first-order step in that
-# bound, 1e-6 of the distance, is 8.7e-16, below half the spacing of the floats
-# at the bound, 1.8e-15, so it rounded to 0 and P-D13's difference was NaN.
-# _bound_steps takes two spacings there.
+# A three-quantile metalog drawn by the nightly profile whose last value lies 8.7e-10
+# below its upper bound of 8. The first-order step in that bound, 1e-6 of the distance,
+# is 8.7e-16, below half the spacing of the floats at the bound, 1.8e-15, so it rounded
+# to 0 and the difference in the bound was NaN. _bound_steps takes two spacings there.
 _NEXT_TO_THE_UPPER_BOUND = SPTMetalog(
     metalog_params=SPTMetalogParameters(
         boundedness=MetalogBoundedness.STRICTLY_UPPER_BOUND,
@@ -823,11 +813,11 @@ _NEXT_TO_THE_UPPER_BOUND = SPTMetalog(
 _NEXT_TO_THE_UPPER_BOUND_Y = jnp.asarray(
     [0.001, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.947]
 )
-# A three-quantile metalog drawn by the nightly profile whose quantile at 0.933
-# is its upper bound of 1: the value's distance to the bound is below half the
-# spacing of the floats there, so it rounds onto the bound, outside SC-006's
-# region. There logsf's derivative in the value is FR-008b's 0 and its
-# difference NaN. _interior_values rejects it.
+# A three-quantile metalog drawn by the nightly profile whose quantile at 0.933 is its
+# upper bound of 1: the value's distance to the bound is below half the spacing of the
+# floats there, so it rounds onto the bound, outside the comparison region. There
+# logsf's derivative in the value is an edge point's 0 and its difference NaN.
+# _interior_values rejects it.
 _ON_THE_UPPER_BOUND = SPTMetalog(
     metalog_params=SPTMetalogParameters(
         boundedness=MetalogBoundedness.STRICTLY_UPPER_BOUND,
@@ -842,10 +832,10 @@ _ON_THE_UPPER_BOUND_Y = jnp.asarray(
 )
 
 
-# A seven-term BOUNDED metalog drawn by the ci profile whose spread, 36.5, is on
-# the logit scale. Moving its location a1 by the spread put every value of the
-# second model of P-D12's batch on its upper bound, where the density's
-# derivatives are NaN or 1e27; _another_of_its_kind keeps them inside.
+# A seven-term BOUNDED metalog drawn by the ci profile whose spread, 36.5, is on the
+# logit scale. Moving its location a1 by the spread put every value of the second model
+# of a batch of models on its upper bound, where the density's derivatives are NaN or
+# 1e27; _another_of_its_kind keeps them inside.
 _SPREAD_ON_THE_LOGIT_SCALE = Metalog(
     metalog_params=MetalogParameters(
         boundedness=MetalogBoundedness.BOUNDED,
@@ -872,11 +862,10 @@ _SPREAD_ON_THE_LOGIT_SCALE = Metalog(
 def _interior_values(m, y):
     """Values strictly inside the support, at probabilities y squeezed inward.
 
-    A quantile whose distance to a bound is below half the spacing of the
-    floats there rounds onto the bound, outside SC-006's region
-    (_ON_THE_UPPER_BOUND), so an example with a value that isn't strictly
-    inside the support is rejected with hypothesis.assume, after an event that
-    says so.
+    A quantile whose distance to a bound is below half the spacing of the floats there
+    rounds onto the bound, outside the comparison region (_ON_THE_UPPER_BOUND), so an
+    example with a value that isn't strictly inside the support is rejected with
+    hypothesis.assume, after an event that says so.
     """
     x = m.ppf(jnp.clip(y, _LOWEST_PROBABILITY, _HIGHEST_PROBABILITY))
     inside = jnp.ones_like(x, dtype=bool)
@@ -922,7 +911,7 @@ def _metalog_steps(m, x, size):
 
 
 def _edge_values(m, distance):
-    """FR-008b's edge values for m: infinite, NaN, and on and beyond each bound.
+    """The edge values for m: infinite, NaN, and on and beyond each bound.
 
     An unbounded metalog has no bound, so only infinite values and NaN.
     """
@@ -966,20 +955,19 @@ _COMPILED_FIRST_DERIVATIVES_OF_A_BATCH = {
     for name, function in _METALOG_FUNCTIONS.items()
     for mode in _Mode
 }
-# The functions whose compiled derivative for one value, or one model, has the
-# same bits alone as in a batch (FR-008c, FR-045): those that read only the
-# cdf's logit, whose derivative rule is written to round the same way in both.
-# The density also runs pdf's own arithmetic, which JAX differentiates and XLA
-# compiles differently for one value and for a batch. Its derivative alone
-# differs from its row of a batch in the last digits (2e-12 of its size at
-# most, measured), as the derivative of pdf itself does with no cdf in it, and
-# as it did before the derivative rule. So the density is compared at SC-006's
-# first-order tolerance, the outcome research R17 gives for this case.
+# The functions whose compiled derivative for one value, or one model, has the same bits
+# alone as in a batch: those that read only the cdf's logit, whose derivative rule is
+# written to round the same way in both. The density also runs pdf's own arithmetic,
+# which JAX differentiates and XLA compiles differently for one value and for a batch.
+# Its derivative alone differs from its row of a batch in the last digits (2e-12 of its
+# size at most, measured), as the derivative of pdf itself does with no cdf in it, and
+# as it did before the derivative rule. So the density is compared at the first-order
+# tolerance.
 _IDENTICAL_IN_A_BATCH = ("cdf", "sf", "logsf")
 
 
 def _assert_same_in_a_batch(name, alone, batch, i, what):
-    """Assert first derivatives alone are row i of a batch's (FR-008c, FR-045).
+    """Assert first derivatives alone are row i of a batch's.
 
     Args:
         name: The function's name; see _IDENTICAL_IN_A_BATCH.
@@ -1066,14 +1054,14 @@ def _bound_steps(m, x, field, size):
     scale of that distance, as log(x - lower) does, and the distances of the
     values can differ by many orders of magnitude.
 
-    A step is at least _HALVINGS[1] spacings of the floats at the bound: for a
-    value next to the bound, size times the distance can be below half a
-    spacing, which _representable would round to 0 (_NEXT_TO_THE_UPPER_BOUND).
-    P-D13 differences at the step and at its half (_first_order_oracle), so
-    this is enough for every move to change the bound; there it is 3.6e-15
-    against the value's distance of 8.7e-10. For a value within a few spacings
-    of the bound, the step isn't small against the distance, or its moves
-    cross the bound, and the oracle's error estimate says so (_resolved).
+    A step is at least _HALVINGS[1] spacings of the floats at the bound: for a value
+    next to the bound, size times the distance can be below half a spacing, which
+    _representable would round to 0 (_NEXT_TO_THE_UPPER_BOUND). The oracle differences
+    at the step and at its half (_first_order_oracle), so this is enough for every move
+    to change the bound; there it is 3.6e-15 against the value's distance of 8.7e-10.
+    For a value within a few spacings of the bound, the step isn't small against the
+    distance, or its moves cross the bound, and the oracle's error estimate says so
+    (_resolved).
 
     Returns:
         jax.Array: One step per value.
@@ -1105,8 +1093,8 @@ def _probabilities():
     return strategies.probabilities(_NUM_VALUES)
 
 
-# The draws whose derivatives P-D8 compares: the first few of the HDR
-# generator's default stream, so they are the same on every call
+# The draws whose derivatives are compared with and without the rule: the first few of
+# the HDR generator's default stream, so they are the same on every call
 _DRAWS = MetalogRandomVariableParameters(
     prng_params=HDRPRNGParameters(), size=_NUM_VALUES
 )

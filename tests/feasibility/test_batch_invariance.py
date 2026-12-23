@@ -1,11 +1,11 @@
 # Copyright: Travis Jefferies 2026
-"""The certificate gives a vector the same report alone and in any batch (FR-045).
+"""The certificate gives a vector the same report alone and in any batch.
 
 ``fit``, ``fit_spt_metalog``, the loaders and ``fit_copula`` certify one vector at a
 time, while ``fit_grid`` and the Feasible solver certify a batch under
 ``jax.vmap``. The certificate's sign tests read values within a few ulps of their
 zero band, so a report that changed in its last bits with the batch could flip a
-verdict: ``fit_grid`` could then mark a fit feasible that ``fit`` refuses (P-F7).
+verdict: ``fit_grid`` could then mark a fit feasible that ``fit`` refuses.
 
 Every field of the report (verdict, tail verdicts, roots, slopes, modes) must be
 bit-identical for a vector certified alone, alone under an outer ``jax.jit``, and

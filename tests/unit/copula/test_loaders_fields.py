@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""A saved joint model or scenario must pass the checks a fit makes (FR-012b).
+"""A saved joint model or scenario must pass the checks a fit makes.
 
 A loaded joint model must satisfy every check that fitting guarantees, and a
 loaded scenario every check that ``condition`` enforces. Each case breaks
@@ -8,18 +8,16 @@ one of those rules in a valid file of the family it applies to
 empirical beta model's row count, ranks and row stream ID, the Student-t
 model's correlation, degrees of freedom, their method and the projected flag,
 and a scenario's modes and bounds. Each raises the invalid-file error, a
-``ValueError`` that isn't the infeasibility error (data-model.md: Joint
-model.variable_ids; Empirical beta.num_rows, ranks, row_stream_id; Student-t
-.correlation, df, df_method, projected; Scenario.modes, lower, upper).
+``ValueError`` that isn't the infeasibility error.
 
 These rules were already checked on load when the tests were written, so the
 tests pass before the loaders' stricter validation and guard the rules as the
 checks move ahead of the certificate. Two rules were added later: a row stream
 ID, and then a variable ID, above 2**31 - 1, the largest ID a stream's draws
-are documented for, which a load accepted until then (FR-013, a value out of
-range). Each case is also loaded with a marginal the certificate rejects: the file is still the invalid-file error,
-since the infeasibility error is raised only for a file that passes every
-other check (FR-012a).
+are documented for, which a load accepted until then. Each case is also loaded
+with a marginal the certificate rejects: the file is still the invalid-file
+error, since the infeasibility error is raised only for a file that passes every
+other check.
 """
 
 from absl.testing import absltest, parameterized
@@ -261,7 +259,7 @@ class JointModelFieldsTest(parameterized.TestCase):
         """With a marginal the certificate rejects too, the file is still invalid.
 
         The infeasibility error is raised only for a file that passes every
-        other check (FR-012a), whichever check the edit breaks.
+        other check, whichever check the edit breaks.
         """
         text = _joint_edited_text(family, kind, _with_infeasible_marginal(edit))
         saved_metalogs.assert_invalid_file_error(

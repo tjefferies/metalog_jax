@@ -1,25 +1,22 @@
 # Copyright: Travis Jefferies 2026
 """Property-based tests of the metalog copulas: agreement with SciPy references.
 
-Both copulas are compared, on generated data with and without ties, with
-references written with SciPy apart from the library (constitution III):
+Both copulas are compared, on generated data with and without ties, with references
+written with SciPy apart from the library:
 
-- P-R1: the empirical beta ``copula_logpdf`` and ``copula_cdf`` are the mean
-  over the rows of products of beta densities and cdfs at the data's average
-  ranks (Segers, Sibuya & Tsukahara 2017, eqs. (2.2) and (2.4)), as
-  ``tests/unit/copula/reference.py`` writes them, with the ranks from
-  ``scipy.stats.rankdata``;
-- P-R2: the Student-t ``copula_logpdf`` and ``copula_cdf`` are
-  ``scipy.stats.multivariate_t`` at the t quantiles of the uniforms (Demarta &
-  McNeil 2005), and the fitted correlation is sin(pi tau_b / 2) of
-  ``scipy.stats.kendalltau`` before any repair.
+- the empirical beta ``copula_logpdf`` and ``copula_cdf`` are the mean over the rows of
+  products of beta densities and cdfs at the data's average ranks (Segers, Sibuya &
+  Tsukahara 2017, eqs. (2.2) and (2.4)), as ``tests/unit/copula/reference.py`` writes
+  them, with the ranks from ``scipy.stats.rankdata``;
+- the Student-t ``copula_logpdf`` and ``copula_cdf`` are ``scipy.stats.multivariate_t``
+  at the t quantiles of the uniforms (Demarta & McNeil 2005), and the fitted correlation
+  is sin(pi tau_b / 2) of ``scipy.stats.kendalltau`` before any repair.
 
-Coverage (FR-047a): each property draws its family, both term orders, the three
-dependence cases, dimensions 2 and 4 and marginals of all four boundedness types
-from ``strategies.copula_mix_datasets()``, with tied data from
-``strategies.tied_copula_datasets()`` in about half the examples. Each marginal
-is fitted by Feasible (copula_helpers.py describes the fits and shared
-settings).
+Coverage: each property draws its family, both term orders, the three dependence cases,
+dimensions 2 and 4 and marginals of all four boundedness types from
+``strategies.copula_mix_datasets()``, with tied data from
+``strategies.tied_copula_datasets()`` in about half the examples. Each marginal is
+fitted by Feasible (copula_helpers.py describes the fits and shared settings).
 """
 
 import jax.numpy as jnp
@@ -40,20 +37,19 @@ from tests.property.copula_helpers import (
 )
 from tests.unit.copula import reference
 
-# The contract's tolerances against the references (research R12): 1e-8 on a
-# copula log density (1.5e-13 measured), 1e-10 on the empirical beta copula cdf
-# (1.4e-14 measured), and 1e-12 on the correlation, which only the sine's
-# rounding separates from sin(pi tau_b / 2) when both count the same pairs.
+# The tolerances against the references: 1e-8 on a copula log density (1.5e-13
+# measured), 1e-10 on the empirical beta copula cdf (1.4e-14 measured), and 1e-12 on the
+# correlation, which only the sine's rounding separates from sin(pi tau_b / 2) when both
+# count the same pairs.
 _LOGPDF_ATOL = 1e-8
 _EMPIRICAL_BETA_CDF_ATOL = 1e-10
 _CORRELATION_ATOL = 1e-12
 
-# The Student-t copula cdf is a numerical integral whose contract is an
-# absolute 1e-4 for 2 <= d <= 20 (research R12; 8e-5 measured against SciPy,
-# close to the contract). The comparison uses that contract tolerance and no
-# other: a failure here means the integral misses its contract, not that the
-# test is too strict. SciPy's own randomized integral, at the points and seed
-# below, varied by about 3e-6 between seeds, far inside it.
+# The Student-t copula cdf is a numerical integral, documented to an absolute 1e-4 for
+# 2 <= d <= 20 (8e-5 measured against SciPy, close to that). The comparison uses that
+# tolerance and no other: a failure here means the integral misses its documented
+# accuracy, not that the test is too strict. SciPy's own randomized integral, at the
+# points and seed below, varied by about 3e-6 between seeds, far inside it.
 _STUDENT_T_CDF_ATOL = 1e-4
 _SCIPY_CDF_MAXPTS = 100_000
 _SCIPY_CDF_SEED = 0
@@ -129,12 +125,12 @@ def _student_t_cdf(u, correlation, df):
 
 
 class EmpiricalBetaReferenceTest(parameterized.TestCase):
-    """P-R1: the empirical beta copula against the beta mixture."""
+    """The empirical beta copula against the beta mixture."""
 
     @FEW
     @given(dataset=_DATASETS)
     def test_empirical_beta_matches_the_beta_mixture(self, dataset):
-        """P-R1: copula_logpdf and copula_cdf at the data's average ranks."""
+        """copula_logpdf and copula_cdf at the data's average ranks."""
         _note_ties(dataset)
         model = _fit(dataset, CopulaFamily.EMPIRICAL_BETA)
         ranks = stats.rankdata(dataset.data, method="average", axis=0)
@@ -154,12 +150,12 @@ class EmpiricalBetaReferenceTest(parameterized.TestCase):
 
 
 class StudentTReferenceTest(parameterized.TestCase):
-    """P-R2: the Student-t copula against SciPy's multivariate t."""
+    """The Student-t copula against SciPy's multivariate t."""
 
     @FEW
     @given(dataset=_DATASETS)
     def test_student_t_matches_scipy_multivariate_t(self, dataset):
-        """P-R2: correlation sin(pi tau_b / 2); copula_logpdf and copula_cdf.
+        """Correlation sin(pi tau_b / 2); copula_logpdf and copula_cdf.
 
         The density and the cdf are compared at the fitted correlation and
         degrees of freedom. The correlation is compared with Kendall's tau-b

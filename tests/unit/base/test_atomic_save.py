@@ -1,15 +1,14 @@
 # Copyright: Travis Jefferies 2026
-"""Regression test: a failed save leaves the existing file alone (defect D6).
+"""Regression test: a failed save leaves the existing file alone.
 
 ``MetalogBase.save`` opened the file for writing before it serialized the
-model, so a save that failed had already emptied whatever was at the path
-(spec.md, Background, D6). A save that fails must now leave that file
-byte-for-byte unchanged and leave no temporary file beside it (FR-014,
-SC-005). An unfitted metalog, one without coefficients, is a model that
-cannot be written: its save raises ``NotFittedError``, the library's error
-for a model that hasn't been fitted. Its ``dumps`` raises the same error, so
-no text the library writes is one its loaders refuse (SC-004): a text without
-coefficients, ``"a": []``, is the invalid-file error on load.
+model, so a save that failed had already emptied whatever was at the path. A
+save that fails must now leave that file byte-for-byte unchanged and leave no
+temporary file beside it. An unfitted metalog, one without coefficients, is a
+model that cannot be written: its save raises ``NotFittedError``, the
+library's error for a model that hasn't been fitted. Its ``dumps`` raises the
+same error, so no text the library writes is one its loaders refuse: a text
+without coefficients, ``"a": []``, is the invalid-file error on load.
 """
 
 import os

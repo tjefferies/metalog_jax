@@ -1,26 +1,24 @@
 # Copyright: Travis Jefferies 2026
-"""Property-based tests: derivatives of the functions FR-008 covers (P-D rows).
+"""Property-based tests: derivatives of a metalog, a joint model and a scenario.
 
-Each property differentiates a function in the values it is evaluated at and in
-the coefficients of the model, and checks the result against an oracle that
-doesn't use the derivative: the density (FR-007), or central differences of the
-function itself, or of its first derivatives at second order (SC-006; spec
-research R12). For the Student-t joint cdf, a numerical integration, it is the
-exact formula of tests/property/student_t_cdf_reference.py instead. The
-differences are five-point ones, and those in the values and the coefficients
-are extrapolated from research R12's step and its half, accurate enough that the
-comparison tests the derivative and not the difference; where their estimated
-error says they can't decide a comparison, the example is rejected. A
-first-order comparison is made in both modes, forward and reverse, and the two
-modes must also agree with each other.
+Each property differentiates a function in the values it is evaluated at and in the
+coefficients of the model, and checks the result against an oracle that doesn't use the
+derivative: the density, or central differences of the function itself, or of its first
+derivatives at second order. For the Student-t joint cdf, a numerical integration, it is
+the exact formula of tests/property/student_t_cdf_reference.py instead. The differences
+are five-point ones, and those in the values and the coefficients are extrapolated from
+the step of the derivative's order and its half, accurate enough that the comparison
+tests the derivative and not the difference; where their estimated error says they can't
+decide a comparison, the example is rejected. A first-order comparison is made in both
+modes, forward and reverse, and the two modes must also agree with each other.
 
 The tolerances, the comparisons, the central differences and a metalog's own
 strategies are in tests/property/derivative_checks.py, and a joint model's and a
 scenario's in tests/property/joint_derivative_checks.py.
 
-Comparisons are made where SC-006 makes them: at feasible coefficient vectors,
-fitted or moved away from a fit (FR-008a), and at values strictly inside the
-support with a cumulative probability between 0.001 and 0.999.
+Comparisons are made in one region, the comparison region: at feasible coefficient
+vectors, fitted or moved away from a fit, and at values strictly inside the support with
+a cumulative probability between 0.001 and 0.999.
 """
 
 import jax
@@ -112,8 +110,8 @@ from tests.property.joint_derivative_checks import (
     _shape,
 )
 
-# A fixed three-quantile metalog, for the test of P-D8's own tool: its 10th, 50th
-# and 90th percentiles
+# A fixed three-quantile metalog, for the test of the tool that removes the derivative
+# rule: its 10th, 50th and 90th percentiles
 _TRIPLET = (1.0, 1.6, 2.8)
 _TRIPLET_PARAMS = SPTMetalogParameters(
     boundedness=MetalogBoundedness.UNBOUNDED,
@@ -134,7 +132,7 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
 
     @given(m=_metalogs(), y=_probabilities())
     def test_derivative_of_cdf_in_the_value_is_the_density(self, m, y):
-        """P-D1: d cdf/dx is the density, in both modes (FR-007; SC-006)."""
+        """The derivative of cdf in the value is the density, in both modes."""
         x = _interior_values(m, y)
         density = m.d(x)
         for mode in _Mode:
@@ -151,11 +149,11 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
     @example(m=_LARGE_LOCATION, y=_NIGHTLY_Y)
     @example(m=_ON_THE_UPPER_BOUND, y=_ON_THE_UPPER_BOUND_Y)
     def test_first_derivatives_match_differences(self, m, y):
-        """P-D2: first derivatives match central differences; the modes agree.
+        """First derivatives match central differences; the modes agree.
 
-        In the value and in the coefficients, at fits and at coefficients moved
-        away from one (FR-007 to FR-009). The differences are extrapolated, and
-        an example they can't resolve is rejected (_first_differences).
+        In the value and in the coefficients, at fits and at coefficients moved away
+        from one. The differences are extrapolated, and an example they can't resolve is
+        rejected (_first_differences).
         """
         x = _interior_values(m, y)
         steps = _metalog_steps(m, x, _FIRST_ORDER_STEP)
@@ -166,14 +164,13 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
     @given(m=_moved_metalogs(), y=_probabilities())
     @example(m=_NEAR_THE_BOUNDARY, y=_NEAR_THE_BOUNDARY_Y)
     def test_second_derivatives_match_differences(self, m, y):
-        """P-D3: second derivatives, mixed included, match central differences.
+        """Second derivatives, mixed included, match central differences.
 
-        Forward over forward and forward over reverse (FR-009a), evaluated
-        without jax.jit. The oracle differences the first derivatives compiled
-        with jax.jit, so they are checked first (P-D2), as are the ones
-        evaluated without it. An example next to the feasible boundary, where
-        the oracle can't resolve a second derivative at research R12's step,
-        is rejected (_assert_resolved_match).
+        Forward over forward and forward over reverse, evaluated without jax.jit. The
+        oracle differences the first derivatives compiled with jax.jit, so they are
+        checked first, as are the ones evaluated without it. An example next to the
+        feasible boundary, where the oracle can't resolve a second derivative at the
+        second-order step, is rejected (_assert_resolved_match).
         """
         x = _interior_values(m, y)
         first = _metalog_steps(m, x, _FIRST_ORDER_STEP)
@@ -193,14 +190,13 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
     @given(m=_moved_metalogs(), y=_probabilities())
     @example(m=_SPREAD_ON_THE_LOGIT_SCALE, y=_NIGHTLY_Y)
     def test_compiled_derivatives_are_right_alone_and_in_a_batch(self, m, y):
-        """P-D12: derivatives hold under jax.jit, alone as in a batch (FR-008c).
+        """Derivatives hold under jax.jit, alone as in a batch.
 
-        Compiled first derivatives match central differences. Each value's
-        derivative alone is its row of the batch's, and in a batch of two
-        models under jax.vmap, each with its own values, each model's
-        derivative is the one it has alone: with the same bits for cdf, sf and
-        logsf, and within SC-006's tolerance for the density (FR-045; see
-        _IDENTICAL_IN_A_BATCH).
+        Compiled first derivatives match central differences. Each value's derivative
+        alone is its row of the batch's, and in a batch of two models under jax.vmap,
+        each with its own values, each model's derivative is the one it has alone: with
+        the same bits for cdf, sf and logsf, and within the first-order tolerance for
+        the density (see _IDENTICAL_IN_A_BATCH).
         """
         x = _interior_values(m, y)
         steps = _metalog_steps(m, x, _FIRST_ORDER_STEP)
@@ -232,7 +228,7 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
     @given(m=_metalogs(), y=_probabilities())
     @example(m=_NEXT_TO_THE_UPPER_BOUND, y=_NEXT_TO_THE_UPPER_BOUND_Y)
     def test_bound_derivatives_are_right_or_raise(self, m, y):
-        """P-D13: a derivative in a bound is right or raises (FR-010a).
+        """A derivative in a bound is right or raises.
 
         Each bound the boundedness type uses, each function, both modes: a
         derivative JAX returns matches central differences, so it is never 0
@@ -265,11 +261,11 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
     @FEW
     @given(m=_metalogs(), y=_probabilities(), distance=_DISTANCES)
     def test_values_are_those_without_the_derivative_rule(self, m, y, distance):
-        """P-D8: values are identical with the derivative rule removed (FR-010).
+        """Values are identical with the derivative rule removed.
 
-        Inside the support and at the edge values of FR-008b alike. The
-        derivatives of samples in the coefficients, which the rule isn't meant
-        to touch, are identical too, in both modes.
+        Inside the support and at the edge values alike. The derivatives of samples in
+        the coefficients, which the rule isn't meant to touch, are identical too, in
+        both modes.
         """
         x = jnp.concatenate([_interior_values(m, y), _edge_values(m, distance)])
         expected = {name: f(m, x) for name, f in _METALOG_FUNCTIONS.items()}
@@ -288,11 +284,11 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
             )
 
     def test_cdf_has_no_derivative_with_its_rule_removed(self):
-        """Removing the rule, as P-D8 does, removes the derivative of cdf.
+        """Removing the rule, as the test above does, removes the derivative of cdf.
 
-        The derivative in the value is the density with the rule and exactly 0
-        without it, as it was before the rule, so P-D8 compares the library with
-        and without its rule and not with itself.
+        The derivative in the value is the density with the rule and exactly 0 without
+        it, as it was before the rule, so that test compares the library with and
+        without its rule and not with itself.
         """
         m = fit_spt_metalog(
             jnp.asarray(_TRIPLET), _TRIPLET_PARAMS, precomputed_quantiles=True
@@ -305,13 +301,13 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
 
     @given(m=_metalogs(), distance=_DISTANCES)
     def test_edge_points_have_their_outcomes(self, m, distance):
-        """P-D9: at FR-008b's edge points cdf and sf have the outcomes it gives.
+        """At the edge points the derivatives of cdf and sf are 0, or NaN at a NaN.
 
-        Outside the support, on a bound and at an infinite value, for an
-        unbounded metalog too, their derivatives in the value and in the
-        coefficients are 0; at a NaN value they are NaN. The derivatives of
-        logsf and of the density there aren't promised, but asking for them
-        doesn't raise. Each in both modes, each value alone (FR-008b).
+        Outside the support, on a bound and at an infinite value, for an unbounded
+        metalog too, their derivatives in the value and in the coefficients are 0; at a
+        NaN value they are NaN. The derivatives of logsf and of the density there aren't
+        promised, but asking for them doesn't raise. Each in both modes, each value
+        alone.
         """
         x = _edge_values(m, distance)
         nan = jnp.isnan(x)
@@ -344,9 +340,9 @@ _BETA_SCENARIO = _shape(
 _STUDENT_T_SCENARIO_OF_FOUR = _shape(
     CopulaFamily.STUDENT_T, 4, TermOrder.KEELIN_2016, scenario=True
 )
-# Differences check the log density of an empirical beta model of two variables but
-# not of four (_differences_miss_log_density), so P-D12 takes one of two for the
-# densities
+# Differences check the log density of an empirical beta model of two variables but not
+# of four (_differences_miss_log_density), so the compiled derivatives of the densities
+# are checked on one of two
 _BETA_JOINT_OF_TWO = _shape(
     CopulaFamily.EMPIRICAL_BETA, 2, TermOrder.KEELIN_2016, scenario=False
 )
@@ -373,7 +369,7 @@ def _one_mode_each(beta, student_t):
 
 
 class JointDerivativePropertiesTest(_JointDerivativeTestCase):
-    """Derivatives of a joint model's and a scenario's functions (FR-008).
+    """Derivatives of a joint model's and a scenario's functions.
 
     tests/validation/test_joint_derivatives.py checks the same properties for
     every shape and mode, locally.
@@ -383,34 +379,34 @@ class JointDerivativePropertiesTest(_JointDerivativeTestCase):
     @_PER_SHAPE
     @given(data=st.data())
     def test_first_derivatives_match_differences(self, shape, data):
-        """P-D4 for a joint model: see _assert_first_derivatives_hold."""
+        """First order, a joint model: see _assert_first_derivatives_hold."""
         _assert_first_derivatives_hold(data.draw(_cases(shape)))
 
     @_PER_STUDENT_T_SHAPE
     @given(case=_cases(_STUDENT_T_TWO))
     @example(case=_SMALL_JOINT_PROBABILITY)
     def test_student_t_cdf_derivatives_match_the_exact_formula_for_two(self, case):
-        """P-D5 for two variables: see _assert_student_t_cdf_matches_the_formula."""
+        """First order, 2 variables: see _assert_student_t_cdf_matches_the_formula."""
         _assert_student_t_cdf_matches_the_formula(case)
 
     @_PER_STUDENT_T_SHAPE
     @given(case=_cases(_STUDENT_T_FOUR))
     def test_student_t_cdf_derivatives_match_the_exact_formula_for_four(self, case):
-        """P-D5 for four variables: see _assert_student_t_cdf_matches_the_formula."""
+        """First order, 4 variables: see _assert_student_t_cdf_matches_the_formula."""
         _assert_student_t_cdf_matches_the_formula(case)
 
     @_each((_BETA_SCENARIO, _STUDENT_T_SCENARIO_OF_FOUR))
     @_PER_SHAPE
     @given(data=st.data())
     def test_scenario_first_derivatives_match_differences(self, shape, data):
-        """P-D6 for a scenario: see _assert_scenario_first_derivatives_hold."""
+        """First order, a scenario: see _assert_scenario_first_derivatives_hold."""
         _assert_scenario_first_derivatives_hold(data.draw(_cases(shape)))
 
     @_one_mode_each(_BETA_JOINT, _STUDENT_T_SCENARIO)
     @_PER_SHAPE
     @given(data=st.data())
     def test_density_second_derivatives_match_differences(self, shape, inner, data):
-        """P-D7 for a mode: see _assert_density_second_derivatives_hold."""
+        """The densities, for a mode: see _assert_density_second_derivatives_hold."""
         _assert_density_second_derivatives_hold(data.draw(_cases(shape)), (inner,))
 
     @_each((_BETA_JOINT, _STUDENT_T_SCENARIO))
@@ -419,7 +415,7 @@ class JointDerivativePropertiesTest(_JointDerivativeTestCase):
     def test_values_are_those_without_the_derivative_rules(
         self, shape, data, distance, picks
     ):
-        """P-D8 for a shape: see _assert_values_hold_without_the_rules."""
+        """With no rule: see _assert_values_hold_without_the_rules."""
         case = data.draw(_cases(shape))
         _assert_values_hold_without_the_rules(case, distance, picks)
 
@@ -427,14 +423,14 @@ class JointDerivativePropertiesTest(_JointDerivativeTestCase):
     @_PER_SHAPE
     @given(data=st.data(), distance=_DISTANCES, picks=_EDGE_PICKS)
     def test_edge_points_have_their_outcomes(self, shape, mode, data, distance, picks):
-        """P-D9 for a shape and mode: see _assert_edge_points_hold."""
+        """Edge points, for a shape and mode: see _assert_edge_points_hold."""
         _assert_edge_points_hold(data.draw(_cases(shape)), mode, distance, picks)
 
     @_one_mode_each(_BETA_JOINT, _STUDENT_T_SCENARIO)
     @_PER_SHAPE
     @given(data=st.data())
     def test_cdf_second_derivatives_match_differences(self, shape, inner, data):
-        """P-D10 for a shape and mode: see _assert_cdf_second_derivatives_hold."""
+        """The cdfs, for a shape and mode: see _assert_cdf_second_derivatives_hold."""
         _assert_cdf_second_derivatives_hold(data.draw(_cases(shape)), inner)
 
     @_PER_STUDENT_T_SHAPE
@@ -442,13 +438,13 @@ class JointDerivativePropertiesTest(_JointDerivativeTestCase):
     @example(case=_SMALL_JOINT_PROBABILITY)
     @example(case=_NEARLY_INDEPENDENT)
     def test_student_t_cdf_second_derivatives_and_reverse_mode_for_two(self, case):
-        """P-D11 for two variables: see _assert_student_t_cdf_second_order_holds."""
+        """Two variables: see _assert_student_t_cdf_second_order_holds."""
         _assert_student_t_cdf_second_order_holds(case)
 
     @_PER_STUDENT_T_SHAPE
     @given(case=_cases(_STUDENT_T_FOUR))
     def test_student_t_cdf_second_derivatives_and_reverse_mode_for_four(self, case):
-        """P-D11 for four variables: see _assert_student_t_cdf_second_order_holds."""
+        """Four variables: see _assert_student_t_cdf_second_order_holds."""
         _assert_student_t_cdf_second_order_holds(case)
 
     @_one_mode_each(_BETA_JOINT_OF_TWO, _STUDENT_T_SCENARIO)
@@ -457,13 +453,13 @@ class JointDerivativePropertiesTest(_JointDerivativeTestCase):
     def test_compiled_density_derivatives_are_right_alone_and_in_a_batch(
         self, shape, mode, data
     ):
-        """P-D12 for the densities: see _assert_compiled_derivatives_hold."""
+        """The densities, compiled: see _assert_compiled_derivatives_hold."""
         _assert_compiled_derivatives_hold(data.draw(_cases(shape)), mode, _DENSITIES)
 
     @_PER_SHAPE
     @given(case=_cases(_BETA_JOINT))
     def test_density_derivatives_of_a_batch_of_models_match_each_alone(self, case):
-        """P-D12 for the densities: see _assert_batch_of_models_holds."""
+        """The densities, in a batch of models: see _assert_batch_of_models_holds."""
         _assert_batch_of_models_holds(case, _Mode.FORWARD, _DENSITIES)
 
     @_one_mode_each(_BETA_JOINT, _STUDENT_T_SCENARIO)
@@ -472,7 +468,7 @@ class JointDerivativePropertiesTest(_JointDerivativeTestCase):
     def test_compiled_cdf_derivatives_are_right_alone_and_in_a_batch(
         self, shape, mode, data
     ):
-        """P-D12 for the cdfs: see _assert_compiled_derivatives_hold."""
+        """The cdfs, compiled: see _assert_compiled_derivatives_hold."""
         _assert_compiled_derivatives_hold(data.draw(_cases(shape)), mode, _CDF)
 
     @_one_mode_each(_BETA_JOINT, _STUDENT_T_SCENARIO)
@@ -481,7 +477,7 @@ class JointDerivativePropertiesTest(_JointDerivativeTestCase):
     def test_cdf_derivatives_of_a_batch_of_models_match_each_alone(
         self, shape, mode, data
     ):
-        """P-D12 for the cdfs: see _assert_batch_of_models_holds."""
+        """The cdfs, in a batch of models: see _assert_batch_of_models_holds."""
         _assert_batch_of_models_holds(data.draw(_cases(shape)), mode, _CDF)
 
     @_PER_SHAPE
@@ -489,22 +485,22 @@ class JointDerivativePropertiesTest(_JointDerivativeTestCase):
     def test_compiled_student_t_cdf_derivatives_are_right_alone_and_in_a_batch(
         self, case
     ):
-        """P-D12 for the Student-t joint cdf: see _assert_compiled_derivatives_hold."""
+        """The Student-t joint cdf: see _assert_compiled_derivatives_hold."""
         _assert_compiled_derivatives_hold(case, _Mode.FORWARD, ("cdf_with_error",))
 
     def test_student_t_cdf_derivatives_of_a_batch_of_models_match_each_alone(self):
-        """P-D12, one fixed case: see _assert_student_t_cdf_batch_of_models_holds."""
+        """One fixed case: see _assert_student_t_cdf_batch_of_models_holds."""
         _assert_student_t_cdf_batch_of_models_holds(_SMALL_JOINT_PROBABILITY, "cdf")
 
     @_one_mode_each(_BETA_JOINT, _STUDENT_T_SCENARIO)
     @_PER_SHAPE
     @given(data=st.data())
     def test_parameter_derivatives_are_right_or_raise(self, shape, mode, data):
-        """P-D13 for a shape and mode: see _assert_parameter_derivatives_hold."""
+        """Parameters, for a shape and mode: see _assert_parameter_derivatives_hold."""
         _assert_parameter_derivatives_hold(data.draw(_cases(shape)), mode)
 
     def test_parameter_derivatives_of_the_student_t_cdf_are_right(self):
-        """P-D13 for the Student-t joint cdf, one fixed case.
+        """Parameter derivatives of the Student-t joint cdf, one fixed case.
 
         Outside Hypothesis, a derivative its differences can't resolve is an
         error, not a rejected example: see _assert_parameter_derivatives_hold.

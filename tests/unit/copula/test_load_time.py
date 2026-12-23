@@ -1,19 +1,19 @@
 # Copyright: Travis Jefferies 2026
-"""The time limit for loading a joint-model file (SC-004; FR-011b).
+"""The time limit for loading a joint-model file.
 
 One load of a file of at most 1 MB that holds at most 100 marginals ends
 within 5 seconds, with a model or with an error, not counting the one-time
-compilation of the certificate for its term count and term order (spec.md,
-Assumptions). The file here is the largest the limit covers: an empirical
-beta joint model of 100 marginals, each the same 30-term metalog under its
-own variable ID, with as many valid rank rows as keep the file within 1 MB.
+compilation of the certificate for its term count and term order. The file
+here is the largest the limit covers: an empirical beta joint model of 100
+marginals, each the same 30-term metalog under its own variable ID, with as
+many valid rank rows as keep the file within 1 MB.
 
 The marginal is a logistic distribution, the first two coefficients 0 and 1,
 padded with zeros to 30 terms, which the certificate accepts in both term
 orders; each order is tested, after an earlier load has compiled the
 certificate for it. The same file with one malformed field, its last rank,
 is refused with the invalid-file error within the limit, before any marginal
-is certified (research.md R17).
+is certified.
 """
 
 import json
@@ -30,7 +30,7 @@ from metalog_jax.metalog import Metalog
 from tests.unit.base import saved_metalogs
 from tests.unit.copula import saved_models
 
-# The spec's time limit for one load, in seconds
+# The time limit for one load, in seconds
 _LOAD_TIME_LIMIT_SECONDS = 5.0
 # The largest file and the most marginals the time limit covers
 _MAX_FILE_BYTES = 1_000_000

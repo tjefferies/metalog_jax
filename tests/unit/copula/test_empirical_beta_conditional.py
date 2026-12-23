@@ -3359,7 +3359,7 @@ class ConditionalMarginalDensityTest(parameterized.TestCase):
 # from the running log sums' -inf, and reverse mode raised.
 _TAIL_NUM_ROWS = 200
 _TAIL_LOGITS = (-3.0, 0.0, 2.5)
-# SC-006's first-order tolerance, |a - f| <= 1e-5 max(|a|, |f|) + 1e-8, against
+# The first-order tolerance, |a - f| <= 1e-5 max(|a|, |f|) + 1e-8, against
 # five-point central differences of step 1e-4, whose truncation error is of
 # order step**4 and rounding about 1e-16 / step
 _TAIL_RTOL, _TAIL_ATOL = 1e-5, 1e-8

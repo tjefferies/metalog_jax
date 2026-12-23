@@ -1,61 +1,53 @@
 """Property-based tests of robustness: special floats, inputs, saves, determinism.
 
 Each property covers a metalog, and a joint model and a scenario of both copula
-families (FR-047a). P-X1 also covers dimensions 2 and 4, both term orders and
-the suite's three dependence cases, and its dimension-4 models have a marginal
-of each boundedness type. P-X5 draws metalogs of every boundedness type and
-both term orders, and those dimension-4 models. P-X2 covers a joint model and a
-scenario, over the same dimensions and types. The others hold one dimension
-and term order, which FR-047a does not ask them to vary:
+families. The property that no evaluation raises also covers dimensions 2 and 4, both
+term orders and the suite's three dependence cases, and its dimension-4 models have a
+marginal of each boundedness type. The save-and-load round trip draws metalogs of every
+boundedness type and both term orders, and those dimension-4 models. The NaN property
+covers a joint model and a scenario, over the same dimensions and types. The others hold
+one dimension and term order:
 
-- P-X1: evaluating a joint model's or a scenario's log density, density and
-  cumulative probability, and a metalog's cumulative probability, survival
-  function and density at a value, never raises for any float query:
-  not-a-number, the infinities, the largest finite number and the subnormal
-  numbers included. Every cumulative probability that reads no not-a-number
-  coordinate lies in [0, 1] (FR-040). What a not-a-number coordinate gives is
-  P-X2's to state. A metalog's pdf and logpdf take a probability in (0, 1) and
-  raise outside it, and FR-040 states no rule for a probability query, so they
-  aren't P-X1's.
-- P-X2: a joint model's or a scenario's log density, density or cumulative
-  probability is NaN exactly when a coordinate it reads is NaN, and every
-  other cumulative probability lies in [0, 1] (FR-040). A joint result reads
-  every coordinate; a scenario's log density and density read every column but
-  the exact-value ones; and its per-variable cumulative probability reads its
-  own column only.
-- P-X4: fitting, conditioning, evaluating and sampling leave their read-only
-  array arguments and their list arguments unchanged, and leave the model's and
-  the scenario's saved form unchanged (FR-042).
-- P-X5: saving, loading and saving again give the same text and identical
-  outputs, for metalogs of every boundedness type and both term orders,
-  three-quantile metalogs, joint models and scenarios, and the same after a
-  flatten and unflatten of the pytree (FR-043).
-- P-X6: a fit, a conditioning or an evaluation made twice gives identical
-  results, a point alone gives the same bits as that point in a batch, and the
-  feasibility certificate and the highest mode give a coefficient vector alone
-  what they give each row of a batch under jax.vmap. A Feasible fit of a dataset
-  alone and in a batch is the one exception: it agrees within FR-045's
-  tolerances, with the same verdict and number of exchange iterations (FR-045).
-- P-X7: four threads evaluating and sampling one model at once give the
-  results one thread gives, bit for bit (FR-045).
-- P-X8: two new processes with different hash seeds give identical results
-  (FR-045).
-- P-X9: saving and loading change the named file and nothing else: no other
-  file in its folder, no temporary file, no open file or thread left behind,
-  and the working directory, environment, warning filters and shared random
-  states as they were (FR-046).
+- evaluating a joint model's or a scenario's log density, density and cumulative
+  probability, and a metalog's cumulative probability, survival function and density at
+  a value, never raises for any float query: not-a-number, the infinities, the largest
+  finite number and the subnormal numbers included. Every cumulative probability that
+  reads no not-a-number coordinate lies in [0, 1]. What a not-a-number coordinate gives
+  is the next property's to state. A metalog's pdf and logpdf take a probability in
+  (0, 1) and raise outside it, so they aren't in this property.
+- a joint model's or a scenario's log density, density or cumulative probability is NaN
+  exactly when a coordinate it reads is NaN, and every other cumulative probability lies
+  in [0, 1]. A joint result reads every coordinate; a scenario's log density and density
+  read every column but the exact-value ones; and its per-variable cumulative
+  probability reads its own column only.
+- fitting, conditioning, evaluating and sampling leave their read-only array arguments
+  and their list arguments unchanged, and leave the model's and the scenario's saved
+  form unchanged.
+- saving, loading and saving again give the same text and identical outputs, for
+  metalogs of every boundedness type and both term orders, three-quantile metalogs,
+  joint models and scenarios, and the same after a flatten and unflatten of the pytree.
+- a fit, a conditioning or an evaluation made twice gives identical results, a point
+  alone gives the same bits as that point in a batch, and the feasibility certificate
+  and the highest mode give a coefficient vector alone what they give each row of a
+  batch under jax.vmap. A Feasible fit of a dataset alone and in a batch is the one
+  exception: its coefficients agree within 1e-6 of the largest and its residual sums
+  within a relative 1e-6, with the same verdict and number of exchange iterations.
+- four threads evaluating and sampling one model at once give the results one thread
+  gives, bit for bit.
+- two new processes with different hash seeds give identical results.
+- saving and loading change the named file and nothing else: no other file in its
+  folder, no temporary file, no open file or thread left behind, and the working
+  directory, environment, warning filters and shared random states as they were.
 
-"Identical" is bit for bit, on one backend, platform and set of library
-versions. The joint models of P-X1, P-X5 and P-X7 to P-X9 are fitted once per
-family, dimension, term order and dependence case, from fixed data, and the
-examples draw only the queries and conditions, so each evaluator compiles once
-per family, dimension and term order (research.md, R11). P-X1's joint-model and
-scenario property, whose Student-t cumulative probability at dimension 4 takes
-seconds a call, runs at the suite's reduced example count (FR-050). The
-property names follow contracts/property-catalogue.md, section X, of the
-property-contracts spec. A failure shrinks to a minimal counterexample; pin it
-with ``@example`` and, if it's a real bug, add a regression test in tests/unit
-or tests/integration.
+"Identical" is bit for bit, on one backend, platform and set of library versions. The
+joint models of the no-raise, round-trip, thread, process and clean-save properties are
+fitted once per family, dimension, term order and dependence case, from fixed data, and
+the examples draw only the queries and conditions, so each evaluator compiles once per
+family, dimension and term order. The joint-model and scenario test that no evaluation
+raises, whose Student-t cumulative probability at dimension 4 takes seconds a call, runs
+at the suite's reduced example count. A failure shrinks to a minimal counterexample; pin
+it with ``@example`` and, if it's a real bug, add a regression test in tests/unit or
+tests/integration.
 """
 # Copyright: Travis Jefferies 2026
 
@@ -121,8 +113,8 @@ NUM_TERMS: Final = 7
 # The seed of the fixed joint-model data, and its one row count
 FIXED_DATA_SEED: Final = 20261220
 FIXED_NUM_ROWS: Final = min(strategies.COPULA_SAMPLE_SIZES)
-# The dimension, term order and dependence of the properties FR-047a asks to
-# cover a metalog and both families only, so that they share compiled functions
+# The dimension, term order and dependence of the properties that cover a metalog and
+# both families only, so that they share compiled functions
 ROBUSTNESS_DIM: Final = min(strategies.COPULA_DIMS)
 ROBUSTNESS_ORDER: Final = TermOrder.METALOG_2
 ROBUSTNESS_DEPENDENCE: Final = strategies.DEPENDENCE[1]
@@ -137,9 +129,9 @@ GAMMA_SHAPE: Final = 3.0
 # Draws per sample, and the seed they are drawn with
 NUM_DRAWS: Final = 64
 DRAW_SEED: Final = 3
-# The floats FR-040 names: not-a-number, both infinities, the largest finite
-# number, the smallest subnormal and the smallest normal number, each with both
-# signs, and both zeros
+# The special floats every evaluation must accept: not-a-number, both infinities, the
+# largest finite number, the smallest subnormal and the smallest normal number, each
+# with both signs, and both zeros
 SPECIAL_FLOATS: Final = (
     math.nan,
     math.inf,
@@ -158,22 +150,22 @@ SPECIAL_FLOATS: Final = (
 QUERY_COORDINATES: Final = st.one_of(
     st.none(), st.sampled_from(SPECIAL_FLOATS), st.floats()
 )
-# The batch size P-X6 certifies a vector in. In a batch of seven jax.vmap turns
-# the certificate's products into matrix products that add in another order, and
-# the pinned vector's report differed there as it did in a batch of one; one
-# size keeps the compilations to two per function, term count and order (FR-050)
+# The batch size a vector is certified in. In a batch of seven jax.vmap turns the
+# certificate's products into matrix products that add in another order, and the pinned
+# vector's report differed there as it did in a batch of one; one size keeps the
+# compilations to two per function, term count and order
 CERTIFICATE_BATCH_SIZE: Final = 7
-# FR-045's tolerances for a Feasible fit of one dataset alone and in a batch, where
-# the exchange method's projection turns rounding in the least-squares start into
-# differences of up to about 5e-7 of the largest coefficient (correction of
-# 2026-12-21): the coefficients' largest difference, as a fraction of the largest
-# coefficient alone, and each residual sum's difference relative to it alone
+# The tolerances for a Feasible fit of one dataset alone and in a batch, where the
+# exchange method's projection turns rounding in the least-squares start into
+# differences of up to about 5e-7 of the largest coefficient: the coefficients' largest
+# difference, as a fraction of the largest coefficient alone, and each residual sum's
+# difference relative to it alone
 FEASIBLE_COEFFICIENT_TOLERANCE: Final = 1e-6
 FEASIBLE_RESIDUAL_TOLERANCE: Final = 1e-6
-# The term count of P-X6's Feasible fits: the pinned datasets', and one count
-# bounds compilation
+# The term count of the Feasible fits compared alone and in a batch: the pinned
+# datasets', and one count bounds compilation
 FEASIBLE_NUM_TERMS: Final = 5
-# The batch size P-X6 fits a dataset in, with fit_grid and under jax.vmap: the
+# The batch size a dataset is fitted in, with fit_grid and under jax.vmap: the
 # certificate's, so the vmap of best_feasible_fit compiles one shape
 FEASIBLE_BATCH_SIZE: Final = CERTIFICATE_BATCH_SIZE
 # Two Student-t datasets, as quantiles at DEFAULT_Y in hexadecimal, of the probe
@@ -257,20 +249,20 @@ EXCHANGE_QUANTILES: Final = (
     "0x1.be7f5a4011d95p+5 0x1.03227edcf5130p+6 0x1.56ed9272914bfp+6 "
     "0x1.1d20cdbc861a8p+7 0x1.7a0be5e179e55p+7 0x1.b7fdf5fa1c6c8p+7"
 )
-# Threads of P-X7, and the hash seeds of P-X8's two processes
+# Threads that share one model, and the hash seeds of the two new processes
 NUM_THREADS: Final = 4
 HASH_SEEDS: Final = ("1", "2718")
-# How long one new process of P-X8 may take: it imports JAX and compiles its
-# subjects' functions, under a minute on a loaded laptop
+# How long one new process may take: it imports JAX and compiles its subjects'
+# functions, under a minute on a loaded laptop
 PROCESS_TIMEOUT_SECONDS: Final = 600
 REPOSITORY_ROOT: Final = Path(__file__).resolve().parents[2]
 # Where the process's open file descriptors are listed, on macOS and Linux
 OPEN_DESCRIPTORS: Final = "/dev/fd"
 # The environment variables that name the temporary folder (tempfile.gettempdir)
 TEMPORARY_VARIABLES: Final = ("TMPDIR", "TEMP", "TMP")
-# File names P-X9 saves to: plain, with a space, non-ASCII, and with no suffix
+# File names a model is saved to: plain, with a space, non-ASCII, and with no suffix
 SAVED_FILE_NAMES: Final = ("model.json", "saved model.json", "modèle.json", "model")
-# What each new process of P-X8 runs: print the fixed subjects' digests as JSON
+# What each new process runs: print the fixed subjects' digests as JSON
 DIGEST_SCRIPT: Final = (
     "import json\n"
     "from tests.property.test_robustness_properties import (\n"
@@ -674,7 +666,7 @@ def fixed_scenario(family):
 
 
 def fixed_subject_outputs(name):
-    """Evaluate and sample one fixed subject of P-X7 and P-X8.
+    """Evaluate and sample one fixed subject of the thread and process tests.
 
     Args:
         name: A key of FIXED_SUBJECTS.
@@ -695,8 +687,8 @@ def fixed_subject_outputs(name):
     return joint_outputs(model, interior_points(model))
 
 
-# The fixed subjects of P-X7 and P-X8, each with its copula family (None for a
-# metalog)
+# The fixed subjects of the thread and process tests, each with its copula family (None
+# for a metalog)
 FIXED_SUBJECTS: Final = {
     "metalog": None,
     "empirical_beta_model": CopulaFamily.EMPIRICAL_BETA,
@@ -706,8 +698,8 @@ FIXED_SUBJECTS: Final = {
 }
 
 
-# The subjects P-X8's new processes evaluate: a metalog and a model of each
-# family, which keep each process to a few compilations
+# The subjects the new processes evaluate: a metalog and a model of each family, which
+# keep each process to a few compilations
 PROCESS_SUBJECTS: Final = ("metalog", "empirical_beta_model", "student_t_model")
 
 
@@ -784,7 +776,7 @@ class RobustnessTestCase(parameterized.TestCase):
             )
 
     def assert_close_to_largest(self, actual, expected, what):
-        """Fail unless no entry differs by more than FR-045's share of the largest.
+        """Fail unless no entry differs by more than the tolerance allows.
 
         Args:
             actual: The coefficients in a batch.
@@ -797,7 +789,7 @@ class RobustnessTestCase(parameterized.TestCase):
         self.assertLessEqual(gap, bound, f"{what}:\n{actual!r}\n{expected!r}")
 
     def assert_relatively_close(self, actual, expected, what):
-        """Fail unless actual is within FR-045's relative tolerance of expected.
+        """Fail unless actual is within the relative tolerance of expected.
 
         Args:
             actual: The residual sum in a batch.
@@ -825,14 +817,13 @@ class RobustnessTestCase(parameterized.TestCase):
 
 
 class SpecialFloatQueryTest(RobustnessTestCase):
-    """P-X1: no evaluation raises for a float query; probabilities lie in [0, 1]."""
+    """No evaluation raises for a float query; probabilities lie in [0, 1]."""
 
     @given(m=fixed_marginals(), data=st.data())
     def test_metalog_queries_never_raise(self, m, data):
         """A metalog's cdf, sf and d accept any float; cdf and sf lie in [0, 1].
 
-        Far in a tail the density underflows, and d returns it rather than
-        raising (FR-040).
+        Far in a tail the density underflows, and d returns it rather than raising.
         """
         q = data.draw(queries(np.asarray(m.ppf(jnp.asarray(QUERY_LEVELS)))))
 
@@ -866,7 +857,7 @@ class SpecialFloatQueryTest(RobustnessTestCase):
 
 
 class UnchangedInputsTest(RobustnessTestCase):
-    """P-X4: inputs and saved forms are unchanged by fits, conditions and calls."""
+    """Inputs and saved forms are unchanged by fits, conditions and calls."""
 
     def assert_arrays_unchanged(self, arrays, saved_bytes):
         """Each read-only array still holds the bytes it held before.
@@ -956,9 +947,9 @@ class UnchangedInputsTest(RobustnessTestCase):
 
 
 class RepeatabilityTest(RobustnessTestCase):
-    """P-X6: a call made twice, or for one point alone, gives the same bits.
+    """A call made twice, or for one point alone, gives the same bits.
 
-    A Feasible fit alone and in a batch agrees within FR-045's tolerances instead.
+    A Feasible fit alone and in a batch agrees within its tolerances instead.
     """
 
     @FEW
@@ -1055,7 +1046,7 @@ class RepeatabilityTest(RobustnessTestCase):
     @example(q=quantiles_from_hex(PROBE_QUANTILES), order=TermOrder.KEELIN_2016)
     @example(q=quantiles_from_hex(EXCHANGE_QUANTILES), order=TermOrder.KEELIN_2016)
     def test_feasible_fit_agrees_alone_and_in_a_batch(self, q, order):
-        """A Feasible fit alone and in a batch agree within FR-045's tolerances.
+        """A Feasible fit alone and in a batch agree within the tolerances.
 
         fit alone is compared with the dataset's rows of fit_grid, the library's
         batched path, and best_feasible_fit alone, the solver fit runs, with its
@@ -1097,7 +1088,7 @@ class RepeatabilityTest(RobustnessTestCase):
 
 
 class ThreadsTest(RobustnessTestCase):
-    """P-X7: four threads on one model give the results one thread gives."""
+    """Four threads on one model give the results one thread gives."""
 
     @parameterized.named_parameters(*((name, name) for name in FIXED_SUBJECTS))
     def test_four_threads_on_one_model_agree(self, name):
@@ -1116,7 +1107,7 @@ class ThreadsTest(RobustnessTestCase):
 
 
 class NewProcessTest(RobustnessTestCase):
-    """P-X8: two new processes with different hash seeds agree."""
+    """Two new processes with different hash seeds agree."""
 
     def test_two_processes_with_different_hash_seeds_agree(self):
         """Each process prints the fixed subjects' digests; they are identical."""
@@ -1146,7 +1137,7 @@ class NewProcessTest(RobustnessTestCase):
 
 
 class RoundTripTest(RobustnessTestCase):
-    """P-X5: saving, loading and saving again give the same text and outputs."""
+    """Saving, loading and saving again give the same text and outputs."""
 
     def assert_round_trip(self, subject, loader, outputs):
         """The subject survives a save and a load, and a flatten and unflatten.
@@ -1209,7 +1200,7 @@ class RoundTripTest(RobustnessTestCase):
 
 
 class ProcessState(NamedTuple):
-    """What a save or a load must leave as it was (FR-046).
+    """What a save or a load must leave as it was.
 
     Attributes:
         files: Each file under the watched folder, by relative path, with its
@@ -1269,7 +1260,7 @@ def process_state(folder, temporary):
 
 
 def fixed_subject(name):
-    """A fixed subject of P-X7, and the class whose ``load`` reads it.
+    """A fixed subject of the thread tests, and the class whose ``load`` reads it.
 
     Args:
         name: A key of FIXED_SUBJECTS.
@@ -1286,7 +1277,7 @@ def fixed_subject(name):
 
 
 class SaveAndLoadSideEffectsTest(RobustnessTestCase):
-    """P-X9: saving and loading change the named file and nothing else."""
+    """Saving and loading change the named file and nothing else."""
 
     @FEW
     @given(
@@ -1332,9 +1323,9 @@ class SaveAndLoadSideEffectsTest(RobustnessTestCase):
         self.assertEqual(loaded.dumps(), subject.dumps())
 
 
-# P-X2's fixed marginal mixes: the four boundedness types at dimension 4, and
-# two pairs that cover them again at dimension 2, so the functions compile
-# once per mix, family and term order.
+# The NaN property's fixed marginal mixes: the four boundedness types at dimension 4,
+# and two pairs that cover them again at dimension 2, so the functions compile once per
+# mix, family and term order.
 _NAN_MIXES = (
     strategies.BOUNDEDNESS,
     strategies.BOUNDEDNESS[:2],
@@ -1347,9 +1338,8 @@ _NAN_DATASETS = st.sampled_from(_NAN_MIXES).flatmap(
 # Query rows per example; one count bounds compilation
 _NUM_QUERY_ROWS = 16
 
-# The floating-point values FR-040 names, drawn often so that each meets the
-# others in one row: NaN, the infinities, the largest finite and the smallest
-# subnormal numbers, and 0
+# The special floating-point values, drawn often so that each meets the others in one
+# row: NaN, the infinities, the largest finite and the smallest subnormal numbers, and 0
 _LARGEST = float(np.finfo(np.float64).max)
 _SUBNORMAL = float(np.finfo(np.float64).smallest_subnormal)
 _SPECIAL_VALUES = (
@@ -1418,7 +1408,7 @@ def _assert_nan_exactly_where_read(results, read_nan):
 
 
 class NanCoordinateTest(parameterized.TestCase):
-    """P-X2: a NaN reaches exactly the results that read it."""
+    """A NaN reaches exactly the results that read it."""
 
     @FEW
     @given(dataset=_NAN_DATASETS, family=strategies.copula_families(), data=st.data())

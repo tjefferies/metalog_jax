@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""Path and encoding errors of the metalog loaders (FR-014b).
+"""Path and encoding errors of the metalog loaders.
 
 A failure that isn't in the file's text has a fixed outcome. ``load`` from a
 path that is missing, unreadable or a folder raises the operating system's

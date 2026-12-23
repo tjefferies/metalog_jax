@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""Loading fixed saved joint models and scenarios (P-X13; FR-005).
+"""Loading fixed saved joint models and scenarios.
 
 Loading a saved joint model or scenario runs the full feasibility certificate
 on each marginal, so a text with a marginal the certificate rejects is refused

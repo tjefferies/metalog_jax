@@ -5,42 +5,36 @@ function M never decreases on (0, 1), tails included (Baucells et al. 2025,
 Proposition 5 and Algorithm 1). Each property here holds it to a reference
 written apart from it:
 
-- P-F1: on coefficient vectors whose scale polynomial is zero at an edge, the
-  independent monotonicity check (monotonicity.py) wherever that check decides,
-  compared as certificate_agreement.py does for every P-F1 test.
-- P-F2 and P-F3: for 3 and for 4 terms, the closed-form feasible sets of
-  Baucells et al. (2025), Proposition 6, on both sides of their boundary.
-- P-F4: for 5 terms with a2 = a3 = 0, the closed form a4 > |a5| of Baucells et al.
-  (2025), Proposition 8.
-- P-F5: every model an OLS, Lasso or Feasible fit of heavy-tailed data returns
-  passes the certificate and isn't one the monotonicity check decides
-  infeasible, and every fit refused as infeasible is one the certificate
-  rejects (constitution II).
-- P-F6: a three-quantile fit that is accepted passes the certificate and isn't
-  one the monotonicity check decides infeasible (Keelin 2016, Propositions 1-4).
-- P-F7: a grid search's feasible mark is true exactly when a single fit of the
-  same data and settings returns, and false exactly when it is refused as
-  infeasible (constitution II).
-- P-F8, P-F9 and P-F10: how many modes a metalog's density has, and where, from
-  the certificate report's roots (Baucells et al. 2025, Section 4.3 and
-  Proposition 1). A 3-term metalog has one mode, near the middle; with both tails
-  open, modes outnumber anti-modes by one; and a fixed point separates the two
-  modes of a bimodal 5-term metalog.
-- P-F11: where the OLS fit is infeasible, a 3-term Feasible fit lies on the
-  feasible boundary and no feasible alternative fits better (Baucells et al. 2025,
-  Proposition 7).
-- P-F13: a metalog built by hand from coefficients is not certified. It
-  evaluates as today, with only the grid check, and each certifying step
-  (``assert_certified()``, ``fit_copula`` and ``loads(dumps())``) raises the
-  infeasibility error exactly when the certificate rejects the coefficients.
+- on coefficient vectors whose scale polynomial is zero at an edge, the independent
+  monotonicity check (monotonicity.py) wherever that check decides, compared as
+  certificate_agreement.py does for every test of this property.
+- for 3 and for 4 terms, the closed-form feasible sets of Baucells et al. (2025),
+  Proposition 6, on both sides of their boundary.
+- for 5 terms with a2 = a3 = 0, the closed form a4 > |a5| of Baucells et al. (2025),
+  Proposition 8.
+- every model an OLS, Lasso or Feasible fit of heavy-tailed data returns passes the
+  certificate and isn't one the monotonicity check decides infeasible, and every fit
+  refused as infeasible is one the certificate rejects.
+- a three-quantile fit that is accepted passes the certificate and isn't one the
+  monotonicity check decides infeasible (Keelin 2016, Propositions 1-4).
+- a grid search's feasible mark is true exactly when a single fit of the same data and
+  settings returns, and false exactly when it is refused as infeasible.
+- how many modes a metalog's density has, and where, from the certificate report's roots
+  (Baucells et al. 2025, Section 4.3 and Proposition 1). A 3-term metalog has one mode,
+  near the middle; with both tails open, modes outnumber anti-modes by one; and a fixed
+  point separates the two modes of a bimodal 5-term metalog.
+- where the OLS fit is infeasible, a 3-term Feasible fit lies on the feasible boundary
+  and no feasible alternative fits better (Baucells et al. 2025, Proposition 7).
+- a metalog built by hand from coefficients is not certified. It evaluates as today,
+  with only the grid check, and each certifying step (``assert_certified()``,
+  ``fit_copula`` and ``loads(dumps())``) raises the infeasibility error exactly when the
+  certificate rejects the coefficients.
 
-P-F12, the limits on the number of terms, is a fixed list of cases in
+The limits on the number of terms are tested on a fixed list of cases in
 tests/unit/base/test_parameters.py and tests/unit/copula/test_loaders_term_count.py.
 
-The property names follow contracts/property-catalogue.md, section F, of the
-property-contracts spec. A failure shrinks to a minimal counterexample; pin it
-with ``@example`` and, if it's a real bug, add a regression test in
-tests/feasibility or tests/unit.
+A failure shrinks to a minimal counterexample; pin it with ``@example`` and, if it's a
+real bug, add a regression test in tests/feasibility or tests/unit.
 """
 # Copyright: Travis Jefferies 2026
 
@@ -82,18 +76,18 @@ from tests.property.strategies import (
     EdgeZeroBatch,
 )
 
-# P-F1 runs 6 to 9 terms at the profile's full count, where 50 examples of 40
-# vectors give SC-001's 2,000, and 4, 5 and 16 terms at the reduced count (spec
-# SC-001). 20 and 30 terms run only in the local validation run.
+# The edge-zero property runs 6 to 9 terms at the profile's full count, where 50
+# examples of 40 vectors give 2,000, and 4, 5 and 16 terms at the reduced count. 20 and
+# 30 terms run only in the local validation run.
 FULL_COUNT_TERMS = (6, 7, 8, 9)
 REDUCED_COUNT_TERMS = (4, 5, 16)
 
-# P-F1's shrunk counterexample: a six-term vector whose scale polynomial is zero
-# at probability 0 to within rounding (a2 is one rounding step above the value
-# that makes s(0) exactly 0). On the check's grid M decreases from logit -20 to
-# about 0.4, yet the certificate certifies it: its only "root" of M'' is the
-# edge itself, probability 0.
-# Repeated to fill the 40-row batch, so it reuses the property's compiled shape.
+# The edge-zero property's shrunk counterexample: a six-term vector whose scale
+# polynomial is zero at probability 0 to within rounding (a2 is one rounding step above
+# the value that makes s(0) exactly 0). On the check's grid M decreases from logit -20
+# to about 0.4, yet the certificate once certified it: its only "root" of M'' was the
+# edge itself, probability 0. Repeated to fill the 40-row batch, so it reuses the
+# property's compiled shape.
 _SHRUNK_EDGE_ZERO_ROW = [
     -0.34375,
     0.05468750000000011,
@@ -110,15 +104,14 @@ SHRUNK_EDGE_ZERO_BATCH = EdgeZeroBatch(
     exact=False,
 )
 
-# The closed forms are compared exactly off a band of this relative width at
-# their boundary, where the certificate's rounding may decide either way
-# (research.md, R12: exact agreement off this band, with 0 mismatches in the
-# review's draws)
+# The closed forms are compared exactly off a band of this relative width at their
+# boundary, where the certificate's rounding may decide either way (0 mismatches off
+# this band in 10,000 draws)
 CLOSED_FORM_BOUNDARY_BAND = 1e-6
 
 
 class EdgeZeroCertificatePropertiesTest(parameterized.TestCase):
-    """P-F1: at an edge zero the certificate agrees with the monotonicity check."""
+    """At an edge zero the certificate agrees with the monotonicity check."""
 
     def assert_certificate_agrees(self, batch):
         """Fail with every vector of batch on which the two disagree."""
@@ -156,7 +149,7 @@ def _four_term_floor(a2, a3):
 
 
 class ClosedFormCertificatePropertiesTest(parameterized.TestCase):
-    """P-F2 and P-F3: the certificate against the 3- and 4-term closed forms."""
+    """The certificate against the 3- and 4-term closed forms."""
 
     def assert_certified_exactly_when(self, a, *, closed_form):
         """The certificate certifies a exactly when the closed form holds."""
@@ -208,10 +201,10 @@ class ClosedFormCertificatePropertiesTest(parameterized.TestCase):
         )
 
 
-# P-F5's shrunk counterexample: a 12-term OLS fit, in the Keelin (2016) term
-# order, of a Student-t sample (seed 0) returned before every fit was certified,
-# though it fails the certificate and decreases on the monotonicity check's grid.
-# Repeated to fill the draw, as the shrinker left it.
+# The shrunk counterexample of FitCertificationPropertiesTest: a 12-term OLS fit, in the
+# Keelin (2016) term order, of a Student-t sample (seed 0) returned before every fit was
+# certified, though it fails the certificate and decreases on the monotonicity check's
+# grid. Repeated to fill the draw, as the shrinker left it.
 _SHRUNK_STUDENT_T = ("student_t", 0, 0.0)
 SHRUNK_HEAVY_TAILED_DRAW = strategies.HeavyTailedSamples(
     samples=np.tile(
@@ -227,7 +220,7 @@ SHRUNK_HEAVY_TAILED_DRAW = strategies.HeavyTailedSamples(
     num_terms=12,
     term_order=TermOrder.KEELIN_2016,
 )
-# The two fit methods P-F5 counts, as in spec SC-002
+# The two fit methods whose fits FitCertificationPropertiesTest counts
 _REGRESSION = "OLS or Lasso"
 _FEASIBLE = "Feasible"
 
@@ -256,7 +249,7 @@ def _describe_fit(draw, row, params, outcome):
 
 
 class FitCertificationPropertiesTest(parameterized.TestCase):
-    """P-F5: every fit returned is certified; every refusal is rejected."""
+    """Every fit returned is certified; every refusal is rejected."""
 
     def assert_fit_is_valid(self, draw, row, params, outcome):
         """Fail unless a returned fit is valid and a refused one is rejected."""
@@ -299,8 +292,8 @@ class FitCertificationPropertiesTest(parameterized.TestCase):
                     tally[group, outcome.kind] += 1
 
         every_fit_is_valid()
-        # Spec SC-002: at least 80 OLS and Lasso fits under the default profile,
-        # each returned or refused as infeasible, and at least one refusal
+        # At least 80 OLS and Lasso fits under the default profile, each returned or
+        # refused as infeasible, and at least one refusal
         fits = tally[_REGRESSION, "returned"] + tally[_REGRESSION, "refused"]
         expected = (
             len(strategies.HEAVY_TAILED_METHODS)
@@ -317,7 +310,7 @@ class FitCertificationPropertiesTest(parameterized.TestCase):
 
 
 class ThreeQuantileFitPropertiesTest(parameterized.TestCase):
-    """P-F6: an accepted three-quantile fit passes the certificate."""
+    """An accepted three-quantile fit passes the certificate."""
 
     @given(triplet=strategies.spt_triplets())
     def test_accepted_three_quantile_fit_is_certified(self, triplet):
@@ -368,7 +361,7 @@ def _shared_params(draw, method):
 
 
 class GridMarkPropertiesTest(parameterized.TestCase):
-    """P-F7: a grid search's feasible mark agrees with the single fit."""
+    """A grid search's feasible mark agrees with the single fit."""
 
     @FEW
     @given(
@@ -377,7 +370,7 @@ class GridMarkPropertiesTest(parameterized.TestCase):
     )
     @example(draw=SHRUNK_HEAVY_TAILED_DRAW, method=MetalogFitMethod.OLS)
     def test_grid_mark_is_true_exactly_when_the_single_fit_returns(self, draw, method):
-        """The mark is true when fit returns and false when it is refused (FR-004)."""
+        """The mark is true when fit returns and false when it is refused."""
         params = _shared_params(draw, method)
         try:
             result = fit_grid(
@@ -406,9 +399,10 @@ class GridMarkPropertiesTest(parameterized.TestCase):
             )
 
 
-# P-F13's fixed rejected case: the coefficients of P-F5's shrunk counterexample,
-# a 12-term OLS fit in the Keelin (2016) order that passes the grid check on
-# DEFAULT_Y and fails the certificate, recorded before every fit was certified
+# The fixed rejected case of HandBuiltMetalogPropertiesTest: the coefficients of the fit
+# of SHRUNK_HEAVY_TAILED_DRAW, a 12-term OLS fit in the Keelin (2016) order that passes
+# the grid check on DEFAULT_Y and fails the certificate, recorded before every fit was
+# certified
 GRID_PASSING_REJECTED_A = (
     -0.15583227156499346,
     -365.78453033348416,
@@ -457,7 +451,7 @@ def _quantile_slopes(a, order, y):
 
 
 class HandBuiltMetalogPropertiesTest(parameterized.TestCase):
-    """P-F13: a hand-built metalog is certified only at a certifying step."""
+    """A hand-built metalog is certified only at a certifying step."""
 
     def assert_refused_exactly_when_rejected(self, step, *, certified, where):
         """Run step; it must raise the infeasibility error exactly when rejected."""
@@ -498,7 +492,7 @@ class HandBuiltMetalogPropertiesTest(parameterized.TestCase):
             certified and verdict is Verdict.INFEASIBLE,
             f"the certificate accepts a decreasing metalog: {where}",
         )
-        # Evaluation runs the grid check alone, as before (FR-002a)
+        # Evaluation runs the grid check alone, as before
         if grid_passes:
             self.assertTrue(np.all(np.isfinite(m.ppf(DEFAULT_Y))), where)
         else:
@@ -515,26 +509,25 @@ class HandBuiltMetalogPropertiesTest(parameterized.TestCase):
             )
 
 
-# P-F8: a 3-term mode is at y = 1/2 - a3 / (4 a2), and |a3| < THETA_3 a2 bounds it
-# to [1/2 - THETA_3 / 4, 1/2 + THETA_3 / 4], about [0.0832, 0.9168] (Baucells et
-# al. 2025, Section 4.3)
+# A 3-term mode is at y = 1/2 - a3 / (4 a2), and |a3| < THETA_3 a2 bounds it to [1/2 -
+# THETA_3 / 4, 1/2 + THETA_3 / 4], about [0.0832, 0.9168] (Baucells et al. 2025, Section
+# 4.3)
 THREE_TERM_MODE_RANGE = (0.5 - THETA_3 / 4, 0.5 + THETA_3 / 4)
-# P-F10: the inflection points of (y (1 - y))^2, about 0.2113 and 0.7887. The
-# upper one lies between the two modes of a bimodal 5-term metalog when a5 > 0,
-# and the lower one when a5 < 0 (Baucells et al. 2025, Section 4.3, as the spec's
-# FR-034 corrects it)
+# The inflection points of (y (1 - y))^2, about 0.2113 and 0.7887. The upper one lies
+# between the two modes of a bimodal 5-term metalog when a5 > 0, and the lower one when
+# a5 < 0 (Baucells et al. 2025, Section 4.3; see NO_MODE_IN_THE_MIDDLE)
 BIMODAL_SEPARATING_POINTS = ((3 - np.sqrt(3)) / 6, (3 + np.sqrt(3)) / 6)
-# The counterexample to P-F10's first statement, "exactly one mode has probability
-# in (0.2113, 0.7887)": a feasible metalog with a5 > 0 whose modes are at 0.1734
-# and 0.9931, neither in the interval. Its mirror image has a5 < 0 and modes at
-# 0.0069 and 0.8266.
+# The counterexample to a stronger statement, "exactly one mode has probability in
+# (0.2113, 0.7887)": a feasible metalog with a5 > 0 whose modes are at 0.1734 and
+# 0.9931, neither in the interval. Its mirror image has a5 < 0 and modes at 0.0069 and
+# 0.8266.
 NO_MODE_IN_THE_MIDDLE = (0.0, 1.0, -1.98, 12.0, 40.0)
-# P-F10 reads only the coefficients of a drawn metalog
+# The test of the separating points reads only the coefficients of a drawn metalog
 BIMODAL_FIVE_TERM_COEFFICIENTS = strategies.bimodal_five_term_metalogs().map(
     operator.attrgetter("a")
 )
-# P-F9: a tail is open when s at its end is positive beyond the 1e-12 band of an
-# edge zero, relative to the coefficients' size (spec Terms, "Edge zero")
+# A tail is open when s at its end is positive beyond the 1e-12 band of an edge zero,
+# relative to the coefficients' size
 EDGE_ZERO_BAND = 1e-12
 
 
@@ -555,7 +548,7 @@ def _report_modes_and_anti_modes(a):
 
 
 class FiveTermClosedFormCertificatePropertiesTest(parameterized.TestCase):
-    """P-F4: the certificate against the 5-term closed form with a2 = a3 = 0."""
+    """The certificate against the 5-term closed form with a2 = a3 = 0."""
 
     @given(
         a1=st.floats(*A1_RANGE),
@@ -583,7 +576,7 @@ class FiveTermClosedFormCertificatePropertiesTest(parameterized.TestCase):
 
 
 class ModePropertiesTest(parameterized.TestCase):
-    """P-F8, P-F9 and P-F10: how many modes there are, and where (Section 4.3)."""
+    """How many modes there are, and where (Section 4.3)."""
 
     @given(a=strategies.three_term_coefficients())
     def test_three_terms_have_one_mode_within_the_bounds(self, a):
@@ -615,8 +608,8 @@ class ModePropertiesTest(parameterized.TestCase):
     def test_a_fixed_point_separates_the_modes_of_a_bimodal_five_term_metalog(self, a):
         """Bimodal 5 terms: 0.7887 is between the modes if a5 > 0, else 0.2113.
 
-        So at most one mode has probability in (0.2113, 0.7887) (Section 4.3, as
-        FR-034 corrects it). With a5 > 0, q(y) = y^2 (1 - y)^2 M''(y) = 2 a5 (y (1
+        So at most one mode has probability in (0.2113, 0.7887) (Section 4.3; see
+        NO_MODE_IN_THE_MIDDLE). With a5 > 0, q(y) = y^2 (1 - y)^2 M''(y) = 2 a5 (y (1
         - y))^2 + a2 (2 y - 1) + a3 / 2 rises through 0 at each mode and falls
         through 0 at the anti-mode between them. q' = 4 a5 y (1 - y) (1 - 2 y) + 2
         a2 is negative only above 1/2, where it falls up to 0.7887 and rises after.
@@ -635,10 +628,10 @@ class ModePropertiesTest(parameterized.TestCase):
         self.assertGreater(modes.max(), separating_point, message)
 
 
-# P-F11: the Feasible solver keeps y (1 - y) M'(y) at least 1e-6 of the data's
-# spread above 0, so its fit sits that far inside the boundary. The spec allows a
-# relative 1e-3 for it (research.md, R12; the review measured 8e-6). Over 500
-# draws the fit was within 3.5e-5 of the boundary and of the ray's least squares.
+# The Feasible solver keeps y (1 - y) M'(y) at least 1e-6 of the data's spread above 0,
+# so its fit sits that far inside the boundary. A relative 1e-3 is allowed for it (8e-6
+# measured). Over 500 draws the fit was within 3.5e-5 of the boundary and of the ray's
+# least squares.
 BEST_FEASIBLE_FIT_TOLERANCE = 1e-3
 # The direction in which a1 alone changes: a shift, which feasibility ignores
 SHIFT = (1.0, 0.0, 0.0)
@@ -698,7 +691,7 @@ def _relative_gains(basis, x, a, directions):
 
 
 class BestFeasibleFitPropertiesTest(parameterized.TestCase):
-    """P-F11: the 3-term Feasible fit where the OLS fit is infeasible (Prop. 7)."""
+    """The 3-term Feasible fit where the OLS fit is infeasible (Prop. 7)."""
 
     @FEW
     @given(inputs=strategies.skewed_three_term_fit_inputs())
@@ -715,7 +708,7 @@ class BestFeasibleFitPropertiesTest(parameterized.TestCase):
         x = np.asarray(data.x)
         basis = strategies.basis(np.asarray(data.y), params.num_terms)
         ols, *_ = np.linalg.lstsq(basis, x, rcond=None)
-        # The OLS fit is infeasible (P-F2's closed form). With a2 > 0, as increasing
+        # The OLS fit is infeasible (the 3-term closed form). With a2 > 0, as increasing
         # quantiles give, the nearest ray is the one on the side of a3's sign.
         assume(0 < THETA_3 * ols[1] < abs(ols[2]))
         side = float(np.sign(ols[2]))

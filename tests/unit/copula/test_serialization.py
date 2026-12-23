@@ -518,7 +518,7 @@ class StreamIdErrorsTest(_FittedModelTestCase):
 
 
 class StreamRangeTest(parameterized.TestCase):
-    """A fit holds only stream IDs a file may hold, so its saved file loads (SC-004)."""
+    """A fit holds only stream IDs a file may hold, so its saved file loads."""
 
     @classmethod
     def setUpClass(cls):
@@ -909,7 +909,7 @@ class ConditionalRoundTripTest(_ConditionedScenarioTestCase):
 
 
 class ConditionalFileContentsTest(_ConditionedScenarioTestCase):
-    """What a scenario's file holds, and leaves out (json-format.md)."""
+    """What a scenario's file holds, and leaves out."""
 
     def setUp(self):
         """Parse the saved JSON."""
@@ -1508,7 +1508,7 @@ class StudentTRoundTripTest(parameterized.TestCase):
 
 
 class StudentTFileContentsTest(_StudentTModelTestCase):
-    """What a Student-t model's file holds, and leaves out (json-format.md)."""
+    """What a Student-t model's file holds, and leaves out."""
 
     def setUp(self):
         """Parse the saved JSON."""
@@ -1765,7 +1765,7 @@ class StudentTConditionalRoundTripTest(_StudentTScenarioTestCase):
 
 
 class StudentTConditionalFileContentsTest(_StudentTScenarioTestCase):
-    """What a Student-t scenario's file holds, and leaves out (json-format.md)."""
+    """What a Student-t scenario's file holds, and leaves out."""
 
     def setUp(self):
         """Parse the saved JSON."""

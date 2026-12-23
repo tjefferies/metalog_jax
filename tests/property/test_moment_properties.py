@@ -2,30 +2,27 @@
 
 Each property holds the library to a reference written apart from it:
 
-- P-M1: the mean and variance against Simpson's rule on the logit scale, with
-  the quantile function rebuilt in NumPy, for all four boundedness types.
-- P-M2 and P-M3: Pearson's inequality, a positive variance, a mean inside the
-  support, and for a bounded metalog the Bhatia-Davis bound on the variance.
-- P-M4: a mirror image has the same variance and kurtosis and the opposite
-  skewness.
-- P-M5: the unbounded mean is linear in the coefficients (Baucells et al. 2025,
-  Proposition 3).
-- P-M6 and P-M7: closed forms. A metalog with no logit terms has the support its
-  location polynomial gives at probabilities 0 and 1; the log-uniform and
-  logit-logistic metalogs match their quantiles, densities and cumulative
-  probabilities, and the logit-logistic density is unimodal, uniform or U-shaped
-  as a2 is below, at or above 1 (Keelin 2016, Tables 3 and 4).
-- P-M8 and P-M9: the inverse identities and the log forms, and a cumulative
-  probability that never decreases and is 0 and 1 beyond the support.
-- P-M10 and P-M11: a fit does not depend on the order of the samples, and a
-  Lasso fit with zero penalty is the least-squares fit.
+- the mean and variance against Simpson's rule on the logit scale, with the quantile
+  function rebuilt in NumPy, for all four boundedness types.
+- Pearson's inequality, a positive variance, a mean inside the support, and for a
+  bounded metalog the Bhatia-Davis bound on the variance.
+- a mirror image has the same variance and kurtosis and the opposite skewness.
+- the unbounded mean is linear in the coefficients (Baucells et al. 2025, Proposition
+  3).
+- closed forms. A metalog with no logit terms has the support its location polynomial
+  gives at probabilities 0 and 1; the log-uniform and logit-logistic metalogs match
+  their quantiles, densities and cumulative probabilities, and the logit-logistic
+  density is unimodal, uniform or U-shaped as a2 is below, at or above 1 (Keelin 2016,
+  Tables 3 and 4).
+- the inverse identities and the log forms, and a cumulative probability that never
+  decreases and is 0 and 1 beyond the support.
+- a fit does not depend on the order of the samples, and a Lasso fit with zero penalty
+  is the least-squares fit.
 
-Moments that do not exist are not compared: a semi-bounded metalog's k-th moment
-is finite only when k times its scale polynomial at the open end is below 1
-(see ``Metalog.var``). The property names follow contracts/property-catalogue.md,
-section M, of the property-contracts spec. A failure shrinks to a minimal
-counterexample; pin it with ``@example`` and, if it's a real bug, add a
-regression test in tests/unit.
+Moments that do not exist are not compared: a semi-bounded metalog's k-th moment is
+finite only when k times its scale polynomial at the open end is below 1 (see
+``Metalog.var``). A failure shrinks to a minimal counterexample; pin it with
+``@example`` and, if it's a real bug, add a regression test in tests/unit.
 """
 # Copyright: Travis Jefferies 2026
 
@@ -51,9 +48,9 @@ from metalog_jax.utils import DEFAULT_Y
 from tests.property import strategies
 from tests.property.copula_helpers import FEW
 
-# P-M1's oracle: Simpson's rule over u = logit(y) in [-SPAN, SPAN], where
-# dy = y (1 - y) du. A step of 0.005 resolves every drawn quantile function, whose
-# terms vary on a scale of 1 in u, far below the tolerances.
+# The oracle of the mean and variance: Simpson's rule over u = logit(y) in
+# [-SPAN, SPAN], where dy = y (1 - y) du. A step of 0.005 resolves every drawn quantile
+# function, whose terms vary on a scale of 1 in u, far below the tolerances.
 SIMPSON_LOGIT_SPAN = 80.0
 SIMPSON_POINTS = 32_001
 # A moment of order k is compared only where k times the scale polynomial at a
@@ -61,32 +58,32 @@ SIMPSON_POINTS = 32_001
 # least like exp(-|u| / 2), so the mass beyond |u| = 80 is below e^-40 of it.
 # Heavier tails converge too slowly for the oracle to decide.
 SIMPSON_TAIL_LIMIT = 0.5
-# P-M1's tolerances (spec SC-006 and research.md R12; measured 7e-13 and 1.5e-8).
-# The mean's error is relative to E|X|, the integral of its absolute integrand,
-# since the mean itself may be 0.
+# The tolerances of the mean and variance (measured 7e-13 and 1.5e-8). The mean's error
+# is relative to E|X|, the integral of its absolute integrand, since the mean itself may
+# be 0.
 MEAN_RTOL = 1e-6
 VARIANCE_RTOL = 1e-5
-# P-M4: a mirror image's moments (research.md R12). Skewness is standardized, so
-# its natural scale is 1 and the same figure is its absolute tolerance.
+# A mirror image's moments. Skewness is standardized, so its natural scale is 1 and the
+# same figure is its absolute tolerance.
 MIRROR_RTOL = 1e-8
-# P-M5: linearity holds to rounding, relative to the coefficients' size
+# The mean's linearity holds to rounding, relative to the coefficients' size
 LINEARITY_RTOL = 1e-12
-# P-M5's weights: positive, so the combination stays feasible (a convex cone), and
-# at least 1e-3, so no product of a weight and a coefficient underflows into the
-# subnormal range, where rounding is no longer relative
+# The linear combination's weights: positive, so the combination stays feasible (a
+# convex cone), and at least 1e-3, so no product of a weight and a coefficient
+# underflows into the subnormal range, where rounding is no longer relative
 LINEARITY_WEIGHTS = (1e-3, 10.0)
-# P-M6, P-M7 and P-M8: closed forms and the log forms agree to rounding
+# Closed forms and the log forms agree to rounding
 CLOSED_FORM_RTOL = 1e-12
-# P-M8: ppf(cdf(x)) returns x to the bisection's precision (research.md R12)
+# ppf(cdf(x)) returns x to the bisection's precision
 INVERSE_RTOL = 1e-9
-# P-M11: Lasso stops when its optimality conditions hold to a relative 1e-6
+# Lasso stops when its optimality conditions hold to a relative 1e-6
 # (LassoParameters.tol), which bounds its distance from the least-squares fit
 LASSO_RTOL = 1e-6
 
-# P-M6: metalogs whose scale polynomial is zero everywhere, with 4 terms (the
-# orders agree) and 7 (they differ: Keelin's order has one more location term).
-# The location polynomial mu(v) = a1 + a4 v + ... must increase on [-1/2, 1/2]:
-# the higher terms' slopes add up to at most this fraction of a4.
+# Metalogs whose scale polynomial is zero everywhere, with 4 terms (the orders agree)
+# and 7 (they differ: Keelin's order has one more location term). The location
+# polynomial mu(v) = a1 + a4 v + ... must increase on [-1/2, 1/2]: the higher terms'
+# slopes add up to at most this fraction of a4.
 NO_LOGIT_TERM_COUNTS = (4, 7)
 NO_LOGIT_SLOPE_FRACTION = 0.9
 # Probabilities at the ends of (0, 1): y - 1/2 is -1/2 exactly at the first and
@@ -97,16 +94,16 @@ EDGE_PROBABILITIES = (1e-300, float(np.nextafter(1.0, 0.0)))
 # (largest |a1|, range of a4) for each kind of support
 NO_LOGIT_UNBOUNDED_SIZES = (100.0, (0.1, 10.0))
 NO_LOGIT_BOUNDED_SIZES = (3.0, (0.05, 3.0))
-# P-M7's logit-logistic slope a2: below 1 the density is unimodal, at 1 (with
-# a1 = 0) uniform, above 1 U-shaped. The ranges stay clear of 1, where the density
-# is nearly flat and its slope's sign is rounding.
+# The logit-logistic metalog's slope a2: below 1 the density is unimodal, at 1 (with
+# a1 = 0) uniform, above 1 U-shaped. The ranges stay clear of 1, where the density is
+# nearly flat and its slope's sign is rounding.
 UNIMODAL_A2 = (0.2, 0.9)
 U_SHAPED_A2 = (1.1, 5.0)
 # The shape is read from the density at probabilities sigmoid(t), t on this grid.
 # For every drawn a1 and a2 the mode or anti-mode is at |t| < 4.4, well inside it.
 SHAPE_LOGIT_SPAN = 25.0
 SHAPE_POINTS = 501
-# P-M9: arbitrary values drawn beside the quantiles, the infinities included
+# Arbitrary values drawn beside the quantiles, the infinities included
 ARBITRARY_VALUE_COUNT = 8
 
 _B = MetalogBoundedness
@@ -280,12 +277,12 @@ def _fit_outcome(x, params, regression_hyperparams=None):
 
 
 class MomentPropertiesTest(parameterized.TestCase):
-    """P-M1 to P-M5: moments against integrals, inequalities and symmetries."""
+    """Moments against integrals, inequalities and symmetries."""
 
     @FEW
     @given(m=strategies.metalogs())
     def test_mean_and_variance_match_simpsons_rule(self, m):
-        """P-M1: the mean and variance are the integrals of the quantile function."""
+        """The mean and variance are the integrals of the quantile function."""
         light_enough = _open_tail(m) * 2 <= SIMPSON_TAIL_LIMIT
         event(f"{m.boundedness.name}: compared: {light_enough}")
         if not light_enough:
@@ -298,7 +295,7 @@ class MomentPropertiesTest(parameterized.TestCase):
 
     @given(m=strategies.metalogs())
     def test_kurtosis_obeys_pearsons_inequality(self, m):
-        """P-M2: kurtosis >= skewness^2 + 1 and the variance is positive."""
+        """The kurtosis is >= skewness^2 + 1 and the variance is positive."""
         self.assertGreater(float(m.var), 0.0)
         has_kurtosis = _moment_exists(m, 4)
         event(f"{m.boundedness.name}: kurtosis exists: {has_kurtosis}")
@@ -310,7 +307,7 @@ class MomentPropertiesTest(parameterized.TestCase):
 
     @given(m=strategies.metalogs())
     def test_mean_lies_inside_the_support(self, m):
-        """P-M3: the mean is in the support; bounded, var < (mean - L)(U - mean)."""
+        """The mean is in the support; bounded, var < (mean - L)(U - mean)."""
         has_mean = _moment_exists(m, 1)
         event(f"{m.boundedness.name}: mean exists: {has_mean}")
         if not has_mean:
@@ -328,7 +325,7 @@ class MomentPropertiesTest(parameterized.TestCase):
 
     @given(m=strategies.metalogs())
     def test_mirror_image_has_mirrored_moments(self, m):
-        """P-M4: -X has the same variance and kurtosis and the opposite skewness.
+        """-X has the same variance and kurtosis and the opposite skewness.
 
         A moment that doesn't exist is infinite or NaN for both, and they compare
         equal.
@@ -346,7 +343,7 @@ class MomentPropertiesTest(parameterized.TestCase):
         beta=st.floats(*LINEARITY_WEIGHTS),
     )
     def test_unbounded_mean_is_linear_in_the_coefficients(self, pair, alpha, beta):
-        """P-M5: mean(alpha a + beta b) = alpha mean(a) + beta mean(b)."""
+        """mean(alpha a + beta b) = alpha mean(a) + beta mean(b)."""
         a, b = (np.asarray(c) for c in pair)
         combined = _metalog(_B.UNBOUNDED, alpha * a + beta * b)
         expected = alpha * _metalog(_B.UNBOUNDED, a).mean + beta * (
@@ -359,11 +356,11 @@ class MomentPropertiesTest(parameterized.TestCase):
 
 
 class SpecialCasePropertiesTest(parameterized.TestCase):
-    """P-M6 and P-M7: special cases with closed forms."""
+    """Special cases with closed forms."""
 
     @given(m=no_logit_metalogs(), y=strategies.probabilities())
     def test_no_logit_terms_give_the_location_polynomials_support(self, m, y):
-        """P-M6: the support is the location polynomial's values at 0 and 1.
+        """The support is the location polynomial's values at 0 and 1.
 
         With every logit coefficient 0, M(y) = mu(y - 1/2), so the quantiles fill
         the interval from mu(-1/2) to mu(1/2), back-transformed.
@@ -391,7 +388,7 @@ class SpecialCasePropertiesTest(parameterized.TestCase):
         lower=st.floats(-10, 10),
     )
     def test_log_uniform_matches_its_closed_form(self, y, a1, a4, lower):
-        """P-M7: a = (a1, 0, 0, a4) with a lower bound is log-uniform (K16 Table 3).
+        """A lower bound and a = (a1, 0, 0, a4): log-uniform (Keelin 2016, Table 3).
 
         log(X - L) is uniform on [a1 - a4 / 2, a1 + a4 / 2], so X has quantile
         L + exp(a1 + a4 (y - 1/2)) and density 1 / (a4 (x - L)).
@@ -410,7 +407,7 @@ class SpecialCasePropertiesTest(parameterized.TestCase):
         width=st.floats(0.5, 50),
     )
     def test_logit_logistic_matches_its_closed_form(self, y, a1, a2, lower, width):
-        """P-M7: a = (a1, a2) with both bounds is logit-logistic (K16 Table 4).
+        """Both bounds and a = (a1, a2): logit-logistic (Keelin 2016, Table 4).
 
         logit((X - L) / (U - L)) = a1 + a2 logit(Y), so the cumulative probability
         is sigmoid((logit((x - L) / (U - L)) - a1) / a2), and the density is
@@ -433,7 +430,7 @@ class SpecialCasePropertiesTest(parameterized.TestCase):
         width=st.floats(0.5, 50),
     )
     def test_logit_logistic_shape_follows_a2(self, a1, a2, lower, width):
-        """P-M7: a2 below, at and above 1: unimodal, uniform and U-shaped densities."""
+        """a2 below, at and above 1: unimodal, uniform and U-shaped densities."""
         if a2 == 1:
             a1 = 0.0  # logit-uniform only when the location is 0
         m = _metalog(_B.BOUNDED, [a1, a2], lower, lower + width)
@@ -497,11 +494,11 @@ def _assert_closed_form(m, y, x, *, density, name):
 
 
 class IdentityPropertiesTest(parameterized.TestCase):
-    """P-M8 and P-M9: the inverse identities, the log forms and the cdf's range."""
+    """The inverse identities, the log forms and the cdf's range."""
 
     @given(m=strategies.metalogs(), y=strategies.probabilities())
     def test_inverses_and_log_forms_match_their_definitions(self, m, y):
-        """P-M8: ppf(cdf(x)) = x; isf(q) = ppf(1 - q); the log forms are logs."""
+        """ppf(cdf(x)) = x; isf(q) = ppf(1 - q); the log forms are logs."""
         quantiles = np.asarray(m.ppf(y))
         # Midpoints, so x is not a quantile at a drawn probability
         x = jnp.asarray(0.5 * (quantiles[:-1] + quantiles[1:]))
@@ -531,7 +528,7 @@ class IdentityPropertiesTest(parameterized.TestCase):
         ),
     )
     def test_cdf_rises_from_0_to_1_across_the_support(self, m, y, arbitrary):
-        """P-M9: cdf never decreases, is 0 at or below the support, 1 at or above."""
+        """The cdf never decreases, is 0 at or below the support, 1 at or above."""
         lower, upper = float(m.lower_bound), float(m.upper_bound)
         values = np.sort(
             np.concatenate(
@@ -556,11 +553,11 @@ class IdentityPropertiesTest(parameterized.TestCase):
 
 
 class FitInvariancePropertiesTest(parameterized.TestCase):
-    """P-M10 and P-M11: what a fit must not depend on."""
+    """What a fit must not depend on."""
 
     @given(inputs=raw_fit_inputs(), seed=st.integers(0, 2**32 - 1))
     def test_fit_does_not_depend_on_the_sample_order(self, inputs, seed):
-        """P-M10: shuffled samples give identical coefficients, or both refuse."""
+        """Shuffled samples give identical coefficients, or both refuse."""
         x, params = inputs
         shuffled = np.random.default_rng(seed).permutation(x)
         original = _fit_outcome(x, params)
@@ -573,7 +570,7 @@ class FitInvariancePropertiesTest(parameterized.TestCase):
     @FEW
     @given(inputs=raw_fit_inputs())
     def test_lasso_with_zero_penalty_is_ols(self, inputs):
-        """P-M11: Lasso with lam = 0 gives the least-squares coefficients."""
+        """Lasso with lam = 0 gives the least-squares coefficients."""
         x, params = inputs
         ols = _fit_outcome(x, params.replace(method=MetalogFitMethod.OLS))
         event(f"OLS fit refused: {ols is None}")

@@ -112,7 +112,7 @@ def _refuse_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
 
     ``json.loads`` keeps the last value of a repeated key and drops the others
     without a word; as its ``object_pairs_hook``, this refuses the object
-    instead, so no saved field is silently ignored (FR-012, FR-013).
+    instead, so no saved field is silently ignored.
 
     Args:
         pairs: The object's (key, value) pairs, in the order of the text.
@@ -229,7 +229,7 @@ def _set_mode(file_descriptor: int, path: Path, mode: int) -> None:
 
 
 def _save_text(path: Path, text: str) -> None:
-    """Replace the file at a path with the text, atomically (FR-014, FR-014a).
+    """Replace the file at a path with the text, atomically.
 
     The text is written, as UTF-8, to a new temporary file in the folder of
     the file it replaces, which then replaces that file in one step
@@ -287,7 +287,7 @@ def _save_text(path: Path, text: str) -> None:
 
 
 def _load_text(path: Path) -> str:
-    """Read a saved file's text as UTF-8, for every loader's ``load`` (FR-014b).
+    """Read a saved file's text as UTF-8, for every loader's ``load``.
 
     The file is read as UTF-8 whatever the platform's default encoding, as
     ``_save_text`` writes it. The operating system's errors are raised
@@ -309,14 +309,14 @@ def _load_text(path: Path) -> str:
     return Path(path).read_text(encoding="utf-8")
 
 
-# The field-kind helpers of a saved file (FR-013). Every loader, the copula's
-# included, reads its fields through these, so each kind's rule is written once:
-# a real number is a JSON number, finite, and a whole number is read as that
-# real; a whole number is a JSON integer, so 30.0 and the booleans are refused;
-# a true-or-false field is true or false, so 0 and 1 are refused; a list has
-# the length asked for; an object has exactly its fields. null is refused
-# wherever these are used; a scenario's bounds, the one place it stands for a
-# number (FR-013a), handle it before calling them.
+# The field-kind helpers of a saved file. Every loader, the copula's included,
+# reads its fields through these, so each kind's rule is written once: a real
+# number is a JSON number, finite, and a whole number is read as that real; a
+# whole number is a JSON integer, so 30.0 and the booleans are refused; a
+# true-or-false field is true or false, so 0 and 1 are refused; a list has the
+# length asked for; an object has exactly its fields. null is refused wherever
+# these are used; a scenario's bounds, the one place it stands for a number,
+# handle it before calling them.
 
 # The range of a whole number in a saved file. Every whole-number field becomes
 # a 64-bit integer (a count, an ID, an enum value), so an integer outside it is
@@ -448,7 +448,7 @@ def _saved_list(where: str, value: object, length: int | None = None) -> list:
     """Read a list field, of a given length if one is asked for.
 
     The length is compared before any entry is read, so a list that a count
-    describes costs no more than the file's own size to refuse (FR-011b).
+    describes costs no more than the file's own size to refuse.
 
     Args:
         where: The field's name in the file, for the message.
@@ -551,7 +551,7 @@ def _saved_document(saved: object) -> dict:
     """Check a parsed metalog file's top level: exactly ``a`` and ``metalog_params``.
 
     A missing field raises ``KeyError``, as ``loads`` has always documented;
-    every other fault raises the invalid-file error (FR-012).
+    every other fault raises the invalid-file error.
 
     Args:
         saved: The parsed file.
@@ -580,8 +580,8 @@ def _saved_document(saved: object) -> dict:
     return saved
 
 
-# The kind of each field a saved metalog_params may hold (FR-013). Which keys a
-# file may hold, and which it must, is the parameter class's own check.
+# The kind of each field a saved metalog_params may hold. Which keys a file
+# may hold, and which it must, is the parameter class's own check.
 _PARAMETER_KINDS: dict[str, Callable[[str, object], float | int]] = {
     "boundedness": _saved_whole,
     "method": _saved_whole,
@@ -1919,7 +1919,7 @@ class MetalogBase:
             jnp.asarray(x, dtype=m.dtype), m, filled, path
         )
         # Not assert_fit_valid, which would also reject a density that
-        # underflows to 0 at a valid probability (FR-040)
+        # underflows to 0 at a valid probability
         self._assert_density_not_negative(valid)
         return _with_derivative_of(values, filled)
 
@@ -2766,16 +2766,16 @@ class MetalogBase:
         a number of terms and term order in a process compiles the
         certificate (see ``assert_certified``).
 
-        What counts as each kind of field (FR-013): a number is a JSON
-        number, and a whole number is read as that number; a field that holds
-        an integer (a term count, an enum value) holds a JSON integer that a
-        64-bit integer holds, so ``30.0`` and ``true`` are refused; a list is
-        flat and of the required length. ``NaN``, ``Infinity`` and ``null``
-        are refused in every field. A file whose ``term_order`` is 1
-        (``KEELIN_2016``) is refused too: ``dumps`` writes that order by
-        leaving ``term_order`` out, so loading and saving the file again would
-        drop the field. A text without coefficients, ``"a": []``, is the
-        invalid-file error, not ``NotFittedError``.
+        What counts as each kind of field: a number is a JSON number, and a
+        whole number is read as that number; a field that holds an integer (a
+        term count, an enum value) holds a JSON integer that a 64-bit integer
+        holds, so ``30.0`` and ``true`` are refused; a list is flat and of the
+        required length. ``NaN``, ``Infinity`` and ``null`` are refused in
+        every field. A file whose ``term_order`` is 1 (``KEELIN_2016``) is
+        refused too: ``dumps`` writes that order by leaving ``term_order``
+        out, so loading and saving the file again would drop the field. A text
+        without coefficients, ``"a": []``, is the invalid-file error, not
+        ``NotFittedError``.
 
         Args:
             json_string: JSON string containing the serialized distribution,
@@ -2810,15 +2810,14 @@ class MetalogBase:
     def _from_saved(cls: type[T_MetalogBase], saved: object) -> T_MetalogBase:
         """Build the metalog a parsed saved file holds, once every field is checked.
 
-        These are steps 2 to 6 of a load, cheapest first: the top-level keys;
-        the parameters' keys, the kind of each of their fields (FR-013), the
-        enum values and the term count; then ``a``, whose length is compared
-        with the term count before any entry is read (FR-011b), and whose
-        entries must be finite numbers. A bound is a finite number whether or
-        not the boundedness reads it, and so is an SPTMetalog's ``alpha``. The
-        metalog returned is not certified: ``loads`` certifies it, and a
-        joint-model loader certifies each marginal once every other check of
-        its file has passed (FR-012a).
+        These checks follow the parse, cheapest first: the top-level keys; the
+        parameters' keys, the kind of each of their fields, the enum values
+        and the term count; then ``a``, whose length is compared with the term
+        count before any entry is read, and whose entries must be finite
+        numbers. A bound is a finite number whether or not the boundedness
+        reads it, and so is an SPTMetalog's ``alpha``. The metalog returned is
+        not certified: ``loads`` certifies it, and a joint-model loader
+        certifies each marginal once every other check of its file has passed.
 
         Args:
             saved: The parsed file: what ``dumps`` wrote, or a marginal's

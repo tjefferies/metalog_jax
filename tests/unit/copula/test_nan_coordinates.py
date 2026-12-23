@@ -1,11 +1,11 @@
 # Copyright: Travis Jefferies 2026
-"""Regression tests: a NaN coordinate makes a joint result NaN (FR-040).
+"""Regression tests: a NaN coordinate makes a joint result NaN.
 
-Before the rule of FR-040, the empirical beta joint cumulative probability
-at a point with a NaN coordinate and another coordinate at or below its
-variable's lower end was 0: the shared ``_cdf_from_logits`` set the result to
-0 wherever a logit was -inf and never looked for NaN. The Student-t family's
-own path already returned NaN (spec.md, Edge Cases).
+Before this rule, the empirical beta joint cumulative probability at a point
+with a NaN coordinate and another coordinate at or below its variable's lower
+end was 0: the shared ``_cdf_from_logits`` set the result to 0 wherever a logit
+was -inf and never looked for NaN. The Student-t family's own path already
+returned NaN.
 
 Now a NaN coordinate makes the joint cumulative probability NaN for both
 families, on the variables' scale (``cdf``) and on the copula scale

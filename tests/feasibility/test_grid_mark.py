@@ -1,12 +1,12 @@
 """Regression test: a grid search's feasible mark agrees with the single fit.
 
-``fit_grid`` marks each fit feasible by the full certificate (FR-004). Before
-every single fit was certified, ``fit`` checked only the grid check, so a
-heavy-tailed fit could be marked infeasible by the grid and still be returned
-by ``fit`` (spec.md, Background, D2). This is the fixed-case counterpart of
-property P-F7 in tests/property/test_feasibility_properties.py: on a fixed set
-of datasets, the mark is true exactly when ``fit`` returns and false exactly
-when it raises the infeasibility error.
+``fit_grid`` marks each fit feasible by the full certificate. Before every
+single fit was certified, ``fit`` checked only the grid check, so a heavy-tailed
+fit could be marked infeasible by the grid and still be returned by ``fit``. This
+is the fixed-case counterpart of the grid search property in
+tests/property/test_feasibility_properties.py: on a fixed set of datasets, the
+mark is true exactly when ``fit`` returns and false exactly when it raises the
+infeasibility error.
 
 The datasets are fitted with the settings of the first case of the single-fit
 regression test, tests/unit/base/test_fit_certification.py, and are drawn by

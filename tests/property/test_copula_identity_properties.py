@@ -4,52 +4,45 @@
 Each property holds a fitted joint model to an identity of copula theory,
 checked against the model's own other scale, a refit or a definition:
 
-- P-C1: ``logpdf(x)`` is ``copula_logpdf(F(x))`` plus the marginal log
-  densities (Sklar 1959);
-- P-C2: ``cdf(x)`` is ``copula_cdf(F(x))`` (Sklar 1959);
-- P-C3: the marginal cdfs of ``rvs`` are ``copula_rvs`` of the same draw;
-- P-C4: C(1, ..., u, ..., 1) = u, on data without ties (Nelsen 2006);
-- P-C5: max(sum(u) - d + 1, 0) <= C(u) <= min(u), the Fréchet-Hoeffding
-  bounds (Nelsen 2006);
-- P-C6: |C(u) - C(v)| <= sum |u - v| (Nelsen 2006);
-- P-C7: every box has a non-negative C-volume (Nelsen 2006);
-- P-C8: C with one coordinate at 1 is the copula fitted without that column;
-- P-C9: reordering the data rows leaves the fit unchanged;
-- P-C10: reordering the columns permutes ``logpdf`` and ``cdf``;
-- P-C11: negating a column reflects its ranks to n + 1 - R, flips the sign of
-  the Student-t correlations with it, and reflects the copula density
-  (Nelsen 2006, Theorem 2.4.4);
-- P-C12: the Student-t copula density is radially symmetric, c(u) = c(1 - u)
-  (Demarta & McNeil 2005);
-- P-C13: the empirical beta copula's Spearman identity, 12 int int C - 3 =
-  (n - 1) / (n + 1) times the data's Spearman rho, for each pair (Segers,
-  Sibuya & Tsukahara 2017);
-- P-C14: with ties, each margin's mean is 1/2, C(1, ..., 1) = 1, and the
-  Student-t correlation is sin(pi tau_b / 2). Ties make the empirical beta
-  margins non-uniform, so uniform margins and the upper Fréchet bound are not
-  asserted on tied data.
-- P-C15: every marginal of a fitted joint model passes the feasibility
-  certificate and isn't one the independent monotonicity check
-  (monotonicity.py) decides infeasible, whatever its entry kind: fit settings,
-  three-quantile settings or a metalog already fitted (constitution II, III).
-  A model that fits keeps Sklar's sample identity on its own draws, and its log
-  density is finite at each of them. A rejected marginal makes the fit raise
-  the infeasibility error naming the first failing column, and a batch raises
-  that dataset's error.
+- ``logpdf(x)`` is ``copula_logpdf(F(x))`` plus the marginal log densities (Sklar 1959);
+- ``cdf(x)`` is ``copula_cdf(F(x))`` (Sklar 1959);
+- the marginal cdfs of ``rvs`` are ``copula_rvs`` of the same draw;
+- C(1, ..., u, ..., 1) = u, on data without ties (Nelsen 2006);
+- max(sum(u) - d + 1, 0) <= C(u) <= min(u), the Fréchet-Hoeffding bounds (Nelsen 2006);
+- |C(u) - C(v)| <= sum |u - v| (Nelsen 2006);
+- every box has a non-negative C-volume (Nelsen 2006);
+- C with one coordinate at 1 is the copula fitted without that column;
+- reordering the data rows leaves the fit unchanged;
+- reordering the columns permutes ``logpdf`` and ``cdf``;
+- negating a column reflects its ranks to n + 1 - R, flips the sign of the Student-t
+  correlations with it, and reflects the copula density (Nelsen 2006, Theorem 2.4.4);
+- the Student-t copula density is radially symmetric, c(u) = c(1 - u) (Demarta & McNeil
+  2005);
+- the empirical beta copula's Spearman identity, 12 int int C - 3 = (n - 1) / (n + 1)
+  times the data's Spearman rho, for each pair (Segers, Sibuya & Tsukahara 2017);
+- with ties, each margin's mean is 1/2, C(1, ..., 1) = 1, and the Student-t correlation
+  is sin(pi tau_b / 2). Ties make the empirical beta margins non-uniform, so uniform
+  margins and the upper Fréchet bound are not asserted on tied data.
+- every marginal of a fitted joint model passes the feasibility certificate and isn't
+  one the independent monotonicity check (monotonicity.py) decides infeasible, whatever
+  its entry kind: fit settings, three-quantile settings or a metalog already fitted. A
+  model that fits keeps Sklar's sample identity on its own draws, and its log density is
+  finite at each of them. A rejected marginal makes the fit raise the infeasibility
+  error naming the first failing column, and a batch raises that dataset's error.
 
-Coverage (FR-047a): every property draws each family it applies to, both term
-orders, the three dependence cases, dimensions 2 and 4, and marginals of all
-four boundedness types, from ``strategies.copula_mix_datasets()``. P-C8 drops a
-column and needs two left, so it runs at dimension 4, where dimension 2's case
-is P-C4. P-C14 draws tied data from ``strategies.tied_copula_datasets()`` at
-both row counts; the others draw tie-free data at one row count. P-C15 draws its
-entries from ``strategies.copula_marginal_entries()``, whose columns draw their
+Coverage: every property draws each family it applies to, both term orders, the three
+dependence cases, dimensions 2 and 4, and marginals of all four boundedness types, from
+``strategies.copula_mix_datasets()``. Dropping a column needs two left, so that property
+runs at dimension 4; at dimension 2 it is C(1, ..., u, ..., 1) = u. The property with
+ties draws tied data from ``strategies.tied_copula_datasets()`` at both row counts; the
+others draw tie-free data at one row count. The property of certified marginals draws
+its entries from ``strategies.copula_marginal_entries()``, whose columns draw their
 static fields, so its class clears JAX's caches every few examples.
 
-Each marginal but P-C15's is fitted by Feasible (copula_helpers.py describes the
-fits and shared settings), so a model compiles once per family, term order and mix.
-A failure shrinks to a minimal counterexample; pin it with ``@example`` and, if it's
-a real bug, add a regression test in tests/unit/copula.
+Every other property's marginals are fitted by Feasible (copula_helpers.py describes the
+fits and shared settings), so a model compiles once per family, term order and mix. A
+failure shrinks to a minimal counterexample; pin it with ``@example`` and, if it's a
+real bug, add a regression test in tests/unit/copula.
 """
 
 import itertools
@@ -89,40 +82,40 @@ from tests.property.copula_helpers import (
 )
 from tests.property.monotonicity import Verdict, monotonicity_verdict
 
-# Joint and copula log densities are held to the contract's absolute 1e-8
-# (research R12: 6e-14 measured for Sklar's identity on the log density).
+# Joint and copula log densities are held to an absolute 1e-8 (6e-14 measured for
+# Sklar's identity on the log density).
 _LOGPDF_ATOL = 1e-8
 
-# The contract's tolerance on a copula CDF: 1e-10 for the empirical beta copula,
-# a closed form (4e-15 measured on the axioms), and 1e-4 for the Student-t one,
-# whose CDF is a numerical integral within an absolute 1e-4 for 2 <= d <= 20
-# (8e-6 measured on the axioms).
+# The tolerance on a copula CDF: 1e-10 for the empirical beta copula, a closed form
+# (4e-15 measured on the axioms), and 1e-4 for the Student-t one, whose CDF is a
+# numerical integral within an absolute 1e-4 for 2 <= d <= 20 (8e-6 measured on the
+# axioms).
 _CDF_ATOL = {CopulaFamily.EMPIRICAL_BETA: 1e-10, CopulaFamily.STUDENT_T: 1e-4}
 
 # A uniform from copula_rvs against its sample's marginal cdf: the sample is the
 # marginal's quantile at the uniform's logit, so only the round trip's rounding
-# separates them (research R12, Sklar identities).
+# separates them.
 _SAMPLE_ATOL = 1e-10
 
-# Column order changes only the order of sums and products, the Student-t cdf
-# included, so logpdf and cdf of reordered columns are held to the catalogue's
-# 1e-10 for both families (about 1e-14 measured on the log density, and 0 on
-# the Student-t cdf, whose integral orders the variables itself).
+# Column order changes only the order of sums and products, the Student-t cdf included,
+# so logpdf and cdf of reordered columns are held to 1e-10 for both families (about
+# 1e-14 measured on the log density, and 0 on the Student-t cdf, whose integral orders
+# the variables itself).
 _COLUMN_ORDER_ATOL = 1e-10
 
 # Row order changes only the order in which the empirical beta evaluators sum
 # over the rows, so their results agree to rounding.
 _ROW_ORDER_ATOL = 1e-12
 
-# The Spearman identity is exact for the Gauss-Legendre rule below, so only
-# rounding separates its sides (research R12).
+# The Spearman identity is exact for the Gauss-Legendre rule below, so only rounding
+# separates its sides.
 _SPEARMAN_ATOL = 1e-10
 
-# Reflection and radial symmetry move a uniform to 1 - u, which rounds, and
-# the density is held to the catalogue's 1e-10.
+# Reflection and radial symmetry move a uniform to 1 - u, which rounds, and the density
+# is held to 1e-10.
 _REFLECTION_ATOL = 1e-10
 
-# C(1, ..., 1) = 1 and the tie-aware correlation, P-C14's exact identities
+# C(1, ..., 1) = 1 and the tie-aware correlation, the exact identities with ties
 _TIED_IDENTITY_ATOL = 1e-10
 
 # Each nearby point of the Lipschitz check is moved by at most this much in
@@ -299,12 +292,12 @@ def _gauss_legendre_unit(num_nodes):
 
 
 class SklarIdentityTest(parameterized.TestCase):
-    """P-C1 to P-C3: the joint model and its copula agree through the marginals."""
+    """The joint model and its copula agree through the marginals."""
 
     @FEW
     @given(dataset=_DATASETS, family=strategies.copula_families())
     def test_logpdf_is_copula_logpdf_plus_marginal_log_densities(self, dataset, family):
-        """P-C1: log f(x) = log c(F(x)) + sum_j log f_j(x_j)."""
+        """Joint log density: log f(x) = log c(F(x)) + sum_j log f_j(x_j)."""
         model = _fit(dataset, family)
         points = _to_variable_scale(model, _interior_uniforms(model.dim))
         u = _marginal_cdfs(model, points)
@@ -327,7 +320,7 @@ class SklarIdentityTest(parameterized.TestCase):
     @FEW
     @given(dataset=_DATASETS, family=strategies.copula_families())
     def test_cdf_is_copula_cdf_of_marginal_cdfs(self, dataset, family):
-        """P-C2: F(x) = C(F_1(x_1), ..., F_d(x_d))."""
+        """F(x) = C(F_1(x_1), ..., F_d(x_d))."""
         model = _fit(dataset, family)
         points = _to_variable_scale(model, _interior_uniforms(model.dim))
         np.testing.assert_allclose(
@@ -340,7 +333,7 @@ class SklarIdentityTest(parameterized.TestCase):
     @FEW
     @given(dataset=_DATASETS, family=strategies.copula_families())
     def test_marginal_cdfs_of_samples_are_the_copula_samples(self, dataset, family):
-        """P-C3: F_j of each joint sample is the copula sample of the same draw."""
+        """F_j of each joint sample is the copula sample of the same draw."""
         model = _fit(dataset, family)
         rv_params = _rv_params(_SAMPLE_SEED)
         samples = np.asarray(model.rvs(rv_params))
@@ -353,12 +346,12 @@ class SklarIdentityTest(parameterized.TestCase):
 
 
 class CopulaAxiomTest(parameterized.TestCase):
-    """P-C4 to P-C7: the fitted copula is a copula, on data without ties."""
+    """The fitted copula is a copula, on data without ties."""
 
     @FEW
     @given(dataset=_DATASETS, family=strategies.copula_families())
     def test_copula_has_uniform_margins(self, dataset, family):
-        """P-C4: C(1, ..., u, ..., 1) = u for each variable."""
+        """C(1, ..., u, ..., 1) = u for each variable."""
         model = _fit(dataset, family)
         u = _interior_uniforms(model.dim)[:, 0]
         for j in range(model.dim):
@@ -375,7 +368,7 @@ class CopulaAxiomTest(parameterized.TestCase):
     @FEW
     @given(dataset=_DATASETS, family=strategies.copula_families())
     def test_copula_lies_within_the_frechet_hoeffding_bounds(self, dataset, family):
-        """P-C5: max(sum(u) - d + 1, 0) <= C(u) <= min(u)."""
+        """max(sum(u) - d + 1, 0) <= C(u) <= min(u)."""
         model = _fit(dataset, family)
         u = _interior_uniforms(model.dim)
         values = _copula_cdf(model, u)
@@ -387,7 +380,7 @@ class CopulaAxiomTest(parameterized.TestCase):
     @FEW
     @given(dataset=_DATASETS, family=strategies.copula_families())
     def test_copula_is_lipschitz(self, dataset, family):
-        """P-C6: |C(u) - C(v)| <= sum |u - v|, for far and for nearby points."""
+        """|C(u) - C(v)| <= sum |u - v|, for far and for nearby points."""
         model = _fit(dataset, family)
         u = _interior_uniforms(model.dim)
         rng = np.random.default_rng(_NEARBY_SEED)
@@ -401,7 +394,7 @@ class CopulaAxiomTest(parameterized.TestCase):
     @FEW
     @given(dataset=_DATASETS, family=strategies.copula_families())
     def test_every_box_has_non_negative_volume(self, dataset, family):
-        """P-C7: the C-volume of the box [min(u, v), max(u, v)] is >= 0."""
+        """The C-volume of the box [min(u, v), max(u, v)] is >= 0."""
         model = _fit(dataset, family)
         u = _interior_uniforms(model.dim)
         v = np.roll(u, 1, axis=0)
@@ -411,7 +404,7 @@ class CopulaAxiomTest(parameterized.TestCase):
 
 
 class MarginalisingTest(parameterized.TestCase):
-    """P-C8: setting a coordinate to 1 drops its column."""
+    """Setting a coordinate to 1 drops its column."""
 
     @FEW
     @given(
@@ -422,7 +415,7 @@ class MarginalisingTest(parameterized.TestCase):
     def test_coordinate_at_one_is_the_model_without_that_column(
         self, dataset, family, dropped
     ):
-        """P-C8: C(u with u_k = 1) is the copula of the model fitted without k.
+        """C(u with u_k = 1) is the copula of the model fitted without k.
 
         The Student-t submodel keeps the model's degrees of freedom; its
         correlation is the submatrix only when Higham's projection repaired
@@ -444,7 +437,7 @@ class MarginalisingTest(parameterized.TestCase):
 
 
 class PermutationTest(parameterized.TestCase):
-    """P-C9 and P-C10: the order of rows and of columns."""
+    """The order of rows and of columns."""
 
     @FEW
     @given(
@@ -453,7 +446,7 @@ class PermutationTest(parameterized.TestCase):
         seed=st.integers(0, 2**32 - 1),
     )
     def test_reordering_rows_leaves_the_fit_unchanged(self, dataset, family, seed):
-        """P-C9: shuffled rows give the same marginals and the same copula.
+        """Shuffled rows give the same marginals and the same copula.
 
         Each marginal is fitted from its column's sorted values, so its
         coefficients are identical. The Student-t correlation comes from pair
@@ -511,7 +504,7 @@ class PermutationTest(parameterized.TestCase):
         order=st.sampled_from(_COLUMN_ORDERS),
     )
     def test_reordering_columns_permutes_logpdf_and_cdf(self, dataset, family, order):
-        """P-C10: the model of reordered columns at reordered points is the same."""
+        """The model of reordered columns at reordered points is the same."""
         model = _fit(dataset, family)
         columns = _reordered_columns(model.dim, order)
         reordered = _fit(_reordered_dataset(dataset, columns), family)
@@ -529,7 +522,7 @@ class PermutationTest(parameterized.TestCase):
 
 
 class ReflectionTest(parameterized.TestCase):
-    """P-C11 and P-C12: reflecting a column, and radial symmetry."""
+    """Reflecting a column, and radial symmetry."""
 
     @FEW
     @given(
@@ -538,7 +531,7 @@ class ReflectionTest(parameterized.TestCase):
         column=st.integers(0, max(strategies.COPULA_DIMS) - 1),
     )
     def test_negating_a_column_reflects_the_copula(self, dataset, family, column):
-        """P-C11: ranks n + 1 - R, Student-t signs flipped, density reflected.
+        """Ranks n + 1 - R, Student-t signs flipped, density reflected.
 
         The model of -X_k is fitted on the mirrored support of X_k's
         boundedness type. Its copula density at u with u_k replaced by
@@ -577,7 +570,7 @@ class ReflectionTest(parameterized.TestCase):
     @FEW
     @given(dataset=_DATASETS)
     def test_student_t_copula_density_is_radially_symmetric(self, dataset):
-        """P-C12: the Student-t copula has c(u) = c(1 - u)."""
+        """The Student-t copula has c(u) = c(1 - u)."""
         model = _fit(dataset, CopulaFamily.STUDENT_T)
         u = _interior_uniforms(model.dim)
         np.testing.assert_allclose(
@@ -589,12 +582,12 @@ class ReflectionTest(parameterized.TestCase):
 
 
 class SpearmanIdentityTest(parameterized.TestCase):
-    """P-C13: the empirical beta copula keeps the data's Spearman rho."""
+    """The empirical beta copula keeps the data's Spearman rho."""
 
     @FEW
     @given(dataset=_DATASETS)
     def test_empirical_beta_spearman_rho_is_the_scaled_data_rho(self, dataset):
-        """P-C13: 12 int int C(u_i, u_j) du_i du_j - 3 = (n - 1)/(n + 1) rho_ij.
+        """12 int int C(u_i, u_j) du_i du_j - 3 = (n - 1)/(n + 1) rho_ij.
 
         Without ties, each margin of the pair is a mean of Beta(r, n + 1 - r)
         cdfs, polynomials of degree n, so a Gauss-Legendre rule of n // 2 + 1
@@ -626,12 +619,12 @@ class SpearmanIdentityTest(parameterized.TestCase):
 
 
 class TiedDataTest(parameterized.TestCase):
-    """P-C14: the properties that still hold with ties."""
+    """The properties that still hold with ties."""
 
     @FEW
     @given(dataset=_TIED_DATASETS, family=strategies.copula_families())
     def test_tied_data_keep_mean_mass_and_rank_correlation(self, dataset, family):
-        """P-C14: margin means 1/2, C(1, ..., 1) = 1, rho = sin(pi tau_b / 2).
+        """Margin means 1/2, C(1, ..., 1) = 1, rho = sin(pi tau_b / 2).
 
         Average ranks sum to n(n + 1)/2 in each column, so each empirical beta
         margin, a mean of Beta(R, n + 1 - R) laws, has mean 1/2 with ties too;
@@ -667,18 +660,17 @@ class TiedDataTest(parameterized.TestCase):
         )
 
 
-# The marginal cdf of a joint draw equals the copula draw it came from to
-# 1e-10: the quantile and the cdf invert each other to rounding (spec FR-020;
-# research.md, R12)
+# The marginal cdf of a joint draw equals the copula draw it came from to 1e-10: the
+# quantile and the cdf invert each other to rounding
 SKLAR_SAMPLE_ATOL = 1e-10
-# P-C15's datasets in the batch that holds a rejected marginal
+# The datasets in the batch that holds a rejected marginal
 _BATCH_SIZE = 2
 
-# P-C15's pinned counterexample: column 0 holds the Student-t sample of property
-# P-F5's shrunk case, whose 12-term least-squares fit in the Keelin (2016) order
-# passes the grid check and fails the certificate; column 1 is a lognormal
-# sample with a three-quantile entry. Before every marginal was certified,
-# fit_copula returned a model with that marginal.
+# The pinned counterexample: column 0 holds the Student-t sample of the shrunk case in
+# test_feasibility_properties.py, whose 12-term least-squares fit in the Keelin (2016)
+# order passes the grid check and fails the certificate; column 1 is a lognormal sample
+# with a three-quantile entry. Before every marginal was certified, fit_copula returned
+# a model with that marginal.
 _PINNED_HEAVY_TAILED = (0, "student_t", 0, 0.0)
 _PINNED_ROWS = min(strategies.COPULA_SAMPLE_SIZES)
 _PINNED_SEED = 20261219
@@ -756,14 +748,14 @@ def _column_verdict(values, entry):
 
 
 class CertifiedMarginalsPropertiesTest(_BoundedCompileCacheTestCase):
-    """P-C15: every marginal of a fitted joint model is certified."""
+    """Every marginal of a fitted joint model is certified."""
 
     def assert_refused_at(self, fit_call, data, column):
         """The fit and a batch of it raise the infeasibility error at column."""
         pattern = rf"(?s)^column {column}: .*{strategies.INFEASIBILITY_MESSAGE}"
         with self.assertRaisesRegex(checkify.JaxRuntimeError, pattern) as alone:
             fit_call(data)
-        # Spec FR-003a: a batch raises the error the failing dataset raises alone
+        # A batch raises the error the failing dataset raises alone
         with self.assertRaises(checkify.JaxRuntimeError) as batch:
             fit_call(np.stack([data] * _BATCH_SIZE))
         self.assertEqual(str(batch.exception), str(alone.exception))

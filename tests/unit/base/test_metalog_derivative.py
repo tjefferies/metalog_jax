@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""Regression tests: derivatives through a metalog's cumulative probability (D3).
+"""Regression tests: derivatives through a metalog's cumulative probability.
 
 ``cdf`` inverts the quantile function by bisection, a loop of ``jnp.where`` on
 comparisons, so JAX differentiates it to zero: ``jax.grad`` of ``cdf`` returned 0
@@ -9,10 +9,9 @@ moves with the coefficients, so its gradient in the coefficients was partly wron
 Neither raised. Each test runs a fitted metalog of every boundedness type in both
 term orders, and a three-quantile metalog of every boundedness type.
 
-The oracles are the density (FR-007) and central differences of the functions
-themselves, with the step and tolerances of SC-006 (spec research R12). Next to a
-bound, where the density is large, the oracle is the density computed from the
-value in high precision.
+The oracles are the density and central differences of the functions themselves,
+with the step and tolerances defined below. Next to a bound, where the density is
+large, the oracle is the density computed from the value in high precision.
 """
 
 import decimal
@@ -45,13 +44,13 @@ _UPPER_BOUND = 20.0
 # A three-quantile metalog's 10th, 50th and 90th percentiles
 _ALPHA = 0.1
 _TRIPLET = (1.0, 1.6, 2.8)
-# Probabilities of the points, inside [0.001, 0.999] as SC-006 requires
+# Probabilities of the points, inside [0.001, 0.999], where derivatives are compared
 _PROBABILITIES = (0.05, 0.25, 0.5, 0.75, 0.95)
 
-# SC-006: d cdf/dx equals the density to a relative 1e-9
+# d cdf/dx equals the density to a relative 1e-9
 _DENSITY_RTOL = 1e-9
-# SC-006 and research R12: central differences with step 1e-6 match a first
-# derivative a when |a - f| <= 1e-5 max(|a|, |f|) + 1e-8
+# A central difference f with step 1e-6 matches a first derivative a when
+# |a - f| <= 1e-5 max(|a|, |f|) + 1e-8
 _STEP = 1e-6
 _RELATIVE = 1e-5
 _ABSOLUTE = 1e-8
@@ -113,7 +112,7 @@ def _coefficient_differences(function, a):
 
 
 def _assert_matches_differences(automatic, differences):
-    """Assert |a - f| <= 1e-5 max(|a|, |f|) + 1e-8 everywhere (SC-006)."""
+    """Assert |a - f| <= 1e-5 max(|a|, |f|) + 1e-8 everywhere."""
     automatic, differences = np.asarray(automatic), np.asarray(differences)
     gap = np.abs(automatic - differences)
     bound = _RELATIVE * np.maximum(np.abs(automatic), np.abs(differences)) + _ABSOLUTE
@@ -130,7 +129,7 @@ class MetalogCdfDerivativeTest(parameterized.TestCase):
 
     @parameterized.named_parameters(*_CASES)
     def test_derivative_of_cdf_in_the_value_is_the_density(self, build):
-        """jax.grad of cdf in the value is the density there (FR-007).
+        """jax.grad of cdf in the value is the density there.
 
         It was 0, because cdf's bisection has no derivative.
         """
@@ -143,7 +142,7 @@ class MetalogCdfDerivativeTest(parameterized.TestCase):
     def test_derivative_of_cdf_in_the_coefficients_matches_differences(self, build):
         """jax.grad of cdf in the coefficients matches central differences.
 
-        It was 0 for every coefficient (FR-007).
+        It was 0 for every coefficient.
         """
         m = build()
         values = m.ppf(jnp.asarray(_PROBABILITIES))
@@ -159,8 +158,7 @@ class MetalogCdfDerivativeTest(parameterized.TestCase):
     def test_derivative_of_density_in_the_coefficients_matches_differences(self, build):
         """jax.grad of the density at a value in the coefficients matches differences.
 
-        It was partly wrong: it left out how cdf(x) moves with the coefficients
-        (FR-008).
+        It was partly wrong: it left out how cdf(x) moves with the coefficients.
         """
         m = build()
         values = m.ppf(jnp.asarray(_PROBABILITIES))
@@ -253,7 +251,7 @@ class MetalogCdfDerivativeNearABoundTest(parameterized.TestCase):
 
     @parameterized.named_parameters(*_NEAR_CASES)
     def test_derivative_of_cdf_in_the_value_is_the_density(self, boundedness, a, y):
-        """The derivative of cdf in the value next to a bound is the density (FR-007).
+        """The derivative of cdf in the value next to a bound is the density.
 
         Next to a BOUNDED metalog's upper bound, where the density is 5.2e8, it
         was off by a relative 1e-5.
@@ -272,7 +270,7 @@ class MetalogCdfDerivativeNearABoundTest(parameterized.TestCase):
             )
 
 
-# SC-006's second-order tolerance, against differences of the first derivatives,
+# The second-order tolerance, against differences of the first derivatives,
 # and how closely the two modes agree
 _SECOND_RELATIVE = 1e-4
 _SECOND_ABSOLUTE = 1e-6
@@ -304,7 +302,7 @@ class VmappedDerivativeTest(parameterized.TestCase):
 
     Under ``jax.vmap`` the density's check for a NaN covers the whole batch, but
     in a derivative of the mapped function it was one flag for each metalog, and
-    pdf, logpdf and d raised a shape error (FR-008c).
+    pdf, logpdf and d raised a shape error.
     """
 
     @parameterized.product(
@@ -385,7 +383,7 @@ class MetalogSecondDerivativeInALoopTest(parameterized.TestCase):
     Forward over reverse and reverse over reverse, JAX before 0.12.0 dropped a
     derivative rule called inside a loop and differentiated the function. The
     bisection's derivative is 0, so these second derivatives were 0, or wrong,
-    where forward over forward was right (FR-009a).
+    where forward over forward was right.
     """
 
     @parameterized.product(

@@ -1662,7 +1662,7 @@ def _exact_copula_logpdf(df):
 
 
 class DfDerivativeTest(parameterized.TestCase):
-    """The joint log density's derivative in the degrees of freedom (FR-010a)."""
+    """The joint log density's derivative in the degrees of freedom."""
 
     @parameterized.parameters(*_SWITCH_DF)
     def test_derivative_matches_the_exact_density_where_a_series_switches(self, df):

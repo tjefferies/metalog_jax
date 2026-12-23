@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""The metalog loaders keep ``KeyError`` for a missing top-level field (FR-012).
+"""The metalog loaders keep ``KeyError`` for a missing top-level field.
 
 ``Metalog.loads`` and ``SPTMetalog.loads`` document ``KeyError`` for a file
 without ``a`` or ``metalog_params``. The stricter validation keeps it, because

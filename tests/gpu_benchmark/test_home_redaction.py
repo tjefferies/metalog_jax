@@ -3,7 +3,7 @@
 ``home_as_tilde`` writes the home directory as ``~`` so that results don't name
 the user. It rewrites the home directory wherever a path under it starts, that
 is wherever it is not the tail of a longer absolute path, and leaves paths that
-only resemble it as they are (FR-018). The home directory here is made up.
+only resemble it as they are. The home directory here is made up.
 """
 # Copyright: Travis Jefferies 2026
 

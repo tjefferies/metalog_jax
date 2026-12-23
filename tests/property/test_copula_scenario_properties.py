@@ -5,36 +5,31 @@ Each property holds a conditioned scenario to an identity it must share with
 the joint model it came from, checked against that model's cdf, log density
 or a submodel, or against the scenario's own cdf:
 
-- P-S1: the probability of interval conditions is the box volume of the joint
-  cdf;
-- P-S2: inside the box, the scenario's ``logpdf`` is the joint ``logpdf``
-  minus the log probability; outside it, -inf;
-- P-S3: each variable's conditional cdf is a ratio of box volumes;
-- P-S4: P(a, b] + P(b, c] = P(a, c], alone and given an exact value on
-  another variable;
-- P-S5: over a partition of one variable into intervals, sum P F(x given the
-  cell) is the marginal cdf (the tower property);
-- P-S6: the integral over w of F(x given X_k at its level w) is the marginal
-  cdf;
-- P-S7: one exact value takes the conditioned variable's log density off the
-  joint ``logpdf``, and two take the pair's joint log density off;
-- P-S8: ``cdf(ppf(p)) = p`` on the free columns, and ``ppf`` does not decrease
-  in p;
-- P-S9: conditional draws follow the scenario's own per-variable cdf;
-- P-S10: a scenario's quantile follows FR-016's one rule in both families. A
-  free column is NaN at a probability below 0, above 1 or NaN, and the end of
-  its range at exactly 0 or 1; an exact-value column is its value at any
-  probability.
+- the probability of interval conditions is the box volume of the joint cdf;
+- inside the box, the scenario's ``logpdf`` is the joint ``logpdf`` minus the log
+  probability; outside it, -inf;
+- each variable's conditional cdf is a ratio of box volumes;
+- P(a, b] + P(b, c] = P(a, c], alone and given an exact value on another variable;
+- over a partition of one variable into intervals, sum P F(x given the cell) is the
+  marginal cdf (the tower property);
+- the integral over w of F(x given X_k at its level w) is the marginal cdf;
+- one exact value takes the conditioned variable's log density off the joint ``logpdf``,
+  and two take the pair's joint log density off;
+- ``cdf(ppf(p)) = p`` on the free columns, and ``ppf`` does not decrease in p;
+- conditional draws follow the scenario's own per-variable cdf;
+- a scenario's quantile follows one rule in both families. A free column is NaN at a
+  probability below 0, above 1 or NaN, and the end of its range at exactly 0 or 1; an
+  exact-value column is its value at any probability.
 
-Only the empirical beta family conditions on intervals, so P-S1 to P-S5 run on
-it; P-S6 to P-S10 run on both families. Quantiles and probabilities stay inside
-(0, 1) in every property but P-S10, which draws only those outside.
+Only the empirical beta family conditions on intervals, so the first five properties run
+on it; the last five run on both families. Quantiles and probabilities stay inside
+(0, 1) in every property but the last, which draws only those outside.
 
-Coverage (FR-047a): every property draws each family it applies to, both term
-orders, the three dependence cases, dimensions 2 and 4, and marginals of all
-four boundedness types, from ``strategies.copula_mix_datasets()`` or P-S10's own
-short list of mixes, tie-free at one row count. Each marginal is fitted by
-Feasible (copula_helpers.py describes the fits, conditions and shared settings).
+Coverage: every property draws each family it applies to, both term orders, the three
+dependence cases, dimensions 2 and 4, and marginals of all four boundedness types, from
+``strategies.copula_mix_datasets()`` or the last property's own short list of mixes,
+tie-free at one row count. Each marginal is fitted by Feasible (copula_helpers.py
+describes the fits, conditions and shared settings).
 """
 
 import itertools
@@ -65,18 +60,16 @@ from tests.property.copula_helpers import (
 )
 from tests.unit.copula.test_quantile_range import range_ends
 
-# The contract's tolerances (research R12): box volumes, truncation and the
-# tower over a partition against the joint cdf, 1e-10 (9e-15, 4e-16 and 8e-15
-# measured); additivity, 1e-12 (2e-16 measured); log densities, 1e-8 (3e-14
-# measured for the chain rule).
+# The tolerances: box volumes, truncation and the tower over a partition against the
+# joint cdf, 1e-10 (9e-15, 4e-16 and 8e-15 measured); additivity, 1e-12 (2e-16
+# measured); log densities, 1e-8 (3e-14 measured for the chain rule).
 _VOLUME_ATOL = 1e-10
 _ADDITIVITY_ATOL = 1e-12
 _LOGPDF_ATOL = 1e-8
 
-# The tower over an exact value's level, integrated by Gauss-Legendre: 1e-8 for
-# the empirical beta family, whose integrand is a polynomial the rule
-# integrates exactly, and 1e-4 for the Student-t family, the contract's
-# tolerance on its cdfs (research R12)
+# The tower over an exact value's level, integrated by Gauss-Legendre: 1e-8 for the
+# empirical beta family, whose integrand is a polynomial the rule integrates exactly,
+# and 1e-4 for the Student-t family, the tolerance on its cdfs
 _LEVEL_TOWER_ATOL = {CopulaFamily.EMPIRICAL_BETA: 1e-8, CopulaFamily.STUDENT_T: 1e-4}
 
 # cdf(ppf(p)) = p on a free column, the conditional cdfs' 1e-10 accuracy
@@ -265,12 +258,12 @@ def _exact_values(model, levels):
 
 
 class IntervalScenarioTest(parameterized.TestCase):
-    """P-S1 to P-S3: interval scenarios against the joint cdf's box volumes."""
+    """Interval scenarios against the joint cdf's box volumes."""
 
     @FEW
     @given(drawn=_interval_datasets())
     def test_interval_probability_is_the_box_volume(self, drawn):
-        """P-S1: P(X in the box) is the joint cdf's volume of the box."""
+        """P(X in the box) is the joint cdf's volume of the box."""
         dataset, condition = drawn
         model = _fit(dataset, CopulaFamily.EMPIRICAL_BETA)
         scenario, lower, upper = _interval_condition(model, condition)
@@ -280,7 +273,7 @@ class IntervalScenarioTest(parameterized.TestCase):
     @FEW
     @given(drawn=_interval_datasets())
     def test_logpdf_is_truncated_joint_logpdf(self, drawn):
-        """P-S2: logpdf - log P inside the box, -inf outside it."""
+        """Inside the box logpdf is the joint one - log P; outside it, -inf."""
         dataset, condition = drawn
         model = _fit(dataset, CopulaFamily.EMPIRICAL_BETA)
         scenario, lower, upper = _interval_condition(model, condition)
@@ -299,7 +292,7 @@ class IntervalScenarioTest(parameterized.TestCase):
     @FEW
     @given(drawn=_interval_datasets())
     def test_conditional_cdf_is_a_ratio_of_box_volumes(self, drawn):
-        """P-S3: F_k(x | box) = volume(box, X_k <= x) / volume(box).
+        """F_k(x | box) = volume(box, X_k <= x) / volume(box).
 
         Variable k's upper end moves to x, clipped into its interval, so a
         value at or below the interval gives an empty box and 0, and one above
@@ -326,7 +319,7 @@ class IntervalScenarioTest(parameterized.TestCase):
 
 
 class TowerPropertyTest(parameterized.TestCase):
-    """P-S4 to P-S6: probabilities add, and conditioning averages back."""
+    """Probabilities add, and conditioning averages back."""
 
     @FEW
     @given(
@@ -334,7 +327,7 @@ class TowerPropertyTest(parameterized.TestCase):
         data=st.data(),
     )
     def test_interval_probabilities_add(self, dataset, data):
-        """P-S4: P(a, b] + P(b, c] = P(a, c], alone and given an exact value."""
+        """P(a, b] + P(b, c] = P(a, c], alone and given an exact value."""
         model = _fit(dataset, CopulaFamily.EMPIRICAL_BETA)
         dim = model.dim
         variable, other = data.draw(st.permutations(range(dim)), label="order")[:2]
@@ -384,7 +377,7 @@ class TowerPropertyTest(parameterized.TestCase):
     def test_partition_into_intervals_averages_to_the_marginal_cdf(
         self, dataset, variable
     ):
-        """P-S5: sum over cells of P(cell) F(x | cell) = F(x), every variable.
+        """The sum over cells of P(cell) F(x | cell) is F(x), every variable.
 
         The cells split one variable's line at the levels of
         strategies.CONDITION_INTERVAL_LEVELS, from -inf to +inf.
@@ -422,7 +415,7 @@ class TowerPropertyTest(parameterized.TestCase):
     def test_exact_value_levels_average_to_the_marginal_cdf(
         self, dataset, family, variable
     ):
-        """P-S6: int_0^1 F_j(x | X_k = F_k^-1(w)) dw = F_j(x), for j != k.
+        """int_0^1 F_j(x | X_k = F_k^-1(w)) dw = F_j(x), for j != k.
 
         A batch of conditions puts X_k at each node of a Gauss-Legendre rule
         of n // 2 + 1 nodes. Without ties the empirical beta integrand is a
@@ -453,14 +446,14 @@ class TowerPropertyTest(parameterized.TestCase):
 
 
 class ExactValueScenarioTest(parameterized.TestCase):
-    """P-S7: exact values divide the joint density by their own."""
+    """Exact values divide the joint density by their own."""
 
     @FEW
     @given(dataset=_DATASETS, family=strategies.copula_families(), data=st.data())
     def test_exact_values_take_their_log_density_off_the_joint(
         self, dataset, family, data
     ):
-        """P-S7: log f(x | x_k) = log f(x) - log f_k(x_k), and likewise for a pair.
+        """One exact value: log f(x | x_k) = log f(x) - log f_k(x_k); likewise a pair.
 
         The pair's joint log density is that of the model fitted to the pair's
         columns with their marginals (``strategies.fit_copula_submodel``); at
@@ -517,12 +510,12 @@ class ExactValueScenarioTest(parameterized.TestCase):
 
 
 class ScenarioQuantileTest(parameterized.TestCase):
-    """P-S8 and P-S9: quantiles and draws against the scenario's own cdf."""
+    """Quantiles and draws against the scenario's own cdf."""
 
     @FEW
     @given(dataset=_DATASETS, family=strategies.copula_families(), data=st.data())
     def test_cdf_inverts_ppf_and_ppf_does_not_decrease(self, dataset, family, data):
-        """P-S8: cdf(ppf(p)) = p on the free columns, ppf non-decreasing in p."""
+        """cdf(ppf(p)) = p on the free columns, ppf non-decreasing in p."""
         model = _fit(dataset, family)
         condition = data.draw(
             strategies.copula_conditions(
@@ -548,7 +541,7 @@ class ScenarioQuantileTest(parameterized.TestCase):
     @FEW
     @given(dataset=_DATASETS, family=strategies.copula_families(), data=st.data())
     def test_conditional_draws_follow_the_scenario_cdf(self, dataset, family, data):
-        """P-S9: each free column of rvs is uniform through the scenario's cdf.
+        """Each free column of rvs is uniform through the scenario's cdf.
 
         The per-variable cdf reads only its own variable, so the samples go
         through it whole: column k of the result is F_k(sample_k | the
@@ -571,9 +564,9 @@ class ScenarioQuantileTest(parameterized.TestCase):
             self.assertGreater(pvalue, _KS_ALPHA, msg=f"column {j}")
 
 
-# P-S10's fixed marginal mixes: the four boundedness types at dimension 4, and
-# two pairs that cover them again at dimension 2, so the functions compile
-# once per mix, family and term order.
+# The fixed marginal mixes of ScenarioQuantileRangeTest: the four boundedness types at
+# dimension 4, and two pairs that cover them again at dimension 2, so the functions
+# compile once per mix, family and term order.
 _RANGE_MIXES = (
     strategies.BOUNDEDNESS,
     strategies.BOUNDEDNESS[:2],
@@ -586,7 +579,7 @@ _RANGE_DATASETS = st.sampled_from(_RANGE_MIXES).flatmap(
 # Rows of probabilities per example; one count bounds compilation
 _NUM_RANGE_ROWS = 16
 
-# The probabilities FR-016 rules on: outside [0, 1], infinities and NaN
+# The probabilities the quantile rule covers: outside [0, 1], infinities and NaN
 # included, and exactly 0 and 1
 _RANGE_PROBABILITIES = st.one_of(
     st.floats(max_value=0.0, exclude_max=True),
@@ -597,7 +590,7 @@ _RANGE_PROBABILITIES = st.one_of(
 
 
 def _expected_quantiles(scenario, p):
-    """FR-016's quantiles at the (m, d) probabilities p.
+    """The quantiles the rule gives at the (m, d) probabilities p.
 
     XLA reads a subnormal number as 0 (it flushes subnormals to zero), so to
     the library a subnormal probability, negative or not, is exactly 0.
@@ -618,7 +611,7 @@ def _expected_quantiles(scenario, p):
 
 
 class ScenarioQuantileRangeTest(parameterized.TestCase):
-    """P-S10: a scenario's quantile outside (0, 1) follows one rule."""
+    """A scenario's quantile outside (0, 1) follows one rule."""
 
     @FEW
     @given(dataset=_RANGE_DATASETS, family=strategies.copula_families(), data=st.data())

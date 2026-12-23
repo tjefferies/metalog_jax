@@ -9,9 +9,8 @@ lower tail of a strictly upper-bounded metalog, or the upper tail of a strictly
 lower-bounded one, the slope of the back-transform underflows. ``pdf`` rejected
 a density that isn't positive as the sign of an infeasible fit, so ``d``, and
 ``pdf`` and ``logpdf`` at such a probability, raised checkify's JaxRuntimeError
-there, for a feasible metalog. FR-040 asks that no density query raise for any
-float value (P-X1). A negative or NaN density is still the sign of an
-infeasible fit, and still raises.
+there, for a feasible metalog. No density query may raise for any float value. A
+negative or NaN density is still the sign of an infeasible fit, and still raises.
 
 The density's formula can also overflow for a feasible metalog: at the smallest
 normal probability the slope y (1 - y) / M'(y) underflows to 0 while the
@@ -137,7 +136,7 @@ class MetalogDensityFarInATailTest(parameterized.TestCase):
 
     @parameterized.named_parameters(*_CASES)
     def test_density_far_in_a_tail_alone_does_not_raise(self, build):
-        """The density d at each far value alone is finite, not an error (FR-040)."""
+        """The density d at each far value alone is finite, not an error."""
         m = build()
         for value in _FAR:
             _assert_densities(m.d(jnp.asarray(value)), f"d({value})")
@@ -147,7 +146,7 @@ class MetalogDensityFarInATailTest(parameterized.TestCase):
         """In a batch with the median, each far value's d is the one it has alone.
 
         Evaluated as it is, under jax.jit and under jax.vmap, with the same
-        bits as each value alone (FR-045).
+        bits as each value alone.
         """
         m = build()
         values = jnp.asarray([*_FAR, float(m.ppf(jnp.asarray(0.5)))])
@@ -224,7 +223,7 @@ class MetalogDensityAtATailProbabilityTest(parameterized.TestCase):
 
     @parameterized.named_parameters(*_CASES)
     def test_density_at_a_tail_probability_alone_does_not_raise(self, build):
-        """At each tail probability alone, pdf and logpdf aren't an error (FR-040).
+        """At each tail probability alone, pdf and logpdf aren't an error.
 
         The density isn't NaN and isn't negative, and nor is its log NaN.
         """
@@ -241,7 +240,7 @@ class MetalogDensityAtATailProbabilityTest(parameterized.TestCase):
         """In a batch, each probability's pdf and logpdf are the ones it has alone.
 
         Evaluated as it is, under jax.jit and under jax.vmap, with the same
-        bits as each probability alone (FR-045).
+        bits as each probability alone.
         """
         m = build()
         y = jnp.asarray(_TAIL_PROBABILITIES)
@@ -344,7 +343,7 @@ class MetalogDensityWhereItsFormulaOverflowsTest(parameterized.TestCase):
 
     @parameterized.named_parameters(*_OVERFLOWS)
     def test_density_is_the_one_its_log_gives(self, build, probability):
-        """There pdf and logpdf are the finite density and its log (FR-040)."""
+        """There pdf and logpdf are the finite density and its log."""
         m = build()
         y = jnp.asarray(probability)
         expected = _expected_log_density(m, probability)
@@ -370,7 +369,7 @@ class MetalogDensityWhereItsFormulaOverflowsTest(parameterized.TestCase):
         """Next to the steep metalog's upper bound, d(q) is pdf(cdf(q)), finite.
 
         Alone, in a batch with the median, under jax.jit and under jax.vmap,
-        with the same bits (FR-045).
+        with the same bits.
         """
         m = _steep()
         q = jnp.asarray(_STEEP_NEAR_UPPER_BOUND)

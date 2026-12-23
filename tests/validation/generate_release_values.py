@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-r"""Store single-metalog results computed by release 3.0.2 (FR-044a).
+r"""Store single-metalog results computed by release 3.0.2.
 
 The release comparison (``test_release_values.py``) holds today's single-metalog
 fits to the values release 3.0.2 gave, bit for bit. This script computes those

@@ -2109,12 +2109,12 @@ def _t_quantile_at_logit_jvp(
     the small side ``_t_small_side`` evaluates, dq/ddf = sign(q) ds/ddf / f(q),
     which is 0 at the median, where F(0; df) = 1/2 for every df. ds/ddf is
     JAX's forward derivative of the incomplete beta function's loops, so
-    reverse mode in df raises JAX's loop error rather than returning a number
-    (FR-010a). A tangent that is symbolically 0 adds no term, so a df that
-    isn't differentiated costs nothing and leaves reverse mode in the logit
-    free of loops. Both slopes are smooth functions of q, df and the logit,
-    and q comes from ``_t_quantile_at_logit`` itself, so JAX differentiates
-    the rule again for a second derivative.
+    reverse mode in df raises JAX's loop error rather than returning a
+    number. A tangent that is symbolically 0 adds no term, so a df that isn't
+    differentiated costs nothing and leaves reverse mode in the logit free of
+    loops. Both slopes are smooth functions of q, df and the logit, and q
+    comes from ``_t_quantile_at_logit`` itself, so JAX differentiates the rule
+    again for a second derivative.
 
     Args:
         primals: df and the logits.

@@ -1,22 +1,18 @@
 """The feasibility certificate against the independent monotonicity check.
 
-Property P-F1 (contracts/property-catalogue.md, section F, of the
-property-contracts spec) compares the certificate (``check_feasibility``) with the
-independent monotonicity check (monotonicity.py) on coefficient vectors whose
-scale polynomial is zero at an edge. Two tests state it:
-test_feasibility_properties.py at 4 to 9 and 16 terms, and
-tests/validation/test_certificate_high_terms.py at 20 and 30 terms. Both read the
-spec's requirements through this module, so they agree on what a disagreement
-is:
+The edge-zero property compares the certificate (``check_feasibility``) with the
+independent monotonicity check (monotonicity.py) on coefficient vectors whose scale
+polynomial is zero at an edge. Two tests state it: test_feasibility_properties.py at 4
+to 9 and 16 terms, and tests/validation/test_certificate_high_terms.py at 20 and 30
+terms. Both use this module, so they agree on what a disagreement is:
 
-- FR-001: where the check decides infeasible, the certificate must not report
-  feasible. A certificate that does is a false certificate.
-- FR-001a (b): where the check decides feasible, the certificate must report
-  feasible, unless its report places the decrease outside the check's range: a
-  failing tail verdict, or a root of M'' with a negative slope at a probability
-  whose logit is beyond the check's range of -20 to 20. A root out there with a
-  slope that isn't negative places no decrease there. Any other rejection is a
-  false rejection.
+- Where the check decides infeasible, the certificate must not report feasible. A
+  certificate that does is a false certificate.
+- Where the check decides feasible, the certificate must report feasible, unless its
+  report places the decrease outside the check's range: a failing tail verdict, or a
+  root of M'' with a negative slope at a probability whose logit is beyond the check's
+  range of -20 to 20. A root out there with a slope that isn't negative places no
+  decrease there. Any other rejection is a false rejection.
 
 Vectors the check cannot decide are skipped.
 """
@@ -54,10 +50,10 @@ def _batch_reports(engine: Engine, batch: jax.Array) -> FeasibilityReport:
 def decrease_beyond_the_check(report: FeasibilityReport) -> bool:
     """Return whether the report places a decrease outside the check's logit range.
 
-    This is the exception of FR-001a (b): a failing tail verdict, or a root of
-    M'' with a negative slope at a probability whose logit is beyond the
-    check's range of -20 to 20. A root beyond that range whose slope isn't
-    negative doesn't count, because M doesn't decrease there.
+    Such a report explains a rejection the check disagrees with: a failing tail verdict,
+    or a root of M'' with a negative slope at a probability whose logit is beyond the
+    check's range of -20 to 20. A root beyond that range whose slope isn't negative
+    doesn't count, because M doesn't decrease there.
 
     Args:
         report: One vector's FeasibilityReport, with NumPy leaves.
@@ -124,11 +120,10 @@ def _describe(
 def certificate_disagreements(batch: EdgeZeroBatch) -> list[str]:
     """Return every vector of a batch on which the certificate and check disagree.
 
-    The certificate disagrees with the independent monotonicity check when it
-    certifies a vector the check decides infeasible (FR-001), or rejects a
-    vector the check decides feasible without placing the decrease beyond the
-    check's range (FR-001a (b); see ``decrease_beyond_the_check``). Vectors the
-    check cannot decide are skipped.
+    The certificate disagrees with the independent monotonicity check when it certifies
+    a vector the check decides infeasible, or rejects a vector the check decides
+    feasible without placing the decrease beyond the check's range (see
+    ``decrease_beyond_the_check``). Vectors the check cannot decide are skipped.
 
     Args:
         batch: An EdgeZeroBatch, such as one ``strategies.edge_zero_coefficients``

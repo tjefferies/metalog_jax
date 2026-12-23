@@ -1,16 +1,15 @@
 # Copyright: Travis Jefferies 2026
-"""The metalog loaders refuse a value of the wrong kind in every field (FR-013).
+"""The metalog loaders refuse a value of the wrong kind in every field.
 
 ``Metalog.loads`` and ``SPTMetalog.loads`` read a saved file whose every field
-has a kind: a real number, a whole number, a list or an object (FR-013). A
-value of another kind, or a non-finite number, is refused with the
-invalid-file error, a ``ValueError`` that isn't the infeasibility error, in
-every field, including the bounds and ``alpha`` that the model doesn't read.
-Before the loaders checked each field, a text coefficient reached JAX and
-raised its ``TypeError``, a non-finite unused bound loaded to a model whose
-``dumps`` wrote a token no JSON reader takes, and a decimal or a boolean where
-a whole number belongs loaded as the enum member it equals (spec.md,
-Background, D5). A missing top-level field keeps its ``KeyError``
+has a kind: a real number, a whole number, a list or an object. A value of
+another kind, or a non-finite number, is refused with the invalid-file error, a
+``ValueError`` that isn't the infeasibility error, in every field, including
+the bounds and ``alpha`` that the model doesn't read. Before the loaders checked
+each field, a text coefficient reached JAX and raised its ``TypeError``, a
+non-finite unused bound loaded to a model whose ``dumps`` wrote a token no JSON
+reader takes, and a decimal or a boolean where a whole number belongs loaded as
+the enum member it equals. A missing top-level field keeps its ``KeyError``
 (tests/unit/base/test_loads_errors.py).
 """
 
@@ -217,7 +216,7 @@ class WholeFieldTest(parameterized.TestCase):
         """A file that states the order its missing term_order means is refused.
 
         ``dumps`` writes ``term_order`` only for the Metalog 2.0 order, so such
-        a file would load and save again without the field (SC-004).
+        a file would load and save again without the field.
         """
         text = saved_metalogs.edited_text(
             saved_metalogs.saved_text("metalog"),

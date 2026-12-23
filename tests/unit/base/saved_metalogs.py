@@ -159,7 +159,7 @@ def assert_invalid_file_error(test, load, source):
 
     The invalid-file error is a ``ValueError``. The infeasibility error is one
     too, so it is ruled out: a malformed file is refused by the checks that run
-    before the certificate (FR-012a).
+    before the certificate.
 
     Args:
         test: The running test case.

@@ -1,15 +1,14 @@
 # Copyright: Travis Jefferies 2026
-"""Regression tests: unused bounds and alpha are checked on load (defect D5).
+"""Regression tests: unused bounds and alpha are checked on load.
 
 A marginal's ``lower_bound`` and ``upper_bound`` are saved whether or not its
 boundedness uses them, and a three-quantile marginal also saves its ``alpha``.
 Before every saved number was checked on load, a non-finite or wrongly typed
 value in a field the model doesn't read loaded, to a model whose ``dumps``
-then failed, or raised JAX's ``TypeError`` (spec.md, Background, D5). Now each
-is refused with the invalid-file error, in every field, used or not (FR-013;
-data-model.md: Metalog parameters.lower_bound, upper_bound, Three-quantile
-parameters.alpha). Both marginals of the saved files are unbounded
-(tests/unit/copula/saved_models.py), so neither reads its bounds.
+then failed, or raised JAX's ``TypeError``. Now each is refused with the
+invalid-file error, in every field, used or not. Both marginals of the saved
+files are unbounded (tests/unit/copula/saved_models.py), so neither reads its
+bounds.
 """
 
 import math
@@ -20,9 +19,9 @@ from metalog_jax.base import MetalogBoundedness
 from tests.unit.base import saved_metalogs
 from tests.unit.copula import saved_models
 
-# Values a real-number field refuses (FR-013), by label: the non-finite numbers,
-# which a saved file writes as the tokens NaN, Infinity and -Infinity, and the
-# values of other kinds
+# Values a real-number field refuses, by label: the non-finite numbers, which a
+# saved file writes as the tokens NaN, Infinity and -Infinity, and the values of
+# other kinds
 _REFUSED_REALS = {
     "nan": math.nan,
     "infinity": math.inf,

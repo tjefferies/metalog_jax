@@ -1,25 +1,20 @@
 """Property-based tests of saved files: mutated files, failed saves, path errors.
 
-- P-X3: a valid saved file changed by one mutation of FR-041
-  (``strategies.saved_file_mutations``) loads within the time limit, either to
-  a usable model whose saved text, parsed, equals the mutated file, parsed, or
-  with a documented error of its loader (FR-011 to FR-013a, FR-041, SC-004).
-- P-X10: a save of a metalog, a joint model or a scenario that fails leaves
-  the existing file byte-for-byte unchanged and no temporary file, whether the
-  model can't be written, the folder is missing or has no write permission, or
-  the write fails part-way; a save that succeeds keeps the file's permission
-  bits and writes through a symbolic link, and a save that creates the file
-  gives it the bits of an ordinary write (FR-014, FR-014a, SC-005).
-- P-X14: for each of the four loaders, on a fixed list of inputs, ``load``
-  from a path that is missing, a folder or unreadable raises the operating
-  system's error unchanged; bytes that aren't UTF-8 raise the invalid-file
-  error, from a file or given to ``loads``; and ``loads`` given an argument
-  that is neither text nor bytes raises ``TypeError`` (FR-014b).
+- a valid saved file changed by one mutation (``strategies.saved_file_mutations``) loads
+  within the time limit, either to a usable model whose saved text, parsed, equals the
+  mutated file, parsed, or with a documented error of its loader.
+- a save of a metalog, a joint model or a scenario that fails leaves the existing file
+  byte-for-byte unchanged and no temporary file, whether the model can't be written, the
+  folder is missing or has no write permission, or the write fails part-way; a save that
+  succeeds keeps the file's permission bits and writes through a symbolic link, and a
+  save that creates the file gives it the bits of an ordinary write.
+- for each of the four loaders, on a fixed list of inputs, ``load`` from a path that is
+  missing, a folder or unreadable raises the operating system's error unchanged; bytes
+  that aren't UTF-8 raise the invalid-file error, from a file or given to ``loads``; and
+  ``loads`` given an argument that is neither text nor bytes raises ``TypeError``.
 
-The property names follow contracts/property-catalogue.md, section X, of the
-property-contracts spec. A failure shrinks to a minimal counterexample; pin it
-with ``@example`` and, if it's a real bug, add a regression test in
-tests/unit/base or tests/unit/copula.
+A failure shrinks to a minimal counterexample; pin it with ``@example`` and, if it's a
+real bug, add a regression test in tests/unit/base or tests/unit/copula.
 """
 # Copyright: Travis Jefferies 2026
 
@@ -50,12 +45,11 @@ from tests.property.strategies import SavedFileMutation
 from tests.unit.base import saved_metalogs
 from tests.unit.copula import saved_models
 
-# The spec's time limit for one load, in seconds (spec.md, Assumptions)
+# The time limit for one load, in seconds
 _LOAD_TIME_LIMIT_SECONDS = 5.0
-# A usable model is evaluated at its own quantiles at these probabilities (spec
-# Terms, "Usable model")
+# A usable model is evaluated at its own quantiles at these probabilities
 _USABLE_PROBABILITIES = (0.1, 0.5, 0.9)
-# The term counts that hung or ended the process in the review (research R13)
+# The term counts that once hung or ended the process
 _HANGING_TERM_COUNTS = (2000, 4000, 10**30)
 _MARGINAL_TERM_COUNT_PATH = ("marginals", 0, "model", "metalog_params", "num_terms")
 
@@ -101,9 +95,9 @@ def _is_number(value):
 def _same_fields(saved, expected):
     """Whether two parsed values hold the same fields, numbers compared by value.
 
-    A whole number equals the real number of the same value (SC-004). A
-    boolean equals only a boolean, and NaN equals nothing, so a model that
-    loaded a non-finite or wrongly typed value never matches its file.
+    A whole number equals the real number of the same value. A boolean equals only a
+    boolean, and NaN equals nothing, so a model that loaded a non-finite or wrongly
+    typed value never matches its file.
 
     Args:
         saved: The parsed ``dumps()`` of the loaded model.
@@ -127,8 +121,8 @@ def _same_fields(saved, expected):
 def _compile_certificate(name):
     """Load the unmutated saved file once, before any load is timed.
 
-    The time limit doesn't count the one-time compilation of the certificate
-    for the file's term count and term order (spec.md, Assumptions).
+    The time limit doesn't count the one-time compilation of the certificate for the
+    file's term count and term order.
 
     Args:
         name: A key of strategies.SAVED_FILE_LOADERS.
@@ -137,7 +131,7 @@ def _compile_certificate(name):
 
 
 def _usable_evaluations(model):
-    """The density or log density at the model's own quantiles (spec Terms).
+    """The density or log density at the model's own quantiles.
 
     Args:
         model: A loaded metalog, joint model or scenario.
@@ -164,10 +158,10 @@ def _lacks_a_top_level_field(text):
 
 
 class SavedFileMutationTest(absltest.TestCase):
-    """P-X3: a mutated saved file loads to a usable model or a documented error."""
+    """A mutated saved file loads to a usable model or a documented error."""
 
     def _assert_documented(self, name, text, error):
-        """Assert the error is one the loader documents for the text (FR-012).
+        """Assert the error is one the loader documents for the text.
 
         Args:
             name: The saved file, a key of strategies.SAVED_FILE_LOADERS.
@@ -254,16 +248,16 @@ class SavedFileMutationTest(absltest.TestCase):
         self._assert_usable(mutation.name, model, text)
 
 
-# P-X10's models: a metalog, and each family's joint model and scenario
+# The models of the save tests: a metalog, and each family's joint model and scenario
 _SAVED_KINDS = ("metalog", "joint", "scenario")
-# The ways a save over an existing file fails (FR-014): a model that can't be
-# written, a folder without write permission, and a write that fails part-way.
-# A save into a missing folder, where no file exists, has its own test.
+# The ways a save over an existing file fails: a model that can't be written, a folder
+# without write permission, and a write that fails part-way. A save into a missing
+# folder, where no file exists, has its own test.
 _SAVE_FAILURES = ("unwritable_model", "read_only_folder", "write_fails")
 _FILE_NAME = "model.json"
 _LINK_NAME = "link.json"
-# A file written the ordinary way beside a save that creates its file: the new
-# file must get the same bits, 0o666 less the umask (FR-014a)
+# A file written the ordinary way beside a save that creates its file: the new file must
+# get the same bits, 0o666 less the umask
 _ORDINARY_NAME = "ordinary.json"
 # Each keeps the owner's write bit, so writing into the file is allowed and a
 # failure comes only from the case drawn
@@ -291,7 +285,7 @@ def _saveable_model(kind, family):
 
 
 def _unwritable_model(kind, family):
-    """A model whose save raises, and the error it raises (FR-014).
+    """A model whose save raises, and the error it raises.
 
     Args:
         kind: One of _SAVED_KINDS.
@@ -367,7 +361,7 @@ def _read_only(folder):
 
 
 class SaveTest(absltest.TestCase):
-    """P-X10: a failed save changes nothing; a successful one keeps the file's ways."""
+    """A failed save changes nothing; a successful one keeps the file's ways."""
 
     def _destination_error(self, failure, model, path):
         """Make a save of a writable model fail at its destination.
@@ -471,13 +465,13 @@ class SaveTest(absltest.TestCase):
             self.assertCountEqual(os.listdir(folder), {_FILE_NAME, _ORDINARY_NAME})
 
 
-# P-X14's saved files: one per loader, and one per family for the joint-model
-# and scenario loaders
+# The saved files of the error tests: one per loader, and one per family for the
+# joint-model and scenario loaders
 _LOADER_CASES = saved_metalogs.named_cases(name=tuple(strategies.SAVED_FILE_LOADERS))
 
 
 class PathAndEncodingTest(parameterized.TestCase):
-    """P-X14: errors that aren't in the file's text have fixed outcomes."""
+    """Errors that aren't in the file's text have fixed outcomes."""
 
     def _path(self):
         """A path in a new temporary folder, which holds nothing yet."""

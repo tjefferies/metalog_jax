@@ -1,5 +1,5 @@
 # Copyright: Travis Jefferies 2026
-"""Loading fixed saved texts of a single metalog (P-X13; FR-005, FR-015).
+"""Loading fixed saved texts of a single metalog.
 
 Loading a saved metalog runs the full feasibility certificate, so a text whose
 coefficients fail it is refused with the infeasibility error, while a text an

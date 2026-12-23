@@ -1,13 +1,12 @@
 """The derivatives of joint models and scenarios, for every shape of model.
 
-This is the local validation run of the derivative properties P-D4 to P-D13 for a
-joint model and a scenario (FR-008 to FR-010a; FR-050). Each property runs for every
-combination of family, dimension, term order, and joint model or scenario that it
-applies to, in every mode, with the assertions of
+This is the local validation run of the derivative properties for a joint model and a
+scenario. Each property runs for every combination of family, dimension, term order, and
+joint model or scenario that it applies to, in every mode, with the assertions of
 tests/property/joint_derivative_checks.py. Continuous integration checks the same
-properties for a few of these shapes, in
-tests/property/test_derivative_properties.py: the rest take three hours, most of
-it compiling. Run it with nothing else, since a test takes up to about 3 GB::
+properties for a few of these shapes, in tests/property/test_derivative_properties.py:
+the rest take three hours, most of it compiling. Run it with nothing else, since a test
+takes up to about 3 GB::
 
     uv run pytest tests/validation/test_joint_derivatives.py --release-validation -q
 """
@@ -65,8 +64,8 @@ CHECKED = settings(
 
 _COMPILED = _assert_compiled_derivatives_hold
 _IN_A_BATCH_OF_MODELS = _assert_batch_of_models_holds
-# The properties that take a case alone: each one's name, its assertion and the
-# shapes it applies to. The Student-t joint cdf has forward mode only (FR-009).
+# The properties that take a case alone: each one's name, its assertion and the shapes
+# it applies to. The Student-t joint cdf has forward mode only.
 _CHECKS = (
     ("first_derivatives", _assert_first_derivatives_hold, _JOINT),
     ("scenario_first_derivatives", _assert_scenario_first_derivatives_hold, _SCENARIOS),
@@ -126,7 +125,7 @@ _CHECKS_IN_A_MODE = (
 
 
 class JointDerivativesOfEveryShapeTest(_JointDerivativeTestCase):
-    """P-D4 to P-D13 for every shape of joint model and scenario, in every mode."""
+    """Every derivative property in every mode, for each shape of model and scenario."""
 
     @parameterized.named_parameters(
         *((f"_{name}_{s}", check, s) for name, check, shapes in _CHECKS for s in shapes)
@@ -152,14 +151,14 @@ class JointDerivativesOfEveryShapeTest(_JointDerivativeTestCase):
         check(data.draw(_cases(shape)), mode)
 
     def test_student_t_cdf_of_four_variables_in_a_batch_of_models(self):
-        """P-D12, a fixed case: see _assert_student_t_cdf_batch_of_models_holds."""
+        """One fixed case: see _assert_student_t_cdf_batch_of_models_holds."""
         _assert_student_t_cdf_batch_of_models_holds(_FOUR_VARIABLES, "cdf_with_error")
 
     @_each(_JOINT_SHAPES)
     @CHECKED
     @given(data=st.data(), distance=_DISTANCES, picks=_EDGE_PICKS)
     def test_values_without_the_derivative_rules(self, shape, data, distance, picks):
-        """P-D8 for every shape: see _assert_values_hold_without_the_rules."""
+        """Every shape: see _assert_values_hold_without_the_rules."""
         case = data.draw(_cases(shape))
         _assert_values_hold_without_the_rules(case, distance, picks)
 
@@ -167,7 +166,7 @@ class JointDerivativesOfEveryShapeTest(_JointDerivativeTestCase):
     @CHECKED
     @given(data=st.data(), distance=_DISTANCES, picks=_EDGE_PICKS)
     def test_edge_points(self, shape, mode, data, distance, picks):
-        """P-D9 for every shape and mode: see _assert_edge_points_hold."""
+        """Every shape and mode: see _assert_edge_points_hold."""
         case = data.draw(_cases(shape))
         _assert_edge_points_hold(case, mode, distance, picks)
 

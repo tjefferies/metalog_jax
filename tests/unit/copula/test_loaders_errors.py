@@ -1,17 +1,16 @@
 # Copyright: Travis Jefferies 2026
-"""Regression tests: the joint-model and scenario loaders' error types (D5).
+"""Regression tests: the joint-model and scenario loaders' error types.
 
 The joint-model and scenario loaders document one error for a malformed file,
-the invalid-file error, a ``ValueError`` (FR-012). Before every saved number
-was checked on load, a coefficient or a bound that wasn't a number reached
-JAX and raised its ``TypeError`` instead (spec.md, Background, D5). The tests
-change one marginal of a valid file of each family
-(tests/unit/copula/saved_models.py) and load it with ``MetalogCopula.loads``
-or ``ConditionalMetalogCopula.loads``.
+the invalid-file error, a ``ValueError``. Before every saved number was checked
+on load, a coefficient or a bound that wasn't a number reached JAX and raised
+its ``TypeError`` instead. The tests change one marginal of a valid file of each
+family (tests/unit/copula/saved_models.py) and load it with
+``MetalogCopula.loads`` or ``ConditionalMetalogCopula.loads``.
 
 A file with a missing top-level field already raises the invalid-file error,
-not the ``KeyError`` the metalog loaders keep (FR-012); those tests pass
-before the fix and guard the behaviour.
+not the ``KeyError`` the metalog loaders keep; those tests pass before the
+fix and guard the behaviour.
 """
 
 import json

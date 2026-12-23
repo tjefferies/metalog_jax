@@ -3,7 +3,7 @@
 The names of the files to download come from the pod's status.json, so a faulty or
 compromised pod could name a file outside the folder. ``Launcher.download``
 accepts plain file names only and refuses any other name with ``ValueError``
-before it requests anything (FR-017).
+before it requests anything.
 
 Nothing here reaches the network: ``fetch`` is replaced by a fake that records
 each request and answers with a fixed body.

@@ -6,12 +6,12 @@ ValueError within the 5-second time limit for loading, before any work that
 grows with the count. Before the limit existed, 2,000 and 4,000 terms took
 seconds to load and 10**30 ended the process.
 
-The regression tests of defect D4 change one marginal of a valid joint-model
-or scenario file of each family (tests/unit/copula/saved_models.py). Before
-the count was compared with the coefficients, a metalog marginal of five
-coefficients whose saved count said 3 or 7 loaded, and a three-quantile
-marginal with 2 or 4 coefficients loaded. Each is now refused with the
-invalid-file error (FR-011; data-model.md, Saved file, steps 3 and 4).
+The regression tests of a count that disagrees with the coefficients change one
+marginal of a valid joint-model or scenario file of each family
+(tests/unit/copula/saved_models.py). Before the count was compared with the
+coefficients, a metalog marginal of five coefficients whose saved count said 3
+or 7 loaded, and a three-quantile marginal with 2 or 4 coefficients loaded. Each
+is now refused with the invalid-file error.
 """
 
 import json
@@ -27,7 +27,7 @@ from metalog_jax.copula.fit import fit_copula
 from tests.unit.base import saved_metalogs
 from tests.unit.copula import saved_models
 
-# The spec's time limit for one load, in seconds
+# The time limit for one load, in seconds
 _LOAD_TIME_LIMIT_SECONDS = 5.0
 
 

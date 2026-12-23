@@ -1,24 +1,23 @@
 # Copyright: Travis Jefferies 2026
-"""Regression tests: a scenario's quantile outside the valid range (defect D7).
+"""Regression tests: a scenario's quantile outside the valid range.
 
-Before the rule of FR-016, a conditioned scenario's quantile at a probability
+Before the rule below, a conditioned scenario's quantile at a probability
 outside (0, 1) depended on the family. An empirical beta scenario returned an
 ordinary-looking value at 1.1, near the median, the lower end below 0, NaN at
 exactly 0, and at exactly 1 a value short of the range's upper end when another
 variable was conditioned. A Student-t scenario already returned NaN outside
-[0, 1] and the ends of the range at 0 and 1 (spec.md, Background, D7).
+[0, 1] and the ends of the range at 0 and 1.
 
 Now both families follow one rule. For a free variable the quantile is NaN at
 a probability below 0, above 1 or NaN, and the end of the variable's range at
 exactly 0 or exactly 1; an exact-value column returns its value at any
 probability; and a single metalog's quantile still raises outside (0, 1).
 
-The end of a variable's range is the value its quantile tends to at the edge
-(spec.md, Assumptions): a ``FREE`` variable's marginal at the copula-scale
-logit -+logit(1 - ``_UniformClamp.EPS``), the value a Student-t scenario
-returns, and an ``INTERVAL`` variable's marginal at the logit of its
-interval's end, capped at -+``_LogitScale.BOUND``, so the bound itself where
-the end is finite.
+The end of a variable's range is the value its quantile tends to at the edge:
+a ``FREE`` variable's marginal at the copula-scale logit
+-+logit(1 - ``_UniformClamp.EPS``), the value a Student-t scenario returns, and
+an ``INTERVAL`` variable's marginal at the logit of its interval's end, capped at
+-+``_LogitScale.BOUND``, so the bound itself where the end is finite.
 
 Each family fits one three-variable model, a column each of lower-bounded,
 unbounded and bounded type. The Student-t family has no interval conditions,
@@ -181,7 +180,7 @@ def _quantiles(scenario, p):
 
 
 class ScenarioQuantileRangeTest(parameterized.TestCase):
-    """A scenario's quantile follows FR-016's one rule in both families."""
+    """A scenario's quantile follows one rule in both families."""
 
     def test_empirical_beta_quantile_above_one_is_nan(self):
         """The defect's own case: p = 1.1 gave a value near the median."""

@@ -1,13 +1,13 @@
 # Copyright: Travis Jefferies 2026
-"""Regression tests: every joint-model marginal is certified (defect D2).
+"""Regression tests: every joint-model marginal is certified.
 
 Before every marginal was certified, ``fit_copula`` fitted a least-squares
 column with ``fit``, which checked only the density on DEFAULT_Y, so a marginal
-that decreases beyond the grid joined the model (spec.md, Background, D2). Now
-every column's marginal passes the full certificate, or the fit raises the
-infeasibility error; on a direct call the message starts ``column {i}:``, the
-first failing column's zero-based position (FR-003). A batch is all or nothing
-and raises the error of the first dataset that fails alone (FR-003a).
+that decreases beyond the grid joined the model. Now every column's marginal
+passes the full certificate, or the fit raises the infeasibility error; on a
+direct call the message starts ``column {i}:``, the first failing column's
+zero-based position. A batch is all or nothing and raises the error of the first
+dataset that fails alone.
 
 The failing column holds the first case of the single-fit regression test,
 tests/unit/base/test_fit_certification.py: a Student-t sample whose 12-term

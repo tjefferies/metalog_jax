@@ -181,13 +181,12 @@ def _check_saved_ranks_shape(
 
     ``num_rows`` is checked first, then compared with the number of rows
     before any row is read, so a count far from the rows is refused at no more
-    cost than the file's size (FR-011b). ``loads`` runs this before
-    ``jnp.asarray``, so a ragged, short or long block raises a clear
-    ``ValueError`` and never becomes an array of the wrong shape, nor holds a
-    value that isn't a number. Each rank is a real-number field (FR-013), so
-    a NaN or an infinity is refused too; that it is a multiple of 1/2 from 1
-    to ``num_rows``, and the column sums, are checked later by
-    ``from_ranks``.
+    cost than the file's size. ``loads`` runs this before ``jnp.asarray``, so
+    a ragged, short or long block raises a clear ``ValueError`` and never
+    becomes an array of the wrong shape, nor holds a value that isn't a
+    number. Each rank is a real-number field, so a NaN or an infinity is
+    refused too; that it is a multiple of 1/2 from 1 to ``num_rows``, and the
+    column sums, are checked later by ``from_ranks``.
 
     Args:
         ranks: The parsed ``ranks`` value of a saved file.
@@ -2266,8 +2265,8 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         then built through ``from_ranks``, as a fit is, which checks that each
         rank is a multiple of 1/2 from 1 to ``num_rows`` and each column sums
         to n(n + 1)/2, that the row stream ID is from 0 to ``_StreamIds.MAX``,
-        the stream range, and equal to no variable ID, and rebuilds the padding, the mask and the per-model
-        constants (FR-012b).
+        the stream range, and equal to no variable ID, and rebuilds the
+        padding, the mask and the per-model constants.
 
         Args:
             parameters: The file's ``parameters`` object, a dict whose keys are
