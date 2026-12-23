@@ -671,6 +671,68 @@ class IntervalSecondDerivativeTest(parameterized.TestCase):
                 )
 
 
+def _exact_first(values):
+    """Conditions with the first variable exact at each value, the second free."""
+    held = jnp.stack([values, jnp.zeros_like(values)], axis=-1)
+    modes = jnp.array([ConditionMode.EQUAL, ConditionMode.FREE])
+    return jnp.broadcast_to(modes, held.shape), held, held
+
+
+_MODES = (jax.jacfwd, jax.jacrev)
+
+
+class ConditionBatchDerivativeTest(parameterized.TestCase):
+    """Regression test: derivatives through a traced batch of conditions.
+
+    Inside a transform a batch of conditions is checked where each one runs, so
+    a derivative through it is a derivative of a function checkify has
+    transformed. JAX gave the check after the marginals' cdf a wrong error
+    value there, and every such derivative raised a TypeError or a ValueError
+    (FR-008).
+    """
+
+    _VALUES = jnp.array([0.2, -0.4])
+    _POINTS = jnp.array([[0.0, 0.3], [0.0, -0.5]])
+
+    @parameterized.product(
+        family=tuple(CopulaFamily),
+        name=("logpdf", "cdf"),
+        jacobian=_MODES,
+    )
+    def test_derivatives_match_each_condition_alone(self, family, name, jacobian):
+        """In the coefficients and in the exact values, each row is its own.
+
+        Args:
+            family: The copula family.
+            name: The scenario's function.
+            jacobian: The mode of differentiation.
+        """
+        model = _small_model(0, family)
+        coefficients = jnp.stack(_coefficients(model))
+
+        def condition(own, values):
+            moved = _with_coefficients(model, tuple(own))
+            return moved.condition(*_exact_first(values))
+
+        def evaluate(scenario_and_point):
+            scenario, point = scenario_and_point
+            return getattr(scenario, name)(point[None])[0]
+
+        def batch(own, values):
+            return jax.lax.map(evaluate, (condition(own, values), self._POINTS))
+
+        def each_alone(own, values):
+            pairs = zip(values, self._POINTS, strict=True)
+            return jnp.stack([evaluate((condition(own, v), x)) for v, x in pairs])
+
+        def derivatives(function):
+            compiled = jax.jit(jacobian(function, argnums=(0, 1)))
+            return checkify.checkify(compiled)(coefficients, self._VALUES)[1]
+
+        for own, alone in zip(derivatives(batch), derivatives(each_alone), strict=True):
+            np.testing.assert_allclose(own, alone, rtol=_RELATIVE, atol=_ABSOLUTE)
+
+
 # One point more than a tile of the log density, and than one of the joint cdf
 _DENSITY_POINTS = 257
 _CDF_POINTS = 65

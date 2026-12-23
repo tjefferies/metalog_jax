@@ -781,6 +781,7 @@ def _unbounded_ppf_at_logit(
 
 
 @partial(jax.custom_jvp, nondiff_argnums=(0,))
+@partial(jax.jit, static_argnums=0)
 def _cdf_logit_from_leaves(
     structure: jax.tree_util.PyTreeDef, q: chex.Numeric, *leaves: chex.Numeric
 ) -> chex.Numeric:
@@ -793,6 +794,14 @@ def _cdf_logit_from_leaves(
     The bisection is a loop of comparisons, which JAX differentiates to zero,
     so this function has a derivative rule of its own,
     ``_cdf_logit_from_leaves_jvp``.
+
+    ``jax.jit`` is inside the rule for ``checkify``, not for speed. JAX traces the
+    bisection with constant arrays (the indices of the coefficients), and hands
+    them to the rule's call beside its inputs. The derivative of a function
+    that ``checkify`` has transformed takes those constants for the error's
+    values, and the next check after the call then raises a TypeError (JAX
+    0.12.2, ``checkify.lift_jvp``). Compiled, the bisection keeps its constants to
+    itself.
 
     Args:
         structure: The metalog's tree structure, from ``jax.tree.flatten``.

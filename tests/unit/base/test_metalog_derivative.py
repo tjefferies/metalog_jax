@@ -299,6 +299,47 @@ def _summed_by_map(function, values):
     return jnp.sum(jax.lax.map(function, values), axis=0)
 
 
+class CheckedDerivativeTest(parameterized.TestCase):
+    """Regression test: the derivative of a function checkify has transformed.
+
+    checkify threads an error value through every call. In the derivative of a
+    call with a derivative rule, JAX took the bisection's constants for that
+    value, so the next check raised a TypeError.
+    """
+
+    @parameterized.product(
+        boundedness=tuple(MetalogBoundedness), jacobian=(jax.jacfwd, jax.jacrev)
+    )
+    def test_a_check_after_cdf_leaves_its_derivative_right(self, boundedness, jacobian):
+        """The derivative through checkify is the derivative without it.
+
+        Args:
+            boundedness: The metalog's boundedness type.
+            jacobian: The mode of differentiation.
+        """
+        m = _three_quantile(boundedness)
+        x = m.ppf(jnp.asarray(_PROBABILITIES))
+
+        def cdf(a):
+            return m.replace(a=a).cdf(x)
+
+        def checked_cdf(a):
+            p = cdf(a)
+            checkify.check(jnp.all(p >= 0), "a negative probability")
+            return p
+
+        def through_checkify(a):
+            error, p = checkify.checkify(checked_cdf)(a)
+            return p, error
+
+        derivative, error = jacobian(through_checkify, has_aux=True)(m.a)
+
+        error.throw()
+        np.testing.assert_allclose(
+            derivative, jacobian(cdf)(m.a), rtol=_MODES_AGREE, atol=_ABSOLUTE
+        )
+
+
 class MetalogSecondDerivativeInALoopTest(parameterized.TestCase):
     """Regression test: second derivatives of a metalog called in a caller's loop.
 
