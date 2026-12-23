@@ -4,9 +4,10 @@
 An ordinary vector has no edge zero: neither s(0) nor s(1), the scale polynomial at
 the two ends of (0, 1), is within ``EDGE_ZERO`` times the largest absolute
 coefficient of zero. The certificate's reports for these vectors must not change
-when its handling of edge zeros is repaired, so this script records them once, on
-the unchanged code, and the recorded-reports test compares every field against
-them.
+when its code does, so this script records them, and the recorded-reports test
+compares every field against them. Record them again only for a change that is
+meant to move the numbers, such as a new JAX version, after comparing the old and
+the new record.
 
 For each term count in ``TERM_COUNTS`` and each :class:`TermOrder` the script
 draws dyadic coefficient vectors from a generator seeded by ``SEED``, the term

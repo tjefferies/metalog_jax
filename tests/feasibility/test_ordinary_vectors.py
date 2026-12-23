@@ -3,12 +3,16 @@
 
 ``data/ordinary_vectors.json`` holds every field of the certificate's report for
 coefficient vectors with no edge zero, recorded by
-``data/generate_ordinary_vectors.py`` before the certificate's handling of edge
-zeros was repaired. The repair must leave those reports bit-identical. Identical
-values are promised only on the backend, platform and library versions that made
-the record, and continuous integration runs other platforms and the lowest
-dependency versions, so this module is a local validation test: it is skipped
-unless pytest is given ``--release-validation``::
+``data/generate_ordinary_vectors.py``. It was first recorded before the
+certificate's handling of edge zeros was repaired, and the repair left every
+report bit-identical. It was recorded again on JAX 0.12.2, where every verdict is
+the same and roots and slopes differ from the first record only by rounding, at
+most 2e-15 of their size or the coefficients'. A change to the certificate must
+leave the reports bit-identical. Identical values are promised only on the
+backend, platform and library versions that made the record, and continuous
+integration runs other platforms and the lowest dependency versions, so this
+module is a local validation test: it is skipped unless pytest is given
+``--release-validation``::
 
     uv run --locked pytest tests/feasibility/test_ordinary_vectors.py \
         --release-validation -q
