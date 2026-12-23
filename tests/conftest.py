@@ -14,8 +14,9 @@ each process clears them after every ``_TESTS_PER_CACHE_CLEAR`` tests.
 
 The local validation tests compare values that are identical only on one
 platform and set of library versions, or take too long for continuous
-integration, so they never run there. Such a test carries the ``release_validation`` marker, as
-``@pytest.mark.release_validation`` on the test or as
+integration, so they never run there. Such a test carries the
+``release_validation`` marker, as ``@pytest.mark.release_validation`` on the
+test or as
 ``pytestmark = pytest.mark.release_validation`` in its module, and is skipped
 unless pytest is given ``--release-validation``, as in
 ``uv run pytest tests/validation --release-validation -q``.

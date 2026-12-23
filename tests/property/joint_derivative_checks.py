@@ -8,6 +8,7 @@ model, their strategies, and the assertions of each property.
 
 import contextlib
 import dataclasses
+import functools
 import itertools
 import tempfile
 from collections.abc import Callable
@@ -956,34 +957,75 @@ _COMPILED_STUDENT_T_SECOND_DERIVATIVES = {
 }
 
 
+def _differences_miss_log_density(case):
+    """Whether differences can't check the case's log density, so its slopes are.
+
+    That is so for the empirical beta joint model of four variables: its log
+    density sums terms of a few hundred, whose rounding, over research R12's
+    steps, is past SC-006's absolute 1e-8. The differences resolve the
+    derivatives in the values and coefficients in 10 of 24 examples (_resolved),
+    and one they seemed to resolve was 1.7e-8 from a derivative that wider
+    steps confirm. P-D4, P-D12 and P-D13 then use _assert_log_slopes_match.
+
+    Not for a scenario of that model: there the differences resolve the log
+    density about as often as the density, which the slopes would lean on.
+    """
+    beta = case.model.family is CopulaFamily.EMPIRICAL_BETA
+    return beta and case.condition is None and case.model.dim > min(_JOINT_MIXES)
+
+
 def _joint_first_order_functions(case):
     """The functions P-D4 differences: the densities, and the empirical beta cdf.
 
-    Not the log density of four variables' empirical beta model: it sums terms
-    of a few hundred, whose rounding, over research R12's steps, is past
-    SC-006's absolute 1e-8. The differences resolved it in 2 of 12 examples
-    (_resolved), and an example is rejected whole.
-    _assert_log_density_slopes_match checks it.
+    Not a log density _differences_miss_log_density names.
     """
-    if case.model.family is not CopulaFamily.EMPIRICAL_BETA:
-        return dict(_DENSITIES)
-    if case.model.dim > min(_JOINT_MIXES):
-        return {"pdf": _DENSITIES["pdf"], **_CDF}
-    return {**_DENSITIES, **_CDF}
+    functions = dict(_DENSITIES)
+    if _differences_miss_log_density(case):
+        del functions["logpdf"]
+    if case.model.family is CopulaFamily.EMPIRICAL_BETA:
+        functions.update(_CDF)
+    return functions
 
 
-def _assert_log_density_slopes_match(case):
-    """Assert the log density's first derivatives times the density are its own.
+def _assert_log_slopes_match(of_log, of_density, density, what):
+    """Assert a log density's derivative times the density is the density's own.
 
-    In both modes, within SC-006's first-order tolerance.
+    Within SC-006's first-order tolerance. The density's derivative is checked
+    against differences, so the chain ends in a reference independent of the
+    library's derivatives. Where the density is below 1, both sides are divided
+    by it, since the tolerance's absolute term would pass any slope of a density
+    of 1e-20; one that underflows is left as it is.
+
+    Args:
+        of_log: The derivative of the log density, one row per point.
+        of_density: The derivative of the density, of the same shape.
+        density: The (P,) densities.
+        what: What is compared, for the failure message.
     """
-    density = np.asarray(_DENSITIES["pdf"](case.model, case.values))[:, None]
-    for mode in _Mode:
-        slopes = _joint_first_derivatives(_DENSITIES["pdf"], case, mode)
-        of_log = _joint_first_derivatives(_DENSITIES["logpdf"], case, mode)
-        for own, of, expected in zip(of_log, _joint_labels(case), slopes, strict=True):
-            what = f"logpdf times pdf, {mode.value} mode, {of}"
-            _assert_matches(own * density, expected, _FIRST_ORDER, what)
+    of_log, of_density = np.asarray(of_log), np.asarray(of_density)
+    density = np.reshape(density, (-1,) + (1,) * (of_log.ndim - 1))
+    divisible = (density < 1) & (density >= np.finfo(density.dtype).tiny)
+    divisor = np.where(divisible, density, 1.0)
+    _assert_matches(
+        of_log * (density / divisor),
+        of_density / divisor,
+        _FIRST_ORDER,
+        f"{what}, times the density",
+    )
+
+
+def _assert_each_log_slope_matches(of_log, of_density, case, what):
+    """Assert _assert_log_slopes_match in the values and each marginal's coefficients.
+
+    Args:
+        of_log: The tuple _joint_first_derivatives returns for the log density.
+        of_density: The one it returns for the density.
+        case: The _JointCase of a joint model.
+        what: What is compared, for the failure message.
+    """
+    density = np.asarray(case.model.pdf(case.values))
+    for of, own, reference in zip(_joint_labels(case), of_log, of_density, strict=True):
+        _assert_log_slopes_match(own, reference, density, f"{what}, {of}")
 
 
 # How many of a joint case's edge rows an example checks, drawn from all of
@@ -1765,12 +1807,13 @@ def _assert_student_t_cdf_second_derivatives_match_the_formula(case):
 def _assert_compiled_derivatives_hold(case, mode, names):
     """P-D12: derivatives hold under jax.jit, alone as in a batch (FR-008c).
 
-    Compiled first derivatives match central differences, and the Student-t
-    joint cdf's match P-D5's exact formula. Each point's derivatives alone are
-    its row of the batch's: with the same bits for the Student-t family's cdfs,
-    and within SC-006's tolerance for the empirical beta ones and the densities
-    (FR-045; see _JOINT_IDENTICAL_IN_A_BATCH). A batch of models is
-    _assert_batch_of_models_holds'.
+    Compiled first derivatives match central differences, the Student-t joint
+    cdf's match P-D5's exact formula, and a log density's match its density's
+    where differences can't check them (_differences_miss_log_density). Each
+    point's derivatives alone are its row of the batch's: with the same bits for
+    the Student-t family's cdfs, and within SC-006's tolerance for the empirical
+    beta ones and the densities (FR-045; see _JOINT_IDENTICAL_IN_A_BATCH). A
+    batch of models is _assert_batch_of_models_holds'.
 
     Args:
         case: The _JointCase.
@@ -1782,13 +1825,23 @@ def _assert_compiled_derivatives_hold(case, mode, names):
     arguments = (case.condition, case.values, case.free)
     for name in names:
         in_a_batch = _batch_tolerance(case, name)
+        what = f"compiled {name}, {mode.value} mode"
+        if name == "logpdf" and _differences_miss_log_density(case):
+            batch, of_density = (
+                _COMPILED_JOINT_DERIVATIVES[density, mode, False](
+                    case.model, *arguments
+                )
+                for density in (name, "pdf")
+            )
+            _assert_each_log_slope_matches(batch, of_density, case, what)
+            _assert_points_alone_match(name, mode, case, batch, in_a_batch)
+            continue
         if _is_student_t_joint(case) and name in _STUDENT_T_CDFS:
             tolerance = _STUDENT_T_FIRST_ORDER
             expected = exact_first_derivatives(case.model, case.values)
         else:
             tolerance = _FIRST_ORDER
             expected = _joint_first_differences(_JOINT_COMPILED_FUNCTIONS[name], case)
-        what = f"compiled {name}, {mode.value} mode"
         if name in _CDF:
             _make_room_for_cdf(case)
         batch = _COMPILED_JOINT_DERIVATIVES[name, mode, False](case.model, *arguments)
@@ -1823,14 +1876,20 @@ def _assert_first_derivatives_hold(case):
     joint cdf, in the values and in every marginal's coefficients, in
     forward and in reverse mode, which agree to a relative 1e-10 (FR-008,
     FR-009). The differences are extrapolated, and an example they can't
-    resolve is rejected. A log density they rarely resolve is
-    checked against its density's derivatives instead.
+    resolve is rejected. A log density they rarely resolve is checked
+    against its density's derivatives instead (_differences_miss_log_density).
     """
     functions = _joint_first_order_functions(case)
     for name, function in functions.items():
         _assert_joint_first_derivatives_match(name, function, case)
-    if "logpdf" not in functions:
-        _assert_log_density_slopes_match(case)
+    if _differences_miss_log_density(case):
+        for mode in _Mode:
+            of_log, of_density = (
+                _joint_first_derivatives(_DENSITIES[name], case, mode)
+                for name in ("logpdf", "pdf")
+            )
+            what = f"logpdf, {mode.value} mode"
+            _assert_each_log_slope_matches(of_log, of_density, case, what)
 
 
 def _assert_scenario_first_derivatives_hold(case):
@@ -2041,6 +2100,28 @@ def _assert_student_t_cdf_batch_of_models_holds(case, name):
         )
 
 
+def _assert_log_slope_in_a_parameter_matches(log_density, density, value, mode, what):
+    """Assert _assert_log_slopes_match in a scalar parameter, or that it raises.
+
+    Args:
+        log_density: The log densities as a function of the parameter.
+        density: The densities as a function of it.
+        value: The parameter's value.
+        mode: The _Mode of both derivatives.
+        what: What is compared, for the failure message.
+    """
+    of_log, of_density = (
+        _scalar_derivative_or_refusal(function, value, mode)
+        for function in (log_density, density)
+    )
+    if of_log is None:
+        return
+    what = f"{what}, {mode.value} mode"
+    if of_density is None:
+        raise AssertionError(f"{what}: only the density's derivative raises")
+    _assert_log_slopes_match(of_log, of_density, np.asarray(density(value)), what)
+
+
 def _assert_parameter_derivatives_hold(
     case, mode, names=tuple(_JOINT_COMPILED_FUNCTIONS)
 ):
@@ -2051,7 +2132,9 @@ def _assert_parameter_derivatives_hold(
     FR-008 whose mode FR-009 supports: a derivative JAX returns matches
     central differences, so it is never 0, nor NaN, where they aren't. Forward
     mode is one jax.jvp. The differences are extrapolated, and an example they
-    can't resolve is rejected.
+    can't resolve is rejected. A log density they can't check
+    (_differences_miss_log_density) has its density's derivative, where it
+    returns one.
 
     Args:
         case: The _JointCase.
@@ -2089,6 +2172,12 @@ def _assert_parameter_derivatives_hold(
                 return _free_results(function(subject(p), case.values), case.free)
 
             what = f"{name} in the {parameter}"
+            if name == "logpdf" and _differences_miss_log_density(case):
+                density = functools.partial(in_parameter, function=_DENSITIES["pdf"])
+                _assert_log_slope_in_a_parameter_matches(
+                    in_parameter, density, value, mode, what
+                )
+                continue
             difference = _scalar_differences(in_parameter, value, step, tolerance, what)
             derivative = _scalar_derivative_or_refusal(in_parameter, value, mode)
             if derivative is not None:

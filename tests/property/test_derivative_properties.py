@@ -344,8 +344,9 @@ _BETA_SCENARIO = _shape(
 _STUDENT_T_SCENARIO_OF_FOUR = _shape(
     CopulaFamily.STUDENT_T, 4, TermOrder.KEELIN_2016, scenario=True
 )
-# Differences rarely resolve the log density of four variables' empirical beta
-# model (_joint_first_order_functions), so P-D12 takes one of two for the densities
+# Differences check the log density of an empirical beta model of two variables but
+# not of four (_differences_miss_log_density), so P-D12 takes one of two for the
+# densities
 _BETA_JOINT_OF_TWO = _shape(
     CopulaFamily.EMPIRICAL_BETA, 2, TermOrder.KEELIN_2016, scenario=False
 )
