@@ -213,8 +213,9 @@ jobs:
     needs: python-versions
     runs-on: ubuntu-latest
     # A runner that runs out of memory stalls instead of failing; without a
-    # limit the job would wait out GitHub's six hours
-    timeout-minutes: 120
+    # limit the job would wait out GitHub's six hours. A pull request's first run
+    # has no compilation cache and can take nearly two hours.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
