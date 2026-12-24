@@ -495,15 +495,15 @@ def _found_flags_batched(
 
     Args:
         axis_size: The size of the batch.
-        in_batched: Whether bits is batched, on its leading axis.
-        bits: ``_DensityFlag`` bits, uint8.
+        in_batched: Whether bits is batched. It always is: JAX calls the rule
+            with an unbatched argument only next to a batched one, or for a
+            derivative, which integers don't have.
+        bits: ``_DensityFlag`` bits, uint8, batched on the leading axis.
 
     Returns:
         tuple: The flags of each member and the flags found anywhere, and
         whether each is batched.
     """
-    if not in_batched[0]:
-        return _found_flags(bits), (False, False)
     found = _or_over(bits, tuple(range(1, jnp.ndim(bits))))
     _, anywhere = _found_flags(found)
     return (found, anywhere), (True, False)

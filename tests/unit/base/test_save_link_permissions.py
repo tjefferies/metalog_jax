@@ -23,6 +23,7 @@ import os
 import stat
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 from absl.testing import absltest, parameterized
 
@@ -83,6 +84,19 @@ class SuccessfulSaveTest(parameterized.TestCase):
         metalog.save(path)
         self.assertEqual(path.read_text(), metalog.dumps())
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+        self.assertEqual(os.listdir(folder), [_FILE_NAME])
+
+    def test_a_save_keeps_the_bits_where_only_a_path_can_set_them(self):
+        """A platform that can't set an open file's bits, such as Windows."""
+        folder = self._folder()
+        path = folder / _FILE_NAME
+        path.write_bytes(_EARLIER_TEXT)
+        path.chmod(_FILE_MODES["owner_only"])
+        metalog = saved_metalogs.FITTED_METALOGS["metalog"]()
+        with mock.patch.object(os, "supports_fd", os.supports_fd - {os.chmod}):
+            metalog.save(path)
+        self.assertEqual(path.read_text(), metalog.dumps())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), _FILE_MODES["owner_only"])
         self.assertEqual(os.listdir(folder), [_FILE_NAME])
 
     @parameterized.named_parameters(

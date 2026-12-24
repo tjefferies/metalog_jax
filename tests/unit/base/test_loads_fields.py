@@ -23,12 +23,13 @@ from metalog_jax.metalog import Metalog
 from tests.unit.base import saved_metalogs
 
 # Values a real-number field refuses, by label: the non-finite numbers, which a
-# saved file writes as the tokens NaN, Infinity and -Infinity, and the values
-# of other kinds
+# saved file writes as the tokens NaN, Infinity and -Infinity, a whole number
+# too large for a float, and the values of other kinds
 _REFUSED_REALS = {
     "nan": math.nan,
     "infinity": math.inf,
     "minus_infinity": -math.inf,
+    "too_large_for_a_float": 10**400,
     "text": "0.5",
     "true": True,
     "null": None,

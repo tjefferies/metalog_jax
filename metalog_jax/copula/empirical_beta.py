@@ -45,6 +45,8 @@ Functions:
     _truncated_beta_quantile_logits: One variable's truncated beta quantiles as logits (private).
     _log_diff_exp: log(exp(big) - exp(small)) in log space (private).
     _equal_log_weights: Each row's log weight given the EQUAL conditions (private).
+    _lattice_chain: The log terms and ends that make up the beta tails (private).
+    _chain_tails: The log beta tails from a chain's log terms and ends (private).
     _log_lattice_tails: Log beta tails at every rank-lattice point (private).
     _lattice_index: Each rank's rank-lattice index (private).
     _column_log_tails: One variable's log beta tails at given lattice indices (private).
@@ -149,6 +151,11 @@ _PARAMETER_KEYS = ("num_rows", "ranks", "row_stream_id")
 # at most this: a tail no larger than 1/2 is the small side, where a difference
 # keeps its relative accuracy.
 _SMALL_SIDE: Final = 0.5
+
+# The lowest finite log, a stand-in for log 0 where a log sum is differentiated:
+# the derivative of a sum of -infs is infinity minus infinity, NaN. It is too
+# low to change a sum that has any other term.
+_LOWEST_LOG: Final = float(jnp.finfo(jnp.float64).min)
 
 _IMPROBABLE_INTERVALS = (
     "the INTERVAL conditions have log probability {} given the EQUAL "
@@ -614,6 +621,81 @@ def _equal_log_weights(
     return jnp.where(model.mask, row_terms - jnp.log(n), -jnp.inf)
 
 
+def _lattice_chain(
+    t: jax.Array, num_rows: jax.Array, log_norm: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Return the logs of what the beta tails on the rank lattice are sums of.
+
+    Column 0 of each result holds the integer chain, column 1 the half-integer
+    chain.
+
+    Args:
+        t: The query's logit, finite.
+        num_rows: The true row count n.
+        log_norm: The (2 n_pad,) constants from ``lattice_log_norm``.
+
+    Returns:
+        tuple[jax.Array, jax.Array, jax.Array]: The logs of the (n_pad, 2) chain
+        terms, -inf past a = n, of the chains' (2,) top ends and of their (2,)
+        bottom ends.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.copula._lattice import lattice_log_norm
+        >>> terms, tops, bottoms = _lattice_chain(
+        ...     jnp.array(0.0), jnp.array(2), lattice_log_norm(2, 64)
+        ... )
+        >>> # Of Beta(1, 2) below 1/2, 1/2 is its own term and 1/4 the next
+        >>> [round(float(v), 12) for v in jnp.exp(terms[:3, 0])]
+        [0.5, 0.25, 0.0]
+        >>> round(float(jnp.exp(bottoms[0])), 12)
+        0.25
+    """
+    num_padded_rows = log_norm.shape[0] // 2
+    n = jnp.asarray(num_rows, dtype=jnp.float64)
+    log_u = jax.nn.log_sigmoid(t)
+    log_v = jax.nn.log_sigmoid(-t)
+    a = 1.0 + 0.5 * jnp.arange(2 * num_padded_rows, dtype=jnp.float64)
+    exponent = a * log_u + (n - a) * log_v - log_norm
+    terms = jnp.where(a <= n, exponent, -jnp.inf).reshape(num_padded_rows, 2)
+    half_top, half_bottom = _half_integer_ends(n, t)
+    tops = jnp.stack([jnp.asarray(-jnp.inf), jnp.log(half_top)])
+    bottoms = jnp.stack([n * log_v, jnp.log(half_bottom)])
+    return terms, tops, bottoms
+
+
+def _chain_tails(
+    terms: jax.Array, tops: jax.Array, bottoms: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Return the log lower and upper tails from a chain's log terms and ends.
+
+    Args:
+        terms: The logs of the (n_pad, 2) chain terms, from ``_lattice_chain``.
+        tops: The logs of the chains' (2,) top ends.
+        bottoms: The logs of the chains' (2,) bottom ends.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The (2 n_pad,) log lower tails, each the
+        terms from its own up and the top end, and log upper tails, each the
+        terms below its own and the bottom end.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> terms = jnp.log(jnp.array([[0.5, 0.25], [0.25, 0.5]]))
+        >>> tops, bottoms = jnp.log(jnp.array([[0.0, 0.125], [0.25, 0.125]]))
+        >>> [round(float(v), 12) for v in jnp.exp(_chain_tails(terms, tops, bottoms)[0])]
+        [0.75, 0.875, 0.25, 0.625]
+    """
+    above = lax.cumlogsumexp(terms, axis=0, reverse=True)
+    below = jnp.concatenate(
+        [jnp.full((1, 2), -jnp.inf), lax.cumlogsumexp(terms, axis=0)[:-1]]
+    )
+    return (
+        jnp.logaddexp(above, tops).reshape(-1),
+        jnp.logaddexp(below, bottoms).reshape(-1),
+    )
+
+
 @jax.custom_jvp
 def _log_lattice_tails(
     t: jax.Array, num_rows: jax.Array, log_norm: jax.Array
@@ -657,25 +739,7 @@ def _log_lattice_tails(
         >>> [round(float(v), 12) for v in jnp.exp(log_upper[jnp.array([0, 2])])]
         [0.25, 0.75]
     """
-    num_padded_rows = log_norm.shape[0] // 2
-    n = jnp.asarray(num_rows, dtype=jnp.float64)
-    log_u = jax.nn.log_sigmoid(t)
-    log_v = jax.nn.log_sigmoid(-t)
-    a = 1.0 + 0.5 * jnp.arange(2 * num_padded_rows, dtype=jnp.float64)
-    exponent = a * log_u + (n - a) * log_v - log_norm
-    # Column 0 holds the integer chain, column 1 the half-integer chain
-    terms = jnp.where(a <= n, exponent, -jnp.inf).reshape(num_padded_rows, 2)
-    above = lax.cumlogsumexp(terms, axis=0, reverse=True)
-    below = jnp.concatenate(
-        [jnp.full((1, 2), -jnp.inf), lax.cumlogsumexp(terms, axis=0)[:-1]]
-    )
-    half_top, half_bottom = _half_integer_ends(n, t)
-    tops = jnp.stack([jnp.asarray(-jnp.inf), jnp.log(half_top)])
-    bottoms = jnp.stack([n * log_v, jnp.log(half_bottom)])
-    return (
-        jnp.logaddexp(above, tops).reshape(-1),
-        jnp.logaddexp(below, bottoms).reshape(-1),
-    )
+    return _chain_tails(*_lattice_chain(t, num_rows, log_norm))
 
 
 def _log_lattice_tails_jvp(
@@ -690,9 +754,11 @@ def _log_lattice_tails_jvp(
     and d log(1 - I_u) / dt is minus the same over 1 - I_u: smooth functions
     of t and of the tails themselves, which come from ``_log_lattice_tails``,
     so JAX differentiates the rule again for a second derivative. The
-    padding past a = n has a tangent of 0. A tangent of the row count or of the
-    constants, which a model holds fixed, is JAX's forward derivative of the
-    chain.
+    padding past a = n has a tangent of 0. A tangent of the constants, which a
+    model holds fixed, is JAX's forward derivative of the chain with
+    ``_LOWEST_LOG`` in place of log 0. The row count is an integer, so it has no
+    tangent, and JAX doesn't call the rule when neither the logit nor the
+    constants have one.
 
     Args:
         primals: The logit, the row count and the constants.
@@ -704,11 +770,11 @@ def _log_lattice_tails_jvp(
     t, num_rows, log_norm = primals
     t_dot, _, log_norm_dot = tangents
     log_lower, log_upper = _log_lattice_tails(t, num_rows, log_norm)
+    n = jnp.asarray(num_rows, dtype=jnp.float64)
+    a = 1.0 + 0.5 * jnp.arange(log_norm.shape[0], dtype=jnp.float64)
+    real = a <= n
     terms = []
     if not isinstance(t_dot, SymbolicZero):
-        n = jnp.asarray(num_rows, dtype=jnp.float64)
-        a = 1.0 + 0.5 * jnp.arange(log_norm.shape[0], dtype=jnp.float64)
-        real = a <= n
         log_v = jax.nn.log_sigmoid(-t)
         log_slope = (
             a * jax.nn.log_sigmoid(t) + (n - a) * log_v - log_norm + jnp.log(a) + log_v
@@ -717,17 +783,13 @@ def _log_lattice_tails_jvp(
         upper_slope = jnp.exp(jnp.where(real, log_slope - log_upper, -jnp.inf))
         terms.append((lower_slope * t_dot, -upper_slope * t_dot))
     if not isinstance(log_norm_dot, SymbolicZero):
-        _, moved = jax.jvp(
-            lambda constants: _log_lattice_tails.fun(t, num_rows, constants),
-            (log_norm,),
-            (log_norm_dot,),
-        )
-        terms.append(moved)
-    if not terms:
-        return (log_lower, log_upper), (
-            jnp.zeros_like(log_lower),
-            jnp.zeros_like(log_upper),
-        )
+
+        def finite_chain_tails(constants: jax.Array) -> tuple[jax.Array, jax.Array]:
+            chain = _lattice_chain(t, num_rows, constants)
+            return _chain_tails(*(jnp.maximum(logs, _LOWEST_LOG) for logs in chain))
+
+        _, moved = jax.jvp(finite_chain_tails, (log_norm,), (log_norm_dot,))
+        terms.append(tuple(jnp.where(real, slope, 0.0) for slope in moved))
     lower_dot, upper_dot = (
         sum(parts[1:], parts[0]) for parts in zip(*terms, strict=True)
     )
