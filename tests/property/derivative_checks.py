@@ -955,32 +955,26 @@ _COMPILED_FIRST_DERIVATIVES_OF_A_BATCH = {
     for name, function in _METALOG_FUNCTIONS.items()
     for mode in _Mode
 }
-# The functions whose compiled derivative for one value, or one model, has the same bits
-# alone as in a batch: those that read only the cdf's logit, whose derivative rule is
-# written to round the same way in both. The density also runs pdf's own arithmetic,
-# which JAX differentiates and XLA compiles differently for one value and for a batch.
-# Its derivative alone differs from its row of a batch in the last digits (2e-12 of its
-# size at most, measured), as the derivative of pdf itself does with no cdf in it, and
-# as it did before the derivative rule. So the density is compared at the first-order
-# tolerance.
-_IDENTICAL_IN_A_BATCH = ("cdf", "sf", "logsf")
 
 
-def _assert_same_in_a_batch(name, alone, batch, i, what):
-    """Assert first derivatives alone are row i of a batch's.
+def _assert_same_in_a_batch(alone, batch, i, what):
+    """Assert first derivatives alone are row i of a batch's, but for rounding.
+
+    XLA compiles one value and a batch to different programs, which can round
+    differently, and whether they do depends on the machine. For the examples drawn
+    here, the derivatives of cdf, sf and logsf had the same bits both ways on an Apple
+    M3, but a cdf's differed in the last digit (1.9e-16 of the derivative) on an x86
+    Linux machine. The density's differ on the M3 too, by at most 2e-12 of its size. So
+    all of them are compared at the first-order tolerance, not bit for bit.
 
     Args:
-        name: The function's name; see _IDENTICAL_IN_A_BATCH.
         alone: The pair _first_derivatives gives for one value, or one model.
         batch: The pair it gives for the batch.
         i: The row of the batch that alone belongs to.
         what: What is compared, for the failure message.
     """
     for of, own, in_batch in zip(_FIRST_DERIVATIVES, alone, batch, strict=True):
-        if name in _IDENTICAL_IN_A_BATCH:
-            np.testing.assert_array_equal(own, in_batch[i], err_msg=f"{what}, {of}")
-        else:
-            _assert_matches(own, in_batch[i], _FIRST_ORDER, f"{what}, {of}")
+        _assert_matches(own, in_batch[i], _FIRST_ORDER, f"{what}, {of}")
 
 
 # _another_of_its_kind moves the location a1 of a metalog with a bound by this

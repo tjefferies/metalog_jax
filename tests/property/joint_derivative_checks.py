@@ -1547,7 +1547,7 @@ def _derivatives_by_marginal(function):
 #   scenario's by 1.7e-16 of it (measured).
 # - The empirical beta cdfs, in a batch of points and of models: by 6.9e-16.
 # - The densities, which read their marginals' densities (see
-#   _IDENTICAL_IN_A_BATCH).
+#   _assert_same_in_a_batch).
 _JOINT_IDENTICAL_IN_A_BATCH = ("cdf", "cdf_with_error")
 
 

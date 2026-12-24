@@ -387,10 +387,11 @@ def _cdf_logit_from_leaves_jvp(
     )
     _, moved = jax.jvp(lambda *own: unbounded(at_finite, *own), leaves, leaf_dots)
     _, z_dot = jax.jvp(transformed, (inside, *leaves), (q_dot, *leaf_dots))
-    # Multiplying by 1 / slope, not dividing by slope, keeps a point's
-    # derivative alone identical to its derivative in a batch. Under jax.jit a
+    # Multiplying by 1 / slope, not dividing by slope, brings a point's
+    # derivative alone closer to its derivative in a batch. Under jax.jit a
     # batch of cotangents divided by slope is compiled as this multiplication,
     # and one cotangent alone as a division, and the two round differently.
+    # The last digit can still differ on some machines.
     return t, jnp.where(constant, 0.0, (z_dot - moved) * (1.0 / slope))
 
 

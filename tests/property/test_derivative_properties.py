@@ -194,9 +194,8 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
 
         Compiled first derivatives match central differences. Each value's derivative
         alone is its row of the batch's, and in a batch of two models under jax.vmap,
-        each with its own values, each model's derivative is the one it has alone: with
-        the same bits for cdf, sf and logsf, and within the first-order tolerance for
-        the density (see _IDENTICAL_IN_A_BATCH).
+        each with its own values, each model's derivative is the one it has alone, both
+        within the first-order tolerance (see _assert_same_in_a_batch).
         """
         x = _interior_values(m, y)
         steps = _metalog_steps(m, x, _FIRST_ORDER_STEP)
@@ -218,11 +217,11 @@ class MetalogDerivativePropertiesTest(parameterized.TestCase):
                     )
                 for i, value in enumerate(x):
                     alone = compiled(m, value)
-                    _assert_same_in_a_batch(name, alone, batch, i, f"{what}, value {i}")
+                    _assert_same_in_a_batch(alone, batch, i, f"{what}, value {i}")
                 of_models = _COMPILED_FIRST_DERIVATIVES_OF_A_BATCH[name, mode]
                 both = of_models(models, values)
                 for i, own in enumerate((batch, compiled(other, x_other))):
-                    _assert_same_in_a_batch(name, own, both, i, f"{what}, model {i}")
+                    _assert_same_in_a_batch(own, both, i, f"{what}, model {i}")
 
     @FEW
     @given(m=_metalogs(), y=_probabilities())
