@@ -27,7 +27,7 @@ References:
 """
 
 from enum import IntEnum, auto
-from functools import cache
+from functools import cache, partial
 from typing import NamedTuple
 
 import chex
@@ -38,6 +38,7 @@ from metalog_jax.feasibility._exact import rational_part_tables
 
 EPS = float(jnp.finfo(jnp.float64).eps)
 TINY = 1e-300
+LARGEST = float(jnp.finfo(jnp.float64).max)
 UMAX = 709.0  # |logit| bracket used by the cascade
 BISECTION_STEPS = 200
 
@@ -159,21 +160,80 @@ def convert_term_order(
     return a[..., jnp.asarray(permutation, dtype=int)]
 
 
+def _rounded(product: chex.Array) -> chex.Array:
+    """Return ``product``, rounded to float64 before anything is added to it.
+
+    The compiler may turn a product and the sum it goes into into one fused
+    multiply-add, which doesn't round the product. Whether it does depends on the
+    program: on a processor with AVX-512, a vector alone and the same vector in a
+    batch of 8 or more got different choices, so their values differed in the last
+    bits, enough to flip a verdict within rounding of its zero test. A maximum with
+    the most negative float64 changes no finite value, and nothing is fused across
+    it. ``jax.lax.optimization_barrier`` does the same, but splits the loop in two.
+
+    Args:
+        product: A product that is added to something else.
+
+    Returns:
+        ``product``, with ``-inf`` replaced by the most negative float64.
+    """
+    return jnp.maximum(product, -LARGEST)
+
+
+def _centered(u: chex.Numeric) -> chex.Numeric:
+    """Return ``sigmoid(u) - 1/2`` to full relative precision, without ``tanh``.
+
+    It equals ``tanh(u / 2) / 2``, but XLA's ``tanh`` gives a value alone and in a
+    batch different last bits on a processor with AVX-512 (see :func:`_rounded`);
+    its ``exp`` and ``log`` don't. With ``w = exp(-|u|)`` the magnitude is
+    ``(1 - w) / (1 + w) / 2``. Near ``u = 0``, where ``1 - w`` cancels, the factor
+    ``|u| / -log(w)`` cancels the rounding error of ``w``.
+
+    Args:
+        u: Logit of the probability.
+
+    Returns:
+        ``sigmoid(u) - 1/2``, within 2 ulps.
+    """
+    size = jnp.abs(u)
+    w = jnp.exp(-size)
+    inside = (w > TINY) & (w < 1.0)  # Elsewhere, 1 - w is |u| or 1 to full precision
+    log = -jnp.log(jnp.where(inside, w, TINY))
+    drop = jnp.where(inside, (1.0 - w) * size / log, jnp.minimum(size, 1.0))
+    return 0.5 * jnp.sign(u) * drop / (1.0 + w)
+
+
 def _poly_der(c: chex.Array, j: int) -> chex.Array:
     """j-th derivative of ascending coefficients, keeping the length (zero padded)."""
     n = c.shape[0]
     for _ in range(j):
-        c = jnp.concatenate([c[1:] * jnp.arange(1, n), jnp.zeros(1)])
+        c = jnp.concatenate([_rounded(c[1:] * jnp.arange(1, n)), jnp.zeros(1)])
     return c
 
 
-def _horner(c: chex.Array, x: chex.Numeric) -> chex.Numeric:
-    """Evaluate ascending coefficients ``c`` at ``x`` by Horner's rule."""
+def _horner(
+    c: chex.Array, x: chex.Numeric, *, reproducible: bool = False
+) -> chex.Numeric:
+    """Evaluate ascending coefficients ``c`` at ``x`` by Horner's rule.
+
+    Args:
+        c: Ascending polynomial coefficients.
+        x: Evaluation point.
+        reproducible: Round every product before it is added (see
+            :func:`_rounded`), so the value is the same alone and in any batch.
+            At ``x = +-1/2`` the products are exact and it changes nothing.
+
+    Returns:
+        ``c[0] + c[1] * x + c[2] * x**2 + ...``.
+    """
     n = c.shape[0]
-    return jax.lax.fori_loop(0, n, lambda i, acc: acc * x + c[n - 1 - i], 0.0 * x)
+    keep = _rounded if reproducible else lambda product: product
+    return jax.lax.fori_loop(0, n, lambda i, acc: keep(acc * x) + c[n - 1 - i], 0.0 * x)
 
 
-def _horner_abs(c: chex.Array, x: chex.Numeric) -> chex.Numeric:
+def _horner_abs(
+    c: chex.Array, x: chex.Numeric, *, reproducible: bool = False
+) -> chex.Numeric:
     """Return the polynomial magnitude ``sum(|c_i| * |x|^i)`` at ``x``.
 
     Comparing a value with this magnitude tells whether it is zero up to rounding.
@@ -181,11 +241,12 @@ def _horner_abs(c: chex.Array, x: chex.Numeric) -> chex.Numeric:
     Args:
         c: Ascending polynomial coefficients.
         x: Evaluation point.
+        reproducible: As for :func:`_horner`.
 
     Returns:
         ``_horner(|c|, |x|)``.
     """
-    return _horner(jnp.abs(c), jnp.abs(x))
+    return _horner(jnp.abs(c), jnp.abs(x), reproducible=reproducible)
 
 
 def _sum_in_order(terms: chex.Array) -> chex.Array:
@@ -211,7 +272,9 @@ def _sum_in_order(terms: chex.Array) -> chex.Array:
     return total
 
 
-def _dot_in_order(c: chex.Array, rows: chex.Array) -> chex.Array:
+def _dot_in_order(
+    c: chex.Array, rows: chex.Array, *, reproducible: bool = False
+) -> chex.Array:
     """Return ``c @ rows`` for a vector ``c``, summed in index order.
 
     See :func:`_sum_in_order` for why the order is fixed.
@@ -219,13 +282,15 @@ def _dot_in_order(c: chex.Array, rows: chex.Array) -> chex.Array:
     Args:
         c: Vector of length n (static, at least 1).
         rows: Matrix with n rows.
+        reproducible: As for :func:`_horner`.
 
     Returns:
         ``c[0] * rows[0] + c[1] * rows[1] + ...``, added left to right.
     """
-    total = c[0] * rows[0]
+    keep = _rounded if reproducible else lambda product: product
+    total = keep(c[0] * rows[0])
     for i in range(1, c.shape[0]):
-        total = total + c[i] * rows[i]
+        total = total + keep(c[i] * rows[i])
     return total
 
 
@@ -263,7 +328,13 @@ class Engine:
         return a[jnp.array(self.mu_idx)], a[jnp.array(self.s_idx)]
 
     def _parts(
-        self, j: int, mu: chex.Array, s: chex.Array, u: chex.Numeric
+        self,
+        j: int,
+        mu: chex.Array,
+        s: chex.Array,
+        u: chex.Numeric,
+        *,
+        reproducible: bool,
     ) -> tuple[chex.Numeric, chex.Numeric, chex.Numeric, chex.Numeric, chex.Numeric]:
         """Return the parts of level ``j`` at ``y = sigmoid(u)``.
 
@@ -275,43 +346,68 @@ class Engine:
             mu: Ascending coefficients of the location polynomial.
             s: Ascending coefficients of the scale polynomial.
             u: Logit of the probability.
+            reproducible: Give the same bits alone and in any batch (see
+                :func:`_rounded` and :func:`_centered`).
 
         Returns:
             Tuple ``(trans, trans_mag, rat, rat_mag, logw)``: the polynomial part
             and its magnitude, the rational part and its magnitude, and
             ``log(y(1-y))``.
         """
+        horner = partial(_horner, reproducible=reproducible)
+        horner_abs = partial(_horner_abs, reproducible=reproducible)
+        dot = partial(_dot_in_order, reproducible=reproducible)
         y, z = jax.nn.sigmoid(u), jax.nn.sigmoid(-u)
-        x = 0.5 * jnp.tanh(0.5 * u)
+        x = _centered(u) if reproducible else 0.5 * jnp.tanh(0.5 * u)
         pm, ps = _poly_der(mu, j), _poly_der(s, j)
         rows_y, rows_z = self._rational[j]
-        hy, hz = _dot_in_order(s, rows_y), _dot_in_order(s, rows_z)
+        hy, hz = dot(s, rows_y), dot(s, rows_z)
         # The barrier keeps XLA from rounding this product and the sum below once,
-        # as one fused multiply-add. It does so for a vector alone and not in a
-        # batch, or the reverse, and the two then differ in the last bits.
-        scale_part = jax.lax.optimization_barrier(_horner(ps, x) * u)
-        trans = _horner(pm, x) + scale_part
-        trans_mag = _horner_abs(pm, x) + _horner_abs(ps, x) * jnp.abs(u)
-        rat = jnp.where(y < 0.5, _horner(hy, y), _horner(hz, z))
+        # as one fused multiply-add (see _rounded)
+        scale_part = jax.lax.optimization_barrier(horner(ps, x) * u)
+        trans = horner(pm, x) + scale_part
+        mag_part = horner_abs(ps, x) * jnp.abs(u)
+        trans_mag = horner_abs(pm, x) + (
+            _rounded(mag_part) if reproducible else mag_part
+        )
+        rat = jnp.where(y < 0.5, horner(hy, y), horner(hz, z))
         # Rounding bound of the rational part: |s| @ |rows| keeps the size of the
         # terms that cancel inside s @ rows (y, z >= 0, so Horner is already absolute)
         abs_s = jnp.abs(s)
-        my = _dot_in_order(abs_s, jnp.abs(rows_y))
-        mz = _dot_in_order(abs_s, jnp.abs(rows_z))
-        rat_mag = jnp.where(y < 0.5, _horner(my, y), _horner(mz, z))
+        my, mz = dot(abs_s, jnp.abs(rows_y)), dot(abs_s, jnp.abs(rows_z))
+        rat_mag = jnp.where(y < 0.5, horner(my, y), horner(mz, z))
         logw = -jax.nn.softplus(-u) - jax.nn.softplus(u)  # log(y(1-y)), stable
         return trans, trans_mag, rat, rat_mag, logw
 
     def level(
-        self, j: int, mu: chex.Array, s: chex.Array, u: chex.Numeric
+        self,
+        j: int,
+        mu: chex.Array,
+        s: chex.Array,
+        u: chex.Numeric,
+        *,
+        reproducible: bool = False,
     ) -> chex.Numeric:
         """Value of ``G_j = (y(1-y))^j M^(j)(y)`` at ``y = sigmoid(u)``.
 
         ``G_1(y) = y(1-y) M'(y)`` is the paper's feasibility function; its limits at
         ``u = -inf, +inf`` are ``s(0)`` and ``s(1)``.
+
+        Args:
+            j: Derivative order of the level.
+            mu: Ascending coefficients of the location polynomial.
+            s: Ascending coefficients of the scale polynomial.
+            u: Logit of the probability.
+            reproducible: Give the same bits alone and in any batch, as the
+                certificate promises (see :func:`_rounded`). The densities and
+                fits, which promise agreement within rounding, leave it off.
+
+        Returns:
+            ``G_j`` at ``sigmoid(u)``.
         """
-        trans, _, rat, _, logw = self._parts(j, mu, s, u)
-        return jnp.exp(j * logw) * trans + rat
+        trans, _, rat, _, logw = self._parts(j, mu, s, u, reproducible=reproducible)
+        value = jnp.exp(j * logw) * trans
+        return (_rounded(value) if reproducible else value) + rat
 
     def level_sign(
         self,
@@ -326,15 +422,19 @@ class Engine:
         Both parts are rescaled by their joint log-magnitude before combining, so
         the sign is exact up to rounding even when ``(y(1-y))^j`` underflows.
         Returns 0 where the value is indistinguishable from zero (e.g. levels that
-        vanish identically).
+        vanish identically). The sign is the same alone and in any batch: every
+        product is rounded before it is added (see :func:`_rounded`).
         """
-        trans, trans_mag, rat, rat_mag, logw = self._parts(j, mu, s, u)
-        lp = j * logw + jnp.log(jnp.maximum(trans_mag, TINY))
+        trans, trans_mag, rat, rat_mag, logw = self._parts(
+            j, mu, s, u, reproducible=True
+        )
+        log_factor = _rounded(j * logw)
+        lp = log_factor + jnp.log(jnp.maximum(trans_mag, TINY))
         lr = jnp.log(jnp.maximum(rat_mag, TINY))
         c = jnp.maximum(lp, lr)
-        fp, fr = jnp.exp(j * logw - c), jnp.exp(-c)
-        v = trans * fp + rat * fr
-        mag = trans_mag * fp + rat_mag * fr
+        fp, fr = jnp.exp(log_factor - c), jnp.exp(-c)
+        v = _rounded(trans * fp) + _rounded(rat * fr)
+        mag = _rounded(trans_mag * fp) + _rounded(rat_mag * fr)
         dead = (mag <= 0) | (jnp.abs(v) <= kappa * EPS * mag)
         return jnp.where(dead, 0.0, jnp.sign(v))
 
@@ -445,8 +545,10 @@ class _PolyLevel:
             _poly_der(self.cy, self.m),
             _poly_der(self.cz, self.m) * (-1.0) ** self.m,
         )
-        v = jnp.where(y < 0.5, _horner(py, y), _horner(pz, z))
-        mag = jnp.where(y < 0.5, _horner_abs(py, y), _horner_abs(pz, z))
+        horner = partial(_horner, reproducible=True)
+        horner_abs = partial(_horner_abs, reproducible=True)
+        v = jnp.where(y < 0.5, horner(py, y), horner(pz, z))
+        mag = jnp.where(y < 0.5, horner_abs(py, y), horner_abs(pz, z))
         return jnp.where(
             (mag <= 0) | (jnp.abs(v) <= kappa * EPS * mag), 0.0, jnp.sign(v)
         )
@@ -744,7 +846,8 @@ def inflection_points(engine: Engine, a: chex.Array) -> tuple[chex.Array, chex.A
     i = engine.istar
     rows_y, rows_z = engine._rational[i]
     # Lemma 4: degree <= i-1
-    cy, cz = _dot_in_order(s, rows_y)[:i], _dot_in_order(s, rows_z)[:i]
+    dot = partial(_dot_in_order, reproducible=True)
+    cy, cz = dot(s, rows_y)[:i], dot(s, rows_z)[:i]
     u, m = jnp.zeros((0,)), jnp.zeros((0,), bool)
     for mm in range(i - 2, -1, -1):
         poly = _PolyLevel(cy, cz, mm)

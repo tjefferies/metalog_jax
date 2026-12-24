@@ -5,8 +5,13 @@
 installed, holds 36 fits of one seeded gamma sample: each boundedness type, fit method
 and term count of the generator, with the coefficients, quantiles, densities, cumulative
 probabilities, moments, median, mode, seeded draws and saved text the release gave.
-Today's code must give every stored value bit for bit, and each stored saved text must
-load to the same model: the same values and the same text.
+Today's code must give every stored value bit for bit, except the mode, and each stored
+saved text must load to the same model: the same values and the same text.
+
+The mode is compared within rounding (``_MODE_RELATIVE_TOLERANCE``). It lies at a root
+the feasibility certificate finds, and the certificate's arithmetic has changed since
+3.0.2, so that a vector gets the same report alone and in a batch on every processor.
+Two of the stored modes moved, by 1 and 5 units in the last place.
 
 A fit the release returned and the feasibility certificate now refuses is not
 compared. Its stored text must raise the infeasibility error when loaded, and
@@ -23,6 +28,7 @@ never runs in continuous integration. Run it with::
 """
 
 import json
+import math
 import warnings
 
 import jax.numpy as jnp
@@ -51,6 +57,9 @@ from tests.validation.generate_release_values import (
 )
 
 pytestmark = pytest.mark.release_validation
+
+# The mode moved by at most 7.4e-16 of its size
+_MODE_RELATIVE_TOLERANCE = 1e-14
 
 _ENVIRONMENT_MESSAGE = (
     "The installed platform, Python or library versions differ from those that "
@@ -109,8 +118,28 @@ def _report_text(record: dict) -> str:
     )
 
 
+def _same_mode(current: object, stored: object) -> bool:
+    """Whether two encoded modes agree within rounding.
+
+    Args:
+        current: Today's encoded mode, or what the call gave instead.
+        stored: The stored one.
+
+    Returns:
+        True when they are equal, or are two numbers within
+        ``_MODE_RELATIVE_TOLERANCE``.
+    """
+    if not (isinstance(current, str) and isinstance(stored, str)):
+        return current == stored
+    return math.isclose(
+        float.fromhex(current),
+        float.fromhex(stored),
+        rel_tol=_MODE_RELATIVE_TOLERANCE,
+    )
+
+
 def _value_differences(current: dict, stored: dict) -> list[str]:
-    """Name the fields whose encoded values differ.
+    """Name the fields whose encoded values differ, the mode's beyond rounding.
 
     Args:
         current: Today's encoded values.
@@ -119,7 +148,12 @@ def _value_differences(current: dict, stored: dict) -> list[str]:
     Returns:
         The differing field names, in ``FIELDS`` order.
     """
-    return [field for field in FIELDS if current.get(field) != stored.get(field)]
+    return [
+        field
+        for field in FIELDS
+        if current.get(field) != stored.get(field)
+        and not (field == "mode" and _same_mode(current.get(field), stored.get(field)))
+    ]
 
 
 def _refusal(setting: tuple) -> checkify.JaxRuntimeError | None:

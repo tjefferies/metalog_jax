@@ -7,8 +7,11 @@ coefficient vectors with no edge zero, recorded by
 certificate's handling of edge zeros was repaired, and the repair left every
 report bit-identical. It was recorded again on JAX 0.12.2, where every verdict is
 the same and roots and slopes differ from the first record only by rounding, at
-most 2e-15 of their size or the coefficients'. A change to the certificate must
-leave the reports bit-identical. Identical values are promised only on the
+most 2e-15 of their size or the coefficients'. It was recorded a third time when
+every product in the certificate came to be rounded before it is added, so that a
+report doesn't depend on the batch; again every verdict is the same, and roots and
+slopes moved by at most 2.5e-15. A change to the certificate must leave the reports
+bit-identical. Identical values are promised only on the
 backend, platform and library versions that made the record, and continuous
 integration runs other platforms and the lowest dependency versions, so this
 module is a local validation test: it is skipped unless pytest is given

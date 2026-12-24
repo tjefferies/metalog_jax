@@ -225,7 +225,8 @@ def check_feasibility(
     any size under ``jax.vmap``, with or without ``jax.jit``. The verdict reads
     values within a few ulps of its zero band, so the arithmetic must not depend
     on the batch: every sum is added in a fixed order (see
-    ``engine._sum_in_order``) and the normalization is a true division in every
+    ``engine._sum_in_order``), every product is rounded before it is added (see
+    ``engine._rounded``), and the normalization is a true division in every
     program (see :func:`_normalized`).
 
     Args:
@@ -263,7 +264,7 @@ def check_feasibility(
     an, scale = _normalized(a)
     mu, s = engine.split(an)
     u, m = inflection_points(engine, an)
-    g = jax.vmap(lambda uu: engine.level(1, mu, s, uu))(u)
+    g = jax.vmap(lambda uu: engine.level(1, mu, s, uu, reproducible=True))(u)
     g_sign = jax.vmap(lambda uu: engine.level_sign(1, mu, s, uu, width))(u)
     w = jax.nn.sigmoid(u) * jax.nn.sigmoid(-u)
     m3 = jax.vmap(lambda uu: engine.level_sign(3, mu, s, uu))(u)
