@@ -305,9 +305,12 @@ jobs:
     # The oldest supported Python with the lowest versions pyproject.toml allows for
     # direct dependencies (jax, flax, chex, plotly, and the test tools)
     runs-on: ubuntu-latest
-    # One process runs the suite here, which takes close to two hours;
-    # the limit stops a stalled runner from waiting out GitHub's six
+    # The limit stops a stalled runner from waiting out GitHub's six hours
     timeout-minutes: 180
+    env:
+      # JAX's persistent compilation cache; the pytest job explains these settings
+      JAX_COMPILATION_CACHE_DIR: .jax-cache
+      JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -316,8 +319,20 @@ jobs:
         with:
           version-file: uv.lock
 
+      - name: Restore JAX compilations
+        # Saves and restores as the pytest job does. pyproject.toml, not uv.lock, sets
+        # the versions here. The key starts with jax-lowest-, so neither job restores
+        # the other's entries.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .jax-cache
+          key: jax-lowest-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}-${{ github.run_id }}
+          restore-keys: jax-lowest-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}-
+
       - name: Test with the lowest allowed dependency versions
-        run: uv run --isolated --resolution lowest-direct --python 3.12 --group test pytest tests/ --ignore="$PROPERTY_TESTS" --durations=30
+        run: >-
+          uv run --isolated --resolution lowest-direct --python 3.12 --group test
+          pytest tests/ --ignore="$PROPERTY_TESTS" -n auto --dist loadfile --durations=30
 
   # === DOCS STAGE ===
 
