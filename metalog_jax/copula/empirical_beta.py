@@ -98,15 +98,14 @@ from jax.custom_derivatives import SymbolicZero
 from jax.scipy.special import logsumexp
 from jax.typing import ArrayLike
 
-from metalog_jax.base.core import (
-    MetalogBase,
+from metalog_jax.base._saved_files import (
     _check_json_keys,
     _is_number,
     _is_whole,
-    _LogitScale,
     _saved_reals,
     _saved_whole,
 )
+from metalog_jax.base.core import MetalogBase, _LogitScale
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula._lattice import (
     LatticeWindow,

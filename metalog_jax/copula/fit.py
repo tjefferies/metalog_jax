@@ -142,19 +142,14 @@ from metalog_jax.base import (
     SPTMetalogParameters,
 )
 from metalog_jax.base.core import MetalogBase
+from metalog_jax.copula._conditions import _HAS_LOWER_END, _HAS_UPPER_END
 from metalog_jax.copula._ranks import (
     average_ranks,
     kendall_tau_b,
     pad_rows,
     padded_row_count,
 )
-from metalog_jax.copula.base import (
-    _HAS_LOWER_END,
-    _HAS_UPPER_END,
-    _check_sizes,
-    _is_traced,
-    _validate_stream_ids,
-)
+from metalog_jax.copula.base import _check_sizes, _is_traced, _validate_stream_ids
 from metalog_jax.copula.empirical_beta import EmpiricalBetaMetalogCopula
 from metalog_jax.copula.enums import CopulaFamily, DegreesOfFreedomMethod
 from metalog_jax.copula.student_t import (

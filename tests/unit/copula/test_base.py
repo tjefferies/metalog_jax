@@ -74,13 +74,14 @@ from metalog_jax.base import (
     MetalogParameters,
     MetalogRandomVariableParameters,
 )
+from metalog_jax.base._saved_files import _check_json_keys
 from metalog_jax.base.core import _hdr_uniforms, _LogitScale
+from metalog_jax.copula import _saved_files
 from metalog_jax.copula import base as copula_base
+from metalog_jax.copula._conditions import _assert_columns
+from metalog_jax.copula._saved_files import _FamilyLoader, _load_family
 from metalog_jax.copula.base import (
     MetalogCopula,
-    _check_json_keys,
-    _FamilyLoader,
-    _load_family,
     _map_query_tiles,
     _stream_uniforms,
     _validate_stream_ids,
@@ -1020,7 +1021,7 @@ def _serializable_loader(model_class=_Serializable):
         estimator=DependenceEstimator.EMPIRICAL_RANKS,
     )
     return mock.patch.dict(
-        copula_base._FAMILY_LOADERS, {CopulaFamily.EMPIRICAL_BETA: loader}
+        _saved_files._FAMILY_LOADERS, {CopulaFamily.EMPIRICAL_BETA: loader}
     )
 
 
@@ -1139,10 +1140,10 @@ class EnvelopeErrorTest(_EnvelopeTestCase):
     def test_family_without_a_loader_raises_not_implemented_error(self):
         """A family with no entry in _FAMILY_LOADERS can't load yet."""
         text = self._edited(lambda p: p.update(family=1, estimator=1))
-        loaders = dict(copula_base._FAMILY_LOADERS)
+        loaders = dict(_saved_files._FAMILY_LOADERS)
         del loaders[CopulaFamily.STUDENT_T]
         with (
-            mock.patch.dict(copula_base._FAMILY_LOADERS, loaders, clear=True),
+            mock.patch.dict(_saved_files._FAMILY_LOADERS, loaders, clear=True),
             self.assertRaisesRegex(NotImplementedError, "STUDENT_T"),
         ):
             MetalogCopula.loads(text)
@@ -1404,7 +1405,7 @@ class _RejectsIntervals(_Conditionable):
 
     def _condition_single(self, modes, lower, upper):
         """Reject every INTERVAL in the hook, as the Student-t family does."""
-        copula_base._assert_columns(modes != _INTERVAL, _FAMILY_REJECTS_INTERVAL)
+        _assert_columns(modes != _INTERVAL, _FAMILY_REJECTS_INTERVAL)
         return super()._condition_single(modes, lower, upper)
 
 

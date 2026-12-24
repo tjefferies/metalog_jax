@@ -34,14 +34,14 @@ as the call is traced. When the model itself is an argument of the caller's
 ``jax.jit``, its fits are traced, and the check is a ``checkify.check`` that
 needs the caller's ``checkify.checkify``.
 
-A model saves as JSON, with standard tokens only. The envelope here writes and
-checks what every family shares: the format name and version, the family and
+A model saves as JSON, with standard tokens only. ``dumps`` and ``loads`` write
+and check what every family shares: the format name and version, the family and
 estimator, the variable IDs, and each marginal as its own metalog JSON with a
-type tag. Each family writes and reads its own ``parameters`` block through two
+type tag. The functions they call are in ``metalog_jax.copula._saved_files``. Each family writes and reads its own ``parameters`` block through two
 hooks, ``_parameters_json`` and ``_from_parameters_json``.
 ``MetalogCopula.loads`` finds the family's class in ``_FAMILY_LOADERS``, which
-names its module, imported only when a file of that family loads, so this
-module never imports a family module.
+names its module, imported only when a file of that family loads, so neither
+module imports a family module.
 
 A scenario saves as JSON too: its own format name and version, the parent
 model's JSON, the modes by integer value, and the bounds as given, an infinite
@@ -107,12 +107,6 @@ Functions:
     (private).
     _sample_values: Clamped sample logits through each marginal (private).
     _sample_uniforms: Clamped sample logits as uniforms (private).
-    _support_ends: Each marginal's support ends on the value scale (private).
-    _has_condition_shape: Whether a condition array's shape is one condition takes (private).
-    _condition_shapes: The shapes condition takes, for its shape errors (private).
-    _condition_arrays: Check a condition's dtype and shapes (private).
-    _assert_columns: Check (..., d) booleans, naming the first failure (private).
-    _validate_condition: The condition checks every family shares (private).
     _condition_one: Check one condition on one model and build its scenario (private).
     _condition_row: _condition_one on one fit's packed arguments, for lax.map (private).
     _condition_fits_in_turn: Condition each fit of a traced batched model in turn (private).
@@ -125,15 +119,7 @@ Functions:
     _quantile_range_ends: A scenario's quantile at 0 and 1, as logits (private).
     _quantile_range_rule: A scenario's quantile outside (0, 1) (private).
     _conditional_sample_values: A scenario's clamped samples (private).
-    _check_format: Check a file's format name and version (private).
-    _load_family: The family's model class, after the estimator check (private).
     _load_variable_ids: Parse and check a file's variable IDs (private).
-    _marginal_json: One marginal's saved entry, its type tag and JSON (private).
-    _load_marginal: Rebuild one saved marginal, its fields checked (private).
-    _certify_marginals: Certify loaded marginals, naming one that fails (private).
-    _bounds_json: A scenario's bounds as saved, infinities as null (private).
-    _load_conditions: Parse a saved scenario's modes and bounds (private).
-    _load_bounds: Parse one saved bound list, null as an infinity (private).
 
 Every family's sampler draws its uniforms from ``_stream_uniforms``, and from
 nowhere else: variable j from the stream of its ID, never of its column, so
@@ -151,6 +137,8 @@ Example:
 See Also:
     metalog_jax.copula.enums: The family and estimator enums stored on the model.
     metalog_jax.base.core: MetalogBase, the class of each marginal.
+    metalog_jax.copula._conditions: The checks on a scenario's conditions.
+    metalog_jax.copula._saved_files: The checks on a saved model or scenario.
     metalog_jax.copula.plot: What the two ``plot`` methods call.
 
 References:
@@ -163,13 +151,12 @@ References:
 
 import dataclasses
 import functools
-import importlib
 import json
 import math
 import operator
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
 import chex
 import jax
@@ -182,22 +169,33 @@ from jax.custom_derivatives import SymbolicZero
 from jax.experimental import checkify
 from jax.typing import ArrayLike
 
-from metalog_jax.base.core import (
-    MetalogBase,
+from metalog_jax.base._saved_files import (
     _check_json_keys,
-    _finite_real,
-    _hdr_uniforms,
     _is_whole,
-    _jax_uniforms,
     _load_text,
-    _LogitScale,
     _parse_saved_json,
     _save_text,
     _saved_list,
-    _saved_whole,
 )
-from metalog_jax.base.enums import MetalogBoundedness, MetalogPlotOptions
+from metalog_jax.base.core import MetalogBase, _hdr_uniforms, _jax_uniforms, _LogitScale
+from metalog_jax.base.enums import MetalogPlotOptions
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
+from metalog_jax.copula._conditions import _condition_arrays, _validate_condition
+from metalog_jax.copula._saved_files import (
+    _CONDITIONAL_FORMAT_NAME,
+    _CONDITIONAL_FORMAT_VERSION,
+    _CONDITIONAL_SERIALIZED_KEYS,
+    _FORMAT_NAME,
+    _FORMAT_VERSION,
+    _SERIALIZED_KEYS,
+    _bounds_json,
+    _certify_marginals,
+    _check_format,
+    _load_conditions,
+    _load_family,
+    _load_marginal,
+    _marginal_json,
+)
 from metalog_jax.copula.enums import (
     ConditionMode,
     CopulaFamily,
@@ -208,7 +206,6 @@ from metalog_jax.copula.enums import (
     _StreamIds,
     _UniformClamp,
 )
-from metalog_jax.metalog import Metalog, SPTMetalog
 from metalog_jax.utils import (
     DEFAULT_MAX_NUMBER_RV_DRAWS,
     HDRPRNGParameters,
@@ -219,111 +216,9 @@ from metalog_jax.utils import (
 if TYPE_CHECKING:
     import plotly.graph_objects as go
 
+
 # The fewest variables a copula joins
 _MIN_DIM = 2
-
-# The saved-file format of a joint model
-_FORMAT_NAME = "metalog_jax.copula"
-# The newest format_version this release writes. It reads every version from 1
-# up to this one.
-_FORMAT_VERSION = 1
-# The saved-file format of a conditioned scenario, and the newest version of it
-# this release writes and reads
-_CONDITIONAL_FORMAT_NAME = "metalog_jax.copula.conditional"
-_CONDITIONAL_FORMAT_VERSION = 1
-
-# The keys a saved joint model holds, in the order dumps writes them
-_SERIALIZED_KEYS = (
-    "format",
-    "format_version",
-    "family",
-    "estimator",
-    "variable_ids",
-    "marginals",
-    "parameters",
-)
-# The keys a saved scenario holds, in the order dumps writes them
-_CONDITIONAL_SERIALIZED_KEYS = (
-    "format",
-    "format_version",
-    "parent",
-    "modes",
-    "lower",
-    "upper",
-)
-# The keys of each saved marginal entry
-_MARGINAL_ENTRY_KEYS = ("type", "model")
-# The keys MetalogBase.dumps writes, so each entry's model holds
-_MARGINAL_MODEL_KEYS = ("a", "metalog_params")
-# The marginal classes a file may hold, by their type tag, the class name
-_MARGINAL_TYPES: dict[str, type[MetalogBase]] = {
-    cls.__name__: cls for cls in (Metalog, SPTMetalog)
-}
-
-
-# The boundedness types whose support has a finite lower or upper end
-_HAS_LOWER_END = frozenset(
-    {MetalogBoundedness.STRICTLY_LOWER_BOUND, MetalogBoundedness.BOUNDED}
-)
-_HAS_UPPER_END = frozenset(
-    {MetalogBoundedness.STRICTLY_UPPER_BOUND, MetalogBoundedness.BOUNDED}
-)
-
-# The numbers of axes condition takes: (d,), or (K, d) for a batch of K
-_CONDITION_NDIMS = (1, 2)
-
-# The messages of the shared condition checks. Each names the variable, then
-# the values at fault, all scalars, so one check gives one message whatever
-# the numbers; a value on a bound and one past it fail the same check.
-_UNKNOWN_MODE = (
-    "variable {} has mode {}, which isn't a ConditionMode value: "
-    + ", ".join(f"{mode.name}={mode.value}" for mode in ConditionMode)
-)
-_EQUAL_AT_LOW_END = (
-    "variable {} is EQUAL to {}, which must lie above its support's lower end {}"
-)
-_EQUAL_AT_HIGH_END = (
-    "variable {} is EQUAL to {}, which must lie below its support's upper end {}"
-)
-_EMPTY_INTERVAL = (
-    "variable {} has the INTERVAL ({}, {}], whose lower end must be below its upper end"
-)
-_INTERVAL_OFF_SUPPORT = (
-    "variable {} has the INTERVAL ({}, {}], which must overlap its support ({}, {})"
-)
-
-
-class _FamilyLoader(NamedTuple):
-    """Where ``MetalogCopula.loads`` finds a family's model class.
-
-    Attributes:
-        module: The module that defines the class, imported on first use.
-        name: The class's name in that module.
-        estimator: The one dependence estimator the family accepts.
-    """
-
-    module: str
-    name: str
-    estimator: DependenceEstimator
-
-
-# Each family that loads, by its saved family value. A new family joins with
-# one entry here, naming its module, and implements the two parameters hooks of
-# MetalogCopula. The module is imported only when a file of that family loads,
-# so this module imports no family module, and loads works when only this
-# module was imported.
-_FAMILY_LOADERS: dict[CopulaFamily, _FamilyLoader] = {
-    CopulaFamily.EMPIRICAL_BETA: _FamilyLoader(
-        module="metalog_jax.copula.empirical_beta",
-        name="EmpiricalBetaMetalogCopula",
-        estimator=DependenceEstimator.EMPIRICAL_RANKS,
-    ),
-    CopulaFamily.STUDENT_T: _FamilyLoader(
-        module="metalog_jax.copula.student_t",
-        name="StudentTMetalogCopula",
-        estimator=DependenceEstimator.KENDALL_TAU_B,
-    ),
-}
 
 
 def _validate_stream_ids(
@@ -1439,245 +1334,6 @@ def _sample_uniforms(
     return jnp.clip(jax.nn.sigmoid(_sample_logits(model, rv_params)), eps, 1.0 - eps)
 
 
-def _support_ends(marginals: Sequence[MetalogBase]) -> tuple[jax.Array, jax.Array]:
-    """Return the ends of each marginal's support on the value scale.
-
-    Args:
-        marginals: The d marginals.
-
-    Returns:
-        tuple[jax.Array, jax.Array]: The (d,) float64 lower and upper ends, -inf
-        and +inf where the support has no end on that side.
-
-    Example:
-        >>> import jax.numpy as jnp
-        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
-        >>> from metalog_jax.base import MetalogParameters
-        >>> from metalog_jax.metalog import Metalog
-        >>> params = MetalogParameters(
-        ...     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
-        ...     method=MetalogFitMethod.OLS,
-        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
-        ... )
-        >>> positive = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
-        >>> [end.tolist() for end in _support_ends([positive])]
-        [[0.0], [inf]]
-    """
-    lower = [
-        m.lower_bound if m.boundedness in _HAS_LOWER_END else -jnp.inf
-        for m in marginals
-    ]
-    upper = [
-        m.upper_bound if m.boundedness in _HAS_UPPER_END else jnp.inf for m in marginals
-    ]
-    return (
-        jnp.asarray(lower, dtype=jnp.float64),
-        jnp.asarray(upper, dtype=jnp.float64),
-    )
-
-
-def _has_condition_shape(
-    shape: tuple[int, ...], dim: int, num_fits: int | None
-) -> bool:
-    """Return whether a condition array's shape is one ``condition`` takes.
-
-    Args:
-        shape: The array's shape.
-        dim: The model's ``dim``, d.
-        num_fits: The number of fits B of a batched model, or None for one
-            model.
-
-    Returns:
-        bool: True for (d,), and for (K, d) on one model or (B, d) on a
-        batched model.
-
-    Example:
-        >>> _has_condition_shape((4, 2), 2, None), _has_condition_shape((4, 2), 2, 3)
-        (True, False)
-    """
-    if len(shape) not in _CONDITION_NDIMS or shape[-1] != dim:
-        return False
-    return num_fits is None or len(shape) == 1 or shape[0] == num_fits
-
-
-def _condition_shapes(dim: int, num_fits: int | None) -> str:
-    """Return the shapes ``condition`` takes, as its shape errors name them.
-
-    Args:
-        dim: The model's ``dim``, d.
-        num_fits: The number of fits B of a batched model, or None for one
-            model.
-
-    Returns:
-        str: "(d,) or (K, d)" for one model; for a batched model, (d,) shared
-        by every fit or (B, d), one row per fit.
-
-    Example:
-        >>> _condition_shapes(2, None)
-        '(2,) or (K, 2)'
-        >>> _condition_shapes(2, 3)
-        '(2,), one condition for every fit, or (3, 2), one per fit of the batched model'
-    """
-    if num_fits is None:
-        return f"({dim},) or (K, {dim})"
-    return (
-        f"({dim},), one condition for every fit, or ({num_fits}, {dim}), one per "
-        "fit of the batched model"
-    )
-
-
-def _condition_arrays(
-    dim: int,
-    modes: ArrayLike,
-    lower: ArrayLike,
-    upper: ArrayLike,
-    *,
-    num_fits: int | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Return a condition's arrays, after checking their dtype and shapes.
-
-    The checks are static, so they raise ``ValueError`` on a direct call and
-    while the call is traced alike.
-
-    Args:
-        dim: The model's ``dim``, d.
-        modes: The ``ConditionMode`` values, as a list, a NumPy or a JAX array.
-        lower: The ``EQUAL`` values and ``INTERVAL`` lower ends.
-        upper: The ``INTERVAL`` upper ends.
-        num_fits: The number of fits B of a batched model, whose arrays are
-            (d,) or (B, d); None, the default, for one model, whose arrays are
-            (d,) or (K, d).
-
-    Returns:
-        tuple[jax.Array, jax.Array, jax.Array]: ``modes`` as an integer array,
-        and ``lower`` and ``upper`` as float64 arrays, each of shape (d,), or
-        (K, d) or (B, d).
-
-    Raises:
-        ValueError: If ``modes`` isn't integer, an array's shape isn't one of
-            those, or the three shapes differ.
-
-    Example:
-        >>> modes, lower, upper = _condition_arrays(2, [0, 1], [0.0, 1.5], [0, 0])
-        >>> modes.tolist(), lower.dtype, upper.shape
-        ([0, 1], dtype('float64'), (2,))
-    """
-    modes = jnp.asarray(modes)
-    if not jnp.issubdtype(modes.dtype, jnp.integer):
-        raise ValueError(f"modes must hold ConditionMode integers, got {modes.dtype}")
-    arrays = {
-        "modes": modes,
-        "lower": jnp.asarray(lower, dtype=jnp.float64),
-        "upper": jnp.asarray(upper, dtype=jnp.float64),
-    }
-    for name, array in arrays.items():
-        if not _has_condition_shape(array.shape, dim, num_fits):
-            raise ValueError(
-                f"{name} must have shape {_condition_shapes(dim, num_fits)}, "
-                f"got {array.shape}"
-            )
-    shapes = {array.shape for array in arrays.values()}
-    if len(shapes) != 1:
-        raise ValueError(f"modes, lower and upper must share one shape, got {shapes}")
-    return arrays["modes"], arrays["lower"], arrays["upper"]
-
-
-def _assert_columns(ok: jax.Array, message: str, *columns: jax.Array) -> None:
-    """Check that ``ok`` holds everywhere, naming the first variable that fails.
-
-    The message gets the failing variable's index, then each of ``columns`` at
-    that entry, so it holds scalars only, never an array: two failures of one
-    check give the same message apart from those numbers.
-
-    Args:
-        ok: The (..., d) booleans that must all be true.
-        message: The message, with a ``{}`` for the variable index and one for
-            each column.
-        *columns: Arrays that broadcast to the shape of ``ok``.
-
-    Raises:
-        ValueError: On a direct call, if any entry of ``ok`` is false.
-        checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
-
-    Example:
-        >>> import jax.numpy as jnp
-        >>> values = jnp.array([1.0, -2.0, 3.0])
-        >>> _assert_columns(values > 0, "variable {} is {}", values)
-        Traceback (most recent call last):
-            ...
-        ValueError: variable 1 is -2.0
-    """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
-    flat = ok.reshape(-1)
-    first = jnp.argmin(flat)
-    values = [jnp.broadcast_to(c, ok.shape).reshape(-1)[first] for c in columns]
-    assert_condition(
-        jnp.all(flat), message, first % ok.shape[-1], *values, error=ValueError
-    )
-
-
-def _validate_condition(
-    marginals: Sequence[MetalogBase],
-    modes: jax.Array,
-    lower: jax.Array,
-    upper: jax.Array,
-) -> None:
-    """Check a condition against the rules every family shares.
-
-    These are the condition checks that don't depend on the family;
-    ``condition`` and ``loads`` both call this function, so a bad call and a
-    hand-edited file fail alike. Every mode must be ``FREE``, ``EQUAL`` or
-    ``INTERVAL``. An ``EQUAL`` value must lie strictly inside its marginal's
-    support, compared with the marginal's bounds on the value scale: a value on
-    a bound fails the same check, with the same message, as a value past it on
-    that side. An ``INTERVAL`` (lower, upper] needs lower < upper and must
-    overlap the support, so a bound of the support is a valid end, and an
-    interval ending on the lower bound, or starting on the upper one, is
-    rejected. NaN fails every check it enters. Entries a mode ignores aren't
-    checked. The checks go through ``assert_condition``.
-
-    Args:
-        marginals: The model's d marginals.
-        modes: The (d,) or (K, d) integer modes.
-        lower: The (d,) or (K, d) float64 values and lower ends.
-        upper: The (d,) or (K, d) float64 upper ends.
-
-    Raises:
-        ValueError: On a direct call, if a check fails, naming the variable.
-        checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
-
-    Example:
-        >>> import jax.numpy as jnp
-        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
-        >>> from metalog_jax.base import MetalogParameters
-        >>> from metalog_jax.metalog import Metalog
-        >>> params = MetalogParameters(
-        ...     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
-        ...     method=MetalogFitMethod.OLS,
-        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
-        ... )
-        >>> positive = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
-        >>> modes = jnp.array([ConditionMode.EQUAL])
-        >>> upper = jnp.zeros(1)
-        >>> _validate_condition([positive], modes, jnp.array([0.5]), upper)
-        >>> _validate_condition([positive], modes, jnp.array([0.0]), upper)
-        Traceback (most recent call last):
-            ...
-        ValueError: variable 0 is EQUAL to 0.0, which must lie above its ...
-    """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
-    low_end, high_end = _support_ends(marginals)
-    known = functools.reduce(jnp.logical_or, [modes == mode for mode in ConditionMode])
-    _assert_columns(known, _UNKNOWN_MODE, modes)
-    equal = modes == ConditionMode.EQUAL
-    _assert_columns(~equal | (lower > low_end), _EQUAL_AT_LOW_END, lower, low_end)
-    _assert_columns(~equal | (lower < high_end), _EQUAL_AT_HIGH_END, lower, high_end)
-    interval = modes == ConditionMode.INTERVAL
-    _assert_columns(~interval | (lower < upper), _EMPTY_INTERVAL, lower, upper)
-    overlaps = (lower < high_end) & (upper > low_end)
-    _assert_columns(
-        ~interval | overlaps, _INTERVAL_OFF_SUPPORT, lower, upper, low_end, high_end
-    )
-
-
 def _condition_one(
     model: "MetalogCopula", modes: jax.Array, lower: jax.Array, upper: jax.Array
 ) -> "ConditionalMetalogCopula":
@@ -2004,87 +1660,6 @@ def _conditional_sample_values(
     return scenario._with_equal_values(scenario.parent._marginal_values(t))
 
 
-def _check_format(
-    name: object,
-    version: object,
-    *,
-    expected_name: str = _FORMAT_NAME,
-    newest_version: int = _FORMAT_VERSION,
-) -> None:
-    """Check a saved file's format name and version.
-
-    Args:
-        name: The file's ``format``.
-        version: The file's ``format_version``.
-        expected_name: The format the reader expects: a joint model's
-            ``_FORMAT_NAME`` by default, or ``_CONDITIONAL_FORMAT_NAME``.
-        newest_version: The newest version of that format the reader supports.
-
-    Raises:
-        ValueError: If the name isn't ``expected_name``, or the version isn't
-            an integer from 1 to ``newest_version``.
-
-    Example:
-        >>> _check_format("metalog_jax.copula", 1)
-        >>> _check_format("metalog_jax.copula", 1, expected_name="other")
-        Traceback (most recent call last):
-            ...
-        ValueError: format must be 'other', got 'metalog_jax.copula'
-    """
-    if name != expected_name:
-        raise ValueError(f"format must be {expected_name!r}, got {name!r}")
-    if not (_is_whole(version) and 1 <= version <= newest_version):
-        raise ValueError(
-            f"format_version must be an integer from 1 to {newest_version}, "
-            f"got {version!r}; a newer version needs a newer metalog_jax"
-        )
-
-
-def _load_family(
-    family_value: object, estimator_value: object, base: type["MetalogCopula"]
-) -> type["MetalogCopula"]:
-    """Return the saved family's model class, after checking its estimator.
-
-    The class is found in ``_FAMILY_LOADERS``, and its module is imported here,
-    on first use, so ``metalog_jax.copula.base`` imports no family module.
-
-    Args:
-        family_value: The file's ``family``, a ``CopulaFamily`` value.
-        estimator_value: The file's ``estimator``, a ``DependenceEstimator``
-            value.
-        base: The class ``loads`` was called on; the family's class must be it
-            or a subclass of it.
-
-    Returns:
-        type[MetalogCopula]: The family's model class.
-
-    Raises:
-        ValueError: If either value isn't a JSON integer, or isn't one of its
-            enum's values, the estimator isn't the family's, or the family's
-            class isn't a subclass of ``base``.
-        NotImplementedError: If the family has no loader yet.
-    """
-    family = CopulaFamily.from_value(_saved_whole("family", family_value))
-    estimator = DependenceEstimator.from_value(
-        _saved_whole("estimator", estimator_value)
-    )
-    loader = _FAMILY_LOADERS.get(family)
-    if loader is None:
-        raise NotImplementedError(f"loads doesn't read {family.name} models yet")
-    if estimator != loader.estimator:
-        raise ValueError(
-            f"A {family.name} model needs the estimator {loader.estimator.name}, "
-            f"got {estimator.name}"
-        )
-    model_class = getattr(importlib.import_module(loader.module), loader.name)
-    if not issubclass(model_class, base):
-        raise ValueError(
-            f"The file holds a {model_class.__name__}, which {base.__name__}.loads "
-            "can't return; load it with MetalogCopula.loads"
-        )
-    return model_class
-
-
 def _load_variable_ids(saved: object) -> jax.Array:
     """Parse a file's variable IDs and check them as ``fit_copula`` does.
 
@@ -2113,195 +1688,6 @@ def _load_variable_ids(saved: object) -> jax.Array:
     ids = jnp.asarray(saved, dtype=jnp.int64)
     _validate_stream_ids(ids)
     return ids
-
-
-def _marginal_json(marginal: MetalogBase) -> dict:
-    """Return one marginal's saved entry: its type tag and its own JSON.
-
-    Args:
-        marginal: A fitted ``Metalog`` or ``SPTMetalog``.
-
-    Returns:
-        dict: ``{"type": class name, "model": json.loads(marginal.dumps())}``.
-
-    Raises:
-        ValueError: If the marginal's class isn't one ``loads`` can rebuild.
-    """
-    name = type(marginal).__name__
-    if _MARGINAL_TYPES.get(name) is not type(marginal):
-        raise ValueError(
-            f"dumps saves only {list(_MARGINAL_TYPES)} marginals, got {name}"
-        )
-    return {"type": name, "model": json.loads(marginal.dumps())}
-
-
-def _load_marginal(index: int, entry: object) -> MetalogBase:
-    """Rebuild one saved marginal, every field checked but not yet certified.
-
-    The model is rebuilt as ``Metalog.loads`` or ``SPTMetalog.loads`` rebuilds
-    one, as its type tag says, with every check of that ``loads`` but the
-    certificate: the loaders certify the marginals in ``_certify_marginals``,
-    once every other check of the file has passed. A ``ValueError`` of the
-    model's fields passes through as it is.
-
-    Args:
-        index: The marginal's position, for the messages.
-        entry: The saved ``{"type", "model"}`` entry.
-
-    Returns:
-        MetalogBase: The marginal, not certified.
-
-    Raises:
-        ValueError: If the entry's keys, its type tag or its model's keys are
-            wrong, or a field of the model fails its check.
-    """
-    where = f"marginals[{index}]"
-    entry = _check_json_keys(where, entry, _MARGINAL_ENTRY_KEYS)
-    type_name = entry["type"]
-    if not isinstance(type_name, str) or type_name not in _MARGINAL_TYPES:
-        raise ValueError(
-            f"{where} type must be one of {list(_MARGINAL_TYPES)}, got {type_name!r}"
-        )
-    model = _check_json_keys(f"{where} model", entry["model"], _MARGINAL_MODEL_KEYS)
-    return _MARGINAL_TYPES[type_name]._from_saved(model)
-
-
-def _certify_marginals(marginals: Sequence[MetalogBase]) -> None:
-    """Certify each loaded marginal, as ``fit_copula`` certifies a supplied one.
-
-    The loaders call this last, after every other check of the file, so the
-    infeasibility error is raised only for a file that passes them all. The first
-    marginal the certificate rejects raises, its position in the message.
-
-    Args:
-        marginals: The model's marginals, in column order.
-
-    Raises:
-        checkify.JaxRuntimeError: If a marginal fails its certificate, with
-            ``marginal {i}:`` before CERTIFICATE_FAILED_MESSAGE.
-    """
-    for index, marginal in enumerate(marginals):
-        try:
-            marginal.assert_certified()
-        except checkify.JaxRuntimeError as exc:
-            raise checkify.JaxRuntimeError(f"marginal {index}: {exc}") from exc
-
-
-def _bounds_json(
-    where: str, values: jax.Array, ignored: jax.Array, infinity: float
-) -> list[float | None]:
-    """Return a scenario's bounds as ``dumps`` writes them.
-
-    A finite bound is written as given, never clipped. The bound's own
-    infinity (-inf for ``lower``, +inf for ``upper``) is written as ``null``,
-    and so is any other non-finite entry a mode ignores, NaN included: JSON
-    has no token for it, and the scenario never reads it, so the reloaded
-    scenario, whose entry is that infinity, gives the same outputs.
-
-    Args:
-        where: ``"lower"`` or ``"upper"``, for the message.
-        values: The (d,) bounds.
-        ignored: The (d,) booleans: True where the mode ignores the entry.
-        infinity: The infinity ``null`` stands for: -inf or +inf.
-
-    Returns:
-        list[float | None]: The d entries, ``None`` for ``null``.
-
-    Raises:
-        ValueError: If an entry a mode reads is NaN or the other infinity,
-            which ``condition`` never accepts.
-
-    Example:
-        >>> import jax.numpy as jnp
-        >>> values = jnp.array([1.5, jnp.inf, jnp.nan])
-        >>> _bounds_json("upper", values, jnp.array([False, False, True]), jnp.inf)
-        [1.5, None, None]
-    """
-    saved: list[float | None] = []
-    for index, (value, skip) in enumerate(
-        zip(np.asarray(values).tolist(), np.asarray(ignored).tolist(), strict=True)
-    ):
-        if math.isfinite(value):
-            saved.append(value)
-        elif value == infinity or skip:
-            saved.append(None)
-        else:
-            raise ValueError(
-                f"{where}[{index}] is {value}, which a file can't hold for a "
-                "mode that reads it"
-            )
-    return saved
-
-
-def _load_conditions(
-    payload: dict,
-) -> tuple[list[int], list[float], list[float]]:
-    """Parse a saved scenario's modes and bounds, ``null`` as an infinity.
-
-    Only the JSON types are checked here; the shapes and the values go through
-    the checks ``condition`` runs.
-
-    Args:
-        payload: The parsed scenario, its keys already checked.
-
-    Returns:
-        tuple[list[int], list[float], list[float]]: The modes, and the lower
-        and upper bounds, ``null`` read as -inf in ``lower`` and +inf in
-        ``upper``.
-
-    Raises:
-        ValueError: If ``modes`` isn't a list of integers, or a bound list
-            isn't a list of numbers and nulls.
-
-    Example:
-        >>> saved = {"modes": [2, 0], "lower": [1, None], "upper": [None, None]}
-        >>> _load_conditions(saved)
-        ([2, 0], [1.0, -inf], [inf, inf])
-    """
-    modes = payload["modes"]
-    if not isinstance(modes, list) or not all(_is_whole(m) for m in modes):
-        raise ValueError(f"modes must be a list of integers, got {modes!r}")
-    lower = _load_bounds("lower", payload["lower"], -math.inf)
-    upper = _load_bounds("upper", payload["upper"], math.inf)
-    return modes, lower, upper
-
-
-def _load_bounds(where: str, saved: object, infinity: float) -> list[float]:
-    """Parse one saved bound list, ``null`` as the given infinity.
-
-    A scenario's bounds are the one place a saved file may hold ``null`` for a
-    number: an open end, or an entry its mode doesn't read, as ``dumps``
-    writes them. Every number is finite, as in every other field: a NaN or
-    infinity token is refused, and so is an integer too large for a float.
-
-    Args:
-        where: ``"lower"`` or ``"upper"``, for the message.
-        saved: The file's list.
-        infinity: The infinity ``null`` stands for: -inf or +inf.
-
-    Returns:
-        list[float]: The bounds.
-
-    Raises:
-        ValueError: If ``saved`` isn't a list of finite numbers and nulls.
-
-    Example:
-        >>> _load_bounds("upper", [1, None], float("inf"))
-        [1.0, inf]
-        >>> _load_bounds("upper", [float("nan"), None], float("inf"))
-        Traceback (most recent call last):
-            ...
-        ValueError: upper must be a list of numbers and nulls, each number finite, ...
-    """
-    if isinstance(saved, list):
-        bounds = [infinity if value is None else _finite_real(value) for value in saved]
-        finite = [bound for bound in bounds if bound is not None]
-        if len(finite) == len(saved):
-            return finite
-    raise ValueError(
-        f"{where} must be a list of numbers and nulls, each number finite, "
-        f"got {saved!r}"
-    )
 
 
 @struct.dataclass

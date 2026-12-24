@@ -98,16 +98,16 @@ from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import gammaln
 from jax.typing import ArrayLike
 
-from metalog_jax.base.core import (
-    MetalogBase,
+from metalog_jax.base._saved_files import (
     _check_json_keys,
-    _LogitScale,
     _saved_bool,
     _saved_real,
     _saved_reals,
     _saved_whole,
 )
+from metalog_jax.base.core import MetalogBase, _LogitScale
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
+from metalog_jax.copula._conditions import _assert_columns
 from metalog_jax.copula._special import (
     mvt_cdf,
     mvt_cdf_mapped,
@@ -119,7 +119,6 @@ from metalog_jax.copula._special import (
 from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
-    _assert_columns,
     _differentiable_kernel,
     _forward_only,
     _stream_uniforms,
