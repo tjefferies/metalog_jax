@@ -23,7 +23,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pandoc
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version-file: uv.lock
       - run: uv sync --locked --all-groups
@@ -34,7 +34,7 @@ jobs:
           uv run sphinx-build -W --keep-going -b html source ../public
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: public
 
