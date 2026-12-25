@@ -122,7 +122,8 @@ def _(mo):
     First, fit all datasets with OLS. `fit_grid` returns every fit, and its `feasible`
     mask says which are valid distributions. The mask comes from `check_feasibility`,
     which is exact: it finds every local minimum of the density and tests both tails,
-    so it also catches negative density outside the probabilities that `fit` checks.
+    so it also catches negative density beyond the probabilities of `DEFAULT_Y`. `fit`
+    runs the same certificate on every fit and raises where this mask is false.
     """)
     return
 

@@ -18,6 +18,16 @@ implementation based on the MetalogFitMethod specified in MetalogParameters:
 - MetalogFitMethod.Lasso -> metalog_jax.regression.lasso.fit_lasso
 - MetalogFitMethod.Feasible -> metalog_jax.feasibility.a_star.fit_feasible
 
+Every metalog that fit and fit_spt_metalog return is certified: it has passed the
+feasibility certificate, an exact check that its quantile function doesn't
+decrease anywhere in (0, 1), tails included. A fit that fails it raises
+checkify.JaxRuntimeError instead of returning. A Metalog or SPTMetalog built
+directly from coefficients is not certified: evaluating it runs only the grid
+check on DEFAULT_Y, until MetalogBase.assert_certified is called or it passes
+another certifying step (a load, or entry into a joint-model fit). The first fit
+at a number of terms and term order in a process also compiles the certificate;
+see MetalogBase.assert_certified for what that costs.
+
 See Also:
     metalog_jax.base: Base classes and parameter configurations.
     metalog_jax.regression: Regression implementations for fitting.
@@ -193,6 +203,21 @@ class SPTMetalog(MetalogBase):
             >>> SPTMetalog.loads(spt.dumps()) == spt
             True
 
+        Differentiate through the cumulative probability, as with a fitted
+        metalog. The derivative in the value is the density, and the gradient in
+        the three coefficients is the same in forward and in reverse mode:
+
+            >>> import jax
+            >>> x = spt.ppf(jnp.array(0.9))
+            >>> bool(jnp.allclose(jax.grad(spt.cdf)(x), spt.d(x)))
+            True
+            >>> def cdf_of(a):
+            ...     return spt.replace(a=a).cdf(x)
+            >>> bool(jnp.allclose(jax.jacfwd(cdf_of)(spt.a), jax.jacrev(cdf_of)(spt.a)))
+            True
+            >>> [round(float(slope), 4) for slope in jax.grad(cdf_of)(spt.a)]
+            [-0.0445, -0.0979, -0.0391]
+
         Show the fitted quantile function. ``print`` writes one line (wrapped
         here), ``repr`` the same line at full precision, and the ``print`` method
         one term per line. With a lower bound of 0, Q(y) = 0 + exp(M(y)):
@@ -296,13 +321,12 @@ class Metalog(MetalogBase):
 
     Metalog is the full-featured metalog implementation that extends `MetalogBase`
     and uses ordinary least squares (OLS) or LASSO regression to fit metalog
-    distributions with arbitrary numbers of terms (typically 2-30). This approach
-    provides maximum flexibility and accuracy for modeling complex distributions
-    from larger datasets.
+    distributions with 2 to 30 terms. This approach provides maximum flexibility
+    and accuracy for modeling complex distributions from larger datasets.
 
     Unlike `SPTMetalog` which uses exactly 3 terms with closed-form coefficient
     formulas, the standard `Metalog` class:
-    - Supports any number of terms (configurable via `num_terms` parameter)
+    - Supports 2 to 30 terms (configurable via `num_terms` parameter)
     - Uses regression-based fitting (OLS or LASSO methods)
     - Can model more complex distribution shapes with higher-order terms
     - Requires more data for reliable fitting (recommended minimum: 3 x num_terms)
@@ -312,6 +336,10 @@ class Metalog(MetalogBase):
     ppf (quantile function), cdf, pdf, and statistical moments (mean, variance,
     std, skewness, kurtosis). It also provides serialization capabilities for
     saving and loading fitted distributions.
+
+    ``fit`` and ``load`` return a certified Metalog. One built directly from
+    coefficients, as ``Metalog(metalog_params, a)``, is not certified until
+    ``assert_certified()`` is called on it (see MetalogBase.assert_certified).
 
     Attributes:
         metalog_params: Configuration parameters for the standard metalog fit,
@@ -536,15 +564,18 @@ def fit(
     Returns:
         Metalog containing the fitted coefficient vector and the configuration
         parameters used to fit the metalog distribution. The returned object is
-        validated via ``assert_fitted()`` to ensure the fit produces a feasible
-        distribution with strictly positive PDF values.
+        certified via ``assert_certified()``, for every fit method: it passes the
+        full feasibility certificate, so its quantile function never decreases in
+        (0, 1), tails included.
 
     Raises:
         TypeError: If metalog_params.method is not a valid MetalogFitMethod instance,
             or if regression_hyperparams is given for OLS or Feasible.
-        checkify.JaxRuntimeError: If the fitted distribution produces non-positive
-            PDF values, indicating an infeasible fit. This validation is performed
-            by ``assert_fitted()`` before returning.
+        checkify.JaxRuntimeError: If the fitted distribution fails the feasibility
+            certificate, so it isn't a valid distribution: an OLS or Lasso fit
+            can decrease, most often in a tail. The message names
+            MetalogFitMethod.Feasible, the method that fits such data. This
+            validation is performed by ``assert_certified()`` before returning.
         checkify.JaxRuntimeError: For OLS and Feasible, if the basis matrix is rank
             deficient so the fit is not unique (e.g. n = k symmetric probabilities
             with 7, 11, 15, ... terms in the 2016 order,
@@ -553,7 +584,7 @@ def fit(
             cannot certify its result.
         checkify.JaxRuntimeError: For Lasso, if the coefficients aren't finite, or
             the solver stopped at LassoParameters.num_iters steps without
-            converging. Both are checked before the density.
+            converging. Both are checked before the certificate.
 
     Example:
         Basic usage with OLS (no regularization):
@@ -584,6 +615,14 @@ def fit(
             >>> m = fit(data, metalog_params)
 
     Note:
+        - The returned metalog stays certified only as it is: one made from it by
+          ``replace``, by building a Metalog from its coefficients or by
+          unflattening it is not certified until ``assert_certified()`` is called
+          on it (see MetalogBase.assert_certified).
+        - The first fit at a number of terms and term order in a process compiles
+          the feasibility certificate: about 0.7 s at 5 terms, 1.6 s at 9 and
+          3.4 s at 16 on an Apple M3 CPU. Later fits at that number of terms and
+          term order reuse it, whatever the data.
         - The regression_hyperparams parameter is only applicable for LASSO method.
           Passing it with OLS or Feasible raises a TypeError.
         - If regression_hyperparams is None, sensible defaults are used for each method.
@@ -606,7 +645,7 @@ def fit(
     """  # noqa: DOC502
     metalog, model = _fit_regression(data, metalog_params, regression_hyperparams)
     _assert_lasso_solved(model)
-    metalog.assert_fitted()
+    metalog.assert_certified()
     return metalog
 
 
@@ -642,7 +681,7 @@ def _fit_coefficients(
     metalog_params: MetalogParameters,
     regression_hyperparams: RegularizedParameters = None,
 ) -> Metalog:
-    """Fit the coefficients as fit() does, without checking the density.
+    """Fit the coefficients as fit() does, without certifying them.
 
     The grid search uses it, so that one infeasible fit in a vmapped batch doesn't
     raise for the whole batch; it checks each fit with check_feasibility instead.
@@ -822,6 +861,9 @@ def fit_spt_metalog(
             - a: Coefficient vector of length 3 containing the fitted metalog
               parameters [a1, a2, a3] that define the quantile function
 
+            It is certified, as ``fit``'s result is: it passes the full
+            feasibility certificate, run by ``assert_certified()``.
+
     Raises:
         AssertionError: If array has fewer than 3 elements, is not rank 1,
             or contains non-numeric values.
@@ -840,6 +882,9 @@ def fit_spt_metalog(
             the data or bounds contain NaN.
         checkify.JaxRuntimeError: Under ``jax.vmap``, for the value checks above
             (array shape and type checks still raise AssertionError).
+        checkify.JaxRuntimeError: If the fitted metalog fails the feasibility
+            certificate, which ``assert_certified()`` runs before returning. A
+            triplet that passes the checks above is expected to pass it.
 
     Example:
         >>> import jax.numpy as jnp
@@ -1368,7 +1413,9 @@ def fit_spt_metalog(
         jnp.all(jnp.isfinite(a)),
         "SPT coefficients must be finite; check the data and bounds",
     )
-    return SPTMetalog(metalog_params=spt_metalog_params, a=a)
+    metalog = SPTMetalog(metalog_params=spt_metalog_params, a=a)
+    metalog.assert_certified()
+    return metalog
 
 
 @struct.dataclass

@@ -50,7 +50,7 @@ git clone https://github.com/<your-username>/metalog_jax.git
 cd metalog_jax
 git checkout development
 make install        # uv sync --locked --all-groups
-make test-quick     # whole suite without coverage, on 2 worker processes (TEST_WORKERS)
+make test-quick     # tests without coverage, on 2 worker processes (TEST_WORKERS)
 ```
 
 `make help` lists every target. `make install` installs the package in editable mode along with these dependency groups from `pyproject.toml`:
@@ -80,6 +80,7 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
   - `development`, the default branch, can't be force-pushed or deleted, and changes reach it through pull requests.
   - GitHub Code Quality checks pull requests into `development`, and error-level findings block the merge.
   - `main` accepts pull requests only from `development` in this repository (the `Main Source Check` workflow), and only once the `quality-gate` check passes.
+  - Both `main` and `development` require the `property-tests` check to pass (the `Property Tests` workflow).
 - **Merged branches** are deleted automatically.
 
 ## Making a change
@@ -149,7 +150,7 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
   - `tests/unit/` mirrors the package, with `base/`, `regression/` and `copula/` subdirectories. `tests/unit/copula/` mirrors `metalog_jax/copula/`, its `reference.py` holds the copula's test-only references (see [Copula numerics](#copula-numerics)), and its `uniform_streams.py` records the uniform streams the samplers draw, for the unit and property tests alike.
   - `tests/integration/` covers end-to-end fitting, grid search and Kolmogorov-Smirnov goodness of fit.
   - `tests/feasibility/` covers `metalog_jax.feasibility`.
-  - `tests/property/` holds the property-based tests: invariants that every feasible metalog satisfies, checked with Hypothesis.
+  - `tests/property/` holds the property-based tests: invariants that every feasible metalog satisfies, checked with Hypothesis. They run on their own (see [Property-based tests](#property-based-tests)).
 - **Style:** test classes subclass `parameterized.TestCase` or `absltest.TestCase`. Use `@parameterized.named_parameters` for cases and `numpy.testing` for comparisons.
 - **Fixtures:** keep shared fixtures such as parameters and coefficients as class attributes, not module globals.
 - **Docstrings:** keep them to one concise line.
@@ -159,21 +160,24 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
 - **Bug fixes:** add a test that fails on `development` and passes with the fix.
 
 ```bash
-make test-quick                                                    # whole suite, no coverage
+make test-quick                                                    # every test but the property tests, no coverage
 uv run pytest tests/unit/test_base.py -k MetalogQuantileAliasTest  # one test class
-make test                                                          # branch coverage, fails under 95%
+make test                                                          # the same tests with branch coverage, fails under 95%
 make test TEST_WORKERS=4                                           # more worker processes (default 2; 0 runs in one process)
+make test-property                                                 # property tests; run before a PR that touches numerics
 make doctest                                                       # docstring examples
 make lowest-deps                                                   # lowest allowed versions, Python 3.12
 ```
 
-`make test`, `make test-quick` and `make lowest-deps` run the suite on `TEST_WORKERS` worker processes with [pytest-xdist](https://pytest-xdist.readthedocs.io/), keeping each file's tests on one worker (`--dist loadfile`). The default of 2 suits a laptop with 8 GB, because each worker holds its own JAX compilations; CI uses one worker per core.
+`make test`, `make test-quick` and `make lowest-deps` leave out `tests/property`; name a path to run exactly that, as in `make test-quick TESTS=tests/unit`. They and `make test-property` run on `TEST_WORKERS` worker processes with [pytest-xdist](https://pytest-xdist.readthedocs.io/), keeping each file's tests on one worker (`--dist loadfile`). The default of 2 suits a laptop with 8 GB, because each worker holds its own JAX compilations; CI uses one worker per core, and fewer for the property tests.
 
-Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` and CI measure the same thing. CI runs the suite on every Python version the `pyproject.toml` classifiers list (3.12 to 3.14), and again with the lowest versions `pyproject.toml` allows for direct dependencies. To support a new Python version, add its classifier: the test matrix reads the list from there.
+Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` and CI measure the same thing: both floors must be met without the property tests. CI runs the suite on every Python version the `pyproject.toml` classifiers list (3.12 to 3.14), and again with the lowest versions `pyproject.toml` allows for direct dependencies. To support a new Python version, add its classifier: the test matrix reads the list from there.
 
 #### Property-based tests
 
 `tests/property/test_properties.py` states invariants, such as "`ppf` is strictly increasing", "an SPT fit reproduces its three quantiles" or "fitting a metalog's own quantiles recovers its coefficients", and [Hypothesis](https://hypothesis.readthedocs.io/) checks each one on generated inputs. Many come straight from Keelin (2016) and Baucells et al. (2025).
+
+**Run `make test-property` before you open a pull request that touches numerics** (fitting, quantiles, densities, derivatives, sampling, feasibility or the copula). `make test`, `make quality-gate` and `make ci` leave these tests out, and they take long enough that you want to find a failure before CI does. The Property Tests workflow runs them on every pull request, and both `development` and `main` require its `property-tests` check, so a failure blocks the merge. It also runs on every push to `development` and in every release. `make test-property` keeps JAX's compiled programs in `.jax-cache`, as CI does, so the runs after the first take much less time; `make clean` deletes the folder, which grows to a few hundred MB. To run them on GitHub without a pull request, start the workflow by hand: `gh workflow run property-tests.yml --ref <branch>`.
 
 - **Strategies** live in `tests/property/strategies.py`:
   - hand-set 3- and 4-term metalogs
@@ -182,21 +186,40 @@ Coverage settings live in `[tool.coverage]` in `pyproject.toml`, so `make test` 
   - SPT triplets, probability grids and HDR streams
 
   They draw term counts from a short list and probabilities as fixed-size grids, because each new shape or combination of static fields makes JAX compile again.
-- **Profiles** are registered in `tests/property/conftest.py`. Choose one with `HYPOTHESIS_PROFILE`:
+- **Profiles** are registered in `tests/conftest.py`, so they govern every property-based test. Choose one with `HYPOTHESIS_PROFILE`:
 
   | Profile | Examples per property | Use |
   |---|---|---|
-  | `ci` (default) | 50 | CI and `make test`; derandomized, so every run tests the same examples |
+  | `ci` (default) | 50 | CI and `make test-property`; derandomized, so every run tests the same examples |
   | `dev` | 20 | quick local runs |
   | `nightly` | 500 | a deeper search before a release |
 
   Two kinds of property run a fifth of these: those that fit several models per example, and exact identities, which fail on any input if they fail at all.
 
   ```bash
-  HYPOTHESIS_PROFILE=dev uv run pytest tests/property
+  HYPOTHESIS_PROFILE=dev make test-property
   ```
 
 - **When a property fails,** Hypothesis shrinks the input to a minimal counterexample and prints it. Pin it with `@example(...)` on the test so it always runs, and if it's a real bug, add a regression test in `tests/unit` or `tests/integration` that fails without the fix. Local runs with the `dev` or `nightly` profile save failing examples in `.hypothesis/`, which is git-ignored.
+
+#### Local validation run
+
+Some tests compare results bit for bit with values stored on one platform and set of library versions, or take too long for CI. They carry the `release_validation` marker and are skipped unless pytest is given `--release-validation`, so CI never runs them. Run them yourself:
+
+```bash
+uv run pytest tests/validation --release-validation -q
+uv run --locked pytest tests/feasibility/test_ordinary_vectors.py --release-validation -q
+```
+
+- **What they check:**
+  - `tests/validation/test_release_values.py` refits every setting in `release_values.json` and compares coefficients, evaluations, moments, draws and the saved text with release 3.0.2's.
+  - `tests/validation/test_certificate_high_terms.py` checks the feasibility certificate at 20 and 30 terms.
+  - `tests/validation/test_joint_derivatives.py` checks the derivatives of joint models and scenarios for every family, dimension and term order. CI checks a few of them. It takes about three hours, so run it alone when a change touches those derivatives.
+  - `tests/feasibility/test_ordinary_vectors.py` checks the certificate's reports against its record.
+- **When to run them:** before merging a change that could move a single metalog's results or the certificate's verdicts, and before a release.
+- **Where:** for the stored values, on the platform and versions that stored them: `release_values.json` names them under `inputs`, and the test checks them first. On another platform or set of versions, it fails and lists the differences.
+- **Fits the certificate now refuses:** a fit that 3.0.2 returned and the certificate now refuses doesn't fail the run. The test checks that fitting and loading it raise the certificate failure, and names it in a `RefusedReleaseFit` warning with the certificate's report.
+- **When a value differs,** the failure names each setting and field. Either it's a bug, or the change moves results on purpose and the pull request declares the numerical change. Moving to new JAX, jaxlib or NumPy versions means regenerating the values with the command in `tests/validation/generate_release_values.py`, which installs release 3.0.2 with those versions pinned; that is a declared numerical change too.
 
 ### Documentation
 
@@ -261,7 +284,7 @@ The benchmark is a time-boxed plan of batch fits and sampling, each measurement 
    - a test plan with the exact commands you ran and your environment
    - a breaking-change statement and a `release-note` line (or `NONE`)
    - an AI assistance note
-3. **Pass CI.** Pull requests into `development` run the Quality Gate and Build workflows:
+3. **Pass CI.** Pull requests into `development` run the Quality Gate, Property Tests and Build workflows:
 
    | Check | What it runs |
    |---|---|
@@ -271,15 +294,18 @@ The benchmark is a time-boxed plan of batch fits and sampling, each measurement 
    | `interrogate` | docstring coverage at or above the `pyproject.toml` threshold, and of `metalog_jax/copula` on its own at or above the Makefile's `COPULA_COVERAGE_MIN` |
    | `pydoclint` | Google-style docstring sections match signatures and bodies |
    | `ty` | type check |
-   | `pytest` | full suite on every Python version in the `pyproject.toml` classifiers (3.12 to 3.14); branch coverage of at least 95% is measured on 3.12, which uploads to Codecov, and `metalog_jax/copula` must reach the Makefile's `COPULA_COVERAGE_MIN` on its own |
+   | `pytest` | every test but the property tests, on every Python version in the `pyproject.toml` classifiers (3.12 to 3.14); branch coverage of at least 95% is measured on 3.12, which uploads to Codecov, and `metalog_jax/copula` must reach the Makefile's `COPULA_COVERAGE_MIN` on its own |
    | `doctest` | every docstring example runs |
-   | `lowest-deps` | full suite on Python 3.12 with the lowest allowed dependency versions |
+   | `lowest-deps` | the same tests on Python 3.12 with the lowest allowed dependency versions |
+   | `property-tests` | the property tests, on Python 3.12 |
    | `docs` | Sphinx build with warnings as errors |
    | `notebooks` | every notebook in `docs/source/` executes |
    | `license-check` | runtime dependency licenses |
    | `semgrep`, `bandit` | security scans |
    | `sbom` | grype scan of the environment; fails on critical vulnerabilities |
    | `build` | wheel and source distribution |
+
+   No gate target below runs the property tests, so run `make test-property` too if your change touches numerics (see [Property-based tests](#property-based-tests)).
 
    `make check-fast` (format, lint, types, tests) is the loop to run after each change. `make quality-gate` adds the other fast checks. It skips `radon` (xenon covers its complexity check; see [Code style](#code-style) for the maintainability grade), `sbom` (`make sbom` needs syft and grype), and the slower jobs. Its `semgrep` runs the project's rules in `.semgrep.yml`; the registry rulesets CI also runs are in `make semgrep-registry`. `make check` adds the docs, the notebooks and the build, and `make ci` is `make install` followed by `make check`. The checks whose result depends on the outside world are in `make monitor`: `audit-deps`, `semgrep-registry` and `lowest-deps` (the lowest-version tests, which CI runs on every pull request). Only CI runs the Python version matrix.
 4. **Keep compatibility.** A breaking change needs a migration path in the description. Files saved with `dumps()` or `save()` by earlier versions must still `load()`.
@@ -307,7 +333,7 @@ A release is a pull request from `development` into `main`. Before merging it, c
 
 Merging starts the **Release** workflow (`publish.yml`) on `main`. It runs each stage as a job on the merged commit:
 
-1. **Quality Gate** runs every check.
+1. **Quality Gate** runs its checks again. **Property Tests** runs beside it, and no later stage waits for it: if it fails, the run is marked as failed but still publishes.
 2. **Build** packages the wheel and source distribution.
 3. **Publish** uploads the build to PyPI (trusted publishing, in the `pypi` environment), and **Documentation** deploys the docs to GitHub Pages.
 

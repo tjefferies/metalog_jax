@@ -45,6 +45,14 @@ Core
    :no-undoc-members:
    :show-inheritance:
 
+Saved Files
+~~~~~~~~~~~
+
+.. automodule:: metalog_jax.base._saved_files
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 Display
 ~~~~~~~
 
@@ -168,6 +176,22 @@ Rank Lattice Beta CDFs
 ~~~~~~~~~~~~~~~~~~~~~~
 
 .. automodule:: metalog_jax.copula._lattice
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Conditions of a Scenario
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._conditions
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Saved Models and Scenarios
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._saved_files
    :members:
    :no-undoc-members:
    :show-inheritance:

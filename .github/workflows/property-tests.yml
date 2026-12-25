@@ -1,0 +1,85 @@
+# The property-based tests in tests/property, checked with Hypothesis.
+#
+# Runs for every pull request, for every push to development, and beside the release in
+# publish.yml, which calls it on the commit pushed to main. Start it by hand on any
+# branch with `gh workflow run property-tests.yml --ref <branch>`. Actions are pinned to
+# commit hashes; Dependabot updates them.
+#
+# The rulesets on main and development require this job (property-tests) as a status
+# check. That is a repository setting: turn it on for a branch only once this workflow is
+# on that branch, or its open pull requests wait for a check that never reports. A pull
+# request that was open before then needs a new push to start it. Don't add a paths
+# filter, which would leave the check waiting too, or an if: to the job, since GitHub
+# counts a skipped required check as passing.
+#
+# In a release no other stage needs it, so a failure there doesn't stop the publish.
+name: Property Tests
+
+on:
+  pull_request:
+    branches: [main, development]
+  push:
+    branches: [development]
+  # By hand, for a branch that has no pull request
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run for its previous commit. Nothing else
+# cancels a run in progress, because a cancelled run fails the required check. Every
+# run without a pull request is alone in its group, named by its run ID.
+concurrency:
+  group: property-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+
+env:
+  UV_CACHE_DIR: .uv-cache
+
+jobs:
+  property-tests:
+    # The rulesets require the name property-tests, so don't change it. Only a pull
+    # request's run has it. The others add their event (property-tests-push), because a
+    # release pull request's head is also the commit pushed to development, and a check
+    # of the same name on that commit could stand in for the pull request's own.
+    name: ${{ github.event_name == 'pull_request' && 'property-tests' || format('property-tests-{0}', github.event_name) }}
+    runs-on: ubuntu-latest
+    # A runner that runs out of memory stalls instead of failing; without a
+    # limit the job would wait out GitHub's six hours. One worker runs a file
+    # from start to end, so the limit leaves room for a file that takes hours.
+    timeout-minutes: 240
+    env:
+      # One version is enough: the invariants are about the numerics, and the
+      # pytest job in quality-gate.yml runs the other tests on every version.
+      # This is the one it measures coverage on (COVERAGE_PYTHON), which is also
+      # the oldest supported.
+      PYTHON_VERSION: "3.12"
+      # The runner has 4 cores and 16 GB. A test file can take about 3.4 GB in
+      # its worker, so 4 workers could need nearly all of it; 3 leave a margin.
+      TEST_WORKERS: "3"
+      # JAX's persistent compilation cache, kept between runs by actions/cache;
+      # the pytest job in quality-gate.yml explains these settings
+      JAX_COMPILATION_CACHE_DIR: .jax-cache
+      JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version-file: uv.lock
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --locked --all-groups
+
+      - name: Restore JAX compilations
+        # Saves and restores as the pytest job in quality-gate.yml does. The key
+        # starts with jax-property-, so neither job restores the other's entries.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .jax-cache
+          key: jax-property-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('uv.lock') }}-${{ github.run_id }}
+          restore-keys: jax-property-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('uv.lock') }}-
+
+      - name: Run property tests
+        run: uv run pytest tests/property/ -n "$TEST_WORKERS" --dist loadfile --durations=30

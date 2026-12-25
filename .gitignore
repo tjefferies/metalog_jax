@@ -25,6 +25,9 @@ htmlcov/
 # hypothesis
 .hypothesis/
 
+# JAX compilations that `make test-property` keeps
+.jax-cache/
+
 # sbom
 grype-vulnerabilities.json
 sbom-cyclonedx.json

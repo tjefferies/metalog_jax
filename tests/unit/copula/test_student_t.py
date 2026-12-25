@@ -1635,6 +1635,73 @@ class CdfEdgeTest(parameterized.TestCase):
         )
 
 
+# The degrees of freedom where the density's Stirling corrections, at nu / 2 and
+# (nu + 1) / 2, switch from lgamma to their series, at 10; and one between them
+_SWITCH_DF = (19.0, 19.5, 20.0)
+_SWITCH_CORRELATION = np.array([[1.0, -0.6], [-0.6, 1.0]])
+_SWITCH_UNIFORMS = np.array([[0.2, 0.7], [0.55, 0.1], [0.9, 0.85]])
+# Five-point central differences of the exact log density, with a step of 1e-3
+# of nu, are within about 1e-11 of its derivative; a halved Stirling term moved
+# the derivative by up to 1e-3
+_SWITCH_STEP = 1e-3
+_SWITCH_ATOL = 1e-9
+
+
+def _exact_copula_logpdf(df):
+    """Scipy's t copula log density at _SWITCH_UNIFORMS.
+
+    Args:
+        df: The degrees of freedom nu.
+
+    Returns:
+        np.ndarray: The log density at each point.
+    """
+    q = stats.t.ppf(_SWITCH_UNIFORMS, df)
+    joint = stats.multivariate_t(shape=_SWITCH_CORRELATION, df=df).logpdf(q)
+    return joint - stats.t.logpdf(q, df).sum(axis=-1)
+
+
+class DfDerivativeTest(parameterized.TestCase):
+    """The joint log density's derivative in the degrees of freedom."""
+
+    @parameterized.parameters(*_SWITCH_DF)
+    def test_derivative_matches_the_exact_density_where_a_series_switches(self, df):
+        """At nu = 19 and 20 the derivative is as right as between them.
+
+        The values are the marginals' quantiles, which do not move with nu, so
+        the derivative is the copula log density's.
+
+        Args:
+            df: The degrees of freedom nu.
+        """
+        model = StudentTMetalogCopula.from_correlation(
+            correlation=_SWITCH_CORRELATION,
+            df=df,
+            df_method=DegreesOfFreedomMethod.FIXED,
+            projected=False,
+            marginals=_marginals()[:2],
+            variable_ids=_IDS[:2],
+        )
+        x = jnp.stack(
+            [
+                m.ppf(u)
+                for m, u in zip(model.marginals, _SWITCH_UNIFORMS.T, strict=True)
+            ],
+            axis=-1,
+        )
+        h = _SWITCH_STEP * df
+        near = _exact_copula_logpdf(df + h) - _exact_copula_logpdf(df - h)
+        far = _exact_copula_logpdf(df + 2 * h) - _exact_copula_logpdf(df - 2 * h)
+
+        _, derivative = jax.jvp(
+            lambda nu: model.replace(df=nu).logpdf(x), (jnp.asarray(df),), (1.0,)
+        )
+
+        np.testing.assert_allclose(
+            derivative, (8 * near - far) / (12 * h), rtol=0, atol=_SWITCH_ATOL
+        )
+
+
 class TransformTest(parameterized.TestCase):
     """Densities, samplers and the fit under jax.jit, jax.vmap and eval_shape.
 

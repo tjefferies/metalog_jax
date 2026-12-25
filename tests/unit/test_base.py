@@ -222,7 +222,7 @@ class MetalogParametersValidationTest(parameterized.TestCase):
     def test_rejects_fewer_than_two_terms(self, num_terms):
         """num_terms below 2 raises; a 1-term metalog is a constant."""
         with self.assertRaisesRegex(
-            ValueError, f"num_terms must be an integer of at least 2, got {num_terms}"
+            ValueError, f"num_terms must be an integer from 2 to 30, got {num_terms}"
         ):
             self._params(num_terms=num_terms)
 
@@ -590,7 +590,7 @@ class MetalogBaseLoadTest(parameterized.TestCase):
             "lower_bound": 5.0,
             "upper_bound": 0.0,
             "num_terms": 5,
-            "coefficients": [0.5, 1.5, 2.5, 3.5, 4.5],
+            "coefficients": [0.5, 2.5, 1.5, 3.5, 4.5],
         },
         {
             "testcase_name": "strictly_upper_4_terms",
@@ -608,7 +608,7 @@ class MetalogBaseLoadTest(parameterized.TestCase):
             "lower_bound": -10.0,
             "upper_bound": 10.0,
             "num_terms": 7,
-            "coefficients": [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0],
+            "coefficients": [-3.0, 2.0, -1.0, 0.0, 1.0, 2.0, 3.0],
         },
     )
     def test_load_reconstructs_metalog_distribution(
@@ -727,7 +727,7 @@ class MetalogBaseLoadTest(parameterized.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             save_path = Path(tmpdir) / "test_metalog.json"
 
-            coefficients = jnp.array([-10.5, -5.3, 0.0, 7.8])
+            coefficients = jnp.array([-10.5, 5.3, 0.0, -7.8])
             params = MetalogParameters(
                 boundedness=MetalogBoundedness.UNBOUNDED,
                 method=MetalogFitMethod.OLS,
@@ -751,7 +751,12 @@ class MetalogBaseLoadTest(parameterized.TestCase):
             save_path = Path(tmpdir) / "test_metalog.json"
 
             num_terms = 20
-            coefficients = np.random.randn(num_terms)
+            # A logistic's a2 = 1 with small random higher terms, which the
+            # certificate accepts: a load refuses coefficients it rejects
+            rng = np.random.default_rng(0)
+            coefficients = np.concatenate(
+                [[0.0, 1.0], 0.1 * rng.standard_normal(num_terms - 2)]
+            )
 
             params = MetalogParameters(
                 boundedness=MetalogBoundedness.UNBOUNDED,
@@ -1044,7 +1049,7 @@ class MetalogBaseLoadsTest(parameterized.TestCase):
             "lower_bound": 5.0,
             "upper_bound": 0.0,
             "num_terms": 5,
-            "coefficients": [0.5, 1.5, 2.5, 3.5, 4.5],
+            "coefficients": [0.5, 2.5, 1.5, 3.5, 4.5],
         },
         {
             "testcase_name": "strictly_upper_4_terms",
@@ -1062,7 +1067,7 @@ class MetalogBaseLoadsTest(parameterized.TestCase):
             "lower_bound": -10.0,
             "upper_bound": 10.0,
             "num_terms": 7,
-            "coefficients": [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0],
+            "coefficients": [-3.0, 2.0, -1.0, 0.0, 1.0, 2.0, 3.0],
         },
     )
     def test_loads_reconstructs_metalog_distribution(
@@ -1154,7 +1159,7 @@ class MetalogBaseLoadsTest(parameterized.TestCase):
 
     def test_loads_with_negative_coefficients(self):
         """Test that MetalogBase.loads handles negative coefficient values correctly."""
-        coefficients = jnp.array([-10.5, -5.3, 0.0, 7.8])
+        coefficients = jnp.array([-10.5, 5.3, 0.0, -7.8])
         params = MetalogParameters(
             boundedness=MetalogBoundedness.UNBOUNDED,
             method=MetalogFitMethod.OLS,
@@ -1172,7 +1177,12 @@ class MetalogBaseLoadsTest(parameterized.TestCase):
     def test_loads_with_large_coefficient_array(self):
         """Test that MetalogBase.loads handles larger coefficient arrays correctly."""
         num_terms = 20
-        coefficients = np.random.randn(num_terms)
+        # A logistic's a2 = 1 with small random higher terms, which the
+        # certificate accepts: a load refuses coefficients it rejects
+        rng = np.random.default_rng(0)
+        coefficients = np.concatenate(
+            [[0.0, 1.0], 0.1 * rng.standard_normal(num_terms - 2)]
+        )
 
         params = MetalogParameters(
             boundedness=MetalogBoundedness.UNBOUNDED,

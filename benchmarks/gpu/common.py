@@ -11,6 +11,7 @@ import os
 import re
 import urllib.request
 from pathlib import Path
+from typing import Final
 
 # The line a measurement process prints its record on, after any JAX warnings
 RESULT_PREFIX = "RESULT "
@@ -23,12 +24,26 @@ GPU_TYPES = {
 }
 
 
+# What may come right before or after a path in text, as a regular expression
+# character set: whitespace, quotes, brackets, and the punctuation that separates
+# list items, options and assignments
+_PATH_DELIMITERS: Final = r"\s\"'()\[\]{}<>,:;="
+# A URL's prefix before an absolute path, which doesn't make the path the tail of a
+# longer one
+_FILE_URL_PREFIX: Final = "file://"
+
+
 def home_as_tilde(text: str, home: str | None = None) -> str:
     """Text with the user's home directory written as ~, so results don't name the user.
 
-    A path counts only where it starts: at the start of the text, or after whitespace,
-    ``:``, ``=`` or a quote. So ``/home/me/x`` becomes ``~/x``, but ``/data/home/me``
-    and ``/home/meg`` stay as they are.
+    The home directory is rewritten wherever a path in it starts, that is wherever it
+    is not the tail of a longer absolute path. Looking back from it to the nearest
+    delimiter (whitespace, a quote, a bracket, ``,``, ``:``, ``;`` or ``=``) or the
+    start of the text, what lies between holds no ``/``, apart from a ``file://``
+    prefix; and it is followed by ``/``, a delimiter or the end of the text. So
+    ``/home/me/x``, ``-I/home/me/x``, ``[/home/me]``, ``a,/home/me/b`` and
+    ``file:///home/me/x`` are rewritten, but ``/data/home/me`` and ``/home/meg`` stay
+    as they are.
 
     Args:
         text: A path, or text containing paths.
@@ -40,7 +55,13 @@ def home_as_tilde(text: str, home: str | None = None) -> str:
     home = (os.path.expanduser("~") if home is None else home).rstrip("/")
     if not home:
         return text
-    return re.sub(r"(?<![^\s:=\"'])" + re.escape(home) + r"(?=[/:\s\"']|$)", "~", text)
+    pattern = (
+        rf"(?:^|(?<=[{_PATH_DELIMITERS}]))"
+        rf"(?P<lead>[^{_PATH_DELIMITERS}/]*?(?:{re.escape(_FILE_URL_PREFIX)})?)"
+        + re.escape(home)
+        + rf"(?=[/{_PATH_DELIMITERS}]|$)"
+    )
+    return re.sub(pattern, r"\g<lead>~", text)
 
 
 def utc_now() -> str:

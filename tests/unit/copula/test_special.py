@@ -48,18 +48,21 @@ against Dunnett & Sobel's (1954) closed form at two dimensions, against
 limit, for identical results on repeated calls and alone against inside a batch,
 for what a query returns when it stops early, late or at the largest lattice,
 and for working memory that doesn't grow with the queries. The normal CDF of its
-integrand, ``_normal_cdf``, is checked against ``scipy.special.ndtr``.
+integrand, ``_normal_cdf``, is checked against ``scipy.special.erfcx``, scaled in
+high precision.
 """
 
 import contextlib
+import decimal
 import functools
 import itertools
+import math
 from unittest import mock
 
 import jax
 import numpy as np
 from absl.testing import absltest, parameterized
-from scipy import special, stats
+from scipy import integrate, special, stats
 
 from metalog_jax.copula import _special
 from metalog_jax.copula._special import (
@@ -70,7 +73,7 @@ from metalog_jax.copula._special import (
     t_ppf,
     t_ppf_logit,
 )
-from metalog_jax.copula.enums import _Blocks, _MvtCdf
+from metalog_jax.copula.enums import _Blocks, _MvtCdf, _StirlingSeries
 from tests.unit.copula import reference
 
 # betaincinv and gammaincinv share an accuracy target: a relative error of about
@@ -1090,6 +1093,285 @@ class StudentTTest(parameterized.TestCase):
                 )
 
 
+# The quantile's derivatives at a logit: degrees of freedom below 1, moderate and
+# large, at the median, next to it on both sides, and into both tails. Before
+# its derivative rule the derivative in the logit was 0 at the median and NaN
+# next to it.
+_T_DERIVATIVE_DF = (0.7, 5.0, 40.0)
+_T_DERIVATIVE_LOGITS = (0.0, 1e-12, -1e-12, 1e-9, -1e-9, 1e-6, 0.5, -3.0, 30.0)
+# The derivative in the logit is p (1 - p) / f(q), with f the t density from
+# scipy at the quantile the function returns: the two agree to rounding, a few
+# ulps of each log, so 1e-12 leaves room and fails a derivative that is wrong.
+_T_SLOPE_RTOL = 1e-12
+# The first- and second-order tolerances, |a - f| <= rtol max(|a|, |f|) +
+# atol, against five-point central differences whose step is _T_STEP of the
+# variable's size (at least 1): their truncation error is of order step**4 and
+# their rounding about 1e-16 / step, both far below the tolerance.
+_T_FIRST_ORDER = (1e-5, 1e-8)
+_T_SECOND_ORDER = (1e-4, 1e-6)
+_T_STEP = 1e-4
+
+
+def _five_point(function, x, step):
+    """The five-point central difference of a scalar function at x."""
+    near = function(x + step) - function(x - step)
+    far = function(x + 2 * step) - function(x - 2 * step)
+    return (8 * near - far) / (12 * step)
+
+
+def _assert_matches(automatic, expected, tolerance):
+    """Assert |a - f| <= rtol max(|a|, |f|) + atol; a NaN on either side fails."""
+    rtol, atol = tolerance
+    gap = abs(automatic - expected)
+    if not gap <= rtol * max(abs(automatic), abs(expected)) + atol:
+        raise AssertionError(f"automatic {automatic} doesn't match {expected}")
+
+
+# The Stirling correction's derivative is digamma(z) - log z + 1 / (2 z), which
+# scipy's digamma gives to about 1e-16, so to about 1e-13 of its size, 8e-4 at
+# the argument where the correction switches from lgamma to its series.
+_STIRLING_SLOPE_RTOL = 1e-11
+_STIRLING_SWITCH = _StirlingSeries.MIN_ARGUMENT.value
+
+
+class StirlingCorrectionDerivativeTest(parameterized.TestCase):
+    """Tests the derivatives of the Stirling correction about its switch point."""
+
+    @parameterized.parameters(
+        _STIRLING_SWITCH - 1e-3, _STIRLING_SWITCH, _STIRLING_SWITCH + 1e-3
+    )
+    def test_derivative_is_exact_in_both_modes(self, z):
+        """The derivative is digamma(z) - log z + 1 / (2 z), at the switch too.
+
+        Args:
+            z: The argument.
+        """
+        expected = special.digamma(z) - np.log(z) + 0.5 / z
+        forward = jax.jvp(_special._stirling_correction, (z,), (1.0,))[1]
+        reverse = jax.grad(_special._stirling_correction)(z)
+
+        np.testing.assert_allclose(forward, expected, rtol=_STIRLING_SLOPE_RTOL)
+        np.testing.assert_allclose(reverse, expected, rtol=_STIRLING_SLOPE_RTOL)
+
+
+# At an integer shape a continued fraction ends early for the value: the
+# incomplete beta's at an even df, whose half is a shape, and the incomplete
+# gamma's at an integer a.
+_SHAPE_DF = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 19.0, 20.0)
+_SHAPE_A = (0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 10.0)
+_SHAPE_POINTS = (-40.0, -3.0, -1.0, -0.5, 0.2, 1.0, 5.0)
+_SHAPE_PROBABILITIES = (0.01, 0.3, 0.5, 0.9, 0.99, 0.9999)
+_SHAPE_RTOL = 1e-9
+_SHAPE_QUADRATURE = {"epsabs": 0.0, "epsrel": 1e-12, "limit": 500}
+
+
+def _t_cdf_in_df(df, x):
+    """dF(x; df)/ddf: the integral of the density's derivative in df, in closed form.
+
+    The small side is integrated, below -|x|, and the other is its negative.
+    """
+
+    def slope(t):
+        in_df = 0.5 * (
+            special.digamma(0.5 * (df + 1))
+            - special.digamma(0.5 * df)
+            - 1 / df
+            - np.log1p(t * t / df)
+            + (df + 1) * t * t / (df * (df + t * t))
+        )
+        return stats.t.pdf(t, df) * in_df
+
+    below = integrate.quad(slope, -np.inf, -abs(x), **_SHAPE_QUADRATURE)[0]
+    return -np.sign(x) * below
+
+
+def _gammaincinv_in_a(a, p):
+    """dx/da where P(a, x) = p: minus the integral dP/da over the density at x.
+
+    dP/da is the integral up to x of the density times log t - digamma(a), and
+    minus the same integral from x on, which is the one that is taken: it has no
+    singularity.
+    """
+    x = special.gammaincinv(a, p)
+    above = integrate.quad(
+        lambda t: stats.gamma.pdf(t, a) * (np.log(t) - special.digamma(a)),
+        x,
+        np.inf,
+        **_SHAPE_QUADRATURE,
+    )[0]
+    return above / stats.gamma.pdf(x, a)
+
+
+class ShapeDerivativeTest(parameterized.TestCase):
+    """Regression test: forward derivatives in df and in a at whole shapes.
+
+    There a term of the continued fraction is 0, so its value ends at that
+    term, and its derivative ended with it: d t_cdf/ddf was off by a third at
+    df = 2. The derivative of that term isn't 0, nor are the ones after it.
+    """
+
+    @parameterized.parameters(*_SHAPE_DF)
+    def test_student_t_derivatives_in_df_match_quadrature(self, df):
+        """D t_cdf/ddf and d t_ppf_logit/ddf match the integral of the density's.
+
+        Args:
+            df: Degrees of freedom.
+        """
+        x = np.array(_SHAPE_POINTS)
+        expected = np.array([_t_cdf_in_df(df, point) for point in x])
+        logits = np.log(special.stdtr(df, x)) - np.log(special.stdtr(df, -x))
+        q = np.asarray(t_ppf_logit(df, logits))
+        in_q = np.array([_t_cdf_in_df(df, point) for point in q])
+
+        _, cdf_dot = jax.jvp(lambda n: t_cdf(n, x), (df,), (1.0,))
+        _, quantile_dot = jax.jvp(lambda n: t_ppf_logit(n, logits), (df,), (1.0,))
+
+        np.testing.assert_allclose(cdf_dot, expected, rtol=_SHAPE_RTOL)
+        np.testing.assert_allclose(
+            quantile_dot, -in_q / stats.t.pdf(q, df), rtol=_SHAPE_RTOL
+        )
+
+    @parameterized.parameters(*_SHAPE_A)
+    def test_inverse_gamma_derivative_in_a_matches_quadrature(self, a):
+        """D gammaincinv/da matches the integral of the density's derivative.
+
+        Args:
+            a: The shape parameter.
+        """
+        p = np.array(_SHAPE_PROBABILITIES)
+        expected = [_gammaincinv_in_a(a, probability) for probability in p]
+
+        _, automatic = jax.jvp(lambda shape: gammaincinv(shape, p), (a,), (1.0,))
+
+        np.testing.assert_allclose(automatic, expected, rtol=_SHAPE_RTOL)
+
+
+class StudentTQuantileDerivativeTest(parameterized.TestCase):
+    """Tests the derivatives of the Student-t quantile at a logit."""
+
+    @parameterized.parameters(*_T_DERIVATIVE_DF)
+    def test_derivative_in_the_logit_is_p_times_one_minus_p_over_the_density(self, df):
+        """dq/dlogit = p (1 - p) / f(q), in both modes, the median included.
+
+        Args:
+            df: Degrees of freedom.
+        """
+        for logit in _T_DERIVATIVE_LOGITS:
+            q = float(t_ppf_logit(df, logit))
+            expected = special.expit(logit) * special.expit(-logit) / stats.t.pdf(q, df)
+            forward = jax.jvp(lambda x: t_ppf_logit(df, x), (logit,), (1.0,))[1]
+            reverse = jax.grad(lambda x: t_ppf_logit(df, x))(logit)
+
+            with self.subTest(logit=logit):
+                np.testing.assert_allclose(forward, expected, rtol=_T_SLOPE_RTOL)
+                np.testing.assert_allclose(reverse, expected, rtol=_T_SLOPE_RTOL)
+
+    @parameterized.parameters(*_T_DERIVATIVE_DF)
+    def test_second_derivative_in_the_logit_matches_differences(self, df):
+        """The second derivative in the logit matches differences of the first.
+
+        Args:
+            df: Degrees of freedom.
+        """
+        slope = jax.grad(lambda x: t_ppf_logit(df, x))
+        for logit in _T_DERIVATIVE_LOGITS:
+            step = _T_STEP * max(1.0, abs(logit))
+            automatic = float(jax.jvp(slope, (logit,), (1.0,))[1])
+
+            with self.subTest(logit=logit):
+                _assert_matches(
+                    automatic, _five_point(slope, logit, step), _T_SECOND_ORDER
+                )
+
+    @parameterized.parameters(*_T_DERIVATIVE_DF)
+    def test_forward_derivative_in_df_matches_differences(self, df):
+        """The forward derivative in df matches differences, and is 0 at the median.
+
+        Args:
+            df: Degrees of freedom.
+        """
+        for logit in _T_DERIVATIVE_LOGITS:
+
+            def in_df(n, logit=logit):
+                return t_ppf_logit(n, logit)
+
+            automatic = float(jax.jvp(in_df, (df,), (1.0,))[1])
+
+            with self.subTest(logit=logit):
+                _assert_matches(
+                    automatic, _five_point(in_df, df, _T_STEP * df), _T_FIRST_ORDER
+                )
+                if logit == 0.0:
+                    self.assertEqual(automatic, 0.0)
+
+    def test_reverse_derivative_in_df_raises_the_loop_error(self):
+        """Reverse mode in df raises JAX's loop error rather than a number.
+
+        The derivative in df runs through the incomplete beta function's loops,
+        which JAX can't reverse; it must raise, not give a wrong number.
+        """
+        with self.assertRaisesRegex(
+            ValueError, "Reverse-mode differentiation does not work"
+        ):
+            jax.grad(lambda n: t_ppf_logit(n, 0.5))(5.0)
+
+
+# The CDF's derivatives: at 0, next to it and into both tails. Before its
+# derivative rule the derivative in x was NaN at 0, and reverse mode raised.
+_T_CDF_DERIVATIVE_POINTS = (0.0, 1e-12, -1e-9, 0.3, -2.0, 8.0)
+# The derivative in x is the density; scipy's density and the rule's agree to
+# rounding
+_T_DENSITY_RTOL = 1e-12
+
+
+class StudentTCdfDerivativeTest(parameterized.TestCase):
+    """Tests the derivatives of the Student-t CDF."""
+
+    @parameterized.parameters(*_T_DERIVATIVE_DF)
+    def test_derivative_in_x_is_the_density_in_both_modes(self, df):
+        """dF/dx is the t density, at 0 too, in forward and reverse mode.
+
+        Args:
+            df: Degrees of freedom.
+        """
+        for x in _T_CDF_DERIVATIVE_POINTS:
+            forward = jax.jvp(lambda v: t_cdf(df, v), (x,), (1.0,))[1]
+            reverse = jax.grad(lambda v: t_cdf(df, v))(x)
+
+            with self.subTest(x=x):
+                expected = stats.t.pdf(x, df)
+                np.testing.assert_allclose(forward, expected, rtol=_T_DENSITY_RTOL)
+                np.testing.assert_allclose(reverse, expected, rtol=_T_DENSITY_RTOL)
+
+    @parameterized.parameters(*_T_DERIVATIVE_DF)
+    def test_forward_derivative_in_df_matches_differences(self, df):
+        """The forward derivative in df matches differences, and is 0 at 0.
+
+        Args:
+            df: Degrees of freedom.
+        """
+        for x in _T_CDF_DERIVATIVE_POINTS:
+
+            def in_df(n, x=x):
+                return t_cdf(n, x)
+
+            automatic = float(jax.jvp(in_df, (df,), (1.0,))[1])
+
+            with self.subTest(x=x):
+                _assert_matches(
+                    automatic, _five_point(in_df, df, _T_STEP * df), _T_FIRST_ORDER
+                )
+                if x == 0.0:
+                    self.assertEqual(automatic, 0.0)
+
+    def test_reverse_derivative_in_df_raises_the_loop_error(self):
+        """Reverse mode in df raises JAX's loop error rather than a number."""
+        with self.assertRaisesRegex(
+            ValueError, "Reverse-mode differentiation does not work"
+        ):
+            jax.grad(lambda n: t_cdf(n, 0.5))(5.0)
+
+
 # The multivariate t CDF's target is an absolute error of at most 1e-4 for 2 to
 # 20 dimensions, correlations up to 0.95 in size and 2 to 50 degrees of freedom.
 # The same number bounds the error estimate the function returns. Against
@@ -1173,8 +1455,8 @@ _COMONOTONE_CASES = tuple(
 # The integrand's normal CDF is checked from the far lower tail, where the
 # CDF is about 1e-300, to the far upper tail, where it rounds to 1, and at
 # both infinities. The tolerance is relative, so the lower tail is held to
-# the same number of digits as the centre: 16 float64 spacings, above the 2
-# measured against scipy over this grid.
+# the same number of digits as the centre: 16 float64 spacings, above the 3
+# measured over this grid.
 _NORMAL_CDF_EXTENT = 37.0
 _NORMAL_CDF_POINTS = 14_801
 _NORMAL_CDF_RTOL = 16 * np.finfo(np.float64).eps
@@ -1515,17 +1797,29 @@ class MvtCdfTest(parameterized.TestCase):
             p, stats.t.cdf(upper.min(axis=-1), df), rtol=0, atol=_MVT_ATOL
         )
 
-    def test_integrand_normal_cdf_matches_scipy_into_both_tails(self):
-        """The integrand's normal CDF matches scipy.special.ndtr to a few ulps."""
+    def test_integrand_normal_cdf_is_right_into_both_tails(self):
+        """The integrand's normal CDF is right to a few ulps.
+
+        The reference is erfc(z) / 2 = exp(-z^2) erfcx(z) / 2 at z = |x| / sqrt(2),
+        with exp(-z^2) taken in decimal: ``scipy.special.ndtr`` rounds z^2 first,
+        which costs up to 6e-14 of the result in the far tail.
+        """
         finite = np.linspace(
             -_NORMAL_CDF_EXTENT, _NORMAL_CDF_EXTENT, _NORMAL_CDF_POINTS
         )
-        x = np.concatenate([[-np.inf], finite, [np.inf]])
+        z = math.sqrt(0.5) * np.abs(finite)
+        decay = np.array(
+            [float((-(decimal.Decimal(v) ** 2)).exp()) for v in z.tolist()]
+        )
+        small = 0.5 * decay * special.erfcx(z)
+        expected = np.where(finite > 0, 1 - small, small)
 
-        cdf = np.asarray(_special._normal_cdf(x))
+        cdf = np.asarray(_special._normal_cdf(np.array([-np.inf, *finite, np.inf])))
 
         # A few float64 spacings of the result; see _NORMAL_CDF_RTOL.
-        np.testing.assert_allclose(cdf, special.ndtr(x), rtol=_NORMAL_CDF_RTOL, atol=0)
+        np.testing.assert_allclose(
+            cdf, [0.0, *expected, 1.0], rtol=_NORMAL_CDF_RTOL, atol=0
+        )
 
     def test_repeated_calls_give_identical_results(self):
         """A second call returns bit-for-bit the same CDF and error estimate.

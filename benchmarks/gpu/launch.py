@@ -36,6 +36,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
+from typing import Final
 
 if __package__ in (None, ""):  # run as a script: make the repository importable
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -75,6 +76,15 @@ _ATTESTATION_TAG = re.compile(r":sha256-([0-9a-f]{64})$")
 # Pod environment variables left out of launcher.json: the results' secret path, and
 # the plan, which launcher.json records by its SHA-256
 _UNRECORDED_ENV = ("BENCH_TOKEN", "BENCH_PLAN_JSON")
+# Characters a downloaded file's name may not hold: the path separators, which would
+# reach another folder, and NUL, which no file name can hold
+_NAME_FORBIDDEN: Final = frozenset(
+    char for char in ("/", os.sep, os.altsep, "\0") if char is not None
+)
+# Names that are not files: the folder itself and its parent
+_NOT_FILE_NAMES: Final = frozenset({"", os.curdir, os.pardir})
+# A name starting with this is hidden, which the results server also refuses
+_HIDDEN_PREFIX: Final = "."
 
 
 class RunpodError(RuntimeError):
@@ -303,6 +313,39 @@ def fetch(url: str, timeout: float = 90.0) -> bytes:
         return response.read()
 
 
+def download_destination(out: Path, name: str) -> Path:
+    """Where a downloaded file named ``name`` goes: inside ``out``, or nowhere.
+
+    The names come from a pod's status.json, so a faulty or compromised pod could
+    name a file outside its results folder. Only a plain file name is accepted: no
+    path separator, not ``.`` or ``..``, not starting with ``.``, not absolute, the
+    rule the results server applies too. The resolved destination must also be
+    inside the resolved folder, so a link in the folder can't lead out of it.
+
+    Args:
+        out: The pod's results folder.
+        name: The file's name, as the pod listed it.
+
+    Returns:
+        Path: The file's path inside ``out``.
+
+    Raises:
+        ValueError: If the name isn't a plain file name or resolves outside ``out``.
+    """
+    if (
+        name in _NOT_FILE_NAMES
+        or name.startswith(_HIDDEN_PREFIX)
+        or not _NAME_FORBIDDEN.isdisjoint(name)
+        or Path(name).is_absolute()
+    ):
+        raise ValueError(f"refusing to download {name!r}: not a plain file name")
+    folder = out.resolve()
+    destination = (out / name).resolve()
+    if destination == folder or not destination.is_relative_to(folder):
+        raise ValueError(f"refusing to download {name!r}: it resolves outside {out}")
+    return destination
+
+
 @dataclasses.dataclass
 class PodRun:
     """One pod's progress through a run."""
@@ -414,17 +457,25 @@ class Launcher:
             pod.progress = progress
 
     def download(self, pod: PodRun, files: dict[str, str]) -> None:
-        """Download a pod's results and check each one's SHA-256.
+        """Download a pod's results into its folder and check each one's SHA-256.
+
+        Every name is checked before the first request, so a pod that lists a name
+        outside its folder gets nothing fetched or written.
 
         Raises:
-            ValueError: If a file doesn't match its checksum.
+            ValueError: If a name isn't a plain file name in the pod's folder (see
+                download_destination), or a file doesn't match its checksum.
         """
+        try:
+            destinations = {name: download_destination(pod.out, name) for name in files}
+        except ValueError as error:
+            raise ValueError(f"{pod.gpu.slug}: {error}") from error
         base = f"{self.url_for(pod.pod_id)}/{pod.token}"
         for name, digest in files.items():
             body = fetch(f"{base}/{urllib.parse.quote(name)}")
             if hashlib.sha256(body).hexdigest() != digest:
                 raise ValueError(f"{pod.gpu.slug}: {name} doesn't match its checksum")
-            (pod.out / name).write_bytes(body)
+            destinations[name].write_bytes(body)
 
     def terminate(self, pod: PodRun) -> None:
         """Terminate a pod, once."""

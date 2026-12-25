@@ -78,6 +78,7 @@ References:
     Report LA-1342, Los Alamos Scientific Laboratory.
 """
 
+import functools
 import math
 from collections.abc import Callable, Sequence
 from typing import Final, NamedTuple
@@ -86,11 +87,13 @@ import chex
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.custom_derivatives import SymbolicZero
 from jax.scipy.special import erfc, log_ndtr, ndtr, ndtri
 from jax.scipy.stats import norm
 
 from metalog_jax.copula.enums import (
     _Blocks,
+    _ContinuedFraction,
     _InverseBeta,
     _InverseGamma,
     _InverseT,
@@ -117,6 +120,8 @@ _STIRLING_COEFFICIENTS: Final = tuple(
 _HALF_LOG_TWO_PI: Final = 0.5 * math.log(2 * math.pi)
 _TINY: Final = float(jnp.finfo(jnp.float64).tiny)
 _EPS: Final = float(jnp.finfo(jnp.float64).eps)
+# Legendre's fraction starts from an infinite c, the ratio of 1 to a numerator of 0
+_GAMMA_FIRST_RATIO: Final = 1.0 / _TINY
 _HUGE: Final = float(jnp.finfo(jnp.float64).max)
 _LOG_TINY: Final = math.log(_TINY)
 _HALF_LOG_PI: Final = 0.5 * math.log(math.pi)  # log Gamma(1/2)
@@ -177,7 +182,9 @@ def _stirling_correction(z: chex.Array) -> chex.Array:
     delta(z) = log Gamma(z) - ((z - 1/2) log z - z + log(2 pi) / 2). From
     ``_StirlingSeries.MIN_ARGUMENT`` up it is summed as the Stirling series, so
     it never subtracts two values near log Gamma(z); below that it is taken from
-    ``lgamma``, whose values are small there.
+    ``lgamma``, whose values are small there. Each side's argument is chosen by
+    the same comparison as the result: ``jnp.maximum`` and ``jnp.minimum``
+    would halve the derivative at the threshold, where their arguments tie.
 
     Args:
         z: Positive arguments.
@@ -186,14 +193,15 @@ def _stirling_correction(z: chex.Array) -> chex.Array:
         delta(z), elementwise.
     """
     threshold = _StirlingSeries.MIN_ARGUMENT.value
-    large = jnp.maximum(z, threshold)
+    use_series = z >= threshold
+    large = jnp.where(use_series, z, threshold)
     inverse_square = 1.0 / (large * large)
     series = jnp.zeros_like(large)
     for coefficient in reversed(_STIRLING_COEFFICIENTS):
         series = series * inverse_square + coefficient
-    small = jnp.minimum(z, threshold)
+    small = jnp.where(use_series, threshold, z)
     leading = (small - 0.5) * jnp.log(small) - small + _HALF_LOG_TWO_PI
-    return jnp.where(z >= threshold, series / large, lax.lgamma(small) - leading)
+    return jnp.where(use_series, series / large, lax.lgamma(small) - leading)
 
 
 def _log_pair(x: chex.Array, y: chex.Array) -> tuple[chex.Array, chex.Array]:
@@ -274,15 +282,142 @@ def _lentz_update(
         d: The ratio of successive denominators so far.
 
     Returns:
-        The updated (c, d) and the factor this step multiplies the value by.
+        The updated (c, d) and the factor this step multiplies the value by,
+        not settled (``_settled``).
     """
     d = 1.0 + numerator * d
     d = 1.0 / jnp.where(jnp.abs(d) < _TINY, _TINY, d)
     c = 1.0 + numerator / c
     c = jnp.where(jnp.abs(c) < _TINY, _TINY, c)
-    return c, d, _settled(c * d)
+    return c, d, c * d
 
 
+def _fraction_log_tangent(
+    step: Callable[..., tuple[chex.Array, chex.Array, tuple[chex.Array, ...]]],
+    first: Callable[..., chex.Array],
+    inputs: tuple[chex.Array, ...],
+    tangents: tuple[chex.Array, ...],
+    active: chex.Array,
+    terms: int,
+    *,
+    first_c: float = 1.0,
+) -> chex.Array:
+    """Returns the tangent of a continued fraction's log, until it has settled.
+
+    A continued fraction whose value has settled may not have settled in its
+    derivative. A partial numerator with the factor m - b is 0 at an integer
+    b = m: the fraction ends there and its value is exact, while the
+    numerator's derivative isn't 0 and neither are those of the terms after it.
+    So the derivative runs its own loop, on the same steps. The value is the
+    first partial fraction times every step's factors, and the log's tangent
+    the sum of each factor's tangent over the factor.
+
+    At convergence c = 1 / d, so a factor's tangent over the factor,
+    c' / c + d' / d, is a difference of equal numbers that rounds to a few ulps
+    of them and never to 0. A point stops at the first step whose factors are
+    all 1 and whose terms are all at most ``_ContinuedFraction.TANGENT_SETTLED``
+    of those numbers and of the sum.
+
+    It is forward mode only, like the value's loop: reverse mode raises JAX's
+    loop error.
+
+    Args:
+        step: One step, called as ``step(index, c, d, *inputs)``; it returns
+            the updated (c, d) and the factors it multiplies the value by.
+        first: The first partial fraction, called as ``first(*inputs)``; it is
+            the first d.
+        inputs: The fraction's inputs.
+        tangents: Their tangents.
+        active: Which points take steps; the others are the first partial
+            fraction.
+        terms: The most steps.
+        first_c: The first c.
+
+    Returns:
+        The tangent of the log of the fraction, elementwise.
+    """
+
+    def keep_going(state):
+        index, _, _, _, running = state
+        return (index < terms) & jnp.any(running)
+
+    def body(state):
+        index, ratios, ratio_dots, total, running = state
+        (c, d, factors), (c_dot, d_dot, factor_dots) = jax.jvp(
+            lambda c, d, *own: step(index, c, d, *own),
+            (*ratios, *inputs),
+            (*ratio_dots, *tangents),
+        )
+        changes = [
+            factor_dot / factor
+            for factor, factor_dot in zip(factors, factor_dots, strict=True)
+        ]
+        total = jnp.where(running, total + sum(changes), total)
+        scale = jnp.abs(total) + jnp.abs(c_dot / c) + jnp.abs(d_dot / d)
+        negligible = _ContinuedFraction.TANGENT_SETTLED.value * scale
+        moving = jnp.zeros_like(running)
+        for factor, change in zip(factors, changes, strict=True):
+            moving |= (_settled(factor) != 1.0) | (jnp.abs(change) > negligible)
+        return index + 1, (c, d), (c_dot, d_dot), total, running & moving
+
+    d, d_dot = jax.jvp(first, inputs, tangents)
+    start = (
+        jnp.zeros((), dtype=jnp.int32),
+        (jnp.full_like(d, first_c), d),
+        (jnp.zeros_like(d), d_dot),
+        d_dot / d,
+        active,
+    )
+    _, _, _, total, _ = lax.while_loop(keep_going, body, start)
+    return total
+
+
+def _beta_fraction_first(a: chex.Array, b: chex.Array, x: chex.Array) -> chex.Array:
+    """Returns the first partial fraction of ``_beta_continued_fraction``.
+
+    Args:
+        a: First shape parameter.
+        b: Second shape parameter.
+        x: Points.
+
+    Returns:
+        1 / (1 - (a + b) x / (a + 1)), elementwise.
+    """
+    first = 1.0 - (a + b) * x / (a + 1.0)
+    return 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
+
+
+def _beta_fraction_step(
+    index: chex.Array,
+    c: chex.Array,
+    d: chex.Array,
+    a: chex.Array,
+    b: chex.Array,
+    x: chex.Array,
+) -> tuple[chex.Array, chex.Array, tuple[chex.Array, chex.Array]]:
+    """Takes the even and the odd term of ``_beta_continued_fraction``'s step.
+
+    Args:
+        index: The number of steps taken.
+        c: The ratio of successive numerators so far.
+        d: The ratio of successive denominators so far.
+        a: First shape parameter.
+        b: Second shape parameter.
+        x: Points.
+
+    Returns:
+        The updated (c, d) and the even and the odd term's factors.
+    """
+    m = index + 1.0
+    two_m = 2.0 * m
+    even = m * (b - m) * x / ((a + two_m - 1.0) * (a + two_m))
+    c, d, even_factor = _lentz_update(even, c, d)
+    odd = -(a + m) * (a + b + m) * x / ((a + two_m) * (a + two_m + 1.0))
+    c, d, odd_factor = _lentz_update(odd, c, d)
+    return c, d, (even_factor, odd_factor)
+
+
+@jax.custom_jvp
 def _beta_continued_fraction(
     a: chex.Array, b: chex.Array, x: chex.Array, active: chex.Array
 ) -> chex.Array:
@@ -296,6 +431,9 @@ def _beta_continued_fraction(
     only on its own terms, so it is the same alone as in a batch, and a tile
     whose points converge quickly doesn't pay for the slowest point anywhere
     else.
+
+    Its derivative rule, ``_beta_continued_fraction_jvp``, takes as many terms
+    as the derivative needs (``_fraction_log_tangent``).
 
     Args:
         a: First shape parameter.
@@ -313,21 +451,42 @@ def _beta_continued_fraction(
 
     def body(state):
         index, c, d, value, running = state
-        m = index + 1.0
-        two_m = 2.0 * m
-        even = m * (b - m) * x / ((a + two_m - 1.0) * (a + two_m))
-        c, d, even_factor = _lentz_update(even, c, d)
-        odd = -(a + m) * (a + b + m) * x / ((a + two_m) * (a + two_m + 1.0))
-        c, d, odd_factor = _lentz_update(odd, c, d)
+        c, d, factors = _beta_fraction_step(index, c, d, a, b, x)
+        even_factor, odd_factor = (_settled(factor) for factor in factors)
         value = jnp.where(running, value * even_factor * odd_factor, value)
         settled = (even_factor == 1.0) & (odd_factor == 1.0)
         return index + 1, c, d, value, running & ~settled
 
-    first = 1.0 - (a + b) * x / (a + 1.0)
-    d = 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
+    d = _beta_fraction_first(a, b, x)
     start = (jnp.zeros((), dtype=jnp.int32), jnp.ones_like(x), d, d, active)
     _, _, _, value, _ = lax.while_loop(keep_going, body, start)
     return value
+
+
+@_beta_continued_fraction.defjvp
+def _beta_continued_fraction_jvp(
+    primals: tuple[chex.Array, ...], tangents: tuple[chex.Array, ...]
+) -> tuple[chex.Array, chex.Array]:
+    """Differentiates ``_beta_continued_fraction``, in forward mode.
+
+    Args:
+        primals: a, b, x and which points are active.
+        tangents: Their tangents; the last is ignored.
+
+    Returns:
+        The continued fraction and its tangent.
+    """
+    *inputs, active = primals
+    value = _beta_continued_fraction(*primals)
+    log_tangent = _fraction_log_tangent(
+        _beta_fraction_step,
+        _beta_fraction_first,
+        tuple(inputs),
+        tuple(tangents[:-1]),
+        active,
+        _InverseBeta.CONTINUED_FRACTION_TERMS.value,
+    )
+    return value, value * log_tangent
 
 
 def _log_gamma_prefactor(a: chex.Array, x: chex.Array) -> chex.Array:
@@ -398,6 +557,46 @@ def _gamma_series(
     return total
 
 
+def _gamma_fraction_first(a: chex.Array, x: chex.Array) -> chex.Array:
+    """Returns the first partial fraction of ``_gamma_continued_fraction``.
+
+    Args:
+        a: Shape parameters.
+        x: Points.
+
+    Returns:
+        1 / (x + 1 - a), elementwise.
+    """
+    first = x + 1.0 - a
+    return 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
+
+
+def _gamma_fraction_step(
+    index: chex.Array, c: chex.Array, d: chex.Array, a: chex.Array, x: chex.Array
+) -> tuple[chex.Array, chex.Array, tuple[chex.Array]]:
+    """Takes one step of ``_gamma_continued_fraction``.
+
+    Args:
+        index: The number of steps taken.
+        c: The ratio of successive numerators so far.
+        d: The ratio of successive denominators so far.
+        a: Shape parameters.
+        x: Points.
+
+    Returns:
+        The updated (c, d) and the step's one factor.
+    """
+    n = index + 1.0
+    numerator = -n * (n - a)
+    denominator = x + 2.0 * n + 1.0 - a
+    d = numerator * d + denominator
+    d = 1.0 / jnp.where(jnp.abs(d) < _TINY, _TINY, d)
+    c = denominator + numerator / c
+    c = jnp.where(jnp.abs(c) < _TINY, _TINY, c)
+    return c, d, (c * d,)
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
 def _gamma_continued_fraction(
     a: chex.Array, x: chex.Array, terms: int, active: chex.Array
 ) -> chex.Array:
@@ -411,6 +610,9 @@ def _gamma_continued_fraction(
     within one ulp of 1 (``_settled``), and the loop ends when every point of
     the tile has stopped, or after ``terms`` steps. A point's value depends
     only on its own steps, so it is the same alone as in a batch.
+
+    Its derivative rule, ``_gamma_continued_fraction_jvp``, takes as many steps
+    as the derivative needs (``_fraction_log_tangent``).
 
     Args:
         a: Shape parameters.
@@ -429,29 +631,50 @@ def _gamma_continued_fraction(
 
     def body(state):
         index, c, d, value, running = state
-        n = index + 1.0
-        numerator = -n * (n - a)
-        denominator = x + 2.0 * n + 1.0 - a
-        d = numerator * d + denominator
-        d = 1.0 / jnp.where(jnp.abs(d) < _TINY, _TINY, d)
-        c = denominator + numerator / c
-        c = jnp.where(jnp.abs(c) < _TINY, _TINY, c)
-        factor = _settled(c * d)
+        c, d, (raw_factor,) = _gamma_fraction_step(index, c, d, a, x)
+        factor = _settled(raw_factor)
         value = jnp.where(running, value * factor, value)
         # A factor that isn't finite has nothing left to settle; it stops too.
         return index + 1, c, d, value, running & (jnp.abs(factor - 1.0) > 0.0)
 
-    first = x + 1.0 - a
-    d = 1.0 / jnp.where(jnp.abs(first) < _TINY, _TINY, first)
+    d = _gamma_fraction_first(a, x)
     start = (
         jnp.zeros((), dtype=jnp.int32),
-        jnp.full_like(x, 1.0 / _TINY),
+        jnp.full_like(x, _GAMMA_FIRST_RATIO),
         d,
         d,
         active,
     )
     _, _, _, value, _ = lax.while_loop(keep_going, body, start)
     return value
+
+
+@_gamma_continued_fraction.defjvp
+def _gamma_continued_fraction_jvp(
+    terms: int, primals: tuple[chex.Array, ...], tangents: tuple[chex.Array, ...]
+) -> tuple[chex.Array, chex.Array]:
+    """Differentiates ``_gamma_continued_fraction``, in forward mode.
+
+    Args:
+        terms: The most partial fractions after the first.
+        primals: a, x and which points are active.
+        tangents: Their tangents; the last is ignored.
+
+    Returns:
+        The continued fraction and its tangent.
+    """
+    a, x, active = primals
+    value = _gamma_continued_fraction(a, x, terms, active)
+    log_tangent = _fraction_log_tangent(
+        _gamma_fraction_step,
+        _gamma_fraction_first,
+        (a, x),
+        (tangents[0], tangents[1]),
+        active,
+        terms,
+        first_c=_GAMMA_FIRST_RATIO,
+    )
+    return value, value * log_tangent
 
 
 def _complements(
@@ -1373,6 +1596,10 @@ def _t_beta_pair(df: chex.Array, t: chex.Array) -> tuple[chex.Array, chex.Array]
     # unbatched XLA can rewrite that division into this product, so writing it
     # so keeps a point's result the same in a batch.
     s = jnp.where(near, magnitude * magnitude * (1.0 / df), 1.0)
+    # The barrier keeps XLA from rounding that product and the 1 + s below once,
+    # as one fused multiply-add. It did so in a batch with df unbatched and not
+    # for a point alone.
+    s = lax.optimization_barrier(s)
     r = jnp.where(near, 1.0, df / magnitude / magnitude)
     x = jnp.where(near, 1.0 / (1.0 + s), r / (1.0 + r))
     y = jnp.where(near, s / (1.0 + s), 1.0 / (1.0 + r))
@@ -1640,8 +1867,123 @@ def t_cdf(df: chex.Array, x: chex.Array) -> chex.Array:
         Abramowitz, M., & Stegun, I. A. (Eds.). (1964). Handbook of
         Mathematical Functions, 26.7.1. National Bureau of Standards.
     """
-    (probability,) = _map_tiles(_t_cdf_tile, _t_arguments(df, x), (1.0, -1.0))
+    return _t_probability(*_t_arguments(df, x))
+
+
+def _t_log_density(df: chex.Array, t: chex.Array) -> chex.Array:
+    """Returns the Student-t log density, smooth in t and df.
+
+    log f(t) = log Gamma((df + 1) / 2) - log Gamma(df / 2) - log(df pi) / 2
+    - (df + 1) / 2 log(1 + t^2 / df). Below |t| = sqrt(df) the last log is
+    log1p(t^2 / df), with t^2 formed from t, not |t|, so its derivatives at
+    t = 0 are right; above it, 2 log|t| - log df + log1p(df / t^2), so t^2
+    never overflows. Each branch sees only arguments where it is finite, so
+    neither mode of differentiation meets a NaN from the branch not taken.
+
+    Args:
+        df: Degrees of freedom.
+        t: Points.
+
+    Returns:
+        log f(t), elementwise.
+    """
+    near = t * t <= df
+    inner = jnp.where(near, t, 0.0)
+    outer = jnp.abs(jnp.where(near, df, t))
+    log_ratio = jnp.where(
+        near,
+        jnp.log1p(inner * inner * (1.0 / df)),
+        2.0 * jnp.log(outer) - jnp.log(df) + jnp.log1p(df / outer / outer),
+    )
+    return (
+        lax.lgamma(0.5 * (df + 1.0))
+        - lax.lgamma(0.5 * df)
+        - 0.5 * jnp.log(df * math.pi)
+        - 0.5 * (df + 1.0) * log_ratio
+    )
+
+
+@jax.custom_jvp
+def _t_probability(df: chex.Array, x: chex.Array) -> chex.Array:
+    """Evaluates the Student-t CDF; ``t_cdf``'s kernel.
+
+    The small side runs the incomplete beta function's loops on |x|, and
+    JAX's derivative of |x| at 0 is 0, so its derivative of this function is
+    NaN at x = 0 and can't run in reverse mode anywhere. This function has a
+    derivative rule of its own, ``_t_probability_jvp``. ``t_cdf`` reads it
+    from the module each time it is traced, and ``_t_probability.fun`` is the
+    evaluation without the rule, so a test can remove the rule.
+
+    Args:
+        df: Degrees of freedom, float64.
+        x: Points, float64.
+
+    Returns:
+        F(x), of the broadcast shape of the arguments.
+    """
+    (probability,) = _map_tiles(_t_cdf_tile, (df, x), (1.0, -1.0))
     return probability
+
+
+def _small_side_in_df(df: chex.Array, x: chex.Array, df_dot: chex.Array) -> chex.Array:
+    """Returns the derivative of the small side F(-|x|; df) along df_dot.
+
+    It is JAX's forward derivative of the incomplete beta function's loops, so
+    reverse mode raises JAX's loop error rather than returning a number. At
+    x = 0, where F(0; df) = 1/2 for every df and the derivative is 0, the
+    small side is read at 1 instead, where its derivative is finite; a
+    caller's factor sign(x) makes the term 0 there.
+
+    Args:
+        df: Degrees of freedom.
+        x: Points, of the result's shape.
+        df_dot: The tangent of df.
+
+    Returns:
+        The derivative, of the shape of x.
+    """
+    off_median = jnp.where(x == 0.0, 1.0, x)
+    _, small_dot = jax.jvp(
+        lambda n: _t_small_side(n, off_median),
+        (jnp.broadcast_to(df, x.shape),),
+        (jnp.broadcast_to(df_dot, x.shape),),
+    )
+    return small_dot
+
+
+def _t_probability_jvp(
+    primals: tuple[chex.Array, chex.Array],
+    tangents: tuple[chex.Array | SymbolicZero, chex.Array | SymbolicZero],
+) -> tuple[chex.Array, chex.Array]:
+    """Differentiates the Student-t CDF.
+
+    In x the derivative is the density, exp(``_t_log_density``), smooth at 0.
+    In df, with s(df) = F(-|x|; df) the small side, dF/ddf = -sign(x) ds/ddf
+    (``_small_side_in_df``): forward mode only, as for ``t_ppf_logit``. A
+    tangent that is symbolically 0 adds no term.
+
+    Args:
+        primals: df and the points.
+        tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
+
+    Returns:
+        tuple[chex.Array, chex.Array]: F(x) and its tangent.
+    """
+    df, x = primals
+    df_dot, x_dot = tangents
+    probability = _t_probability(df, x)
+    shape = probability.shape
+    terms = []
+    if not isinstance(x_dot, SymbolicZero):
+        terms.append(jnp.exp(_t_log_density(df, x)) * x_dot)
+    if not isinstance(df_dot, SymbolicZero):
+        at = jnp.broadcast_to(x, shape)
+        terms.append(-jnp.sign(at) * _small_side_in_df(df, at, df_dot))
+    tangent = sum(terms[1:], terms[0]) if terms else jnp.zeros(shape)
+    return probability, jnp.broadcast_to(tangent, shape)
+
+
+_t_probability.defjvp(_t_probability_jvp, symbolic_zeros=True)
 
 
 @jax.jit
@@ -1730,8 +2072,75 @@ def t_ppf_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
         Abramowitz, M., & Stegun, I. A. (Eds.). (1964). Handbook of
         Mathematical Functions, 26.7.1. National Bureau of Standards.
     """
-    (quantile,) = _map_tiles(_t_ppf_logit_tile, _t_arguments(df, logit), (1.0, -1.0))
+    return _t_quantile_at_logit(*_t_arguments(df, logit))
+
+
+@jax.custom_jvp
+def _t_quantile_at_logit(df: chex.Array, logit: chex.Array) -> chex.Array:
+    """Solves for the Student-t quantile at a logit; ``t_ppf_logit``'s kernel.
+
+    The solve is a bracketed iteration that ends at the median by a branch,
+    so JAX's derivative of it is wrong at and next to logit 0: 0 at 0 and
+    NaN next to it. This function has a derivative rule of its own,
+    ``_t_quantile_at_logit_jvp``. ``t_ppf_logit`` reads this function from the
+    module each time it is traced, and ``_t_quantile_at_logit.fun`` is the
+    solve without the rule, so a test can remove the rule.
+
+    Args:
+        df: Degrees of freedom, float64.
+        logit: Logits of the probabilities, float64.
+
+    Returns:
+        The quantiles, of the broadcast shape of the arguments.
+    """
+    (quantile,) = _map_tiles(_t_ppf_logit_tile, (df, logit), (1.0, -1.0))
     return quantile
+
+
+def _t_quantile_at_logit_jvp(
+    primals: tuple[chex.Array, chex.Array],
+    tangents: tuple[chex.Array | SymbolicZero, chex.Array | SymbolicZero],
+) -> tuple[chex.Array, chex.Array]:
+    """Differentiates the t quantile at a logit by the implicit function theorem.
+
+    The quantile q solves F(q; df) = p with p = sigmoid(logit). In the logit,
+    dq/dlogit = p (1 - p) / f(q), taken as exp(log p + log(1 - p) - log f(q))
+    so it keeps its precision in both tails. In df, with s(df) = F(-|q|; df)
+    the small side ``_t_small_side`` evaluates, dq/ddf = sign(q) ds/ddf / f(q),
+    which is 0 at the median, where F(0; df) = 1/2 for every df. ds/ddf is
+    JAX's forward derivative of the incomplete beta function's loops, so
+    reverse mode in df raises JAX's loop error rather than returning a
+    number. A tangent that is symbolically 0 adds no term, so a df that isn't
+    differentiated costs nothing and leaves reverse mode in the logit free of
+    loops. Both slopes are smooth functions of q, df and the logit, and q
+    comes from ``_t_quantile_at_logit`` itself, so JAX differentiates the rule
+    again for a second derivative.
+
+    Args:
+        primals: df and the logits.
+        tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
+
+    Returns:
+        tuple[chex.Array, chex.Array]: The quantiles and their tangents.
+    """
+    df, logit = primals
+    df_dot, logit_dot = tangents
+    quantile = _t_quantile_at_logit(df, logit)
+    log_density = _t_log_density(df, quantile)
+    terms = []
+    if not isinstance(logit_dot, SymbolicZero):
+        in_logit = jnp.exp(
+            jax.nn.log_sigmoid(logit) + jax.nn.log_sigmoid(-logit) - log_density
+        )
+        terms.append(in_logit * logit_dot)
+    if not isinstance(df_dot, SymbolicZero):
+        small_dot = _small_side_in_df(df, quantile, df_dot)
+        terms.append(jnp.sign(quantile) * small_dot * jnp.exp(-log_density))
+    tangent = sum(terms[1:], terms[0]) if terms else jnp.zeros_like(quantile)
+    return quantile, jnp.broadcast_to(tangent, quantile.shape)
+
+
+_t_quantile_at_logit.defjvp(_t_quantile_at_logit_jvp, symbolic_zeros=True)
 
 
 class _Lattice(NamedTuple):

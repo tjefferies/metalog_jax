@@ -45,6 +45,8 @@ Functions:
     _truncated_beta_quantile_logits: One variable's truncated beta quantiles as logits (private).
     _log_diff_exp: log(exp(big) - exp(small)) in log space (private).
     _equal_log_weights: Each row's log weight given the EQUAL conditions (private).
+    _lattice_chain: The log terms and ends that make up the beta tails (private).
+    _chain_tails: The log beta tails from a chain's log terms and ends (private).
     _log_lattice_tails: Log beta tails at every rank-lattice point (private).
     _lattice_index: Each rank's rank-lattice index (private).
     _column_log_tails: One variable's log beta tails at given lattice indices (private).
@@ -94,9 +96,17 @@ import jax
 import jax.numpy as jnp
 from flax import struct
 from jax import lax
+from jax.custom_derivatives import SymbolicZero
 from jax.scipy.special import logsumexp
 from jax.typing import ArrayLike
 
+from metalog_jax.base._saved_files import (
+    _check_json_keys,
+    _is_number,
+    _is_whole,
+    _saved_reals,
+    _saved_whole,
+)
 from metalog_jax.base.core import MetalogBase, _LogitScale
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula._lattice import (
@@ -113,9 +123,8 @@ from metalog_jax.copula._special import betaincinv
 from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
-    _check_json_keys,
-    _is_json_int,
-    _is_json_number,
+    _copula_log_density_kernel,
+    _differentiable_kernel,
     _map_query_tiles,
     _stream_uniforms,
     _validate_stream_ids,
@@ -143,47 +152,82 @@ _PARAMETER_KEYS = ("num_rows", "ranks", "row_stream_id")
 # keeps its relative accuracy.
 _SMALL_SIDE: Final = 0.5
 
+# The lowest finite log, a stand-in for log 0 where a log sum is differentiated:
+# the derivative of a sum of -infs is infinity minus infinity, NaN. It is too
+# low to change a sum that has any other term.
+_LOWEST_LOG: Final = float(jnp.finfo(jnp.float64).min)
+
 _IMPROBABLE_INTERVALS = (
     "the INTERVAL conditions have log probability {} given the EQUAL "
     "conditions, below the limit {} (a probability of 1e-300)"
 )
 
 
-def _check_saved_ranks_shape(ranks: object, num_rows: object, dim: int) -> None:
-    """Check that saved ranks are ``num_rows`` lists of ``dim`` numbers.
+def _is_row_of_numbers(row: object, dim: int) -> bool:
+    """Tell whether a saved row of ranks is a list of ``dim`` JSON numbers.
 
-    ``loads`` runs this before ``jnp.asarray``, so a ragged, short or long
-    block raises a clear ``ValueError`` and never becomes an array of the
-    wrong shape. The values themselves are checked later by ``from_ranks``.
+    Args:
+        row: One parsed row of a saved ``ranks`` block.
+        dim: The number of variables d, from the file's marginals.
+
+    Returns:
+        bool: True if ``row`` is a list of ``dim`` numbers, none a boolean.
+    """
+    return (
+        isinstance(row, list)
+        and len(row) == dim
+        and all(_is_number(value) for value in row)
+    )
+
+
+def _check_saved_ranks_shape(
+    ranks: object, num_rows: object, dim: int
+) -> list[list[float]]:
+    """Check that saved ranks are ``num_rows`` lists of ``dim`` finite numbers.
+
+    ``num_rows`` is checked first, then compared with the number of rows
+    before any row is read, so a count far from the rows is refused at no more
+    cost than the file's size. ``loads`` runs this before ``jnp.asarray``, so
+    a ragged, short or long block raises a clear ``ValueError`` and never
+    becomes an array of the wrong shape, nor holds a value that isn't a
+    number. Each rank is a real-number field, so a NaN or an infinity is
+    refused too; that it is a multiple of 1/2 from 1 to ``num_rows``, and the
+    column sums, are checked later by ``from_ranks``.
 
     Args:
         ranks: The parsed ``ranks`` value of a saved file.
         num_rows: The parsed ``num_rows`` value of the same file.
         dim: The number of variables d, from the file's marginals.
 
+    Returns:
+        list[list[float]]: The ranks, as floats.
+
     Raises:
-        ValueError: If ``num_rows`` isn't a positive integer, or ``ranks``
-            isn't a list of ``num_rows`` lists of ``dim`` numbers each.
+        ValueError: If ``num_rows`` isn't a positive integer, ``ranks`` isn't
+            a list of ``num_rows`` lists of ``dim`` numbers each, or a rank
+            isn't finite.
 
     Example:
-        >>> _check_saved_ranks_shape([[1.0, 2.0], [2.0, 1.0]], 2, 2)  # No error
+        >>> _check_saved_ranks_shape([[1, 2.0], [2.0, 1.0]], 2, 2)
+        [[1.0, 2.0], [2.0, 1.0]]
         >>> _check_saved_ranks_shape([[1.0, 2.0], [2.0]], 2, 2)
         Traceback (most recent call last):
             ...
         ValueError: ranks must be num_rows = 2 rows of d = 2 numbers each
     """
-    if not _is_json_int(num_rows) or num_rows < 1:
+    if not _is_whole(num_rows) or num_rows < 1:
         raise ValueError(f"num_rows must be a positive integer, got {num_rows!r}")
-    rows_ok = isinstance(ranks, list) and len(ranks) == num_rows
-    if not rows_ok or not all(
-        isinstance(row, list)
-        and len(row) == dim
-        and all(_is_json_number(value) for value in row)
-        for row in ranks
+    if not (
+        isinstance(ranks, list)
+        and len(ranks) == num_rows
+        and all(_is_row_of_numbers(row, dim) for row in ranks)
     ):
         raise ValueError(
             f"ranks must be num_rows = {num_rows} rows of d = {dim} numbers each"
         )
+    # Every entry is a number now; reading each as a real refuses NaN and the
+    # infinities
+    return [_saved_reals("ranks", row) for row in ranks]
 
 
 def _validate_ranks(ranks: jax.Array, num_rows: int) -> None:
@@ -506,7 +550,13 @@ def _log_diff_exp(big: jax.Array, small: jax.Array) -> jax.Array:
     shift = jnp.where(finite, big, 0.0)
     # A rounding that puts small above big gives -inf, not a NaN
     gap = jnp.where(finite, jnp.minimum(small - big, 0.0), -1.0)
-    return jnp.where(finite, shift + jnp.log(-jnp.expm1(gap)), -jnp.inf)
+    # Where the terms are equal the log is -inf, and its derivative there would
+    # turn reverse mode's zero cotangent of the branch not taken into a NaN, so
+    # the log is taken of a gap of -1 there instead. Written so that a NaN gap
+    # stays in the log, and the result stays NaN
+    apart = ~(gap >= 0.0)
+    log_mass = jnp.log(-jnp.expm1(jnp.where(apart, gap, -1.0)))
+    return jnp.where(finite & apart, shift + log_mass, -jnp.inf)
 
 
 def _equal_log_weights(
@@ -571,6 +621,82 @@ def _equal_log_weights(
     return jnp.where(model.mask, row_terms - jnp.log(n), -jnp.inf)
 
 
+def _lattice_chain(
+    t: jax.Array, num_rows: jax.Array, log_norm: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Return the logs of what the beta tails on the rank lattice are sums of.
+
+    Column 0 of each result holds the integer chain, column 1 the half-integer
+    chain.
+
+    Args:
+        t: The query's logit, finite.
+        num_rows: The true row count n.
+        log_norm: The (2 n_pad,) constants from ``lattice_log_norm``.
+
+    Returns:
+        tuple[jax.Array, jax.Array, jax.Array]: The logs of the (n_pad, 2) chain
+        terms, -inf past a = n, of the chains' (2,) top ends and of their (2,)
+        bottom ends.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> from metalog_jax.copula._lattice import lattice_log_norm
+        >>> terms, tops, bottoms = _lattice_chain(
+        ...     jnp.array(0.0), jnp.array(2), lattice_log_norm(2, 64)
+        ... )
+        >>> # Of Beta(1, 2) below 1/2, 1/2 is its own term and 1/4 the next
+        >>> [round(float(v), 12) for v in jnp.exp(terms[:3, 0])]
+        [0.5, 0.25, 0.0]
+        >>> round(float(jnp.exp(bottoms[0])), 12)
+        0.25
+    """
+    num_padded_rows = log_norm.shape[0] // 2
+    n = jnp.asarray(num_rows, dtype=jnp.float64)
+    log_u = jax.nn.log_sigmoid(t)
+    log_v = jax.nn.log_sigmoid(-t)
+    a = 1.0 + 0.5 * jnp.arange(2 * num_padded_rows, dtype=jnp.float64)
+    exponent = a * log_u + (n - a) * log_v - log_norm
+    terms = jnp.where(a <= n, exponent, -jnp.inf).reshape(num_padded_rows, 2)
+    half_top, half_bottom = _half_integer_ends(n, t)
+    tops = jnp.stack([jnp.asarray(-jnp.inf), jnp.log(half_top)])
+    bottoms = jnp.stack([n * log_v, jnp.log(half_bottom)])
+    return terms, tops, bottoms
+
+
+def _chain_tails(
+    terms: jax.Array, tops: jax.Array, bottoms: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Return the log lower and upper tails from a chain's log terms and ends.
+
+    Args:
+        terms: The logs of the (n_pad, 2) chain terms, from ``_lattice_chain``.
+        tops: The logs of the chains' (2,) top ends.
+        bottoms: The logs of the chains' (2,) bottom ends.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The (2 n_pad,) log lower tails, each the
+        terms from its own up and the top end, and log upper tails, each the
+        terms below its own and the bottom end.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> terms = jnp.log(jnp.array([[0.5, 0.25], [0.25, 0.5]]))
+        >>> tops, bottoms = jnp.log(jnp.array([[0.0, 0.125], [0.25, 0.125]]))
+        >>> [round(float(v), 12) for v in jnp.exp(_chain_tails(terms, tops, bottoms)[0])]
+        [0.75, 0.875, 0.25, 0.625]
+    """
+    above = lax.cumlogsumexp(terms, axis=0, reverse=True)
+    below = jnp.concatenate(
+        [jnp.full((1, 2), -jnp.inf), lax.cumlogsumexp(terms, axis=0)[:-1]]
+    )
+    return (
+        jnp.logaddexp(above, tops).reshape(-1),
+        jnp.logaddexp(below, bottoms).reshape(-1),
+    )
+
+
+@jax.custom_jvp
 def _log_lattice_tails(
     t: jax.Array, num_rows: jax.Array, log_norm: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
@@ -584,6 +710,12 @@ def _log_lattice_tails(
     relative accuracy however small it is, even at ranks a window would read as
     exactly 0 or 1. The terms cost a few nanoseconds each, so the whole lattice
     costs about as much as one incomplete beta per row.
+
+    JAX's derivative of the chain's running log sums is NaN wherever a sum is
+    still -inf, and the chain's ends come from loops, so this function has a
+    derivative rule of its own, ``_log_lattice_tails_jvp``. Callers read it
+    from the module each time they are traced, and ``_log_lattice_tails.fun``
+    is the chain without the rule, so a test can remove the rule.
 
     Args:
         t: The query's logit, finite.
@@ -607,25 +739,64 @@ def _log_lattice_tails(
         >>> [round(float(v), 12) for v in jnp.exp(log_upper[jnp.array([0, 2])])]
         [0.25, 0.75]
     """
-    num_padded_rows = log_norm.shape[0] // 2
+    return _chain_tails(*_lattice_chain(t, num_rows, log_norm))
+
+
+def _log_lattice_tails_jvp(
+    primals: tuple[jax.Array, jax.Array, jax.Array],
+    tangents: tuple[jax.Array | SymbolicZero, ...],
+) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
+    """Differentiate ``_log_lattice_tails`` in the logit, in closed form.
+
+    With u = sigmoid(t) and b = n + 1 - a, dI_u(a, b)/dt is the beta density
+    times du/dt, u^a (1 - u)^b / B(a, b), which is the chain term T_a times
+    a (1 - u). So d log I_u / dt = exp(log T_a + log a + log(1 - u) - log I_u),
+    and d log(1 - I_u) / dt is minus the same over 1 - I_u: smooth functions
+    of t and of the tails themselves, which come from ``_log_lattice_tails``,
+    so JAX differentiates the rule again for a second derivative. The
+    padding past a = n has a tangent of 0. A tangent of the constants, which a
+    model holds fixed, is JAX's forward derivative of the chain with
+    ``_LOWEST_LOG`` in place of log 0. The row count is an integer, so it has no
+    tangent, and JAX doesn't call the rule when neither the logit nor the
+    constants have one.
+
+    Args:
+        primals: The logit, the row count and the constants.
+        tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
+
+    Returns:
+        tuple: The two tails and their tangents.
+    """
+    t, num_rows, log_norm = primals
+    t_dot, _, log_norm_dot = tangents
+    log_lower, log_upper = _log_lattice_tails(t, num_rows, log_norm)
     n = jnp.asarray(num_rows, dtype=jnp.float64)
-    log_u = jax.nn.log_sigmoid(t)
-    log_v = jax.nn.log_sigmoid(-t)
-    a = 1.0 + 0.5 * jnp.arange(2 * num_padded_rows, dtype=jnp.float64)
-    exponent = a * log_u + (n - a) * log_v - log_norm
-    # Column 0 holds the integer chain, column 1 the half-integer chain
-    terms = jnp.where(a <= n, exponent, -jnp.inf).reshape(num_padded_rows, 2)
-    above = lax.cumlogsumexp(terms, axis=0, reverse=True)
-    below = jnp.concatenate(
-        [jnp.full((1, 2), -jnp.inf), lax.cumlogsumexp(terms, axis=0)[:-1]]
+    a = 1.0 + 0.5 * jnp.arange(log_norm.shape[0], dtype=jnp.float64)
+    real = a <= n
+    terms = []
+    if not isinstance(t_dot, SymbolicZero):
+        log_v = jax.nn.log_sigmoid(-t)
+        log_slope = (
+            a * jax.nn.log_sigmoid(t) + (n - a) * log_v - log_norm + jnp.log(a) + log_v
+        )
+        lower_slope = jnp.exp(jnp.where(real, log_slope - log_lower, -jnp.inf))
+        upper_slope = jnp.exp(jnp.where(real, log_slope - log_upper, -jnp.inf))
+        terms.append((lower_slope * t_dot, -upper_slope * t_dot))
+    if not isinstance(log_norm_dot, SymbolicZero):
+
+        def finite_chain_tails(constants: jax.Array) -> tuple[jax.Array, jax.Array]:
+            chain = _lattice_chain(t, num_rows, constants)
+            return _chain_tails(*(jnp.maximum(logs, _LOWEST_LOG) for logs in chain))
+
+        _, moved = jax.jvp(finite_chain_tails, (log_norm,), (log_norm_dot,))
+        terms.append(tuple(jnp.where(real, slope, 0.0) for slope in moved))
+    lower_dot, upper_dot = (
+        sum(parts[1:], parts[0]) for parts in zip(*terms, strict=True)
     )
-    half_top, half_bottom = _half_integer_ends(n, t)
-    tops = jnp.stack([jnp.asarray(-jnp.inf), jnp.log(half_top)])
-    bottoms = jnp.stack([n * log_v, jnp.log(half_bottom)])
-    return (
-        jnp.logaddexp(above, tops).reshape(-1),
-        jnp.logaddexp(below, bottoms).reshape(-1),
-    )
+    return (log_lower, log_upper), (lower_dot, upper_dot)
+
+
+_log_lattice_tails.defjvp(_log_lattice_tails_jvp, symbolic_zeros=True)
 
 
 def _lattice_index(model: "EmpiricalBetaMetalogCopula", ranks: jax.Array) -> jax.Array:
@@ -804,7 +975,12 @@ def _log_mass_from_tails(
     lower_tails = _log_diff_exp(log_below_upper, log_below_lower)
     upper_tails = _log_diff_exp(log_above_lower, log_above_upper)
     small_tails = jnp.exp(log_below_lower) + jnp.exp(log_above_upper)
-    middle = jnp.log1p(-jnp.minimum(small_tails, 1.0))
+    # As in _log_diff_exp, the log of 0 is taken as -inf without its derivative,
+    # and a NaN stays in the log
+    some_left = ~(small_tails >= 1.0)
+    middle = jnp.where(
+        some_left, jnp.log1p(-jnp.where(some_left, small_tails, 0.0)), -jnp.inf
+    )
     log_small_side = jnp.log(_SMALL_SIDE)
     return jnp.where(
         log_below_upper <= log_small_side,
@@ -1898,6 +2074,11 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
     ``condition`` returns an ``EmpiricalBetaConditionalMetalogCopula``, whose
     docstring warns that conditions in the data's tails rest on few rows.
 
+    ``MetalogCopula`` says how the model can be differentiated. To
+    differentiate in ``ranks``, replace ``log_beta_norm`` with them. The joint
+    CDF reads the ranks only as positions on a lattice, so its derivative in a
+    rank is 0, in both modes.
+
     Attributes:
         num_padded_rows: The padded row count n_pad, a power of two at or above
             ``_RankPadding.MIN_ROWS``. Static.
@@ -1910,8 +2091,8 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
             betaln(a, n + 1 - a) at the lattice points a = 1 + j/2, for the CDF
             and sampling chains; entries past a = n are 0. Rebuilt at load,
             never saved.
-        row_stream_id: The int64 stream ID of the sampling row choice,
-            non-negative and equal to no variable ID.
+        row_stream_id: The int64 stream ID of the sampling row choice, from
+            0 to ``_StreamIds.MAX`` and equal to no variable ID.
 
     Example:
         >>> import jax.numpy as jnp
@@ -2026,9 +2207,10 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         Args:
             ranks: The (n, d) average ranks of the data, unpadded.
             marginals: The d fitted metalog marginals, in column order.
-            variable_ids: The d distinct non-negative stream IDs.
-            row_stream_id: The non-negative stream ID of the row choice, equal
-                to no variable ID.
+            variable_ids: The d distinct stream IDs, from 0 to
+                ``_StreamIds.MAX``.
+            row_stream_id: The stream ID of the row choice, from 0 to
+                ``_StreamIds.MAX`` and equal to no variable ID.
 
         Returns:
             EmpiricalBetaMetalogCopula: The model.
@@ -2073,9 +2255,10 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
                 n_pad = ``padded_row_count(num_rows)``.
             num_rows: The true row count n, a plain Python integer.
             marginals: The d fitted metalog marginals, in column order.
-            variable_ids: The d distinct non-negative stream IDs.
-            row_stream_id: The non-negative stream ID of the row choice, equal
-                to no variable ID.
+            variable_ids: The d distinct stream IDs, from 0 to
+                ``_StreamIds.MAX``.
+            row_stream_id: The stream ID of the row choice, from 0 to
+                ``_StreamIds.MAX`` and equal to no variable ID.
 
         Returns:
             EmpiricalBetaMetalogCopula: The model.
@@ -2137,35 +2320,40 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         """Check a saved ``EMPIRICAL_BETA`` parameters block and build the model.
 
         The block must hold exactly ``num_rows``, ``ranks`` and
-        ``row_stream_id``, and ``ranks`` must be ``num_rows`` rows of d
-        numbers. The model is then built through ``from_ranks``, as a fit is,
-        which checks the ranks' values and the row stream ID again and rebuilds
-        the padding, the mask and the per-model constants.
+        ``row_stream_id``: ``num_rows`` a positive integer equal to the number
+        of rank rows, compared before the ranks are read; ``ranks`` that many
+        rows of d finite numbers; ``row_stream_id`` an integer. The model is
+        then built through ``from_ranks``, as a fit is, which checks that each
+        rank is a multiple of 1/2 from 1 to ``num_rows`` and each column sums
+        to n(n + 1)/2, that the row stream ID is from 0 to ``_StreamIds.MAX``,
+        the stream range, and equal to no variable ID, and rebuilds the
+        padding, the mask and the per-model constants.
 
         Args:
             parameters: The file's ``parameters`` object, a dict whose keys are
                 unchecked.
             marginals: The d marginals, rebuilt and re-certified.
             variable_ids: The (d,) int64 IDs, already checked to be distinct
-                and non-negative.
+                and in the stream range.
 
         Returns:
             EmpiricalBetaMetalogCopula: The model.
 
         Raises:
             ValueError: If the block's keys are wrong, ``num_rows`` isn't a
-                positive integer, ``ranks`` has the wrong shape, or a rank or
-                the row stream ID fails ``from_ranks``'s checks.
+                positive integer, ``ranks`` has the wrong shape or a rank isn't
+                a finite number, ``row_stream_id`` isn't an integer, or a rank
+                or the row stream ID fails ``from_ranks``'s checks.
         """  # noqa: DOC502 -- the helpers and from_ranks raise these
         parameters = _check_json_keys("parameters", parameters, _PARAMETER_KEYS)
-        _check_saved_ranks_shape(
+        ranks = _check_saved_ranks_shape(
             parameters["ranks"], parameters["num_rows"], len(marginals)
         )
         return cls.from_ranks(
-            ranks=jnp.asarray(parameters["ranks"], dtype=jnp.float64),
+            ranks=jnp.asarray(ranks, dtype=jnp.float64),
             marginals=marginals,
             variable_ids=variable_ids,
-            row_stream_id=parameters["row_stream_id"],
+            row_stream_id=_saved_whole("row_stream_id", parameters["row_stream_id"]),
         )
 
     def _copula_logpdf_logits(self, t: jax.Array) -> jax.Array:
@@ -2373,6 +2561,35 @@ class EmpiricalBetaMetalogCopula(MetalogCopula):
         )
 
 
+# The fields of a scenario that hold its interval ends' logits, which move with
+# the marginals' coefficients
+_INTERVAL_LOGIT_FIELDS: Final = ("lower_logit", "upper_logit")
+
+
+def _conditional_cdf_kernel(
+    scenario: "EmpiricalBetaConditionalMetalogCopula", t: jax.Array
+) -> jax.Array:
+    """Return each variable's conditional CDF at one tile of logits.
+
+    The kernel of ``EmpiricalBetaConditionalMetalogCopula._conditional_cdf_logits``,
+    which describes it.
+
+    Args:
+        scenario: The empirical beta scenario.
+        t: The (T, d) logits, capped to +-``_LogitScale.BOUND``.
+
+    Returns:
+        jax.Array: The (T, d) conditional CDFs.
+    """
+
+    def column_cdf(column: jax.Array) -> jax.Array:
+        ends = _column_ends(scenario, column)
+        tails = _column_tails(scenario, column, ends, t[:, column])
+        return jnp.where(tails.below <= _SMALL_SIDE, tails.below, 1.0 - tails.above)
+
+    return lax.map(column_cdf, jnp.arange(t.shape[-1])).T
+
+
 # repr=False keeps the base class's repr, which names the modes
 @struct.dataclass(repr=False)
 class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
@@ -2425,6 +2642,12 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
     stream. The samples themselves aren't promised under a reordering: the row
     weights are summed over the variables in column order, so a rounding
     difference can move a row choice.
+
+    ``ConditionalMetalogCopula`` says how a scenario can be differentiated.
+    A derivative of ``cdf`` in the marginals' coefficients runs 2 d forward
+    passes more than the d of one in the values, since the ends of the
+    intervals move with the coefficients. A derivative of
+    ``log_interval_probability`` isn't promised.
 
     Attributes:
         log_weights: The (n_pad,) log row weights given every condition:
@@ -2538,6 +2761,10 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         rounding. The base class masks the points outside the intervals and
         supports.
 
+        The model's kernel runs through ``_differentiable_kernel``, so its
+        derivative in the logits, the ``EQUAL`` values' among them, is a
+        Jacobian of d forward passes, which reverse mode can run.
+
         Args:
             t: The (T, d) finite logits; the ``EQUAL`` columns are ignored.
 
@@ -2548,8 +2775,10 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         equal = self.modes == ConditionMode.EQUAL
         values = jnp.clip(jnp.where(equal, self.lower_logit, 0.0), -bound, bound)
         full = jnp.where(equal, values, t)
-        log_density = self.parent._copula_logpdf_logits(full) - self.log_normalizer
-        return jnp.where(jnp.any(~equal), log_density, 0.0)
+        log_copula = _differentiable_kernel(
+            _copula_log_density_kernel, self.parent, full
+        )
+        return jnp.where(jnp.any(~equal), log_copula - self.log_normalizer, 0.0)
 
     def _conditional_cdf_logits(self, t: jax.Array) -> jax.Array:
         """Return each variable's conditional CDF at one tile of logits.
@@ -2571,6 +2800,11 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         runs the same code. The base class sets the ``EQUAL`` columns and the
         points outside each interval or support.
 
+        The sums run through ``_differentiable_kernel``: the derivatives in the
+        logits and in the interval ends' logits, which move with the marginals'
+        coefficients, are Jacobians of forward passes, d and 2 d of them, which
+        reverse mode can run.
+
         Args:
             t: The (T, d) logits, capped to +-``_LogitScale.BOUND``; the
                 ``EQUAL`` columns are ignored.
@@ -2578,13 +2812,9 @@ class EmpiricalBetaConditionalMetalogCopula(ConditionalMetalogCopula):
         Returns:
             jax.Array: The (T, d) conditional CDFs.
         """
-
-        def column_cdf(column: jax.Array) -> jax.Array:
-            ends = _column_ends(self, column)
-            tails = _column_tails(self, column, ends, t[:, column])
-            return jnp.where(tails.below <= _SMALL_SIDE, tails.below, 1.0 - tails.above)
-
-        return lax.map(column_cdf, jnp.arange(t.shape[-1])).T
+        return _differentiable_kernel(
+            _conditional_cdf_kernel, self, t, fields=_INTERVAL_LOGIT_FIELDS
+        )
 
     def _conditional_ppf_logits(self, p: jax.Array) -> jax.Array:
         """Return each variable's conditional quantile at one tile, as logits.

@@ -58,8 +58,10 @@ Functions:
     _conditional_t: The t law of the free variables given the EQUAL ones (private).
     _conditional_marginal_log_densities: Each variable's conditional copula log density (private).
     _reject_intervals: Reject every INTERVAL mode, at condition and at load (private).
-    _check_saved_correlation: Check a saved correlation's shape (private).
-    _check_saved_scalars: Check a saved df, df_method and projected's types (private).
+    _check_saved_correlation: Read a saved correlation: d x d finite numbers (private).
+    _check_saved_scalars: Read a saved df, df_method and projected by kind (private).
+    _conditional_log_density_kernel: A scenario's conditional copula log density kernel (private).
+    _conditional_cdf_kernel: A scenario's per-variable conditional CDF kernel (private).
 
 See Also:
     metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
@@ -96,8 +98,16 @@ from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import gammaln
 from jax.typing import ArrayLike
 
+from metalog_jax.base._saved_files import (
+    _check_json_keys,
+    _saved_bool,
+    _saved_real,
+    _saved_reals,
+    _saved_whole,
+)
 from metalog_jax.base.core import MetalogBase, _LogitScale
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
+from metalog_jax.copula._conditions import _assert_columns
 from metalog_jax.copula._special import (
     mvt_cdf,
     mvt_cdf_mapped,
@@ -109,10 +119,8 @@ from metalog_jax.copula._special import (
 from metalog_jax.copula.base import (
     ConditionalMetalogCopula,
     MetalogCopula,
-    _assert_columns,
-    _check_json_keys,
-    _is_json_int,
-    _is_json_number,
+    _differentiable_kernel,
+    _forward_only,
     _stream_uniforms,
     _uniform_logits,
     _validate_stream_ids,
@@ -870,69 +878,80 @@ def _reject_intervals(modes: jax.Array) -> None:
     _assert_columns(modes != ConditionMode.INTERVAL.value, _INTERVAL_UNSUPPORTED)
 
 
-def _check_saved_correlation(correlation: object, dim: int) -> None:
-    """Check that a saved correlation is ``dim`` lists of ``dim`` numbers.
+def _check_saved_correlation(correlation: object, dim: int) -> list[list[float]]:
+    """Check that a saved correlation is ``dim`` lists of ``dim`` finite numbers.
 
     ``loads`` runs this before ``jnp.asarray``, so a ragged, short or long
     matrix raises a clear ``ValueError`` and never becomes an array of the
-    wrong shape. The values are checked later by ``_is_valid_correlation``.
+    wrong shape, and each entry is a real-number field. That the matrix is
+    symmetric, with a unit diagonal and positive definite, is checked later by
+    ``_is_valid_correlation``.
 
     Args:
         correlation: The parsed ``correlation`` value of a saved file.
         dim: The number of variables d, from the file's marginals.
 
+    Returns:
+        list[list[float]]: The correlation, as floats.
+
     Raises:
         ValueError: If ``correlation`` isn't a list of ``dim`` lists of ``dim``
-            numbers each.
+            entries each, or an entry isn't a finite number.
 
     Example:
-        >>> _check_saved_correlation([[1.0, 0.5], [0.5, 1.0]], 2)  # No error
+        >>> _check_saved_correlation([[1, 0.5], [0.5, 1.0]], 2)
+        [[1.0, 0.5], [0.5, 1.0]]
         >>> _check_saved_correlation([[1.0, 0.5], [0.5]], 2)
         Traceback (most recent call last):
             ...
         ValueError: correlation must be d = 2 lists of d = 2 numbers each
     """
-    rows_ok = isinstance(correlation, list) and len(correlation) == dim
-    if not rows_ok or not all(
-        isinstance(row, list)
-        and len(row) == dim
-        and all(_is_json_number(value) for value in row)
-        for row in correlation
+    if not (
+        isinstance(correlation, list)
+        and len(correlation) == dim
+        and all(isinstance(row, list) and len(row) == dim for row in correlation)
     ):
         raise ValueError(
             f"correlation must be d = {dim} lists of d = {dim} numbers each"
         )
+    return [_saved_reals("correlation", row) for row in correlation]
 
 
-def _check_saved_scalars(df: object, df_method: object, projected: object) -> None:
-    """Check the types of a saved ``df``, ``df_method`` and ``projected``.
+def _check_saved_scalars(
+    df: object, df_method: object, projected: object
+) -> tuple[float, DegreesOfFreedomMethod, bool]:
+    """Read a saved ``df``, ``df_method`` and ``projected`` by their kinds.
 
-    Only the JSON types are checked here: ``df`` a number, ``df_method`` an
-    integer (``true`` and ``false`` are neither) and ``projected`` a bool. The
-    values are checked later: ``df_method`` by ``DegreesOfFreedomMethod``, and
-    ``df`` through ``assert_condition`` by the loader and ``from_correlation``.
+    ``df`` is a real-number field, so a finite number; that it is above 0 is
+    checked by ``from_correlation``. ``df_method`` is a JSON integer and a
+    ``DegreesOfFreedomMethod`` value, and ``projected`` is true or false,
+    never 0 or 1.
 
     Args:
         df: The parsed ``df`` value of a saved file.
         df_method: The parsed ``df_method`` value.
         projected: The parsed ``projected`` value.
 
+    Returns:
+        tuple[float, DegreesOfFreedomMethod, bool]: The three values.
+
     Raises:
-        ValueError: If a value doesn't have its JSON type.
+        ValueError: If a value isn't of its kind, or ``df_method`` isn't a
+            ``DegreesOfFreedomMethod`` value.
 
     Example:
-        >>> _check_saved_scalars(4.0, 0, False)  # No error
+        >>> _check_saved_scalars(4, 0, False)
+        (4.0, <DegreesOfFreedomMethod.FIXED: 0>, False)
         >>> _check_saved_scalars(4.0, 0, 0)
         Traceback (most recent call last):
             ...
         ValueError: projected must be true or false, got 0
-    """
-    if not _is_json_number(df):
-        raise ValueError(f"df must be a number, got {df!r}")
-    if not _is_json_int(df_method):
-        raise ValueError(f"df_method must be an integer, got {df_method!r}")
-    if not isinstance(projected, bool):
-        raise ValueError(f"projected must be true or false, got {projected!r}")
+    """  # noqa: DOC502 -- the helpers and from_value raise it
+    return (
+        _saved_real("df", df),
+        DegreesOfFreedomMethod.from_value(_saved_whole("df_method", df_method)),
+        _saved_bool("projected", projected),
+    )
 
 
 def _limits_from_logits(df: jax.Array, t: jax.Array) -> jax.Array:
@@ -994,7 +1013,10 @@ def _cdf_with_error(
     (``to_logits``), then to its t quantiles, and the tile is integrated. So no
     temporary grows with the number of points, the chi quantiles of the lattice
     are shared by every point of the call, and a point goes through the same
-    compiled steps, on a tile of the same shape, alone as in a batch.
+    compiled steps, on a tile of the same shape, alone as in a batch. The
+    integration runs through ``_forward_only``: its derivatives exist in
+    forward mode only, and reverse mode raises JAX's ``ValueError`` for a
+    loop, since a reverse pass would keep every stage of it.
 
     Args:
         model: The Student-t model.
@@ -1008,11 +1030,16 @@ def _cdf_with_error(
         (...) error estimates, at least 0; both NaN where a point has a NaN.
     """
 
-    def to_limits(block: jax.Array) -> jax.Array:
-        return _limits_from_logits(model.df, to_logits(model, block))
+    def integrated(
+        model: "StudentTMetalogCopula", flat: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        def to_limits(block: jax.Array) -> jax.Array:
+            return _limits_from_logits(model.df, to_logits(model, block))
+
+        return mvt_cdf_mapped(model.df, model.correlation, flat, to_limits)
 
     flat = points.reshape(-1, points.shape[-1])
-    p, error = mvt_cdf_mapped(model.df, model.correlation, flat, to_limits)
+    p, error = _forward_only(integrated, model, flat)
     shape = points.shape[:-1]
     return p.reshape(shape), error.reshape(shape)
 
@@ -1061,6 +1088,11 @@ class StudentTMetalogCopula(MetalogCopula):
     They are within an absolute 1e-4 for 2 <= d <= 20 and best-effort above
     d = 20; ``cdf_with_error`` and ``copula_cdf_with_error`` return each
     probability with its integration error estimate.
+
+    ``MetalogCopula`` says how the model can be differentiated, and ``cdf``
+    what differs for the joint CDF. To differentiate in ``correlation``,
+    replace ``cholesky`` with it: the densities read the factor and the CDF
+    reads the matrix.
 
     Attributes:
         correlation: The (d, d) float64 correlation matrix P: symmetric, unit
@@ -1191,7 +1223,8 @@ class StudentTMetalogCopula(MetalogCopula):
             df_method: How nu was chosen.
             projected: True if P was repaired by Higham's projection.
             marginals: The d fitted metalog marginals, in column order.
-            variable_ids: The d distinct non-negative stream IDs.
+            variable_ids: The d distinct stream IDs, from 0 to
+                ``_StreamIds.MAX``.
 
         Returns:
             StudentTMetalogCopula: The model.
@@ -1299,7 +1332,7 @@ class StudentTMetalogCopula(MetalogCopula):
                 unchecked.
             marginals: The d marginals, rebuilt and re-certified.
             variable_ids: The (d,) int64 IDs, already checked to be distinct
-                and non-negative.
+                and in the stream range.
 
         Returns:
             StudentTMetalogCopula: The model.
@@ -1339,27 +1372,24 @@ class StudentTMetalogCopula(MetalogCopula):
             True
         """  # noqa: DOC502 -- the helpers and assert_condition raise these
         parameters = _check_json_keys("parameters", parameters, _PARAMETER_KEYS)
-        _check_saved_correlation(parameters["correlation"], len(marginals))
-        df = parameters["df"]
-        _check_saved_scalars(df, parameters["df_method"], parameters["projected"])
-        correlation = jnp.asarray(parameters["correlation"], dtype=jnp.float64)
+        correlation = jnp.asarray(
+            _check_saved_correlation(parameters["correlation"], len(marginals)),
+            dtype=jnp.float64,
+        )
+        df, df_method, projected = _check_saved_scalars(
+            parameters["df"], parameters["df_method"], parameters["projected"]
+        )
         assert_condition(
             _is_valid_correlation(correlation),
             _INVALID_CORRELATION,
             _Floors.EIGENVALUE.value,
             error=ValueError,
         )
-        assert_condition(
-            jnp.isfinite(jnp.asarray(df, dtype=jnp.float64)),
-            "df must be finite, got {}",
-            df,
-            error=ValueError,
-        )
         return cls.from_correlation(
             correlation=correlation,
             df=df,
-            df_method=DegreesOfFreedomMethod.from_value(parameters["df_method"]),
-            projected=parameters["projected"],
+            df_method=df_method,
+            projected=projected,
             marginals=marginals,
             variable_ids=variable_ids,
         )
@@ -1475,6 +1505,22 @@ class StudentTMetalogCopula(MetalogCopula):
         variates = _sequential_t_variates(uniforms, self.df)
         return t_cdf_logit(self.df, variates @ self.cholesky.T)
 
+    def _check_condition_modes(self, modes: jax.Array) -> None:
+        """Reject any ``INTERVAL`` mode, as ``_condition_single`` does.
+
+        ``ConditionalMetalogCopula.loads`` calls it before the marginals are
+        certified, so a saved scenario with an interval is the invalid-file
+        error whatever its marginals hold.
+
+        Args:
+            modes: The (d,) integer ``ConditionMode`` values.
+
+        Raises:
+            ValueError: On a direct call, if any mode is ``INTERVAL``.
+            checkify.JaxRuntimeError: Under ``jax.vmap``, for the same modes.
+        """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
+        _reject_intervals(modes)
+
     def _condition_single(
         self, modes: jax.Array, lower: jax.Array, upper: jax.Array
     ) -> "StudentTConditionalMetalogCopula":
@@ -1532,6 +1578,22 @@ class StudentTMetalogCopula(MetalogCopula):
         ``cdf_with_error`` returns, bit for bit. A new shape of x compiles
         anew.
 
+        Its derivatives, and those of the probability ``cdf_with_error``
+        returns, are the ones ``MetalogCopula`` describes, except that:
+
+        - They have forward mode only: ``jax.jacfwd`` for the first
+          derivatives, and ``jax.jacfwd`` of ``jax.jacfwd`` for the second.
+          ``jax.grad``, ``jax.jacrev`` and ``jax.hessian`` raise JAX's
+          ``ValueError`` for reverse-mode differentiation through a loop as
+          the derivative is built.
+        - They are derivatives of a numerical integral. Where the CDF is within
+          its 1e-4 and each value's marginal CDF is from 0.001 to 0.999, a
+          first derivative is within a relative 1e-3 plus an absolute 1e-4 of
+          the exact one, and a second derivative within a relative 1e-2 plus an
+          absolute 1e-4.
+        - ``jax.jacfwd`` differentiates the integration once per value or
+          coefficient, not once per variable.
+
         Args:
             x: The (..., d) values, each column on its variable's scale.
 
@@ -1565,6 +1627,10 @@ class StudentTMetalogCopula(MetalogCopula):
             ... )
             >>> print(round(float(model.cdf(jnp.zeros(2))), 3))
             0.25
+            >>> # The first marginal's density, 1/4, times P(X_2 <= 0 | X_1 = 0)
+            >>> import jax
+            >>> print(jnp.round(jax.jacfwd(model.cdf)(jnp.zeros(2)), 3))
+            [0.125 0.125]
 
         References:
             Genz, A., & Bretz, F. (2009). Computation of Multivariate Normal
@@ -1629,8 +1695,8 @@ class StudentTMetalogCopula(MetalogCopula):
         are shared by all the points of a call, so one call with every point is
         faster than a call per point. A new shape of x compiles the whole tiled
         integration anew, once per shape, whatever the number of tiles; new
-        values, a new correlation or a new nu compile nothing. Reverse-mode
-        gradients aren't supported.
+        values, a new correlation or a new nu compile nothing. ``cdf`` says how
+        ``p`` can be differentiated: in forward mode only.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
@@ -1853,21 +1919,17 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
         ``_Blocks.QUERY`` tile at a time, so working memory is O(T d + d^2),
         whatever the number of points.
 
+        It runs through ``_differentiable_kernel``, as the empirical beta
+        scenario's does: a derivative in the logits comes from d forward
+        passes, and one in the copula's parameters is forward-only.
+
         Args:
             t: The (T, d) finite logits; the ``EQUAL`` columns are ignored.
 
         Returns:
             jax.Array: The (T,) conditional copula log densities.
         """
-        free = self._free()
-        parent_df = self.parent.df
-        quantiles = t_ppf_logit(parent_df, t)
-        centered = jnp.where(free, quantiles - self.location, 0.0)
-        joint = _multivariate_t_log_density(
-            centered, self.scale_cholesky, self.df, jnp.sum(free)
-        )
-        margins = jax.scipy.stats.t.logpdf(quantiles, parent_df)
-        return joint - jnp.sum(jnp.where(free, margins, 0.0), axis=-1)
+        return _differentiable_kernel(_conditional_log_density_kernel, self, t)
 
     def _conditional_cdf_logits(self, t: jax.Array) -> jax.Array:
         """Return each variable's conditional CDF at one tile of logits.
@@ -1876,6 +1938,8 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
         freedom, location ``location[j]`` and scale ``_scales()[j]``, so its
         CDF at sigmoid(t) is t_(nu+k)((q - location) / scale) with
         q = t_nu^-1(sigmoid(t)). The base class sets the ``EQUAL`` columns.
+        It runs through ``_differentiable_kernel``, as
+        ``_conditional_logpdf_logits`` does.
 
         Args:
             t: The (T, d) logits, capped to +-``_LogitScale.BOUND``; the
@@ -1884,8 +1948,7 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
         Returns:
             jax.Array: The (T, d) conditional CDFs.
         """
-        quantiles = t_ppf_logit(self.parent.df, t)
-        return t_cdf(self.df, (quantiles - self.location) / self._scales())
+        return _differentiable_kernel(_conditional_cdf_kernel, self, t)
 
     def _conditional_ppf_logits(self, p: jax.Array) -> jax.Array:
         """Return each variable's conditional quantile at one tile, as logits.
@@ -2018,3 +2081,43 @@ class StudentTConditionalMetalogCopula(ConditionalMetalogCopula):
         variates = _sequential_t_variates(uniforms, self.df, active=self._free())
         values = self.location + variates @ self.scale_cholesky.T
         return t_cdf_logit(self.parent.df, values)
+
+
+def _conditional_log_density_kernel(
+    scenario: "StudentTConditionalMetalogCopula", t: jax.Array
+) -> jax.Array:
+    """The kernel of ``_conditional_logpdf_logits``, which documents it.
+
+    Args:
+        scenario: The Student-t scenario.
+        t: The (T, d) finite logits; the ``EQUAL`` columns are ignored.
+
+    Returns:
+        jax.Array: The (T,) conditional copula log densities.
+    """
+    free = scenario._free()
+    parent_df = scenario.parent.df
+    quantiles = t_ppf_logit(parent_df, t)
+    centered = jnp.where(free, quantiles - scenario.location, 0.0)
+    joint = _multivariate_t_log_density(
+        centered, scenario.scale_cholesky, scenario.df, jnp.sum(free)
+    )
+    margins = jax.scipy.stats.t.logpdf(quantiles, parent_df)
+    return joint - jnp.sum(jnp.where(free, margins, 0.0), axis=-1)
+
+
+def _conditional_cdf_kernel(
+    scenario: "StudentTConditionalMetalogCopula", t: jax.Array
+) -> jax.Array:
+    """The kernel of ``_conditional_cdf_logits``, which documents it.
+
+    Args:
+        scenario: The Student-t scenario.
+        t: The (T, d) logits, capped to +-``_LogitScale.BOUND``; the
+            ``EQUAL`` columns are ignored.
+
+    Returns:
+        jax.Array: The (T, d) conditional CDFs.
+    """
+    quantiles = t_ppf_logit(scenario.parent.df, t)
+    return t_cdf(scenario.df, (quantiles - scenario.location) / scenario._scales())

@@ -9,6 +9,7 @@ The MetalogBase class includes:
     - Quantile function (PPF) computation
     - Probability density function (PDF) computation
     - Cumulative distribution function (CDF) computation
+    - Derivatives of the CDF, the survival function and the density at a value
     - Statistical moments (mean, median, variance, std, mode)
     - Random variable sampling (rvs)
     - Serialization/deserialization (save, load, dumps, loads)
@@ -16,6 +17,7 @@ The MetalogBase class includes:
     - Display of the fitted equation (str, repr, _repr_latex_, print)
 
 See Also:
+    metalog_jax.base._saved_files: What a save writes and a load checks.
     metalog_jax.base.data: Input data container classes.
     metalog_jax.base.display: Text and LaTeX formatting of the fitted equation.
     metalog_jax.base.enums: Enumeration types for boundedness and fit methods.
@@ -24,10 +26,11 @@ See Also:
 """
 
 import json
+from collections.abc import Callable
 from enum import Enum, unique
 from functools import partial
 from pathlib import Path
-from typing import ClassVar, TextIO, TypeVar
+from typing import ClassVar, NamedTuple, TextIO, TypeVar
 
 import chex
 import jax
@@ -35,9 +38,18 @@ import jax.numpy as jnp
 import numpy as np
 import plotly.graph_objects as go
 from flax import struct
+from jax.custom_batching import custom_vmap
 from jax.experimental import checkify
 from jax.scipy.special import logit
 
+from metalog_jax.base._saved_files import (
+    _load_text,
+    _parse_saved_json,
+    _save_text,
+    _saved_document,
+    _saved_parameters,
+    _saved_reals,
+)
 from metalog_jax.base.data import MetalogInputData
 from metalog_jax.base.display import (
     DEFAULT_PRECISION,
@@ -56,6 +68,7 @@ from metalog_jax.base.parameters import (
     SPTMetalogParameters,
 )
 from metalog_jax.feasibility.analysis import (
+    check_feasibility,
     highest_mode,
     mean_and_variance,
     summary_stats,
@@ -84,6 +97,33 @@ T_MetalogBase = TypeVar("T_MetalogBase", bound="MetalogBase")
 
 # The smallest positive normal float64, the lower end of the uniform draws
 _TINY = float(np.finfo(np.float64).tiny)
+
+# What the infeasibility error says: the error a fit, a load, a joint-model fit
+# and assert_certified raise for a metalog the feasibility certificate rejects
+CERTIFICATE_FAILED_MESSAGE = (
+    "The metalog failed the feasibility certificate: its quantile function "
+    "decreases somewhere in (0, 1), so it isn't a valid distribution. Fit the data "
+    "with MetalogFitMethod.Feasible, which returns the best fit that is valid, or "
+    "use fewer terms."
+)
+
+
+def _assert_certificate_passed(feasible: chex.Array) -> None:
+    """Raise the infeasibility error unless the feasibility certificate passed.
+
+    The check goes through ``checkify``, as ``MetalogBase.assert_fit_valid``
+    does, so it raises on a direct call and under ``jax.vmap``, and under
+    ``jax.jit`` it surfaces through the caller's ``checkify.checkify``.
+
+    Args:
+        feasible: The certificate's verdict, ``check_feasibility(...).feasible``:
+            a scalar boolean.
+
+    Raises:
+        checkify.JaxRuntimeError: If ``feasible`` is false, with
+            CERTIFICATE_FAILED_MESSAGE.
+    """  # noqa: DOC502 -- checkify.check raises it
+    checkify.check(feasible, CERTIFICATE_FAILED_MESSAGE)
 
 
 # The rvs uniform draws are module level: defined inside rvs, each would be a new
@@ -214,6 +254,374 @@ def _unbounded_ppf_at_logit(
     """
     x = 0.5 * jnp.tanh(0.5 * t)  # y - 0.5
     return _horner(mu, x) + _horner(s, x) * t
+
+
+@partial(jax.custom_jvp, nondiff_argnums=(0,))
+@partial(jax.jit, static_argnums=0)
+def _cdf_logit_from_leaves(
+    structure: jax.tree_util.PyTreeDef, q: chex.Numeric, *leaves: chex.Numeric
+) -> chex.Numeric:
+    """Return logit(cdf(q)) of the metalog that structure and leaves describe.
+
+    A feasible metalog's M is non-decreasing in t = logit(y), so bisection over
+    t in [-_LogitScale.BOUND, _LogitScale.BOUND] converges to the t with M(t)
+    equal to q on the unbounded scale. Working with t keeps both tails exact.
+
+    The bisection is a loop of comparisons, which JAX differentiates to zero,
+    so this function has a derivative rule of its own,
+    ``_cdf_logit_from_leaves_jvp``.
+
+    ``jax.jit`` is inside the rule for ``checkify``, not for speed. JAX traces the
+    bisection with constant arrays (the indices of the coefficients), and hands
+    them to the rule's call beside its inputs. The derivative of a function
+    that ``checkify`` has transformed takes those constants for the error's
+    values, and the next check after the call then raises a TypeError (JAX
+    0.12.2, ``checkify.lift_jvp``). Compiled, the bisection keeps its constants to
+    itself.
+
+    Args:
+        structure: The metalog's tree structure, from ``jax.tree.flatten``.
+        q: Quantile values, in the coefficients' float dtype.
+        *leaves: The metalog's leaves, from ``jax.tree.flatten``: its
+            coefficients and its parameters' traced fields.
+
+    Returns:
+        chex.Numeric: logit(P(X <= q)): -inf at or below the support, +inf at
+        or above it, and NaN where q is NaN.
+    """
+    model = jax.tree.unflatten(structure, leaves)
+    _, mu, s = model._logit_parts()
+    z = model.quantile_transform(
+        q, model.boundedness, model.lower_bound, model.upper_bound
+    )
+
+    def halve(_, bracket):
+        lo, hi = bracket
+        mid = 0.5 * (lo + hi)
+        below = _unbounded_ppf_at_logit(mu, s, mid) < z
+        return jnp.where(below, mid, lo), jnp.where(below, hi, mid)
+
+    bound = _LogitScale.BOUND.value
+    start = (jnp.full_like(z, -bound), jnp.full_like(z, bound))
+    lo, hi = jax.lax.fori_loop(0, _LogitScale.BISECTION_STEPS.value, halve, start)
+    t = jnp.where(jnp.isnan(z), jnp.nan, 0.5 * (lo + hi))
+    t = jnp.where(z == -jnp.inf, -jnp.inf, jnp.where(z == jnp.inf, jnp.inf, t))
+    # Outside the support the transform gives NaN; the CDF is 0 or 1 there
+    if model.boundedness in (
+        MetalogBoundedness.STRICTLY_LOWER_BOUND,
+        MetalogBoundedness.BOUNDED,
+    ):
+        t = jnp.where(q <= model.lower_bound, -jnp.inf, t)
+    if model.boundedness in (
+        MetalogBoundedness.STRICTLY_UPPER_BOUND,
+        MetalogBoundedness.BOUNDED,
+    ):
+        t = jnp.where(q >= model.upper_bound, jnp.inf, t)
+    return t
+
+
+@_cdf_logit_from_leaves.defjvp
+def _cdf_logit_from_leaves_jvp(
+    structure: jax.tree_util.PyTreeDef,
+    primals: tuple[chex.Numeric, ...],
+    tangents: tuple[chex.Numeric, ...],
+) -> tuple[chex.Numeric, chex.Numeric]:
+    """Differentiate ``_cdf_logit_from_leaves`` by the implicit function theorem.
+
+    The result t solves M(t; leaves) = z(q; leaves), where M is the unbounded
+    quantile function at a logit (``_unbounded_ppf_at_logit``) and z is the
+    value on the unbounded scale (``quantile_transform``). Differentiating
+    that equation gives
+
+        t' = (z' - dM/dleaves . leaves') / (dM/dt),
+
+    which needs only derivatives of M and z, smooth functions, and none of the
+    bisection. dM/dt is positive for a feasible metalog. The rule takes t from
+    ``_cdf_logit_from_leaves`` itself, so JAX differentiates the rule again for
+    a second derivative.
+
+    z' is taken from q and the bounds, not from the quantile at t. Next to the
+    upper bound of a BOUNDED metalog the quantile's derivative in M is
+    (U - L) y (1 - y) at y = sigmoid(M), and 1 - y, rounded from y, loses the
+    digits of the distance to the bound, while z' reads that distance as U - q,
+    which is exact.
+
+    At or below the support, at or above it and at an infinite value, t is
+    -inf or +inf and constant, and its tangent is 0, for every boundedness
+    type. There dM/dt is 0 or infinite, and so can be the derivative of z.
+    Reverse mode sends a cotangent of 0 to the branch not taken and multiplies
+    it by that derivative, and 0 times infinity is NaN, so the derivatives are
+    taken at the median, t = 0, and at the value there, where they are finite.
+    Where q is NaN, t is NaN and so is every derivative of z, which makes the
+    tangent NaN in both modes.
+
+    Args:
+        structure: The metalog's tree structure.
+        primals: The value q, then the metalog's leaves.
+        tangents: Their tangents, in the same order.
+
+    Returns:
+        tuple[chex.Numeric, chex.Numeric]: t and its tangent, with the shape of
+        q.
+    """
+    q, *leaves = primals
+    q_dot, *leaf_dots = tangents
+    t = _cdf_logit_from_leaves(structure, q, *leaves)
+    constant = jnp.isinf(t)
+    at_finite = jnp.where(constant, 0.0, t)
+    model = jax.tree.unflatten(structure, leaves)
+    inside = jnp.where(constant, model._ppf_logit(at_finite), q)
+
+    def unbounded(at, *own):
+        _, mu, s = jax.tree.unflatten(structure, own)._logit_parts()
+        return _unbounded_ppf_at_logit(mu, s, at)
+
+    def transformed(value, *own):
+        own_model = jax.tree.unflatten(structure, own)
+        return own_model.quantile_transform(
+            value, own_model.boundedness, own_model.lower_bound, own_model.upper_bound
+        )
+
+    _, slope = jax.jvp(
+        lambda at: unbounded(at, *leaves), (at_finite,), (jnp.ones_like(t),)
+    )
+    _, moved = jax.jvp(lambda *own: unbounded(at_finite, *own), leaves, leaf_dots)
+    _, z_dot = jax.jvp(transformed, (inside, *leaves), (q_dot, *leaf_dots))
+    # Multiplying by 1 / slope, not dividing by slope, brings a point's
+    # derivative alone closer to its derivative in a batch. Under jax.jit a
+    # batch of cotangents divided by slope is compiled as this multiplication,
+    # and one cotangent alone as a division, and the two round differently.
+    # The last digit can still differ on some machines.
+    return t, jnp.where(constant, 0.0, (z_dot - moved) * (1.0 / slope))
+
+
+@jax.custom_jvp
+def _with_derivative_of(values: chex.Numeric, filled: chex.Numeric) -> chex.Numeric:
+    """Return values, with the derivative of filled.
+
+    values equals filled wherever filled isn't NaN, and the derivative is
+    filled's alone, everywhere: computed exactly as filled's own, with no select
+    of tangents around it.
+
+    Args:
+        values: A density query's values.
+        filled: The values from the density's formula, NaN where it fails.
+
+    Returns:
+        chex.Numeric: values.
+    """
+    return values
+
+
+@_with_derivative_of.defjvp
+def _with_derivative_of_jvp(
+    primals: tuple[chex.Numeric, chex.Numeric],
+    tangents: tuple[chex.Numeric, chex.Numeric],
+) -> tuple[chex.Numeric, chex.Numeric]:
+    """Pass filled's tangent through unchanged, and drop the values'.
+
+    A select between the two tangents, or the tangents of the
+    ``jax.lax.cond`` that computes the values, would change how XLA compiles
+    filled's derivative under ``jax.jit``, in its last bits.
+
+    Args:
+        primals: The values and filled.
+        tangents: Their tangents.
+
+    Returns:
+        tuple[chex.Numeric, chex.Numeric]: The values and filled's tangent.
+    """
+    values, filled = primals
+    return _with_derivative_of(values, filled), tangents[1]
+
+
+@unique
+class _DensityFlag(Enum):
+    """Bits of the one reduction that checks the density formula's values.
+
+    ``@unique`` stops two members with equal values from becoming aliases.
+
+    Attributes:
+        INVALID: Some density is negative or -0, the sign of an infeasible fit.
+        NAN: Some density is NaN, so the query computes it from its log.
+    """
+
+    INVALID = 1
+    NAN = 2
+
+
+def _or_over(bits: chex.Array, axes: tuple[int, ...]) -> chex.Array:
+    """Return the bitwise or of bits over the axes.
+
+    Args:
+        bits: ``_DensityFlag`` bits, uint8.
+        axes: The axes to reduce.
+
+    Returns:
+        chex.Array: The flags found, uint8, with the other axes of bits.
+    """
+    return jax.lax.reduce(bits, np.uint8(0), jax.lax.bitwise_or, axes)
+
+
+@custom_vmap
+def _found_flags(bits: chex.Array) -> tuple[chex.Array, chex.Array]:
+    """Return the bitwise or of the ``_DensityFlag`` bits, twice.
+
+    The second copy is the flags found anywhere in a ``jax.vmap`` batch
+    (``_found_flags_batched``), so a ``jax.lax.cond`` on it stays a cond under
+    ``jax.vmap``, and doesn't become a select that computes both branches.
+
+    Args:
+        bits: ``_DensityFlag`` bits, uint8, of any shape.
+
+    Returns:
+        tuple[chex.Array, chex.Array]: The flags found, a uint8 scalar, and the
+        flags found anywhere, the same scalar outside ``jax.vmap``.
+    """
+    found = _or_over(bits, tuple(range(jnp.ndim(bits))))
+    return found, found
+
+
+@_found_flags.def_vmap
+def _found_flags_batched(
+    axis_size: int,
+    in_batched: list[bool],
+    bits: chex.Array,
+) -> tuple[tuple[chex.Array, chex.Array], tuple[bool, bool]]:
+    """Batch ``_found_flags``: the flags of each member, and of the whole batch.
+
+    The flags found anywhere come from ``_found_flags`` of the members' flags,
+    so under nested ``jax.vmap`` they cover every batch, and stay unbatched.
+
+    Args:
+        axis_size: The size of the batch.
+        in_batched: Whether bits is batched. It always is: JAX calls the rule
+            with an unbatched argument only next to a batched one, or for a
+            derivative, which integers don't have.
+        bits: ``_DensityFlag`` bits, uint8, batched on the leading axis.
+
+    Returns:
+        tuple: The flags of each member and the flags found anywhere, and
+        whether each is batched.
+    """
+    found = _or_over(bits, tuple(range(1, jnp.ndim(bits))))
+    _, anywhere = _found_flags(found)
+    return (found, anywhere), (True, False)
+
+
+def _flag_bits(m: chex.Numeric) -> chex.Array:
+    """Return the ``_DensityFlag`` bits of each density.
+
+    Args:
+        m: Densities from the density's formula, of any shape.
+
+    Returns:
+        chex.Array: uint8 bits, with the shape of m.
+    """
+    nan = jnp.isnan(m)
+    invalid = ~((m >= 0) & ~jnp.signbit(m)) & ~nan
+    bits = invalid.astype(jnp.uint8) * jnp.uint8(_DensityFlag.INVALID.value)
+    return bits | nan.astype(jnp.uint8) * jnp.uint8(_DensityFlag.NAN.value)
+
+
+def _flags_found(
+    found: chex.Array, anywhere: chex.Array
+) -> tuple[chex.Array, chex.Array]:
+    """Return whether the flags found say negative, and say NaN anywhere.
+
+    Args:
+        found: The flags found in m.
+        anywhere: The flags found anywhere m's NaNs are looked for.
+
+    Returns:
+        tuple[chex.Array, chex.Array]: Two booleans.
+    """
+    return (
+        (found & _DensityFlag.INVALID.value) != 0,
+        (anywhere & _DensityFlag.NAN.value) != 0,
+    )
+
+
+def _density_flags(m: chex.Numeric) -> tuple[chex.Numeric, chex.Numeric]:
+    """Return whether any m is negative or -0, and whether any m is NaN.
+
+    One reduction finds both: XLA on CPU makes a pass over m for each
+    reduction, and a second pass would cost ``pdf`` several percent. Under
+    ``jax.vmap`` whether any m is NaN covers the whole batch
+    (``_found_flags``), while whether any m is negative stays per member.
+
+    Args:
+        m: Densities from the density's formula, of any shape.
+
+    Returns:
+        tuple[chex.Numeric, chex.Numeric]: Two boolean scalars: whether any m is
+        negative or -0, and whether any m is NaN, in the batch under
+        ``jax.vmap``.
+    """
+    return _flags_found(*_found_flags(_flag_bits(m)))
+
+
+def _identity(values: chex.Numeric) -> chex.Numeric:
+    """Return values unchanged.
+
+    Args:
+        values: Any values.
+
+    Returns:
+        chex.Numeric: values.
+    """
+    return values
+
+
+def _logit_where_nan(x: chex.Numeric, m: chex.Numeric) -> chex.Numeric:
+    """Return logit(x) where m is NaN, and 0, the median's logit, elsewhere.
+
+    Args:
+        x: Probability values in (0, 1), in the dtype of m.
+        m: The densities ``_unchecked_pdf`` gives at x.
+
+    Returns:
+        chex.Numeric: Logits, with the shape of x.
+    """
+    return jnp.where(jnp.isnan(m), jnp.log(x) - jnp.log1p(-x), 0.0)
+
+
+def _given_logits(t: chex.Numeric, m: chex.Numeric) -> chex.Numeric:
+    """Return the logits t, computed already: ``_logit_where_nan``'s stand-in.
+
+    Args:
+        t: Logits.
+        m: The densities from the formula, unused.
+
+    Returns:
+        chex.Numeric: t.
+    """
+    return t
+
+
+class _LogPath(NamedTuple):
+    """How a density query computes its values where the density's formula is NaN.
+
+    Attributes:
+        logits: From the query's probabilities, or logits, and the formula's
+            densities m, the logits at which ``_logpdf_logit`` gives the log
+            density where m is NaN.
+        from_log: The query's values from log densities: exp, or the identity.
+        fill: The query's values from m: the identity, or log.
+    """
+
+    logits: Callable[[chex.Numeric, chex.Numeric], chex.Numeric]
+    from_log: Callable[[chex.Numeric], chex.Numeric]
+    fill: Callable[[chex.Numeric], chex.Numeric]
+
+
+_PDF_PATH = _LogPath(logits=_logit_where_nan, from_log=jnp.exp, fill=_identity)
+_LOGPDF_PATH = _LogPath(logits=_logit_where_nan, from_log=_identity, fill=jnp.log)
+# d computes the logits outside the jax.lax.cond, at every point: there they
+# leave XLA's compiled arithmetic of d's jitted forward derivatives as it was,
+# bit for bit, where computing them inside the cond changed those derivatives in
+# their last bits. Two logarithms a point cost d little beside cdf's bisection.
+_D_PATH = _LogPath(logits=_given_logits, from_log=jnp.exp, fill=_identity)
 
 
 @struct.dataclass
@@ -475,9 +883,8 @@ class MetalogBase:
         Performs two validation checks:
 
         1. Verifies that coefficients exist (distribution has been fit).
-        2. Computes the PDF at standard quantile points to verify feasibility,
-           which internally calls ``assert_fit_valid`` to ensure all PDF values
-           are strictly positive.
+        2. Computes the PDF at standard quantile points and checks it with
+           ``assert_fit_valid`` to ensure all PDF values are strictly positive.
 
         This method is vmap-compatible through the use of ``jax.experimental.checkify``
         in the underlying PDF validation.
@@ -488,7 +895,51 @@ class MetalogBase:
                 PDF values, indicating an infeasible fit.
         """  # noqa: DOC502
         self._assert_has_coefficients()
-        self.pdf(DEFAULT_Y)
+        self.assert_fit_valid(m=self._unchecked_pdf(DEFAULT_Y))
+
+    def assert_certified(self) -> None:
+        """Certify the metalog: raise unless it is a valid distribution.
+
+        Runs the full feasibility certificate, ``check_feasibility``, on the
+        coefficients, and then the grid check of ``assert_fitted``. The
+        certificate decides whether the quantile function decreases anywhere in
+        (0, 1), both tails included, which the grid check can miss beyond
+        DEFAULT_Y or between its points. The certificate runs first, so a metalog
+        it rejects raises its error whatever the grid check finds.
+
+        A metalog is certified when it has passed the certificate at one of the
+        certifying steps: a fit (``fit`` with any method, or
+        ``fit_spt_metalog``), a load (``load`` or ``loads``), entry into a
+        joint-model fit (``fit_copula``), or this call. Those steps call it on
+        the models they return. Nothing else certifies: a metalog built by hand
+        from coefficients, changed by ``replace`` or rebuilt from its flattened
+        form is not certified, even when it was made from a certified one, until
+        this is called or the metalog passes another certifying step. Saving
+        doesn't certify either. Evaluating a metalog (``ppf``, ``pdf``, ``cdf``,
+        ``rvs`` and the others) never runs the certificate: it runs the grid
+        check alone, so evaluating an uncertified metalog doesn't certify it.
+
+        The method works under ``jax.jit`` and ``jax.vmap`` through
+        ``jax.experimental.checkify``, as ``assert_fitted`` does. The first call
+        for a number of terms and a term order in a process compiles the
+        certificate, and every certifying step shares that compilation: on an
+        Apple M3 CPU it adds about 0.7 s at 5 terms, 1.6 s at 9 and 3.4 s at 16
+        to the first fit or load. Later calls reuse it whatever the coefficients,
+        the data, the number of samples and the bounds.
+
+        Raises:
+            NotFittedError: If the distribution has not been fitted (no coefficients).
+            checkify.JaxRuntimeError: If the feasibility certificate rejects the
+                coefficients, with CERTIFICATE_FAILED_MESSAGE; or if the density
+                isn't positive on DEFAULT_Y, as ``assert_fitted`` raises.
+        """  # noqa: DOC502 -- the helpers raise them, the second through checkify
+        self._assert_has_coefficients()
+        engine = get_engine(int(self.num_terms), self.term_order)
+        # check_feasibility is called as it is, not inside a larger jitted
+        # function, so that every caller shares its one compilation per engine
+        report = check_feasibility(engine, jnp.asarray(self.a, jnp.float64))
+        _assert_certificate_passed(report.feasible)
+        self.assert_fitted()
 
     @staticmethod
     def assert_fit_valid(m: chex.Numeric) -> None:
@@ -511,6 +962,35 @@ class MetalogBase:
         checkify.check(
             jnp.all(m > 0),
             "Metalog PDF returned a non-positive value! "
+            "This is a theoretically invalid PDF.",
+        )
+
+    @staticmethod
+    def _assert_density_not_negative(valid: chex.Numeric) -> None:
+        """Validate that density values are not negative or NaN, as a query needs.
+
+        ``assert_fit_valid`` without its rejection of 0: far in a tail a
+        feasible metalog's density can underflow to 0, which ``pdf``, ``logpdf``
+        and ``d`` return. A feasible density underflows to +0; -0 is a negative
+        density that underflowed, so it is rejected like one. Where the
+        formula's density is NaN, the query returns the density's log from the
+        logit scale instead, so that log must not be NaN.
+        ``_density_where_nan_from_log`` decides this from the formula's values
+        and the log path's, not from the replaced values, so that it leaves the
+        compiled arithmetic of the densities, and of their derivatives, as it
+        was.
+
+        Args:
+            valid: A boolean scalar: whether every density from the formula is
+                >= 0 and not -0, or NaN with a log density that isn't.
+
+        Raises:
+            checkify.JaxRuntimeError: If any density value is negative, -0 or
+                NaN, indicating an infeasible metalog fit.
+        """  # noqa: DOC502 -- checkify.check raises it once the caller functionalizes it
+        checkify.check(
+            valid,
+            "Metalog PDF returned a negative value! "
             "This is a theoretically invalid PDF.",
         )
 
@@ -876,17 +1356,60 @@ class MetalogBase:
                 Can be a scalar or array.
 
         Returns:
-            chex.Numeric: Probability density values. Same shape as input.
+            chex.Numeric: Probability density values. Same shape as input. Far in
+            a tail the density can underflow, and there it is 0 or the subnormal
+            number it rounds to. Where the density's formula overflows, it is
+            computed from its log instead, and is inf if it exceeds the largest
+            float.
 
         Raises:
             ValueError: If x contains values outside (0, 1).
             NotFittedError: If the distribution has not been fitted.
-            checkify.JaxRuntimeError: If the PDF contains non-positive values,
+            checkify.JaxRuntimeError: If the PDF contains negative or NaN values,
+                indicating an infeasible metalog fit.
+        """  # noqa: DOC502 -- _checked_density raises them
+        return self._checked_density(x, _PDF_PATH)
+
+    def _checked_density(self, x: chex.Numeric, path: _LogPath) -> chex.Numeric:
+        """Check x, compute a density query's values and check the density.
+
+        Args:
+            x: Probability values in (0, 1) at which to evaluate the PDF.
+            path: The query's ``_LogPath``: ``_PDF_PATH`` or ``_LOGPDF_PATH``.
+
+        Returns:
+            chex.Numeric: ``path.fill`` of the densities, with the shape of x,
+            computed from the log density where the formula fails.
+
+        Raises:
+            ValueError: If x contains values outside (0, 1).
+            NotFittedError: If the distribution has not been fitted.
+            checkify.JaxRuntimeError: If the PDF contains negative or NaN values,
                 indicating an infeasible metalog fit.
         """  # noqa: DOC502
         assert_float_array(x)
         assert_probability_range(x)
         self._assert_has_coefficients()
+        m = self._unchecked_pdf(x)
+        filled = path.fill(m)
+        values, valid = self._density_where_nan_from_log(
+            jnp.asarray(x, dtype=m.dtype), m, filled, path
+        )
+        # Not assert_fit_valid, which would also reject a density that
+        # underflows to 0 at a valid probability
+        self._assert_density_not_negative(valid)
+        return _with_derivative_of(values, filled)
+
+    def _unchecked_pdf(self, x: chex.Numeric) -> chex.Numeric:
+        """Compute ``pdf`` without checking its argument or its values.
+
+        Args:
+            x: Probability values in (0, 1) at which to evaluate the PDF.
+
+        Returns:
+            chex.Numeric: Probability density values, with the shape of x; 0
+            where the density underflows.
+        """
         # Evaluate the basis in the coefficients' precision: float32 rounding of
         # log(y / (1 - y)) times large coefficients can flip the sign of a small but
         # positive density (e.g. float32 probabilities with a float64 fit).
@@ -903,8 +1426,57 @@ class MetalogBase:
                 m = (m * (1 + jnp.exp(M)) ** 2) / (
                     (self.upper_bound - self.lower_bound) * jnp.exp(M)
                 )
-        self.assert_fit_valid(m=m)
         return m
+
+    @partial(jax.jit, static_argnums=4)
+    def _density_where_nan_from_log(
+        self, x: chex.Numeric, m: chex.Numeric, filled: chex.Numeric, path: _LogPath
+    ) -> tuple[chex.Numeric, chex.Numeric]:
+        """Replace filled's NaNs from the log density, and check the densities.
+
+        The density's formula can be NaN where the density is a number. At the
+        smallest normal probabilities the slope 1 / M'(y) of a lower-bounded or
+        bounded metalog underflows to 0 while the back-transform's factor
+        overflows to inf, and next to the upper bound of a steep bounded metalog
+        (1 + e^M)^2 and e^M both overflow: 0 times inf and inf over inf are NaN.
+        There the log density is ``_logpdf_logit``, which is NaN too only where
+        the slope is negative or NaN, as an infeasible fit's is.
+
+        A feasible fit's formula is almost never NaN, so a ``jax.lax.cond``
+        evaluates ``_logpdf_logit`` only when some m is, and otherwise returns
+        filled itself: the query then costs what the formula alone costs. Under
+        ``jax.vmap`` the cond's predicate covers the whole batch
+        (``_found_flags``), so the cond stays a cond: it evaluates the log path
+        for every member when some member's m is NaN, and for none otherwise.
+        Callers take the derivative of filled alone, with
+        ``_with_derivative_of``, so every value that isn't NaN, and its
+        derivative, is the formula's, bit for bit.
+
+        Args:
+            x: The query's probabilities in (0, 1), in the dtype of m, or the
+                logits ``path.logits`` takes.
+            m: The densities ``_unchecked_pdf`` gives.
+            filled: ``path.fill(m)``.
+            path: How the query computes its values where m is NaN.
+
+        Returns:
+            tuple[chex.Numeric, chex.Numeric]: filled with its NaNs replaced by
+            ``path.from_log`` of the log densities, and a boolean scalar:
+            whether no m is negative or -0, and no log density is NaN where m
+            is.
+        """
+        invalid, any_nan = _density_flags(m)
+
+        def from_log() -> tuple[chex.Numeric, chex.Numeric]:
+            nan = jnp.isnan(m)
+            log_density = self._logpdf_logit(path.logits(x, m))
+            logs = jnp.all(~nan | ~jnp.isnan(log_density))
+            return jnp.where(nan, path.from_log(log_density), filled), logs
+
+        values, logs = jax.lax.cond(
+            any_nan, from_log, lambda: (filled, jnp.asarray(True))
+        )
+        return values, ~invalid & logs
 
     def _logit_parts(self) -> tuple[Engine, chex.Array, chex.Array]:
         """The engine and the location and scale polynomials of the coefficients.
@@ -960,9 +1532,17 @@ class MetalogBase:
     def _cdf_logit(self, q: chex.Numeric) -> chex.Numeric:
         """Return logit(cdf(q)), by inverting the quantile function.
 
-        A feasible metalog's M is non-decreasing in t = logit(y), so bisection over
-        t in [-_LogitScale.BOUND, _LogitScale.BOUND] converges to the t with M(t)
-        equal to q on the unbounded scale. Working with t keeps both tails exact.
+        The inversion is ``_cdf_logit_from_leaves``, a bisection with its own
+        derivative rule, so the result can be differentiated in q and in the
+        coefficients. A derivative rule may not close over traced values, so it
+        is given the metalog's leaves as arguments.
+
+        The rule stays removable, so that the tests can check it changes no
+        value. This method reads ``_cdf_logit_from_leaves`` from the module each
+        time it is traced, and ``_cdf_logit_from_leaves.fun`` is the bisection
+        without the rule: a test that sets the module's name to it, and clears
+        the compiled copies of this module's functions, evaluates cdf, sf,
+        logsf and d with no derivative rule.
 
         Args:
             q: Quantile values, in the coefficients' float dtype.
@@ -971,34 +1551,8 @@ class MetalogBase:
             chex.Numeric: logit(P(X <= q)): -inf at or below the support, +inf at
             or above it, and NaN where q is NaN.
         """
-        _, mu, s = self._logit_parts()
-        z = self.quantile_transform(
-            q, self.boundedness, self.lower_bound, self.upper_bound
-        )
-
-        def halve(_, bracket):
-            lo, hi = bracket
-            mid = 0.5 * (lo + hi)
-            below = _unbounded_ppf_at_logit(mu, s, mid) < z
-            return jnp.where(below, mid, lo), jnp.where(below, hi, mid)
-
-        bound = _LogitScale.BOUND.value
-        start = (jnp.full_like(z, -bound), jnp.full_like(z, bound))
-        lo, hi = jax.lax.fori_loop(0, _LogitScale.BISECTION_STEPS.value, halve, start)
-        t = jnp.where(jnp.isnan(z), jnp.nan, 0.5 * (lo + hi))
-        t = jnp.where(z == -jnp.inf, -jnp.inf, jnp.where(z == jnp.inf, jnp.inf, t))
-        # Outside the support the transform gives NaN; the CDF is 0 or 1 there
-        if self.boundedness in (
-            MetalogBoundedness.STRICTLY_LOWER_BOUND,
-            MetalogBoundedness.BOUNDED,
-        ):
-            t = jnp.where(q <= self.lower_bound, -jnp.inf, t)
-        if self.boundedness in (
-            MetalogBoundedness.STRICTLY_UPPER_BOUND,
-            MetalogBoundedness.BOUNDED,
-        ):
-            t = jnp.where(q >= self.upper_bound, jnp.inf, t)
-        return t
+        leaves, structure = jax.tree.flatten(self)
+        return _cdf_logit_from_leaves(structure, q, *leaves)
 
     @jax.jit
     def _ppf_logit(self, t: chex.Numeric) -> chex.Numeric:
@@ -1117,6 +1671,33 @@ class MetalogBase:
         quantile function: bisection on the logit scale finds the y with
         ppf(y) = q, so cdf(ppf(y)) = y to rounding over all of (0, 1).
 
+        ``cdf``, its alias ``p``, ``sf``, ``logsf`` and the density at a value,
+        ``d``, can be differentiated in the value and in the coefficients ``a``,
+        with ``jax.grad``, ``jax.jacfwd``, ``jax.jacrev`` and ``jax.hessian``:
+
+        - The derivative of ``cdf`` in the value is the density, ``d(q)``.
+        - Orders: first and second, the mixed second derivative in a value and
+          a coefficient included. Second derivatives work as forward over
+          forward and as forward over reverse, which ``jax.hessian`` uses.
+          Other compositions of modes and higher orders aren't promised.
+        - Modes: forward and reverse.
+        - Where: at every coefficient vector whose quantile function increases
+          everywhere, fitted or not; under ``jax.jit``; for a batch of values;
+          and for a batch of models under ``jax.vmap``. At an infeasible
+          coefficient vector the derivatives aren't promised.
+        - Outside the support, exactly on a bound and at an infinite value,
+          ``cdf`` and ``sf`` are constant, and their derivatives in the value
+          and in the coefficients are 0, for an unbounded metalog at an
+          infinite value too. On a bound this is the derivative from outside
+          the support, not the one-sided limit from inside. At a NaN value they
+          are NaN. The derivative of ``d`` or ``logsf`` at such a value isn't
+          promised, but asking for it doesn't raise.
+        - A derivative in a bound isn't promised.
+        - Cost: a derivative runs the bisection once, as the value does, and
+          then evaluates the derivatives of the quantile function at the
+          result. It doesn't differentiate the steps of the bisection, so a
+          first derivative costs little more than the value.
+
         Args:
             q: Quantile values at which to evaluate the CDF: a Python or NumPy
                 number, or an array of any shape, including a 0-d array.
@@ -1128,6 +1709,28 @@ class MetalogBase:
         Raises:
             NotFittedError: If the distribution has not been fitted.
             checkify.JaxRuntimeError: If the fit is infeasible.
+
+        Example:
+            >>> import jax
+            >>> import jax.numpy as jnp
+            >>> from metalog_jax.base import MetalogBoundedness, SPTMetalogParameters
+            >>> from metalog_jax.metalog import fit_spt_metalog
+            >>>
+            >>> params = SPTMetalogParameters(
+            ...     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
+            ...     alpha=0.1, lower_bound=0.0, upper_bound=0.0
+            ... )
+            >>> m = fit_spt_metalog(
+            ...     jnp.array([1.0, 1.6, 2.8]), params, precomputed_quantiles=True
+            ... )
+            >>> round(float(m.cdf(1.6)), 6)
+            0.5
+            >>> # The derivative in the value is the density
+            >>> bool(jnp.allclose(jax.grad(m.cdf)(1.6), m.d(1.6)))
+            True
+            >>> # Below the support the cdf is constant
+            >>> float(jax.grad(m.cdf)(-1.0))
+            0.0
         """  # noqa: DOC502
         return jax.nn.sigmoid(self._checked_cdf_logit(q))
 
@@ -1159,7 +1762,7 @@ class MetalogBase:
         elif isinstance(prng_params, JaxUniformDistributionParameters):
             u = _jax_uniforms(jax.random.PRNGKey(prng_params.seed), size)
 
-        self.pdf(DEFAULT_Y_FULL)  # asserts feasibility
+        self.assert_fit_valid(m=self._unchecked_pdf(DEFAULT_Y_FULL))
         return self.ppf(u)
 
     def logpdf(self, x: chex.Numeric) -> chex.Numeric:
@@ -1169,9 +1772,18 @@ class MetalogBase:
             x: Probability values in (0, 1) at which to evaluate log(PDF).
 
         Returns:
-            chex.Numeric: Log-density values. Same shape as input.
-        """
-        return jnp.log(self.pdf(x))
+            chex.Numeric: Log-density values. Same shape as input. This is the
+            log of ``pdf``, so it is -inf where the density underflows to 0.
+            Where the density's formula overflows, it is the log density on the
+            logit scale, which is finite even where ``pdf`` is inf.
+
+        Raises:
+            ValueError: If x contains values outside (0, 1).
+            NotFittedError: If the distribution has not been fitted.
+            checkify.JaxRuntimeError: If the PDF contains negative or NaN values,
+                indicating an infeasible metalog fit.
+        """  # noqa: DOC502 -- _checked_density raises them
+        return self._checked_density(x, _LOGPDF_PATH)
 
     def logppf(self, x: chex.Numeric) -> chex.Numeric:
         """Compute the natural logarithm of the percent point function.
@@ -1189,6 +1801,10 @@ class MetalogBase:
 
         The survival function is S(x) = 1 - F(x) = P(X > x).
 
+        It can be differentiated in the value and in the coefficients, as
+        ``cdf`` describes: its derivative in the value is minus the density, and
+        0 wherever the survival function is constant.
+
         Args:
             x: Quantile values at which to evaluate the survival function.
 
@@ -1201,6 +1817,11 @@ class MetalogBase:
 
     def logsf(self, x: chex.Numeric) -> chex.Numeric:
         """Compute the natural logarithm of the survival function.
+
+        It can be differentiated in the value and in the coefficients, as
+        ``cdf`` describes. Where the survival function is 0, at or above the
+        support's upper bound, the result is -inf and its derivative isn't
+        promised.
 
         Args:
             x: Quantile values at which to evaluate log(SF).
@@ -1509,14 +2130,44 @@ class MetalogBase:
     def save(self, path: Path) -> None:
         """Save the fitted metalog distribution to a JSON file.
 
-        Writes the JSON that ``dumps`` returns. Read it back with ``load`` on the
-        same class: ``Metalog.load`` or ``SPTMetalog.load``.
+        Writes the JSON that ``dumps`` returns, as UTF-8. Read it back with
+        ``load`` on the same class: ``Metalog.load`` or ``SPTMetalog.load``.
+        Saving doesn't certify the metalog; loading does.
+
+        A save replaces the file instead of writing into it: the text goes to
+        a temporary file with a random name in the file's own folder, which
+        then replaces the file in one step. So:
+
+        - A save that raises leaves the file at the path byte-for-byte as it
+          was, and no temporary file. If the process is stopped mid-save, the
+          file is the complete earlier one or the complete new one, and a
+          temporary file named ``.metalog_jax-*.tmp`` may be left behind.
+          Surviving a power failure isn't promised.
+        - The new file keeps the permission bits of the file it replaces, and
+          a file whose bits forbid this process to write it is refused, as
+          writing into it was. A new file gets the bits an ordinary write
+          gives it: 0o666 less the umask.
+        - When the path is a symbolic link, or a chain of them, the link's
+          target is replaced, and the link stays.
+        - Ownership, extended attributes and other hard links to the earlier
+          file are not preserved: the file at the path is a new file, owned
+          by this process's user, and another hard link still holds the
+          earlier text.
 
         Args:
             path: File path where the JSON file will be written.
-        """
-        with open(path, "w") as f:
-            f.write(self.dumps())
+
+        Raises:
+            NotFittedError: As ``dumps`` does, if the metalog has no
+                coefficients, before the path is touched.
+            FileNotFoundError: If the folder doesn't exist; nothing is created.
+            PermissionError: If this process may not write the folder, or the
+                file already at the path.
+            OSError: If the write fails otherwise, such as on a full disk: the
+                operating system's error, unchanged.
+        """  # noqa: DOC502 -- dumps and the helpers raise them
+        # dumps runs first, so a metalog it refuses never touches the path
+        _save_text(path, self.dumps())
 
     def dumps(self) -> str:
         """Serialize the fitted metalog distribution to a JSON string.
@@ -1525,9 +2176,17 @@ class MetalogBase:
         boundedness, fit method, bounds and number of terms for a Metalog;
         boundedness, bounds and alpha for an SPTMetalog.
 
+        A metalog without coefficients is refused, as ``save`` refuses it,
+        because its text, ``"a": []``, is one ``loads`` refuses with the
+        invalid-file error.
+
         Returns:
             str: JSON string representation of the distribution.
-        """
+
+        Raises:
+            NotFittedError: If the metalog has no coefficients.
+        """  # noqa: DOC502 -- _assert_has_coefficients raises it
+        self._assert_has_coefficients()
         return json.dumps(
             {"a": self.a.tolist(), "metalog_params": self.metalog_params.to_dict()}
         )
@@ -1535,6 +2194,10 @@ class MetalogBase:
     @classmethod
     def load(cls: type[T_MetalogBase], path: Path) -> T_MetalogBase:
         """Load a fitted metalog distribution from a JSON file.
+
+        Reads the file as UTF-8, whatever the platform's default encoding, and
+        loads its text as ``loads`` does, so the loaded metalog is certified.
+        The operating system's errors are raised unchanged.
 
         Args:
             path: File path to the JSON file containing the serialized distribution.
@@ -1544,34 +2207,115 @@ class MetalogBase:
                 coefficients and parameters.
 
         Raises:
-            KeyError: If the JSON has no ``a`` or ``metalog_params``.
-            ValueError: If the parameters were saved by the other metalog class
-                (for example, an SPTMetalog's JSON loaded with Metalog.load), or
-                hold an unknown enum value.
-        """  # noqa: DOC502
-        with open(path) as f:
-            return cls.loads(f.read())
+            KeyError: As ``loads`` does: the file has no ``a`` or
+                ``metalog_params``.
+            ValueError: As ``loads`` does, and for bytes that aren't valid
+                UTF-8 (``UnicodeDecodeError``): the invalid-file error.
+            checkify.JaxRuntimeError: As ``loads`` does: the file holds a
+                metalog the feasibility certificate rejects.
+            FileNotFoundError: If nothing is at the path.
+            IsADirectoryError: If the path is a folder.
+            PermissionError: If this process may not read the file.
+        """  # noqa: DOC502 -- loads and _load_text raise them
+        return cls.loads(_load_text(path))
 
     @classmethod
     def loads(cls: type[T_MetalogBase], json_string: str) -> T_MetalogBase:
         """Load a fitted metalog distribution from a JSON string.
 
+        The text is checked before anything is built from it: that it is
+        JSON; that each object holds exactly its fields, each once; that the
+        term count is an integer from 2 to 30 and equals the number of
+        coefficients, before the coefficients are read (an SPTMetalog's file
+        states no count and holds exactly 3); that the coefficients, the
+        bounds and an SPTMetalog's ``alpha`` are finite numbers, a bound even
+        where the boundedness doesn't read it; and that each enum value is
+        known. The order of these checks isn't part of the contract, nor which
+        error a text with several faults gets.
+
+        The loaded metalog is then certified with ``assert_certified`` before
+        it is returned, whichever release wrote the text and however the
+        metalog was made: saving doesn't certify, so the text can hold a
+        metalog built by hand, or a fit an earlier release accepted on the
+        grid check alone. There is no option to load one unchecked. Only a
+        text that passes every other check reaches the certificate, so its
+        error is never raised for a malformed text. The first load or fit at
+        a number of terms and term order in a process compiles the
+        certificate (see ``assert_certified``).
+
+        What counts as each kind of field: a number is a JSON number, and a
+        whole number is read as that number; a field that holds an integer (a
+        term count, an enum value) holds a JSON integer that a 64-bit integer
+        holds, so ``30.0`` and ``true`` are refused; a list is flat and of the
+        required length. ``NaN``, ``Infinity`` and ``null`` are refused in
+        every field. A file whose ``term_order`` is 1 (``KEELIN_2016``) is
+        refused too: ``dumps`` writes that order by leaving ``term_order``
+        out, so loading and saving the file again would drop the field. A text
+        without coefficients, ``"a": []``, is the invalid-file error, not
+        ``NotFittedError``.
+
         Args:
-            json_string: JSON string containing the serialized distribution.
+            json_string: JSON string containing the serialized distribution,
+                or its UTF-8 bytes.
 
         Returns:
             T_MetalogBase: A new instance of the metalog class with loaded
                 coefficients and parameters.
 
         Raises:
-            KeyError: If the JSON has no ``a`` or ``metalog_params``.
-            ValueError: If the parameters were saved by the other metalog class
-                (for example, an SPTMetalog's JSON loaded with Metalog.loads), or
-                hold an unknown enum value.
-        """  # noqa: DOC502
-        input_data = json.loads(json_string)
-        metalog_params = cls._params_type.from_dict(input_data["metalog_params"])
-        return cls(metalog_params=metalog_params, a=jnp.array(input_data["a"]))
+            KeyError: If the JSON has no ``a`` or ``metalog_params``, its
+                top-level fields; a missing field inside them is a
+                ``ValueError``.
+            ValueError: The invalid-file error, for a malformed text: the text
+                isn't JSON (``json.JSONDecodeError``) or the bytes aren't
+                UTF-8; a field is unknown, repeated, or missing below the top
+                level; a value is of the wrong kind, an unknown enum value, or
+                not finite; a count disagrees with its list, or the term count
+                is outside 2 to 30; or the parameters were saved by the other
+                metalog class (for example, an SPTMetalog's JSON loaded with
+                Metalog.loads).
+            TypeError: If ``json_string`` is neither text nor bytes.
+            checkify.JaxRuntimeError: The infeasibility error, if the text
+                holds a metalog the feasibility certificate rejects, with
+                CERTIFICATE_FAILED_MESSAGE.
+        """  # noqa: DOC502 -- the helpers and the parameter class raise them
+        metalog = cls._from_saved(_parse_saved_json(json_string))
+        metalog.assert_certified()
+        return metalog
+
+    @classmethod
+    def _from_saved(cls: type[T_MetalogBase], saved: object) -> T_MetalogBase:
+        """Build the metalog a parsed saved file holds, once every field is checked.
+
+        These checks follow the parse, cheapest first: the top-level keys; the
+        parameters' keys, the kind of each of their fields, the enum values
+        and the term count; then ``a``, whose length is compared with the term
+        count before any entry is read, and whose entries must be finite
+        numbers. A bound is a finite number whether or not the boundedness
+        reads it, and so is an SPTMetalog's ``alpha``. The metalog returned is
+        not certified: ``loads`` certifies it, and a joint-model loader
+        certifies each marginal once every other check of its file has passed.
+
+        Args:
+            saved: The parsed file: what ``dumps`` wrote, or a marginal's
+                ``model`` in a joint-model file.
+
+        Returns:
+            T_MetalogBase: The metalog, its coefficients a float64 array.
+
+        Raises:
+            KeyError: If the file has no ``a`` or ``metalog_params``.
+            ValueError: If any other check fails.
+        """  # noqa: DOC502 -- the helpers and the parameter class raise them
+        document = _saved_document(saved)
+        metalog_params = cls._params_type.from_dict(
+            _saved_parameters(document["metalog_params"])
+        )
+        # A metalog without coefficients is enough to ask how many terms its
+        # parameters give it: num_terms reads the parameters, or is fixed
+        num_terms = cls(metalog_params=metalog_params, a=None).num_terms
+        a = _saved_reals("a", document["a"], num_terms)
+        return cls(metalog_params=metalog_params, a=jnp.asarray(a, dtype=jnp.float64))
 
     def q(self, x: chex.Numeric) -> chex.Numeric:
         """Quantile function alias for R metalog package compatibility.
@@ -1595,7 +2339,8 @@ class MetalogBase:
         """Probability function alias for R metalog package compatibility.
 
         This method provides compatibility with the R metalog package's `pmetalog`
-        function naming convention. Equivalent to cdf().
+        function naming convention. Equivalent to cdf(), its derivatives
+        included.
 
         Args:
             q: Quantile values at which to evaluate the CDF.
@@ -1611,13 +2356,33 @@ class MetalogBase:
         This method provides compatibility with the R metalog package's `dmetalog`
         function naming convention. Computes pdf(cdf(q)).
 
+        It can be differentiated in the value and in the coefficients, as
+        ``cdf`` describes. The derivative in the coefficients includes how
+        cdf(q) moves with them. Outside the support, where the density is 0, its
+        derivative isn't promised. At a NaN value the density and its
+        derivatives are NaN.
+
         Args:
             q: Quantile values at which to evaluate the density.
 
         Returns:
             chex.Numeric: Probability density values; 0 outside the support,
-            where the CDF is 0 or 1.
+            where the CDF is 0 or 1, and NaN where q is NaN. Far in a tail the
+            density can underflow where the CDF is still inside (0, 1), and
+            there it is 0 or the subnormal number it rounds to. Where the
+            density's formula overflows, as ``pdf`` describes, it is computed
+            from its log instead, and its derivative there isn't promised.
         """
         y = self.cdf(q)
         inside = (y > 0) & (y < 1)
-        return jnp.where(inside, self.pdf(jnp.where(inside, y, 0.5)), 0.0)
+        x = jnp.where(inside, y, 0.5)
+        m = self._unchecked_pdf(x)
+        t = _logit_where_nan(jnp.asarray(x, dtype=m.dtype), m)
+        values, valid = self._density_where_nan_from_log(t, m, m, _D_PATH)
+        # cdf has checked the fit; this is pdf's check of the density, which
+        # rejects a negative or NaN one but not one that underflows to 0
+        self._assert_density_not_negative(valid)
+        density = _with_derivative_of(values, m)
+        # y itself where it is NaN, so that the NaN and its tangent pass through
+        outside = jnp.where(jnp.isnan(y), y, 0.0)
+        return jnp.where(inside, density, outside)

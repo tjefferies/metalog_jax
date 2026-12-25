@@ -1,0 +1,1107 @@
+# Copyright: Travis Jefferies 2026
+"""Comparisons and oracles for the derivative tests, and a metalog's own.
+
+The generic tools come first: the tolerances, the comparisons and the central
+differences. A single metalog's functions, strategies and pinned examples follow.
+A function here is called as ``function(model, values)`` and is elementwise in the
+values, so the derivative in the values is the diagonal of its Jacobian, and the
+derivative in the coefficients has one row per value.
+
+tests/property/test_derivative_properties.py explains the comparisons, and
+tests/property/joint_derivative_checks.py builds on these tools for a joint model
+and a scenario.
+"""
+
+import contextlib
+import dataclasses
+import enum
+import functools
+import gc
+import itertools
+import sys
+from unittest import mock
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from hypothesis import assume, event, reject
+from hypothesis import strategies as st
+from jax.experimental import checkify
+
+from metalog_jax import metalog as metalog_module
+from metalog_jax.base import (
+    MetalogBoundedness,
+    MetalogFitMethod,
+    MetalogParameters,
+    MetalogRandomVariableParameters,
+    SPTMetalogParameters,
+)
+from metalog_jax.base import core as base_core
+from metalog_jax.feasibility import TermOrder, check_feasibility, get_engine
+from metalog_jax.metalog import Metalog, SPTMetalog, fit, fit_spt_metalog
+from metalog_jax.utils import HDRPRNGParameters
+from tests.property import strategies
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Tolerance:
+    """When two derivatives match: |a - f| <= relative * max(|a|, |f|) + absolute."""
+
+    relative: float
+    absolute: float
+
+
+# First derivatives against central differences of the function
+_FIRST_ORDER = _Tolerance(relative=1e-5, absolute=1e-8)
+# Second derivatives against central differences of first derivatives
+_SECOND_ORDER = _Tolerance(relative=1e-4, absolute=1e-6)
+# Forward and reverse mode agree to a relative 1e-10, taken relative to the largest
+# entry of the derivative, since an entry that is 0 in exact arithmetic is a rounding
+# error of a different size in each mode
+_MODES_AGREE = 1e-10
+# d cdf/dx of a metalog equals its density to a relative 1e-9
+_DENSITY_IDENTITY = _Tolerance(relative=1e-9, absolute=0.0)
+# The central-difference steps at first and at second order. Each family takes them
+# relative to its model's own scales (_Steps), so that they suit a model in any units:
+# an absolute step of 1e-6 is a large one for a metalog whose spread is 0.01.
+_FIRST_ORDER_STEP = 1e-6
+_SECOND_ORDER_STEP = 1e-5
+# What _extrapolated divides the step of a derivative's order by: the step, its half and
+# its quarter
+_HALVINGS = (1, 2, 4)
+# A comparison is made only where the oracle's estimated error is at most this fraction
+# of the tolerance (_resolved). In a scan of three-quantile metalogs towards the
+# feasible boundary, the estimate of a second derivative's was within 10% of the actual
+# error wherever that exceeded 1e-3 of the tolerance, up to 2e4 times it. At first order
+# the estimate is an upper bound (_first_order_oracle).
+_RESOLVED = 0.1
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Steps:
+    """The central-difference steps for one model and its values.
+
+    Attributes:
+        values: One step per value, in the values' units.
+        coefficients: One step for every coefficient.
+    """
+
+    values: jax.Array
+    coefficients: float
+
+
+@enum.unique
+class _Mode(enum.Enum):
+    """JAX's two modes of automatic differentiation."""
+
+    FORWARD = "forward"
+    REVERSE = "reverse"
+
+
+def _assert_matches(automatic, expected, tolerance, what):
+    """Assert a match within the tolerance everywhere; a NaN on either side fails.
+
+    Args:
+        automatic: The automatic derivative.
+        expected: Its oracle, of the same shape.
+        tolerance: The _Tolerance to apply.
+        what: What is compared, for the failure message.
+    """
+    automatic, expected = np.asarray(automatic), np.asarray(expected)
+    gap = np.abs(automatic - expected)
+    scale = np.maximum(np.abs(automatic), np.abs(expected))
+    within = gap <= tolerance.relative * scale + tolerance.absolute
+    if not np.all(within):
+        raise AssertionError(
+            f"{what}: {np.size(within) - np.count_nonzero(within)} of "
+            f"{np.size(within)} entries out of tolerance\nautomatic\n{automatic}\n"
+            f"expected\n{expected}"
+        )
+
+
+def _assert_modes_agree(forward, reverse, what):
+    """Assert forward and reverse agree to _MODES_AGREE of the largest entry.
+
+    Args:
+        forward: The derivative in forward mode.
+        reverse: The same derivative in reverse mode.
+        what: What is compared, for the failure message.
+    """
+    forward, reverse = np.asarray(forward), np.asarray(reverse)
+    scale = max(np.max(np.abs(forward)), np.max(np.abs(reverse)))
+    if not np.all(np.abs(forward - reverse) <= _MODES_AGREE * scale):
+        raise AssertionError(f"{what}:\nforward\n{forward}\nreverse\n{reverse}")
+
+
+def _value_derivative(function, values, mode):
+    """The derivative of an elementwise function at each value, in one mode."""
+    if mode is _Mode.FORWARD:
+        return jax.jvp(function, (values,), (jnp.ones_like(values),))[1]
+    # Each output reads only its own value, so the gradient of the sum is the
+    # Jacobian's diagonal
+    return jax.grad(lambda v: jnp.sum(function(v)))(values)
+
+
+def _jacobian(function, point, mode):
+    """The Jacobian of function at point in one mode, point's axes last."""
+    jacobian = jax.jacfwd if mode is _Mode.FORWARD else jax.jacrev
+    return jacobian(function)(point)
+
+
+# Errors accepted in place of a derivative in a bound, a copula parameter or a
+# condition: JAX raises a TypeError or a ValueError for a derivative it can't build, and
+# a rule may refuse one with NotImplementedError
+_REFUSALS = (TypeError, ValueError, NotImplementedError)
+
+
+def _jacobian_or_refusal(function, point, mode):
+    """_jacobian(function, point, mode), or None where it raises a _REFUSALS error."""
+    try:
+        return _jacobian(function, point, mode)
+    except _REFUSALS:
+        return None
+
+
+def _central_difference(function, point, shift, step):
+    """The five-point central difference of function at point along shift.
+
+    Its error is of order step**4, where the three-point difference's is of order
+    step**2, which in a metalog's tails exceeds the tolerance.
+
+    Args:
+        function: The function to difference.
+        point: Where to difference it.
+        shift: The step as a displacement of point.
+        step: The step's length, which divides the difference.
+
+    Returns:
+        The difference quotient, with the shape of function(point).
+    """
+    near = function(point + shift) - function(point - shift)
+    far = function(point + 2 * shift) - function(point - 2 * shift)
+    return (8 * near - far) / (12 * step)
+
+
+def _representable(point, step):
+    """The step nearest to step that point + step represents exactly.
+
+    A value close to a bound, such as 3 + 1.5e-5 next to 3, needs a step far below the
+    bound's own rounding, which would otherwise change the step by more than the
+    tolerance.
+    """
+    return (point + step) - point
+
+
+def _spacing(point):
+    """The spacing of the floats at each entry of point: the gap above its size."""
+    magnitude = jnp.abs(point)
+    return jnp.nextafter(magnitude, jnp.inf) - magnitude
+
+
+def _value_differences(function, values, steps):
+    """Central differences of an elementwise function, one step per value."""
+    steps = _representable(values, steps)
+    return _central_difference(function, values, steps, steps)
+
+
+def _coefficient_differences(function, coefficients, step):
+    """Central differences of function(coefficients), the coefficients last."""
+    columns = []
+    for i in range(coefficients.shape[0]):
+        exact = _representable(coefficients[i], step)
+        shift = jnp.zeros_like(coefficients).at[i].set(exact)
+        columns.append(_central_difference(function, coefficients, shift, exact))
+    return np.stack(columns, axis=-1)
+
+
+def _extrapolated(differences, function, point, step):
+    """Richardson's extrapolation of central differences, with its error.
+
+    The five-point difference's error is c * step**4 plus terms of order
+    step**6, so sixteen times the difference at half the step, less the one at
+    the step, over fifteen, cancels its leading term. The same extrapolation
+    from step / 2 and step / 4 is closer to the derivative by a factor of about
+    64, so where the terms shrink as they should, the two extrapolations differ
+    by about the first one's error. The moves reach twice the step, as the
+    five-point difference's do.
+
+    Next to the feasible boundary a metalog's density peaks sharply, and there the
+    five-point difference of a second derivative at the second-order step can miss by
+    more than the tolerance: by 1.07 times it on a nightly example whose density is 48.8
+    at its peak and 0.7 to 9 elsewhere, whose automatic derivatives are symmetric to
+    3e-15 and agree across modes to 1.5e-14. Extrapolated from the same step, it misses
+    by 1e-3 of the tolerance. Closer still, no difference at that step resolves the
+    derivative, and the estimate says so (_resolved).
+
+    Args:
+        differences: _value_differences or _coefficient_differences.
+        function: The function to difference.
+        point: Where to difference it.
+        step: The step differences takes, as the largest of three.
+
+    Returns:
+        np.ndarray: Two stacked: the extrapolation from step and step / 2, and
+        its difference from the one from step / 2 and step / 4, its estimated
+        error. Each has the shape differences returns.
+    """
+    quotients = [differences(function, point, step / halving) for halving in _HALVINGS]
+    first, second = (
+        (16 * fine - coarse) / 15 for coarse, fine in itertools.pairwise(quotients)
+    )
+    return np.stack([first, first - second])
+
+
+def _first_order_oracle(differences, function, point, step):
+    """Richardson's extrapolation from step and its half, with a bound on its error.
+
+    The extrapolation is _extrapolated's from step and step / 2. Its error is
+    estimated by the five-point difference's at step / 2, which is a
+    sixteenth of the one at step, so (difference at step - difference at
+    step / 2) / 15. The extrapolation removes that error's leading term, so
+    where the terms shrink as they should, the estimate exceeds the
+    extrapolation's error.
+
+    At first order the extrapolation is needed where a large location a1 makes the
+    coefficients' step coarse against the shape coefficients: there the five-point
+    difference at the first-order step missed the tolerance by up to 1.41 times it
+    (_LARGE_LOCATION). A smaller step isn't the remedy: the step is as small as the
+    quantile function's rounding allows (_metalog_steps), and 1e-6 of the shape
+    coefficients' size instead let rounding miss by up to half the tolerance in nightly
+    examples. Nor is _extrapolated's error estimate, which reads the difference at
+    step / 4: at first order, where the absolute tolerance is 1e-8, that difference's
+    rounding alone made the estimate exceed _RESOLVED of the tolerance in 4 of 174
+    nightly examples whose oracle missed by 0.01 to 0.13 of it. Rounding is left out of
+    this estimate, as it is of the five-point difference: the extrapolation's rounding
+    is about that of the difference at step / 2, at most 0.13 of the tolerance in the
+    same 174 examples, none of which this estimate rejected.
+
+    Args:
+        differences: _value_differences or _coefficient_differences.
+        function: The function to difference.
+        point: Where to difference it.
+        step: The step differences takes, as the larger of two.
+
+    Returns:
+        np.ndarray: Two stacked: the extrapolation and its estimated error,
+        each of the shape differences returns.
+    """
+    coarse, fine = (
+        np.asarray(differences(function, point, step / halving))
+        for halving in _HALVINGS[:2]
+    )
+    return np.stack([(16 * fine - coarse) / 15, (coarse - fine) / 15])
+
+
+def _compiled(derivative):
+    """Compile derivative with jax.jit, raising what the library's checks find.
+
+    The library checks feasibility with checkify, so the compiled function is
+    functionalized with checkify.checkify, as in the library's own tests.
+    Build it once per derivative: JAX keeps one compiled copy per function.
+
+    Returns:
+        A function with derivative's arguments and results.
+    """
+    checked = checkify.checkify(jax.jit(derivative))
+
+    def run(*args):
+        error, result = checked(*args)
+        error.throw()
+        return result
+
+    return run
+
+
+def _drop_compiled_programs():
+    """Drop every function JAX compiled, which it otherwise keeps for good."""
+    jax.clear_caches()
+    gc.collect()
+
+
+def _pointwise(derivative, values):
+    """derivative(value) for each value alone, batched with jax.vmap.
+
+    Each value's derivative is its own computation, so a NaN at one value
+    can't reach another's, as it can through a Jacobian's shared reverse pass.
+    """
+    return jax.vmap(derivative)(values)
+
+
+def _assert_edge_outcomes(derivative, nan, what):
+    """Assert an edge point's outcomes: NaN at a NaN value, and 0 everywhere else.
+
+    Args:
+        derivative: A derivative, one row per value.
+        nan: Which values are NaN.
+        what: What is checked, for the failure message.
+    """
+    derivative, nan = np.asarray(derivative), np.asarray(nan)
+    if not (np.all(np.isnan(derivative[nan])) and np.all(derivative[~nan] == 0)):
+        raise AssertionError(
+            f"{what}: expected NaN where the value is NaN and 0 elsewhere, got\n"
+            f"{derivative}\nwhere the values that are NaN are {nan}"
+        )
+
+
+# The library modules whose derivative rules are removed to compare a metalog's values
+# with and without them. A rule is a module-level jax.custom_jvp or jax.custom_vjp of
+# one of them; it is replaced by the function it wraps, and every function those modules
+# compile is compiled again, before and after, so that no compiled copy keeps or loses
+# the rule.
+_RULE_MODULES = (base_core, metalog_module)
+# The copula's package: the same comparison for a joint model removes the rules of every
+# library module, and asserts that some are the copula's
+_COPULA_PACKAGE = "metalog_jax.copula"
+_RULE_TYPES = (jax.custom_jvp, jax.custom_vjp)
+
+
+def _library_modules():
+    """Every module of the library imported so far, the copula's included."""
+    return tuple(
+        module
+        for name, module in sorted(sys.modules.items())
+        if module is not None
+        and (name == "metalog_jax" or name.startswith("metalog_jax."))
+    )
+
+
+def _derivative_rules(modules):
+    """The derivative rules the modules define: (module, name, rule) for each.
+
+    Only rules a module defines count: one it imports, such as JAX's own rule
+    for logit, isn't the library's.
+    """
+    return [
+        (module, name, value)
+        for module in modules
+        for name, value in vars(module).items()
+        if isinstance(value, _RULE_TYPES)
+        and getattr(value, "__module__", None) == module.__name__
+    ]
+
+
+def _compiled_functions(modules):
+    """The functions of the modules compiled by jax.jit, their classes' included."""
+    found = []
+    for module in modules:
+        for value in vars(module).values():
+            members = vars(value).values() if isinstance(value, type) else ()
+            for member in (value, *members):
+                # A static or class method holds its function in __func__
+                function = getattr(member, "__func__", member)
+                if callable(getattr(function, "clear_cache", None)):
+                    found.append(function)
+    return found
+
+
+def _clear_compiled_functions(modules):
+    """Drop the compiled copies of the modules' functions, so they trace again."""
+    for function in _compiled_functions(modules):
+        function.clear_cache()
+
+
+@contextlib.contextmanager
+def _derivative_rules_removed(modules=_RULE_MODULES):
+    """Evaluate the library with each derivative rule replaced by its function.
+
+    Args:
+        modules: The modules whose rules are removed.
+
+    Yields:
+        list[str]: The qualified names of the rules removed inside the
+        context, as module.name. A caller asserts there is one, or it would
+        compare the library with itself.
+    """
+    rules = _derivative_rules(modules)
+    with contextlib.ExitStack() as patches:
+        for module, name, rule in rules:
+            patches.enter_context(mock.patch.object(module, name, rule.fun))
+        if rules:
+            _clear_compiled_functions(modules)
+        try:
+            yield [f"{module.__name__}.{name}" for module, name, _ in rules]
+        finally:
+            if rules:
+                _clear_compiled_functions(modules)
+
+
+def _in_values(function, model):
+    """function(model, values) as a function of the values."""
+    return lambda values: function(model, values)
+
+
+def _in_coefficients(function, model, values):
+    """function(model, values) as a function of the model's coefficients."""
+    return lambda a: function(model.replace(a=a), values)
+
+
+# What each of a pair of first derivatives is taken in, for failure messages
+_FIRST_DERIVATIVES = ("in the values", "in the coefficients")
+
+
+def _first_derivatives(function, mode, model, values):
+    """The derivatives of function in the values and in the coefficients.
+
+    Args:
+        function: The function, called as function(model, values).
+        mode: The _Mode to take them in.
+        model: The model whose coefficients are differentiated.
+        values: The values.
+
+    Returns:
+        tuple: One derivative per value, and a Jacobian with one row per value.
+    """
+    return (
+        _value_derivative(_in_values(function, model), values, mode),
+        _jacobian(_in_coefficients(function, model, values), model.a, mode),
+    )
+
+
+def _resolved(extrapolated, tolerance, what):
+    """The oracle of an extrapolated pair, where it can decide the match.
+
+    Where the oracle's estimated error exceeds _RESOLVED of the tolerance at any entry,
+    the differences at that order's step can't decide the comparison, and the example is
+    rejected with hypothesis.reject, after an event that names what can't be resolved.
+    That happens next to the feasible boundary: in a scan of three-quantile metalogs
+    towards it, the five-point difference of a second derivative and its extrapolation
+    both missed by up to 2e4 times the tolerance where the moves the differences make
+    were still feasible. It would happen too at a value so close to a bound that the
+    moves in it cross the bound (_metalog_steps). The estimate doesn't read the
+    automatic derivative.
+
+    Args:
+        extrapolated: The oracle and its estimated error, stacked, from
+            _extrapolated or _first_order_oracle.
+        tolerance: The _Tolerance for the derivative's order.
+        what: What the oracle is of, for the event.
+
+    Returns:
+        np.ndarray: The oracle.
+    """
+    oracle, error = np.asarray(extrapolated)
+    allowed = tolerance.relative * np.abs(oracle) + tolerance.absolute
+    # Written so that a NaN isn't rejected: _assert_matches fails it
+    unresolved = bool(np.any(np.abs(error) > _RESOLVED * allowed))
+    if unresolved:
+        event(f"rejected, the oracle can't resolve {what}")
+        reject()
+    return oracle
+
+
+def _first_differences(function, model, values, steps):
+    """Central differences in the shapes _first_derivatives returns.
+
+    Each is _first_order_oracle's extrapolation, and an example where one can't decide
+    the first-order match is rejected (_resolved).
+
+    Args:
+        function: The function, called as function(model, values).
+        model: The model whose coefficients are differenced.
+        values: The values.
+        steps: The first-order _Steps for the model and values.
+
+    Returns:
+        tuple: The differences in the values and in the coefficients.
+    """
+    in_values = _first_order_oracle(
+        _value_differences, _in_values(function, model), values, steps.values
+    )
+    in_coefficients = _first_order_oracle(
+        _coefficient_differences,
+        _in_coefficients(function, model, values),
+        model.a,
+        steps.coefficients,
+    )
+    return tuple(
+        _resolved(pair, _FIRST_ORDER, f"a first derivative {of}")
+        for pair, of in zip(
+            (in_values, in_coefficients), _FIRST_DERIVATIVES, strict=True
+        )
+    )
+
+
+def _eager_first_derivatives(function):
+    """_first_derivatives of function in each mode, evaluated without jax.jit.
+
+    Returns:
+        dict: For each _Mode, a function of (model, values) that returns the
+        pair _first_derivatives returns.
+    """
+    return {
+        mode: functools.partial(_first_derivatives, function, mode) for mode in _Mode
+    }
+
+
+def _assert_first_derivatives_match(
+    name, function, model, values, steps, *, derivatives=None
+):
+    """Assert one function's first derivatives: both modes, in values and coefficients.
+
+    Args:
+        name: The function's name, for failure messages.
+        function: The function, called as function(model, values).
+        model: The model whose coefficients are differentiated.
+        values: The values, inside the comparison region.
+        steps: The first-order _Steps for the model and values.
+        derivatives: The first derivatives to check, as _eager_first_derivatives
+            returns them; by default, those.
+    """
+    derivatives = derivatives or _eager_first_derivatives(function)
+    differences = _first_differences(function, model, values, steps)
+    automatic = {}
+    for mode in _Mode:
+        automatic[mode] = derivatives[mode](model, values)
+        for of, derivative, difference in zip(
+            _FIRST_DERIVATIVES, automatic[mode], differences, strict=True
+        ):
+            what = f"{name}, {mode.value} mode, {of}"
+            _assert_matches(derivative, difference, _FIRST_ORDER, what)
+    for forward, reverse in zip(
+        automatic[_Mode.FORWARD], automatic[_Mode.REVERSE], strict=True
+    ):
+        _assert_modes_agree(forward, reverse, f"{name}, forward and reverse")
+
+
+def _assert_resolved_match(automatic, extrapolated, what):
+    """Assert the second-order match where the oracle resolves the derivative.
+
+    An example where it doesn't is rejected (_resolved).
+
+    Args:
+        automatic: The automatic second derivative.
+        extrapolated: _extrapolated's pair, the oracle and its
+            estimated error, each of automatic's shape.
+        what: What is compared, for the event and the failure message.
+    """
+    oracle = _resolved(extrapolated, _SECOND_ORDER, what)
+    _assert_matches(automatic, oracle, _SECOND_ORDER, what)
+
+
+def _assert_second_derivatives_match(
+    name, function, model, values, steps, *, inner, compiled
+):
+    """Assert one function's second derivatives, as forward over the inner mode.
+
+    The automatic second derivatives are evaluated without jax.jit. The oracle is
+    extrapolated central differences (_extrapolated) of the compiled first derivatives,
+    so a caller checks those first: otherwise a derivative wrong at both orders would
+    agree with itself. The differences evaluate them twelve times for the values and
+    twelve times per coefficient twice over, so they are compiled once, as a user
+    compiles first derivatives, rather than run one operation at a time. An example
+    whose oracle can't resolve a second derivative is rejected (_assert_resolved_match).
+
+    Args:
+        name: The function's name, for failure messages.
+        function: The function, called as function(model, values).
+        model: The model whose coefficients are differentiated.
+        values: The values, inside the comparison region.
+        steps: The second-order _Steps for the model and values.
+        inner: The _Mode of the first derivatives.
+        compiled: _first_derivatives of function in the inner mode, under
+            _compiled.
+    """
+    a = model.a
+    what = f"{name}, forward over {inner.value}"
+
+    def in_values(m, v):
+        return _value_derivative(_in_values(function, m), v, inner)
+
+    def in_coefficients(coefficients):
+        of_coefficients = _in_coefficients(function, model, values)
+        return _jacobian(of_coefficients, coefficients, inner)
+
+    # compiled returns the pair (in the values, in the coefficients)
+    def compiled_in_values(v):
+        return compiled(model, v)[0]
+
+    def compiled_in_coefficients(coefficients):
+        return compiled(model.replace(a=coefficients), values)[1]
+
+    def compiled_mixed(coefficients):
+        return compiled(model.replace(a=coefficients), values)[0]
+
+    _assert_resolved_match(
+        _value_derivative(_in_values(in_values, model), values, _Mode.FORWARD),
+        _extrapolated(_value_differences, compiled_in_values, values, steps.values),
+        f"{what}, twice in the values",
+    )
+    _assert_resolved_match(
+        jax.jacfwd(in_coefficients)(a),
+        _extrapolated(
+            _coefficient_differences, compiled_in_coefficients, a, steps.coefficients
+        ),
+        f"{what}, twice in the coefficients",
+    )
+    _assert_resolved_match(
+        jax.jacfwd(_in_coefficients(in_values, model, values))(a),
+        _extrapolated(_coefficient_differences, compiled_mixed, a, steps.coefficients),
+        f"{what}, in the values then the coefficients",
+    )
+
+
+# --- A single metalog -------------------------------------------------------
+
+# The metalog's functions whose derivatives are tested, each called as
+# function(model, values)
+_METALOG_FUNCTIONS = {
+    "cdf": lambda m, x: m.cdf(x),
+    "sf": lambda m, x: m.sf(x),
+    "logsf": lambda m, x: m.logsf(x),
+    "density": lambda m, x: m.d(x),
+}
+
+# The functions whose derivatives are 0 at an edge point: those constant there
+_CONSTANT_AT_EDGES = ("cdf", "sf")
+# How far outside the support an edge value lies
+_DISTANCES = st.floats(1e-3, 1e3)
+
+# Seven terms, the fewest for which the two term orders span different
+# functions; one count bounds compilation
+_NUM_TERMS = 7
+# One number of values, so each derivative compiles once per model type
+_NUM_VALUES = 8
+# The values' probabilities are kept in [0.002, 0.998], so their cumulative
+# probabilities stay in the comparison region's [0.001, 0.999] after rounding
+_LOWEST_PROBABILITY = 0.002
+_HIGHEST_PROBABILITY = 0.998
+# A move away from a fit shifts each coefficient by up to this fraction of the
+# metalog's spread (_spread)
+_LARGEST_MOVE = 0.05
+# The central differences move one coefficient at a time by up to twice the
+# second-order step, so a model is drawn only if those moves keep it feasible
+_DIFFERENCE_REACH = 2 * _SECOND_ORDER_STEP
+# The absolute tolerances suit derivatives of order 1. A metalog of smaller spread, its
+# shape coefficients all below this, has derivatives of order 1 / spread squared and
+# beyond, where the central differences' own error at an entry that is 0 exceeds them,
+# so it isn't drawn.
+_SMALLEST_SPREAD = 0.1
+
+
+@st.composite
+def _fitted_metalogs(draw):
+    """A Feasible fit of any boundedness type, in either term order."""
+    boundedness = draw(st.sampled_from(strategies.BOUNDEDNESS))
+    data, params = draw(
+        strategies.fit_inputs(boundedness, MetalogFitMethod.Feasible, _NUM_TERMS)
+    )
+    term_order = draw(st.sampled_from(strategies.TERM_ORDERS))
+    return fit(data, params.replace(term_order=term_order))
+
+
+@st.composite
+def _three_quantile_metalogs(draw):
+    """A metalog of a feasible three-quantile triplet, of any boundedness type."""
+    triplet, params = draw(strategies.spt_triplets(feasible=True))
+    return fit_spt_metalog(jnp.asarray(triplet), params, precomputed_quantiles=True)
+
+
+def _spread(m):
+    """The size of the metalog's shape coefficients, all but the location a1."""
+    return float(jnp.max(jnp.abs(m.a[1:])))
+
+
+def _size(m):
+    """The size of the metalog's coefficients, the location a1 included."""
+    return float(jnp.max(jnp.abs(m.a)))
+
+
+def _metalogs():
+    """A three-quantile metalog or a fitted one (shrinking prefers the first).
+
+    Either has a spread of at least _SMALLEST_SPREAD.
+    """
+    models = st.one_of(_three_quantile_metalogs(), _fitted_metalogs())
+    return models.filter(lambda m: _spread(m) >= _SMALLEST_SPREAD)
+
+
+def _is_feasible(m, a):
+    """Whether the certificate passes coefficients a in m's term order."""
+    engine = get_engine(a.shape[0], m.term_order)
+    return bool(check_feasibility(engine, jnp.asarray(a)).feasible)
+
+
+def _differences_stay_feasible(m):
+    """Whether every move the central differences make keeps m feasible.
+
+    They move one coefficient at a time, and the feasible coefficient vectors
+    are convex, so the farthest move each way along each coefficient suffices.
+    The location a1 doesn't change feasibility.
+    """
+    reach = _DIFFERENCE_REACH * _size(m)
+    return all(
+        _is_feasible(m, m.a.at[i].add(sign * reach))
+        for i in range(1, m.a.shape[0])
+        for sign in (-1, 1)
+    )
+
+
+@st.composite
+def _moved_metalogs(draw):
+    """A metalog from _metalogs(), or one moved away from it to a feasible vector.
+
+    The library promises the derivatives at every feasible coefficient vector, not only
+    at fits, so that an optimiser can move the coefficients.
+    """
+    m = draw(_metalogs())
+    if draw(st.booleans()):
+        k = m.a.shape[0]
+        shifts = draw(st.lists(st.floats(-1, 1), min_size=k, max_size=k))
+        m = m.replace(a=m.a + _LARGEST_MOVE * _spread(m) * jnp.asarray(shifts))
+    assume(_is_feasible(m, m.a) and _differences_stay_feasible(m))
+    return m
+
+
+# A three-quantile metalog next to the feasible boundary, drawn by the nightly profile:
+# its density is 48.8 at a probability of 0.09 and 0.7 to 9 at the values below. The
+# five-point difference of its density's second derivative in the coefficients missed
+# the tolerance there, where the extrapolated one meets it (_extrapolated).
+_NEAR_THE_BOUNDARY = SPTMetalog(
+    metalog_params=SPTMetalogParameters(
+        boundedness=MetalogBoundedness.UNBOUNDED,
+        alpha=0.01,
+        lower_bound=0.0,
+        upper_bound=0.0,
+    ),
+    a=jnp.asarray([1.07479461, 0.08160832, 0.13332929]),
+)
+_NEAR_THE_BOUNDARY_Y = jnp.asarray([0.1, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875])
+# The probabilities at which the nightly profile drew the next two metalogs, and
+# the ci profile _SPREAD_ON_THE_LOGIT_SCALE
+_NIGHTLY_Y = jnp.asarray([0.001, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875])
+# A three-quantile metalog drawn by the nightly profile whose first value lies 4.1e-14
+# above its lower bound of 1, where the density is 9.1e9: the first-order step in that
+# value, 1e-6 / density, is 1.1e-16, below half the spacing of the floats there,
+# 2.2e-16, so it rounded to 0 and the difference was NaN. _metalog_steps takes 4
+# spacings there.
+_NEXT_TO_A_BOUND = SPTMetalog(
+    metalog_params=SPTMetalogParameters(
+        boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
+        alpha=0.37,
+        lower_bound=1.0,
+        upper_bound=0.0,
+    ),
+    a=jnp.asarray([2.21672471, 3.757867, -3.13239469]),
+)
+# A three-quantile metalog drawn by the nightly profile whose location a1 is 276 times
+# its largest shape coefficient. The coefficients' step, 1e-6 of a1, is coarse against
+# the shape coefficients, and close to the feasible boundary the five-point difference
+# of cdf, sf and the density in the coefficients missed the tolerance by up to 1.41
+# times it. Extrapolated from the same step, it misses by 8.3e-3 of it.
+_LARGE_LOCATION = SPTMetalog(
+    metalog_params=SPTMetalogParameters(
+        boundedness=MetalogBoundedness.UNBOUNDED,
+        alpha=0.01,
+        lower_bound=0.0,
+        upper_bound=0.0,
+    ),
+    a=jnp.asarray([49.09972614, 0.10881109, 0.17777239]),
+)
+# A three-quantile metalog drawn by the nightly profile whose last value lies 8.7e-10
+# below its upper bound of 8. The first-order step in that bound, 1e-6 of the distance,
+# is 8.7e-16, below half the spacing of the floats at the bound, 1.8e-15, so it rounded
+# to 0 and the difference in the bound was NaN. _bound_steps takes two spacings there.
+_NEXT_TO_THE_UPPER_BOUND = SPTMetalog(
+    metalog_params=SPTMetalogParameters(
+        boundedness=MetalogBoundedness.STRICTLY_UPPER_BOUND,
+        alpha=0.36,
+        lower_bound=0.0,
+        upper_bound=8.0,
+    ),
+    a=jnp.asarray([3.54414876, 3.4760595, 5.65916444]),
+)
+_NEXT_TO_THE_UPPER_BOUND_Y = jnp.asarray(
+    [0.001, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.947]
+)
+# A three-quantile metalog drawn by the nightly profile whose quantile at 0.933 is its
+# upper bound of 1: the value's distance to the bound is below half the spacing of the
+# floats there, so it rounds onto the bound, outside the comparison region. There
+# logsf's derivative in the value is an edge point's 0 and its difference NaN.
+# _interior_values rejects it.
+_ON_THE_UPPER_BOUND = SPTMetalog(
+    metalog_params=SPTMetalogParameters(
+        boundedness=MetalogBoundedness.STRICTLY_UPPER_BOUND,
+        alpha=0.45,
+        lower_bound=0.0,
+        upper_bound=1.0,
+    ),
+    a=jnp.asarray([1.91664434, 9.96657731, 8.30770589]),
+)
+_ON_THE_UPPER_BOUND_Y = jnp.asarray(
+    [0.001, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.933]
+)
+
+
+# A seven-term BOUNDED metalog drawn by the ci profile whose spread, 36.5, is on the
+# logit scale. Moving its location a1 by the spread put every value of the second model
+# of a batch of models on its upper bound, where the density's derivatives are NaN or
+# 1e27; _another_of_its_kind keeps them inside.
+_SPREAD_ON_THE_LOGIT_SCALE = Metalog(
+    metalog_params=MetalogParameters(
+        boundedness=MetalogBoundedness.BOUNDED,
+        method=MetalogFitMethod.Feasible,
+        lower_bound=-2.5357524106803657,
+        upper_bound=2.1399121289278495,
+        num_terms=_NUM_TERMS,
+        term_order=TermOrder.KEELIN_2016,
+    ),
+    a=jnp.asarray(
+        [
+            0.18702663,
+            -2.85728869,
+            -0.22668699,
+            13.88075011,
+            1.70415528,
+            12.15487042,
+            -36.47600585,
+        ]
+    ),
+)
+
+
+def _interior_values(m, y):
+    """Values strictly inside the support, at probabilities y squeezed inward.
+
+    A quantile whose distance to a bound is below half the spacing of the floats there
+    rounds onto the bound, outside the comparison region (_ON_THE_UPPER_BOUND), so an
+    example with a value that isn't strictly inside the support is rejected with
+    hypothesis.assume, after an event that says so.
+    """
+    x = m.ppf(jnp.clip(y, _LOWEST_PROBABILITY, _HIGHEST_PROBABILITY))
+    inside = jnp.ones_like(x, dtype=bool)
+    if strategies.uses_lower(m.boundedness):
+        inside &= x > m.lower_bound
+    if strategies.uses_upper(m.boundedness):
+        inside &= x < m.upper_bound
+    strictly_inside = bool(jnp.all(inside))
+    if not strictly_inside:
+        event("rejected, a value isn't strictly inside the support")
+    assume(strictly_inside)
+    return x
+
+
+def _metalog_steps(m, x, size):
+    """Central-difference steps of the given size in the metalog's own scales.
+
+    In a value, the scale is 1 / density, the distance over which the cdf
+    changes by one. In the coefficients, it is the coefficients' size, the
+    largest of them in absolute value, as in the monotonicity check: rounding
+    in the quantile function is of that size times the machine epsilon, so a
+    smaller step would difference rounding.
+
+    A value's step is at least _HALVINGS[-1] spacings of the floats at the
+    value, so that each step the oracles take moves it. Next to a bound,
+    size / density can be below half a spacing, which _representable would
+    round to 0 (_NEXT_TO_A_BOUND), and a step of a few spacings is still small
+    against the value's distance to the bound, the scale on which the
+    function changes there; the oracle's error estimate checks that it is.
+
+    Args:
+        m: The metalog.
+        x: The values.
+        size: The step in those scales, _FIRST_ORDER_STEP or _SECOND_ORDER_STEP.
+
+    Returns:
+        _Steps: The steps for the values x.
+    """
+    finest = _HALVINGS[-1] * _spacing(x)
+    return _Steps(
+        values=jnp.maximum(size / m.d(x), finest), coefficients=size * _size(m)
+    )
+
+
+def _edge_values(m, distance):
+    """The edge values for m: infinite, NaN, and on and beyond each bound.
+
+    An unbounded metalog has no bound, so only infinite values and NaN.
+    """
+    values = [-jnp.inf, jnp.inf, jnp.nan]
+    if strategies.uses_lower(m.boundedness):
+        values += [m.lower_bound, m.lower_bound - distance]
+    if strategies.uses_upper(m.boundedness):
+        values += [m.upper_bound, m.upper_bound + distance]
+    return jnp.asarray(values, dtype=jnp.float64)
+
+
+def _pointwise_derivatives(function, m, x, mode):
+    """The derivatives of function at each value of x alone, in one mode.
+
+    Returns:
+        dict: "in the value", one per value, and "in the coefficients", one row
+        per value.
+    """
+    return {
+        "in the value": _pointwise(
+            lambda v: _value_derivative(_in_values(function, m), v, mode), x
+        ),
+        "in the coefficients": _pointwise(
+            lambda v: _jacobian(_in_coefficients(function, m, v), m.a, mode),
+            x,
+        ),
+    }
+
+
+# The first derivatives of each function and mode under jax.jit, built once
+_COMPILED_FIRST_DERIVATIVES = {
+    (name, mode): _compiled(functools.partial(_first_derivatives, function, mode))
+    for name, function in _METALOG_FUNCTIONS.items()
+    for mode in _Mode
+}
+# The same for a batch of models, each with its own values, built once
+_COMPILED_FIRST_DERIVATIVES_OF_A_BATCH = {
+    (name, mode): _compiled(
+        jax.vmap(functools.partial(_first_derivatives, function, mode))
+    )
+    for name, function in _METALOG_FUNCTIONS.items()
+    for mode in _Mode
+}
+
+
+def _assert_same_in_a_batch(alone, batch, i, what):
+    """Assert first derivatives alone are row i of a batch's, but for rounding.
+
+    XLA compiles one value and a batch to different programs, which can round
+    differently, and whether they do depends on the machine. For the examples drawn
+    here, the derivatives of cdf, sf and logsf had the same bits both ways on an Apple
+    M3, but a cdf's differed in the last digit (1.9e-16 of the derivative) on an x86
+    Linux machine. The density's differ on the M3 too, by at most 2e-12 of its size. So
+    all of them are compared at the first-order tolerance, not bit for bit.
+
+    Args:
+        alone: The pair _first_derivatives gives for one value, or one model.
+        batch: The pair it gives for the batch.
+        i: The row of the batch that alone belongs to.
+        what: What is compared, for the failure message.
+    """
+    for of, own, in_batch in zip(_FIRST_DERIVATIVES, alone, batch, strict=True):
+        _assert_matches(own, in_batch[i], _FIRST_ORDER, f"{what}, {of}")
+
+
+# _another_of_its_kind moves the location a1 of a metalog with a bound by this
+# much. There a1 lives on the scale of log(x - lower), -log(upper - x) or
+# log((x - lower) / (upper - x)), so the move changes a value's distance to a
+# bound by a factor of e^0.25, about 1.28, at most.
+_LOG_SCALE_MOVE = 0.25
+# The direction of that move for each boundedness type with a bound: away from a
+# strict bound, which takes every value away from it. A BOUNDED metalog's values
+# move towards its upper bound, by less than its bounds move apart.
+_LOG_SCALE_DIRECTION = {
+    MetalogBoundedness.STRICTLY_LOWER_BOUND: 1,
+    MetalogBoundedness.STRICTLY_UPPER_BOUND: -1,
+    MetalogBoundedness.BOUNDED: 1,
+}
+
+
+def _another_of_its_kind(m):
+    """A second metalog of m's type, to stack with m into a batch of models.
+
+    Its location a1 moves, which leaves the shape of the quantile function
+    alone, so it is feasible too, and its bounds move outwards, so the
+    coefficients and both bounds differ from m's. Its values stay strictly
+    inside its support, each farther from a bound than m's is.
+
+    An unbounded metalog's a1 is in the values' units and moves by m's spread.
+    Otherwise a1 lives on a log scale, where a move of the spread could take
+    every value onto a bound: a spread of 36 on the logit scale gives 1 - 1e-16
+    of the way to the upper bound. There a1 moves by _LOG_SCALE_MOVE, in
+    _LOG_SCALE_DIRECTION. Each bound the type uses moves outwards by half its
+    distance to m's median, which widens a BOUNDED metalog's support by half,
+    more than e^_LOG_SCALE_MOVE makes up for, and a bound it doesn't use moves
+    by the spread.
+    """
+    spread = _spread(m)
+    params = m.metalog_params
+    median = float(m.ppf(jnp.asarray(0.5)))
+    if m.boundedness is MetalogBoundedness.UNBOUNDED:
+        location_move = spread
+    else:
+        location_move = _LOG_SCALE_MOVE * _LOG_SCALE_DIRECTION[m.boundedness]
+    lower_move = spread
+    if strategies.uses_lower(m.boundedness):
+        lower_move = (median - params.lower_bound) / 2
+    upper_move = spread
+    if strategies.uses_upper(m.boundedness):
+        upper_move = (params.upper_bound - median) / 2
+    moved = params.replace(
+        lower_bound=params.lower_bound - lower_move,
+        upper_bound=params.upper_bound + upper_move,
+    )
+    return m.replace(a=m.a.at[0].add(location_move), metalog_params=moved)
+
+
+# The bounds a metalog's parameters hold, and whether a boundedness type uses each
+_BOUNDS = (
+    ("lower_bound", strategies.uses_lower),
+    ("upper_bound", strategies.uses_upper),
+)
+
+
+def _with_bound(m, field, value):
+    """The metalog m with the bound named field set to value."""
+    return m.replace(metalog_params=m.metalog_params.replace(**{field: value}))
+
+
+def _bound_steps(m, x, field, size):
+    """Central-difference steps for a bound: size times its distance to each value.
+
+    A value's transform to the unbounded scale changes with the bound on the
+    scale of that distance, as log(x - lower) does, and the distances of the
+    values can differ by many orders of magnitude.
+
+    A step is at least _HALVINGS[1] spacings of the floats at the bound: for a value
+    next to the bound, size times the distance can be below half a spacing, which
+    _representable would round to 0 (_NEXT_TO_THE_UPPER_BOUND). The oracle differences
+    at the step and at its half (_first_order_oracle), so this is enough for every move
+    to change the bound; there it is 3.6e-15 against the value's distance of 8.7e-10.
+    For a value within a few spacings of the bound, the step isn't small against the
+    distance, or its moves cross the bound, and the oracle's error estimate says so
+    (_resolved).
+
+    Returns:
+        jax.Array: One step per value.
+    """
+    bound = getattr(m.metalog_params, field)
+    return jnp.maximum(size * jnp.abs(x - bound), _HALVINGS[1] * _spacing(bound))
+
+
+def _bound_differences(function, bound, steps):
+    """Central differences of an elementwise function(bound), one step per value.
+
+    The bound is shared by every value, so each value's difference takes its
+    own evaluations.
+
+    Returns:
+        np.ndarray: One difference per value.
+    """
+    exact = _representable(bound, steps)
+    return np.array(
+        [
+            _central_difference(function, bound, step, step)[i]
+            for i, step in enumerate(exact)
+        ]
+    )
+
+
+def _probabilities():
+    """Probabilities for _interior_values, one number of them for every draw."""
+    return strategies.probabilities(_NUM_VALUES)
+
+
+# The draws whose derivatives are compared with and without the rule: the first few of
+# the HDR generator's default stream, so they are the same on every call
+_DRAWS = MetalogRandomVariableParameters(
+    prng_params=HDRPRNGParameters(), size=_NUM_VALUES
+)
+
+
+def _sample_derivatives(m):
+    """The derivative of m's samples in its coefficients, in each mode.
+
+    Returns:
+        dict: A Jacobian with one row per draw, for each _Mode.
+    """
+
+    def samples(a):
+        return m.replace(a=a).rvs(_DRAWS)
+
+    return {mode: _jacobian(samples, m.a, mode) for mode in _Mode}

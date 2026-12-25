@@ -34,14 +34,14 @@ as the call is traced. When the model itself is an argument of the caller's
 ``jax.jit``, its fits are traced, and the check is a ``checkify.check`` that
 needs the caller's ``checkify.checkify``.
 
-A model saves as JSON, with standard tokens only. The envelope here writes and
-checks what every family shares: the format name and version, the family and
+A model saves as JSON, with standard tokens only. ``dumps`` and ``loads`` write
+and check what every family shares: the format name and version, the family and
 estimator, the variable IDs, and each marginal as its own metalog JSON with a
-type tag. Each family writes and reads its own ``parameters`` block through two
+type tag. The functions they call are in ``metalog_jax.copula._saved_files``. Each family writes and reads its own ``parameters`` block through two
 hooks, ``_parameters_json`` and ``_from_parameters_json``.
 ``MetalogCopula.loads`` finds the family's class in ``_FAMILY_LOADERS``, which
-names its module, imported only when a file of that family loads, so this
-module never imports a family module.
+names its module, imported only when a file of that family loads, so neither
+module imports a family module.
 
 A scenario saves as JSON too: its own format name and version, the parent
 model's JSON, the modes by integer value, and the bounds as given, an infinite
@@ -87,8 +87,18 @@ Functions:
     _map_query_tiles: Run a kernel over fixed-size tiles of the queries (private).
     _uniform_logits: Logits of uniforms, -inf at or below 0, +inf at or above 1.
     _mask_log_density: -inf outside the support, NaN where a logit is NaN.
+    _nan_derivative: 0, with NaN derivatives where a result reads a NaN (private).
+    _read_values: The values plus the marginal coefficients' sum (private).
     _safe_logits: Replace the infinite and NaN logits by 0 (private).
     _cdf_from_logits: Run the copula CDF kernel on logits that may be infinite.
+    _forward_only: A function whose derivatives JAX takes in forward mode only
+    (private).
+    _one_pass_jvp: jax.jvp in a one-pass lax.while_loop, which reverse mode can't
+    run (private).
+    _kernel_with_jacobian: A pointwise kernel with a derivative rule of d forward
+    passes, which reverse mode can run (private).
+    _differentiable_kernel: Run a kernel through _kernel_with_jacobian, with
+    Jacobians in the logits and in a scenario's condition logits (private).
     _clamp_bound: The safe-range clamp on the logit scale (private).
     _map_members: Run a sampler on each member of a batch, one at a time (private).
     _each_member_alone: Make jax.vmap of a sampler map each batch member alone (private).
@@ -97,12 +107,6 @@ Functions:
     (private).
     _sample_values: Clamped sample logits through each marginal (private).
     _sample_uniforms: Clamped sample logits as uniforms (private).
-    _support_ends: Each marginal's support ends on the value scale (private).
-    _has_condition_shape: Whether a condition array's shape is one condition takes (private).
-    _condition_shapes: The shapes condition takes, for its shape errors (private).
-    _condition_arrays: Check a condition's dtype and shapes (private).
-    _assert_columns: Check (..., d) booleans, naming the first failure (private).
-    _validate_condition: The condition checks every family shares (private).
     _condition_one: Check one condition on one model and build its scenario (private).
     _condition_row: _condition_one on one fit's packed arguments, for lax.map (private).
     _condition_fits_in_turn: Condition each fit of a traced batched model in turn (private).
@@ -112,18 +116,10 @@ Functions:
     _is_traced: Whether any leaf of the arguments is a JAX tracer (private).
     _modes_repr: A scenario's concrete modes as ConditionMode members (private).
     _conditional_clamp: A scenario's per-variable logit clamp (private).
+    _quantile_range_ends: A scenario's quantile at 0 and 1, as logits (private).
+    _quantile_range_rule: A scenario's quantile outside (0, 1) (private).
     _conditional_sample_values: A scenario's clamped samples (private).
-    _is_json_int: Whether a parsed JSON value is an integer, not a bool (private).
-    _is_json_number: Whether a parsed JSON value is a number, not a bool (private).
-    _check_json_keys: Check a parsed JSON object's keys, raising ValueError.
-    _check_format: Check a file's format name and version (private).
-    _load_family: The family's model class, after the estimator check (private).
     _load_variable_ids: Parse and check a file's variable IDs (private).
-    _marginal_json: One marginal's saved entry, its type tag and JSON (private).
-    _load_marginal: Rebuild and re-certify one saved marginal (private).
-    _bounds_json: A scenario's bounds as saved, infinities as null (private).
-    _load_conditions: Parse a saved scenario's modes and bounds (private).
-    _load_bounds: Parse one saved bound list, null as an infinity (private).
 
 Every family's sampler draws its uniforms from ``_stream_uniforms``, and from
 nowhere else: variable j from the stream of its ID, never of its column, so
@@ -141,6 +137,8 @@ Example:
 See Also:
     metalog_jax.copula.enums: The family and estimator enums stored on the model.
     metalog_jax.base.core: MetalogBase, the class of each marginal.
+    metalog_jax.copula._conditions: The checks on a scenario's conditions.
+    metalog_jax.copula._saved_files: The checks on a saved model or scenario.
     metalog_jax.copula.plot: What the two ``plot`` methods call.
 
 References:
@@ -153,13 +151,12 @@ References:
 
 import dataclasses
 import functools
-import importlib
 import json
 import math
 import operator
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
 import chex
 import jax
@@ -168,17 +165,37 @@ import numpy as np
 from flax import struct
 from jax import lax
 from jax.core import Tracer
+from jax.custom_derivatives import SymbolicZero
 from jax.experimental import checkify
 from jax.typing import ArrayLike
 
-from metalog_jax.base.core import (
-    MetalogBase,
-    _hdr_uniforms,
-    _jax_uniforms,
-    _LogitScale,
+from metalog_jax.base._saved_files import (
+    _check_json_keys,
+    _is_whole,
+    _load_text,
+    _parse_saved_json,
+    _save_text,
+    _saved_list,
 )
-from metalog_jax.base.enums import MetalogBoundedness, MetalogPlotOptions
+from metalog_jax.base.core import MetalogBase, _hdr_uniforms, _jax_uniforms, _LogitScale
+from metalog_jax.base.enums import MetalogPlotOptions
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
+from metalog_jax.copula._conditions import _condition_arrays, _validate_condition
+from metalog_jax.copula._saved_files import (
+    _CONDITIONAL_FORMAT_NAME,
+    _CONDITIONAL_FORMAT_VERSION,
+    _CONDITIONAL_SERIALIZED_KEYS,
+    _FORMAT_NAME,
+    _FORMAT_VERSION,
+    _SERIALIZED_KEYS,
+    _bounds_json,
+    _certify_marginals,
+    _check_format,
+    _load_conditions,
+    _load_family,
+    _load_marginal,
+    _marginal_json,
+)
 from metalog_jax.copula.enums import (
     ConditionMode,
     CopulaFamily,
@@ -186,9 +203,9 @@ from metalog_jax.copula.enums import (
     CopulaPlotScale,
     DependenceEstimator,
     _Blocks,
+    _StreamIds,
     _UniformClamp,
 )
-from metalog_jax.metalog import Metalog, SPTMetalog
 from metalog_jax.utils import (
     DEFAULT_MAX_NUMBER_RV_DRAWS,
     HDRPRNGParameters,
@@ -199,121 +216,21 @@ from metalog_jax.utils import (
 if TYPE_CHECKING:
     import plotly.graph_objects as go
 
+
 # The fewest variables a copula joins
 _MIN_DIM = 2
-
-# The saved-file format of a joint model
-_FORMAT_NAME = "metalog_jax.copula"
-# The newest format_version this release writes. It reads every version from 1
-# up to this one.
-_FORMAT_VERSION = 1
-# The saved-file format of a conditioned scenario, and the newest version of it
-# this release writes and reads
-_CONDITIONAL_FORMAT_NAME = "metalog_jax.copula.conditional"
-_CONDITIONAL_FORMAT_VERSION = 1
-
-# The keys a saved joint model holds, in the order dumps writes them
-_SERIALIZED_KEYS = (
-    "format",
-    "format_version",
-    "family",
-    "estimator",
-    "variable_ids",
-    "marginals",
-    "parameters",
-)
-# The keys a saved scenario holds, in the order dumps writes them
-_CONDITIONAL_SERIALIZED_KEYS = (
-    "format",
-    "format_version",
-    "parent",
-    "modes",
-    "lower",
-    "upper",
-)
-# The keys of each saved marginal entry
-_MARGINAL_ENTRY_KEYS = ("type", "model")
-# The keys MetalogBase.dumps writes, so each entry's model holds
-_MARGINAL_MODEL_KEYS = ("a", "metalog_params")
-# The marginal classes a file may hold, by their type tag, the class name
-_MARGINAL_TYPES: dict[str, type[MetalogBase]] = {
-    cls.__name__: cls for cls in (Metalog, SPTMetalog)
-}
-
-
-# The boundedness types whose support has a finite lower or upper end
-_HAS_LOWER_END = frozenset(
-    {MetalogBoundedness.STRICTLY_LOWER_BOUND, MetalogBoundedness.BOUNDED}
-)
-_HAS_UPPER_END = frozenset(
-    {MetalogBoundedness.STRICTLY_UPPER_BOUND, MetalogBoundedness.BOUNDED}
-)
-
-# The numbers of axes condition takes: (d,), or (K, d) for a batch of K
-_CONDITION_NDIMS = (1, 2)
-
-# The messages of the shared condition checks. Each names the variable, then
-# the values at fault, all scalars, so one check gives one message whatever
-# the numbers; a value on a bound and one past it fail the same check.
-_UNKNOWN_MODE = (
-    "variable {} has mode {}, which isn't a ConditionMode value: "
-    + ", ".join(f"{mode.name}={mode.value}" for mode in ConditionMode)
-)
-_EQUAL_AT_LOW_END = (
-    "variable {} is EQUAL to {}, which must lie above its support's lower end {}"
-)
-_EQUAL_AT_HIGH_END = (
-    "variable {} is EQUAL to {}, which must lie below its support's upper end {}"
-)
-_EMPTY_INTERVAL = (
-    "variable {} has the INTERVAL ({}, {}], whose lower end must be below its upper end"
-)
-_INTERVAL_OFF_SUPPORT = (
-    "variable {} has the INTERVAL ({}, {}], which must overlap its support ({}, {})"
-)
-
-
-class _FamilyLoader(NamedTuple):
-    """Where ``MetalogCopula.loads`` finds a family's model class.
-
-    Attributes:
-        module: The module that defines the class, imported on first use.
-        name: The class's name in that module.
-        estimator: The one dependence estimator the family accepts.
-    """
-
-    module: str
-    name: str
-    estimator: DependenceEstimator
-
-
-# Each family that loads, by its saved family value. A new family joins with
-# one entry here, naming its module, and implements the two parameters hooks of
-# MetalogCopula. The module is imported only when a file of that family loads,
-# so this module imports no family module, and loads works when only this
-# module was imported.
-_FAMILY_LOADERS: dict[CopulaFamily, _FamilyLoader] = {
-    CopulaFamily.EMPIRICAL_BETA: _FamilyLoader(
-        module="metalog_jax.copula.empirical_beta",
-        name="EmpiricalBetaMetalogCopula",
-        estimator=DependenceEstimator.EMPIRICAL_RANKS,
-    ),
-    CopulaFamily.STUDENT_T: _FamilyLoader(
-        module="metalog_jax.copula.student_t",
-        name="StudentTMetalogCopula",
-        estimator=DependenceEstimator.KENDALL_TAU_B,
-    ),
-}
 
 
 def _validate_stream_ids(
     variable_ids: chex.Array | Sequence[int], row_stream_id: chex.Numeric | None = None
 ) -> None:
-    """Check that the stream IDs are distinct and non-negative.
+    """Check that the stream IDs are distinct and inside the stream range.
 
-    The variable IDs must be distinct and non-negative, and the row stream ID,
-    when given, must be non-negative and equal none of them. The Student-t
-    family has no row stream, so it passes None. ``fit_copula`` and ``loads``
+    The variable IDs must be distinct and from 0 to ``_StreamIds.MAX``, the
+    range a stream's draws are documented for, and the row stream ID, when
+    given, must be in that range too and equal none of them. A file may hold
+    only IDs in the range, so a fit that passes these checks saves a file that
+    loads. The Student-t family has no row stream, so it passes None. ``fit_copula`` and ``loads``
     both call this function. The checks go through ``assert_condition``, so
     they raise ``ValueError`` on a direct call, and under ``jax.jit`` (inside
     ``checkify.checkify``) or ``jax.vmap`` they surface as checkify errors.
@@ -323,8 +240,9 @@ def _validate_stream_ids(
         row_stream_id: The integer ID of the empirical beta row stream, or None.
 
     Raises:
-        ValueError: If an ID is negative or repeated, or ``row_stream_id`` is
-            negative or equal to an ID, on a direct call.
+        ValueError: If an ID is negative, above ``_StreamIds.MAX`` or repeated,
+            or ``row_stream_id`` is negative, above ``_StreamIds.MAX`` or equal
+            to an ID, on a direct call.
         checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
 
     Example:
@@ -337,11 +255,22 @@ def _validate_stream_ids(
         Traceback (most recent call last):
             ...
         ValueError: row_stream_id 205 must equal none of variable_ids [101 205 330]
+        >>> _validate_stream_ids((101, 205, 2**31 - 1), row_stream_id=2**31)
+        Traceback (most recent call last):
+            ...
+        ValueError: row_stream_id must be at most 2147483647, got 2147483648
     """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
+    largest = _StreamIds.MAX.value
     ids = jnp.asarray(variable_ids)
     assert_condition(
         jnp.all(ids >= 0),
         "variable_ids must be non-negative, got {}",
+        ids,
+        error=ValueError,
+    )
+    assert_condition(
+        jnp.all(ids <= largest),
+        f"variable_ids must be at most {largest}, got {{}}",
         ids,
         error=ValueError,
     )
@@ -357,6 +286,12 @@ def _validate_stream_ids(
     assert_condition(
         row >= 0,
         "row_stream_id must be non-negative, got {}",
+        row,
+        error=ValueError,
+    )
+    assert_condition(
+        row <= largest,
+        f"row_stream_id must be at most {largest}, got {{}}",
         row,
         error=ValueError,
     )
@@ -379,7 +314,7 @@ def _jax_stream_draws(
 
     Args:
         prng_params: The jax.random parameters. The seed is a leaf.
-        stream_ids: The (k,) integer stream IDs, each in [0, 2**31 - 1].
+        stream_ids: The (k,) integer stream IDs, each in [0, ``_StreamIds.MAX``].
         size: The number of draws per stream. Static.
 
     Returns:
@@ -441,7 +376,7 @@ def _stream_uniforms(
 
     Args:
         prng_params: The PRNG parameters, jax.random or HDR.
-        stream_ids: The (k,) integer stream IDs, each in [0, 2**31 - 1].
+        stream_ids: The (k,) integer stream IDs, each in [0, ``_StreamIds.MAX``].
         size: The number of draws per stream. Static.
         max_draws: The most draws allowed, ``rv_params.max_draws``. Static.
 
@@ -605,6 +540,71 @@ def _mask_log_density(log_density: jax.Array, t: jax.Array) -> jax.Array:
     return jnp.where(jnp.any(jnp.isnan(t), axis=-1), jnp.nan, masked)
 
 
+@jax.custom_jvp
+def _nan_derivative(nan: jax.Array, reads: jax.Array) -> jax.Array:
+    """Return 0, with a derivative that is NaN where nan is true.
+
+    A result that reads a NaN value has NaN derivatives in the values it reads
+    and in the marginal coefficients, even where they would otherwise be 0. A
+    NaN result alone doesn't give them: it comes from a ``jnp.where`` whose
+    branch is a constant, and the marginal logits are constant at a value off
+    the support, so their derivatives are 0. Adding this function's 0 leaves
+    every value as it is, bit for bit, and its rule, ``_nan_derivative_jvp``,
+    gives the derivative NaN times the tangent of ``reads`` where nan is true
+    and 0 elsewhere. Reverse mode transposes it, so the NaN reaches every
+    value and coefficient that ``reads`` adds up. Forward mode multiplies the
+    NaN by the whole tangent, so there a derivative in a value the result does
+    not read is NaN too.
+
+    Args:
+        nan: Booleans, where the result reads a NaN.
+        reads: What the result reads, of the shape of nan: the sum of the
+            values it reads and of the marginal coefficients
+            (``_read_values``).
+
+    Returns:
+        jax.Array: Zeros of the shape of reads.
+    """
+    # A constant 0 would have no batch axis under jax.vmap, where the rule's
+    # results have one, and JAX takes the axes of both from this function
+    return jnp.where(nan | jnp.isnan(reads), 0.0, 0.0)
+
+
+@_nan_derivative.defjvp
+def _nan_derivative_jvp(
+    primals: tuple[jax.Array, jax.Array], tangents: tuple[jax.Array, jax.Array]
+) -> tuple[jax.Array, jax.Array]:
+    """The derivative rule of ``_nan_derivative``.
+
+    Args:
+        primals: nan and reads.
+        tangents: Their tangents; nan's is ignored.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The zeros, and NaN times the tangent of
+        reads where nan is true, 0 elsewhere.
+    """
+    nan, reads = primals
+    _, reads_dot = tangents
+    return jnp.zeros_like(reads), jnp.where(nan, jnp.nan, 0.0) * reads_dot
+
+
+def _read_values(model: "MetalogCopula", x: jax.Array) -> jax.Array:
+    """Each value plus the sum of every marginal's coefficients.
+
+    ``_nan_derivative``'s reads: a value's entry moves with that value and
+    with every coefficient, so a NaN derivative reaches all of them.
+
+    Args:
+        model: The joint model whose marginals' coefficients are read.
+        x: The (T, d) values.
+
+    Returns:
+        jax.Array: The (T, d) sums.
+    """
+    return x + sum(jnp.sum(m.a) for m in model.marginals)
+
+
 def _safe_logits(t: jax.Array) -> jax.Array:
     """Replace the infinite and NaN logits by 0, so a kernel never sees them.
 
@@ -617,24 +617,490 @@ def _safe_logits(t: jax.Array) -> jax.Array:
     return jnp.where(jnp.isfinite(t), t, 0.0)
 
 
-def _cdf_from_logits(model: "MetalogCopula", t: jax.Array) -> jax.Array:
+def _copula_log_density_kernel(model: "MetalogCopula", t: jax.Array) -> jax.Array:
+    """The family's copula log density kernel, ``_copula_logpdf_logits``.
+
+    Args:
+        model: The copula model.
+        t: The (T, d) finite logits.
+
+    Returns:
+        jax.Array: The (T,) copula log densities.
+    """
+    return model._copula_logpdf_logits(t)
+
+
+def _copula_cdf_kernel(model: "MetalogCopula", t: jax.Array) -> jax.Array:
+    """The family's copula CDF kernel, ``_copula_cdf_logits``.
+
+    Args:
+        model: The copula model.
+        t: The (T, d) logits, capped to +-``_LogitScale.BOUND``.
+
+    Returns:
+        jax.Array: The (T,) copula CDF values.
+    """
+    return model._copula_cdf_logits(t)
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(0,))
+def _forward_only(function: Callable[..., Any], *args: Any) -> Any:
+    """Return function(*args), with derivatives in forward mode only.
+
+    For a function whose reverse pass would keep more than it can afford:
+    the Student-t joint cdf's would keep every stage of its integration,
+    for which XLA plans 15 GiB of temporaries for one point at d = 2 and
+    44 GiB at d = 4. The derivative rule, ``_forward_only_jvp``, runs JAX's
+    own forward derivative of the function inside a ``lax.while_loop`` of
+    one pass. Forward mode, to any order, gets the derivative it would get
+    without the rule, and reverse mode raises JAX's ``ValueError`` for a
+    loop when the derivative is built. Callers read this function from the
+    module each time they are traced, and ``_forward_only.fun`` runs the
+    function without the rule, so a test can remove the rule.
+
+    Args:
+        function: The function. Static.
+        *args: Its arguments, any pytrees.
+
+    Returns:
+        Any: function(*args).
+    """
+    return function(*args)
+
+
+def _forward_only_jvp(
+    function: Callable[..., Any],
+    primals: tuple[Any, ...],
+    tangents: tuple[Any, ...],
+) -> tuple[Any, Any]:
+    """The derivative rule of ``_forward_only``: one forward pass in a loop.
+
+    Only the leaves that move are differentiated: a leaf held still, such
+    as the copula's correlation in a derivative in the values, stays out of
+    the pass, as it would without the rule. Differentiated with a zero
+    tangent, the integration's terms at an infinite limit would give
+    infinity times 0, which is NaN.
+
+    Args:
+        function: The function.
+        primals: Its arguments.
+        tangents: Their tangents, a ``SymbolicZero`` for a leaf that does not
+            move.
+
+    Returns:
+        tuple[Any, Any]: function(*primals) and its forward derivative along
+        the tangents.
+    """
+    leaves, structure = jax.tree.flatten(primals)
+    dots = jax.tree.leaves(tangents, is_leaf=lambda v: isinstance(v, SymbolicZero))
+    moving = [i for i, dot in enumerate(dots) if not isinstance(dot, SymbolicZero)]
+
+    def in_moving(*moved: Any) -> Any:
+        own = list(leaves)
+        for i, leaf in zip(moving, moved, strict=True):
+            own[i] = leaf
+        return function(*jax.tree.unflatten(structure, own))
+
+    return _one_pass_jvp(
+        in_moving,
+        tuple(leaves[i] for i in moving),
+        tuple(dots[i] for i in moving),
+    )
+
+
+def _one_pass_jvp(
+    function: Callable[..., Any],
+    primals: tuple[Any, ...],
+    tangents: tuple[Any, ...],
+) -> tuple[Any, Any]:
+    """Return ``jax.jvp(function, primals, tangents)``, in a one-pass loop.
+
+    JAX can transpose neither a ``lax.while_loop`` nor what runs inside it,
+    so the loop is what makes reverse mode raise. Its predicate is not
+    traced, so it runs the pass once under ``jax.vmap`` too.
+
+    Args:
+        function: The function.
+        primals: Its arguments.
+        tangents: Their tangents.
+
+    Returns:
+        tuple[Any, Any]: function(*primals) and its forward derivative along
+        the tangents.
+    """
+
+    def one_pass(state: tuple[jax.Array, Any, Any]) -> tuple[jax.Array, Any, Any]:
+        del state
+        value, tangent = jax.jvp(function, primals, tangents)
+        return jnp.asarray(True), value, tangent
+
+    shapes = jax.eval_shape(function, *primals)
+    zeros = jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype), shapes)
+    _, value, tangent = lax.while_loop(
+        lambda state: jnp.logical_not(state[0]),
+        one_pass,
+        (jnp.asarray(False), zeros, zeros),
+    )
+    return value, tangent
+
+
+_forward_only.defjvp(_forward_only_jvp, symbolic_zeros=True)
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(0, 1, 2))
+def _kernel_with_jacobian(
+    kernel: Callable[[Any, jax.Array], jax.Array],
+    structure: jax.tree_util.PyTreeDef,
+    fields: tuple[str, ...],
+    t: jax.Array,
+    *arrays: jax.Array,
+) -> jax.Array:
+    """Run a pointwise kernel, with a derivative rule JAX can reverse.
+
+    A kernel maps a (T, d) tile of logits to (T,) or (T, d) results, each
+    row from its own row of logits alone. Its loops (the empirical beta
+    copula's row tiles, the special functions' series and inversions) can be
+    differentiated in forward mode only, so this function has a derivative
+    rule of its own, ``_kernel_with_jacobian_jvp``. Callers read this function
+    from the module each time they are traced, and ``_kernel_with_jacobian.fun``
+    runs the kernel without the rule, so a test can remove the rule.
+
+    Args:
+        kernel: The kernel, called as kernel(model, t). Static.
+        structure: The model's tree structure, from ``jax.tree.flatten``.
+            Static.
+        fields: The names of the model's fields passed as the first arrays,
+            which the rule differentiates through Jacobians too. Static.
+        t: The (T, d) logits.
+        *arrays: The fields' values, then the model's leaves.
+
+    Returns:
+        jax.Array: kernel(model, t).
+    """
+    return kernel(_rebuilt_model(structure, fields, arrays), t)
+
+
+def _rebuilt_model(
+    structure: jax.tree_util.PyTreeDef,
+    fields: tuple[str, ...],
+    arrays: Sequence[jax.Array],
+) -> Any:
+    """Return the model of ``_kernel_with_jacobian``'s arrays.
+
+    Args:
+        structure: The model's tree structure.
+        fields: The names of the fields the first arrays replace.
+        arrays: The fields' values, then the model's leaves.
+
+    Returns:
+        The model, with each field set to its value.
+    """
+    model = jax.tree.unflatten(structure, arrays[len(fields) :])
+    if not fields:
+        return model
+    return model.replace(**dict(zip(fields, arrays[: len(fields)], strict=True)))
+
+
+def _logit_jacobian(
+    kernel: Callable[[Any, jax.Array], jax.Array], model: Any, t: jax.Array
+) -> jax.Array:
+    """Return a pointwise kernel's derivatives in each column of its logits.
+
+    Moving column j of every row at once gives each row's derivative in its
+    own logit j, since a row's result reads its own logits only. The d
+    columns are d forward passes of the kernel, one after another through
+    ``lax.map``, so they need the working memory of one.
+
+    Args:
+        kernel: The kernel, called as kernel(model, t).
+        model: The model.
+        t: The (T, d) logits.
+
+    Returns:
+        jax.Array: (d, T, ...): entry j is the derivative of every result in
+        its row's logit j.
+    """
+    dim = t.shape[-1]
+
+    def column(direction: jax.Array) -> jax.Array:
+        moved = jnp.broadcast_to(direction, t.shape)
+        return jax.jvp(lambda logits: kernel(model, logits), (t,), (moved,))[1]
+
+    return lax.map(column, jnp.eye(dim, dtype=t.dtype))
+
+
+def _field_jacobian(
+    kernel: Callable[[Any, jax.Array], jax.Array],
+    model: Any,
+    field: str,
+    t: jax.Array,
+) -> jax.Array:
+    """Return a kernel's derivatives in each entry of one of the model's fields.
+
+    One forward pass per entry of the field, one after another through
+    ``lax.map``, as in ``_logit_jacobian``.
+
+    Args:
+        kernel: The kernel, called as kernel(model, t).
+        model: The model.
+        field: The name of the field, a small array every row reads.
+        t: The (T, d) logits.
+
+    Returns:
+        jax.Array: (size, T, ...): entry e is the derivative of every result in
+        the field's flattened entry e.
+    """
+    value = getattr(model, field)
+
+    def entry(direction: jax.Array) -> jax.Array:
+        return jax.jvp(
+            lambda moved: kernel(model.replace(**{field: moved}), t),
+            (value,),
+            (direction.reshape(value.shape),),
+        )[1]
+
+    return lax.map(entry, jnp.eye(value.size, dtype=value.dtype))
+
+
+def _contracted(jacobian: jax.Array, factors: jax.Array) -> jax.Array:
+    """Contract a Jacobian's leading axis with the tangent's entries.
+
+    Args:
+        jacobian: (k, T, ...) derivatives, entry e in the tangent's entry e.
+        factors: The tangent's entries along the leading axis: (k, T) for
+            the logits' tangent, whose row i moves row i of the results, or
+            (k,) for a field's, which moves every row.
+
+    Returns:
+        jax.Array: (T, ...), the sum over e of entry e times its factor.
+    """
+    padding = (1,) * (jacobian.ndim - factors.ndim)
+    return jnp.sum(jacobian * factors.reshape(factors.shape + padding), axis=0)
+
+
+def _leaf_term(
+    kernel: Callable[[Any, jax.Array], jax.Array],
+    model: Any,
+    t: jax.Array,
+    leaf_dots: Sequence[jax.Array | SymbolicZero],
+) -> jax.Array | None:
+    """Return the forward-mode term of the model's moving leaves, if any.
+
+    Where a copula parameter moves (``_copula_leaves``), the term runs
+    through ``_one_pass_jvp``: forward mode gets its derivative, and
+    reverse mode raises JAX's ``ValueError`` for a loop instead of giving a
+    derivative the library does not promise. Otherwise it is a plain
+    ``jax.jvp``, which reverse mode can transpose.
+
+    Args:
+        kernel: The kernel, called as kernel(model, t).
+        model: The model, its fields set to the rule's values.
+        t: The (T, d) logits.
+        leaf_dots: The tangents of the model's leaves, in ``jax.tree.flatten``
+            order, a ``SymbolicZero`` for one not differentiated.
+
+    Returns:
+        jax.Array | None: JAX's forward derivative of the kernel along the
+        leaves' tangents, or None where no leaf moves.
+    """
+    leaves, structure = jax.tree.flatten(model)
+    moving = [i for i, dot in enumerate(leaf_dots) if not isinstance(dot, SymbolicZero)]
+    if not moving:
+        return None
+
+    def in_moving(*moved: jax.Array) -> jax.Array:
+        own = list(leaves)
+        for i, leaf in zip(moving, moved, strict=True):
+            own[i] = leaf
+        return kernel(jax.tree.unflatten(structure, own), t)
+
+    copula = _copula_leaves(model)
+    forward = _one_pass_jvp if any(copula[i] for i in moving) else jax.jvp
+    _, term = forward(
+        in_moving,
+        tuple(leaves[i] for i in moving),
+        tuple(leaf_dots[i] for i in moving),
+    )
+    return term
+
+
+def _copula_leaves(model: Any) -> list[bool]:
+    """Mark which of the model's leaves are the copula's own parameters.
+
+    They are the joint model's leaves, or a scenario's parent's: the ranks,
+    the correlation, the degrees of freedom and what is cached from them.
+    The marginals are among them, but ``_with_marginals_held`` keeps their
+    tangents from reaching the rule. A scenario's own leaves are not: they
+    move with the marginal coefficients, whose derivatives reverse mode
+    must give.
+
+    Args:
+        model: The joint model or scenario.
+
+    Returns:
+        list[bool]: For each leaf, in ``jax.tree.flatten`` order, whether it
+        is a copula parameter.
+    """
+    paths = [path for path, _ in jax.tree_util.tree_flatten_with_path(model)[0]]
+    if not isinstance(model, ConditionalMetalogCopula):
+        return [True] * len(paths)
+    return [getattr(path[0], "name", None) == "parent" for path in paths]
+
+
+def _kernel_with_jacobian_jvp(
+    kernel: Callable[[Any, jax.Array], jax.Array],
+    structure: jax.tree_util.PyTreeDef,
+    fields: tuple[str, ...],
+    primals: tuple[jax.Array, ...],
+    tangents: tuple[jax.Array | SymbolicZero, ...],
+) -> tuple[jax.Array, jax.Array]:
+    """Differentiate ``_kernel_with_jacobian`` by Jacobians of forward passes.
+
+    The derivative in the logits is the kernel's Jacobian in them
+    (``_logit_jacobian``, d forward passes), contracted with their tangent;
+    the derivative in each field the caller names is the Jacobian in that
+    field's entries (``_field_jacobian``, one pass per entry), contracted the
+    same way. A Jacobian is a function of the primal values only, and the
+    contraction is linear in the tangent, so reverse mode transposes the
+    contraction and runs the kernel's loops forward only. The kernel is
+    evaluated again inside the rule for the Jacobians, so a second derivative
+    differentiates the rule's forward passes, again in forward mode.
+
+    The tangents of the model's other leaves make one more term, in forward
+    mode (``_leaf_term``), which is right for every leaf. Reverse mode depends
+    on which leaves move. If any is a copula parameter (the ranks, the
+    correlation, the degrees of freedom or what is cached from them, in a
+    joint model or in a scenario's parent), the whole term is forward-only:
+    reverse mode raises JAX's ``ValueError`` for a loop. If only a scenario's
+    own cached leaves move, as they do with the marginal coefficients and the
+    conditions, the term is a plain ``jax.jvp``, which reverse mode transposes,
+    unless the kernel reads a moving leaf through a loop, where JAX raises the
+    same error. A tangent that is symbolically 0 adds no term.
+
+    Args:
+        kernel: The kernel, called as kernel(model, t).
+        structure: The model's tree structure.
+        fields: The names of the fields given as the first arrays.
+        primals: The logits, the fields' values, then the model's leaves.
+        tangents: Their tangents, a ``SymbolicZero`` for one not differentiated.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The kernel's results and their tangents.
+    """
+    t, *arrays = primals
+    t_dot, *dots = tangents
+    results = _kernel_with_jacobian(kernel, structure, fields, t, *arrays)
+    model = _rebuilt_model(structure, fields, arrays)
+    terms = []
+    if not isinstance(t_dot, SymbolicZero):
+        factors = jnp.moveaxis(t_dot, -1, 0)
+        terms.append(_contracted(_logit_jacobian(kernel, model, t), factors))
+    for field, dot in zip(fields, dots, strict=False):
+        if not isinstance(dot, SymbolicZero):
+            jacobian = _field_jacobian(kernel, model, field, t)
+            terms.append(_contracted(jacobian, dot.reshape(-1)))
+    leaf_term = _leaf_term(kernel, model, t, dots[len(fields) :])
+    if leaf_term is not None:
+        terms.append(leaf_term)
+    tangent = sum(terms[1:], terms[0]) if terms else jnp.zeros_like(results)
+    return results, tangent
+
+
+_kernel_with_jacobian.defjvp(_kernel_with_jacobian_jvp, symbolic_zeros=True)
+
+
+def _with_marginals_held(model: Any) -> Any:
+    """Return model with its marginals' leaves held out of differentiation.
+
+    The kernels read the copula's leaves and never a marginal's, so holding
+    the marginals with ``lax.stop_gradient`` changes no derivative, and it
+    keeps their tangents from reaching ``_kernel_with_jacobian``'s rule as
+    terms to compute.
+
+    Args:
+        model: A joint model, or a scenario, whose parent is held instead.
+
+    Returns:
+        The model with the same values.
+    """
+    if isinstance(model, ConditionalMetalogCopula):
+        return model.replace(parent=_with_marginals_held(model.parent))
+    return model.replace(marginals=lax.stop_gradient(model.marginals))
+
+
+def _differentiable_kernel(
+    kernel: Callable[[Any, jax.Array], jax.Array],
+    model: Any,
+    t: jax.Array,
+    *,
+    fields: tuple[str, ...] = (),
+) -> jax.Array:
+    """Run kernel(model, t) through ``_kernel_with_jacobian``'s derivative rule.
+
+    Args:
+        kernel: A pointwise kernel, called as kernel(model, t).
+        model: The joint model or scenario.
+        t: The (T, d) logits.
+        fields: The names of small fields of the model, read by every row,
+            whose derivatives the rule takes through Jacobians, as it does the
+            logits', so that reverse mode can run them: a scenario's cached
+            condition logits, which move with the marginals' coefficients.
+
+    Returns:
+        jax.Array: kernel(model, t), bit for bit.
+    """
+    held = _with_marginals_held(model)
+    values = tuple(getattr(held, field) for field in fields)
+    if fields:
+        # Each field's tangent reaches the rule once, as its own argument
+        held = held.replace(
+            **{field: lax.stop_gradient(getattr(held, field)) for field in fields}
+        )
+    leaves, structure = jax.tree.flatten(held)
+    return _kernel_with_jacobian(kernel, structure, fields, t, *values, *leaves)
+
+
+def _differentiable_copula_cdf(model: "MetalogCopula", t: jax.Array) -> jax.Array:
+    """Run the family's copula CDF kernel with ``_kernel_with_jacobian``'s rule.
+
+    Args:
+        model: The copula model.
+        t: The (T, d) logits, capped to +-``_LogitScale.BOUND``.
+
+    Returns:
+        jax.Array: The (T,) copula CDF values.
+    """
+    return _differentiable_kernel(_copula_cdf_kernel, model, t)
+
+
+def _cdf_from_logits(
+    model: "MetalogCopula",
+    t: jax.Array,
+    copula_cdf: Callable[["MetalogCopula", jax.Array], jax.Array],
+) -> jax.Array:
     """Run the copula CDF kernel on logits that may be infinite.
 
     The kernel receives logits capped to [-_LogitScale.BOUND, _LogitScale.BOUND],
     the range a marginal's CDF logit takes when finite, so +inf (u = 1) arrives
     as BOUND, where u rounds to 1. A point with a coordinate at -inf (u = 0) has
-    CDF 0, whatever the kernel gives. The result is clipped to [0, 1].
+    CDF 0, whatever the kernel gives. The result is clipped to [0, 1]. A point
+    with a NaN coordinate has CDF NaN, even with another coordinate at -inf,
+    since the result reads every coordinate.
 
     Args:
         model: The copula model.
-        t: The (T, d) logits, possibly infinite.
+        t: The (T, d) logits, possibly infinite or NaN.
+        copula_cdf: Runs the kernel, as copula_cdf(model, capped logits):
+            ``_copula_cdf_kernel``, or ``_differentiable_copula_cdf`` with its
+            derivative rule.
 
     Returns:
-        jax.Array: The (T,) CDF values, in [0, 1].
+        jax.Array: The (T,) CDF values, in [0, 1]; NaN where a logit is NaN.
     """
     bound = _LogitScale.BOUND.value
-    values = jnp.clip(model._copula_cdf_logits(jnp.clip(t, -bound, bound)), 0.0, 1.0)
-    return jnp.where(jnp.any(t == -jnp.inf, axis=-1), 0.0, values)
+    values = jnp.clip(copula_cdf(model, jnp.clip(t, -bound, bound)), 0.0, 1.0)
+    values = jnp.where(jnp.any(t == -jnp.inf, axis=-1), 0.0, values)
+    return jnp.where(jnp.any(jnp.isnan(t), axis=-1), jnp.nan, values)
 
 
 @functools.partial(jax.jit, static_argnames=("tile_fn", "block"))
@@ -866,245 +1332,6 @@ def _sample_uniforms(
     """
     eps = _UniformClamp.EPS.value
     return jnp.clip(jax.nn.sigmoid(_sample_logits(model, rv_params)), eps, 1.0 - eps)
-
-
-def _support_ends(marginals: Sequence[MetalogBase]) -> tuple[jax.Array, jax.Array]:
-    """Return the ends of each marginal's support on the value scale.
-
-    Args:
-        marginals: The d marginals.
-
-    Returns:
-        tuple[jax.Array, jax.Array]: The (d,) float64 lower and upper ends, -inf
-        and +inf where the support has no end on that side.
-
-    Example:
-        >>> import jax.numpy as jnp
-        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
-        >>> from metalog_jax.base import MetalogParameters
-        >>> from metalog_jax.metalog import Metalog
-        >>> params = MetalogParameters(
-        ...     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
-        ...     method=MetalogFitMethod.OLS,
-        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
-        ... )
-        >>> positive = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
-        >>> [end.tolist() for end in _support_ends([positive])]
-        [[0.0], [inf]]
-    """
-    lower = [
-        m.lower_bound if m.boundedness in _HAS_LOWER_END else -jnp.inf
-        for m in marginals
-    ]
-    upper = [
-        m.upper_bound if m.boundedness in _HAS_UPPER_END else jnp.inf for m in marginals
-    ]
-    return (
-        jnp.asarray(lower, dtype=jnp.float64),
-        jnp.asarray(upper, dtype=jnp.float64),
-    )
-
-
-def _has_condition_shape(
-    shape: tuple[int, ...], dim: int, num_fits: int | None
-) -> bool:
-    """Return whether a condition array's shape is one ``condition`` takes.
-
-    Args:
-        shape: The array's shape.
-        dim: The model's ``dim``, d.
-        num_fits: The number of fits B of a batched model, or None for one
-            model.
-
-    Returns:
-        bool: True for (d,), and for (K, d) on one model or (B, d) on a
-        batched model.
-
-    Example:
-        >>> _has_condition_shape((4, 2), 2, None), _has_condition_shape((4, 2), 2, 3)
-        (True, False)
-    """
-    if len(shape) not in _CONDITION_NDIMS or shape[-1] != dim:
-        return False
-    return num_fits is None or len(shape) == 1 or shape[0] == num_fits
-
-
-def _condition_shapes(dim: int, num_fits: int | None) -> str:
-    """Return the shapes ``condition`` takes, as its shape errors name them.
-
-    Args:
-        dim: The model's ``dim``, d.
-        num_fits: The number of fits B of a batched model, or None for one
-            model.
-
-    Returns:
-        str: "(d,) or (K, d)" for one model; for a batched model, (d,) shared
-        by every fit or (B, d), one row per fit.
-
-    Example:
-        >>> _condition_shapes(2, None)
-        '(2,) or (K, 2)'
-        >>> _condition_shapes(2, 3)
-        '(2,), one condition for every fit, or (3, 2), one per fit of the batched model'
-    """
-    if num_fits is None:
-        return f"({dim},) or (K, {dim})"
-    return (
-        f"({dim},), one condition for every fit, or ({num_fits}, {dim}), one per "
-        "fit of the batched model"
-    )
-
-
-def _condition_arrays(
-    dim: int,
-    modes: ArrayLike,
-    lower: ArrayLike,
-    upper: ArrayLike,
-    *,
-    num_fits: int | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Return a condition's arrays, after checking their dtype and shapes.
-
-    The checks are static, so they raise ``ValueError`` on a direct call and
-    while the call is traced alike.
-
-    Args:
-        dim: The model's ``dim``, d.
-        modes: The ``ConditionMode`` values, as a list, a NumPy or a JAX array.
-        lower: The ``EQUAL`` values and ``INTERVAL`` lower ends.
-        upper: The ``INTERVAL`` upper ends.
-        num_fits: The number of fits B of a batched model, whose arrays are
-            (d,) or (B, d); None, the default, for one model, whose arrays are
-            (d,) or (K, d).
-
-    Returns:
-        tuple[jax.Array, jax.Array, jax.Array]: ``modes`` as an integer array,
-        and ``lower`` and ``upper`` as float64 arrays, each of shape (d,), or
-        (K, d) or (B, d).
-
-    Raises:
-        ValueError: If ``modes`` isn't integer, an array's shape isn't one of
-            those, or the three shapes differ.
-
-    Example:
-        >>> modes, lower, upper = _condition_arrays(2, [0, 1], [0.0, 1.5], [0, 0])
-        >>> modes.tolist(), lower.dtype, upper.shape
-        ([0, 1], dtype('float64'), (2,))
-    """
-    modes = jnp.asarray(modes)
-    if not jnp.issubdtype(modes.dtype, jnp.integer):
-        raise ValueError(f"modes must hold ConditionMode integers, got {modes.dtype}")
-    arrays = {
-        "modes": modes,
-        "lower": jnp.asarray(lower, dtype=jnp.float64),
-        "upper": jnp.asarray(upper, dtype=jnp.float64),
-    }
-    for name, array in arrays.items():
-        if not _has_condition_shape(array.shape, dim, num_fits):
-            raise ValueError(
-                f"{name} must have shape {_condition_shapes(dim, num_fits)}, "
-                f"got {array.shape}"
-            )
-    shapes = {array.shape for array in arrays.values()}
-    if len(shapes) != 1:
-        raise ValueError(f"modes, lower and upper must share one shape, got {shapes}")
-    return arrays["modes"], arrays["lower"], arrays["upper"]
-
-
-def _assert_columns(ok: jax.Array, message: str, *columns: jax.Array) -> None:
-    """Check that ``ok`` holds everywhere, naming the first variable that fails.
-
-    The message gets the failing variable's index, then each of ``columns`` at
-    that entry, so it holds scalars only, never an array: two failures of one
-    check give the same message apart from those numbers.
-
-    Args:
-        ok: The (..., d) booleans that must all be true.
-        message: The message, with a ``{}`` for the variable index and one for
-            each column.
-        *columns: Arrays that broadcast to the shape of ``ok``.
-
-    Raises:
-        ValueError: On a direct call, if any entry of ``ok`` is false.
-        checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
-
-    Example:
-        >>> import jax.numpy as jnp
-        >>> values = jnp.array([1.0, -2.0, 3.0])
-        >>> _assert_columns(values > 0, "variable {} is {}", values)
-        Traceback (most recent call last):
-            ...
-        ValueError: variable 1 is -2.0
-    """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
-    flat = ok.reshape(-1)
-    first = jnp.argmin(flat)
-    values = [jnp.broadcast_to(c, ok.shape).reshape(-1)[first] for c in columns]
-    assert_condition(
-        jnp.all(flat), message, first % ok.shape[-1], *values, error=ValueError
-    )
-
-
-def _validate_condition(
-    marginals: Sequence[MetalogBase],
-    modes: jax.Array,
-    lower: jax.Array,
-    upper: jax.Array,
-) -> None:
-    """Check a condition against the rules every family shares.
-
-    These are the condition checks that don't depend on the family;
-    ``condition`` and ``loads`` both call this function, so a bad call and a
-    hand-edited file fail alike. Every mode must be ``FREE``, ``EQUAL`` or
-    ``INTERVAL``. An ``EQUAL`` value must lie strictly inside its marginal's
-    support, compared with the marginal's bounds on the value scale: a value on
-    a bound fails the same check, with the same message, as a value past it on
-    that side. An ``INTERVAL`` (lower, upper] needs lower < upper and must
-    overlap the support, so a bound of the support is a valid end, and an
-    interval ending on the lower bound, or starting on the upper one, is
-    rejected. NaN fails every check it enters. Entries a mode ignores aren't
-    checked. The checks go through ``assert_condition``.
-
-    Args:
-        marginals: The model's d marginals.
-        modes: The (d,) or (K, d) integer modes.
-        lower: The (d,) or (K, d) float64 values and lower ends.
-        upper: The (d,) or (K, d) float64 upper ends.
-
-    Raises:
-        ValueError: On a direct call, if a check fails, naming the variable.
-        checkify.JaxRuntimeError: Under ``jax.vmap``, for the same values.
-
-    Example:
-        >>> import jax.numpy as jnp
-        >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
-        >>> from metalog_jax.base import MetalogParameters
-        >>> from metalog_jax.metalog import Metalog
-        >>> params = MetalogParameters(
-        ...     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
-        ...     method=MetalogFitMethod.OLS,
-        ...     num_terms=2, lower_bound=0.0, upper_bound=0.0
-        ... )
-        >>> positive = Metalog(metalog_params=params, a=jnp.array([0.0, 1.0]))
-        >>> modes = jnp.array([ConditionMode.EQUAL])
-        >>> upper = jnp.zeros(1)
-        >>> _validate_condition([positive], modes, jnp.array([0.5]), upper)
-        >>> _validate_condition([positive], modes, jnp.array([0.0]), upper)
-        Traceback (most recent call last):
-            ...
-        ValueError: variable 0 is EQUAL to 0.0, which must lie above its ...
-    """  # noqa: DOC502 -- assert_condition raises these on the caller's behalf
-    low_end, high_end = _support_ends(marginals)
-    known = functools.reduce(jnp.logical_or, [modes == mode for mode in ConditionMode])
-    _assert_columns(known, _UNKNOWN_MODE, modes)
-    equal = modes == ConditionMode.EQUAL
-    _assert_columns(~equal | (lower > low_end), _EQUAL_AT_LOW_END, lower, low_end)
-    _assert_columns(~equal | (lower < high_end), _EQUAL_AT_HIGH_END, lower, high_end)
-    interval = modes == ConditionMode.INTERVAL
-    _assert_columns(~interval | (lower < upper), _EMPTY_INTERVAL, lower, upper)
-    overlaps = (lower < high_end) & (upper > low_end)
-    _assert_columns(
-        ~interval | overlaps, _INTERVAL_OFF_SUPPORT, lower, upper, low_end, high_end
-    )
 
 
 def _condition_one(
@@ -1349,6 +1576,71 @@ def _conditional_clamp(
     return jnp.where(interval, low, -clamp), jnp.where(interval, high, clamp)
 
 
+def _quantile_range_ends(
+    modes: jax.Array, lower_logit: jax.Array, upper_logit: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Return each variable's range ends on the copula-scale logit of a scenario.
+
+    The ends are a free variable's quantile at probabilities 0 and 1: its
+    clamp from ``_conditional_clamp``, narrowed to an ``INTERVAL`` variable's
+    interval, which is the bracket its quantile is solved in. A ``FREE``
+    variable's ends are +-logit(1 - ``_UniformClamp.EPS``), the values a
+    Student-t scenario returned before ``_quantile_range_rule``; an
+    ``INTERVAL`` variable's are its interval's logits, capped at
+    +-``_LogitScale.BOUND``.
+
+    Args:
+        modes: The (d,) integer modes.
+        lower_logit: The (d,) copula-scale logits of the interval lower ends.
+        upper_logit: The (d,) copula-scale logits of the interval upper ends.
+
+    Returns:
+        tuple[jax.Array, jax.Array]: The (d,) lower and upper range ends.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> modes = jnp.array([ConditionMode.FREE, ConditionMode.INTERVAL])
+        >>> low, high = _quantile_range_ends(
+        ...     modes, jnp.array([0.0, -2.0]), jnp.array([0.0, jnp.inf])
+        ... )
+        >>> [round(v, 1) for v in low.tolist()], [round(v, 1) for v in high.tolist()]
+        ([-36.7, -2.0], [36.7, 700.0])
+    """
+    low, high = _conditional_clamp(modes, lower_logit, upper_logit)
+    interval = modes == ConditionMode.INTERVAL
+    return (
+        jnp.maximum(jnp.where(interval, lower_logit, -jnp.inf), low),
+        jnp.minimum(jnp.where(interval, upper_logit, jnp.inf), high),
+    )
+
+
+def _quantile_range_rule(
+    p: jax.Array, t: jax.Array, ends: tuple[jax.Array, jax.Array]
+) -> jax.Array:
+    """Set quantile logits at probabilities outside (0, 1) to a range end or NaN.
+
+    Args:
+        p: The (T, d) probabilities, any float.
+        t: The (T, d) quantile logits at p clipped into [0, 1].
+        ends: The (d,) lower and upper range ends, from
+            ``_quantile_range_ends``.
+
+    Returns:
+        jax.Array: t inside (0, 1); the lower end where p is 0 and the upper
+        end where p is 1; NaN where p is below 0, above 1 or NaN.
+
+    Example:
+        >>> import jax.numpy as jnp
+        >>> p = jnp.array([[-0.5], [0.0], [0.5], [1.0], [2.0], [jnp.nan]])
+        >>> ends = (jnp.array([-3.0]), jnp.array([3.0]))
+        >>> _quantile_range_rule(p, jnp.full((6, 1), 0.25), ends).ravel().tolist()
+        [nan, -3.0, 0.25, 3.0, nan, nan]
+    """
+    low, high = ends
+    t = jnp.where(p == 0.0, low, jnp.where(p == 1.0, high, t))
+    return jnp.where((p >= 0.0) & (p <= 1.0), t, jnp.nan)
+
+
 @_each_member_alone
 @jax.jit
 def _conditional_sample_values(
@@ -1368,149 +1660,12 @@ def _conditional_sample_values(
     return scenario._with_equal_values(scenario.parent._marginal_values(t))
 
 
-def _is_json_int(value: object) -> bool:
-    """Whether a parsed JSON value is an integer; ``true`` and ``false`` aren't.
-
-    Args:
-        value: The value from ``json.loads``.
-
-    Returns:
-        bool: True for an int other than a bool.
-    """
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _is_json_number(value: object) -> bool:
-    """Whether a parsed JSON value is a number; ``true`` and ``false`` aren't.
-
-    Args:
-        value: The value from ``json.loads``.
-
-    Returns:
-        bool: True for an int or a float other than a bool.
-    """
-    return isinstance(value, int | float) and not isinstance(value, bool)
-
-
-def _check_json_keys(where: str, found: object, keys: tuple[str, ...]) -> dict:
-    """Check that a parsed JSON value is an object with exactly the given keys.
-
-    Like ``_check_serialized_keys`` for a marginal's ``metalog_params``, a
-    missing or unknown key raises ``ValueError``, never ``KeyError``. Each
-    family's ``_from_parameters_json`` checks its ``parameters`` block with it.
-
-    Args:
-        where: The value's place in the file, for the message, such as
-            ``"parameters"``.
-        found: The parsed value.
-        keys: The keys it must hold, no more and no fewer.
-
-    Returns:
-        dict: ``found``, once checked.
-
-    Raises:
-        ValueError: If ``found`` isn't a dict, or its keys aren't ``keys``.
-
-    Example:
-        >>> _check_json_keys("parameters", {"df": 4.0}, ("df",))
-        {'df': 4.0}
-        >>> _check_json_keys("parameters", {"df": 4.0, "mask": []}, ("df",))
-        Traceback (most recent call last):
-            ...
-        ValueError: parameters expects the keys ['df'], but got ['df', 'mask']
-    """
-    if not isinstance(found, dict):
-        raise ValueError(
-            f"{where} expects a JSON object with the keys {list(keys)}, "
-            f"but got {type(found).__name__}"
-        )
-    if set(found) != set(keys):
-        raise ValueError(
-            f"{where} expects the keys {list(keys)}, but got {sorted(found)}"
-        )
-    return found
-
-
-def _check_format(
-    name: object,
-    version: object,
-    *,
-    expected_name: str = _FORMAT_NAME,
-    newest_version: int = _FORMAT_VERSION,
-) -> None:
-    """Check a saved file's format name and version.
-
-    Args:
-        name: The file's ``format``.
-        version: The file's ``format_version``.
-        expected_name: The format the reader expects: a joint model's
-            ``_FORMAT_NAME`` by default, or ``_CONDITIONAL_FORMAT_NAME``.
-        newest_version: The newest version of that format the reader supports.
-
-    Raises:
-        ValueError: If the name isn't ``expected_name``, or the version isn't
-            an integer from 1 to ``newest_version``.
-
-    Example:
-        >>> _check_format("metalog_jax.copula", 1)
-        >>> _check_format("metalog_jax.copula", 1, expected_name="other")
-        Traceback (most recent call last):
-            ...
-        ValueError: format must be 'other', got 'metalog_jax.copula'
-    """
-    if name != expected_name:
-        raise ValueError(f"format must be {expected_name!r}, got {name!r}")
-    if not (_is_json_int(version) and 1 <= version <= newest_version):
-        raise ValueError(
-            f"format_version must be an integer from 1 to {newest_version}, "
-            f"got {version!r}; a newer version needs a newer metalog_jax"
-        )
-
-
-def _load_family(
-    family_value: object, estimator_value: object, base: type["MetalogCopula"]
-) -> type["MetalogCopula"]:
-    """Return the saved family's model class, after checking its estimator.
-
-    The class is found in ``_FAMILY_LOADERS``, and its module is imported here,
-    on first use, so ``metalog_jax.copula.base`` imports no family module.
-
-    Args:
-        family_value: The file's ``family``, a ``CopulaFamily`` value.
-        estimator_value: The file's ``estimator``, a ``DependenceEstimator``
-            value.
-        base: The class ``loads`` was called on; the family's class must be it
-            or a subclass of it.
-
-    Returns:
-        type[MetalogCopula]: The family's model class.
-
-    Raises:
-        ValueError: If either value isn't one of its enum's, the estimator isn't
-            the family's, or the family's class isn't a subclass of ``base``.
-        NotImplementedError: If the family has no loader yet.
-    """
-    family = CopulaFamily.from_value(family_value)
-    estimator = DependenceEstimator.from_value(estimator_value)
-    loader = _FAMILY_LOADERS.get(family)
-    if loader is None:
-        raise NotImplementedError(f"loads doesn't read {family.name} models yet")
-    if estimator != loader.estimator:
-        raise ValueError(
-            f"A {family.name} model needs the estimator {loader.estimator.name}, "
-            f"got {estimator.name}"
-        )
-    model_class = getattr(importlib.import_module(loader.module), loader.name)
-    if not issubclass(model_class, base):
-        raise ValueError(
-            f"The file holds a {model_class.__name__}, which {base.__name__}.loads "
-            "can't return; load it with MetalogCopula.loads"
-        )
-    return model_class
-
-
 def _load_variable_ids(saved: object) -> jax.Array:
     """Parse a file's variable IDs and check them as ``fit_copula`` does.
+
+    The IDs are whole numbers, at least ``_MIN_DIM`` of them, one per marginal
+    (the caller compares the marginals with their count), distinct and from 0
+    to ``_StreamIds.MAX``, the stream range.
 
     Args:
         saved: The file's ``variable_ids``.
@@ -1519,170 +1674,20 @@ def _load_variable_ids(saved: object) -> jax.Array:
         jax.Array: The (d,) int64 IDs.
 
     Raises:
-        ValueError: If ``saved`` isn't a list of integers, or the IDs fail
-            ``_validate_stream_ids``, with the fit's message.
+        ValueError: If ``saved`` isn't a list of integers, holds fewer than
+            ``_MIN_DIM``, or the IDs fail ``_validate_stream_ids``, with the
+            fit's message.
     """
-    if not isinstance(saved, list) or not all(_is_json_int(i) for i in saved):
+    if not isinstance(saved, list) or not all(_is_whole(i) for i in saved):
         raise ValueError(f"variable_ids must be a list of integers, got {saved!r}")
+    if len(saved) < _MIN_DIM:
+        raise ValueError(
+            f"variable_ids must hold at least {_MIN_DIM} IDs, one per marginal, "
+            f"got {saved!r}"
+        )
     ids = jnp.asarray(saved, dtype=jnp.int64)
     _validate_stream_ids(ids)
     return ids
-
-
-def _marginal_json(marginal: MetalogBase) -> dict:
-    """Return one marginal's saved entry: its type tag and its own JSON.
-
-    Args:
-        marginal: A fitted ``Metalog`` or ``SPTMetalog``.
-
-    Returns:
-        dict: ``{"type": class name, "model": json.loads(marginal.dumps())}``.
-
-    Raises:
-        ValueError: If the marginal's class isn't one ``loads`` can rebuild.
-    """
-    name = type(marginal).__name__
-    if _MARGINAL_TYPES.get(name) is not type(marginal):
-        raise ValueError(
-            f"dumps saves only {list(_MARGINAL_TYPES)} marginals, got {name}"
-        )
-    return {"type": name, "model": json.loads(marginal.dumps())}
-
-
-def _load_marginal(index: int, entry: object) -> MetalogBase:
-    """Rebuild one saved marginal, then re-certify it as ``fit_copula`` does.
-
-    The model is rebuilt by ``Metalog.loads`` or ``SPTMetalog.loads``, as its
-    type tag says, and must pass ``assert_fitted``, the feasibility certificate
-    ``fit_copula`` checks on a supplied marginal.
-
-    Args:
-        index: The marginal's position, for the messages.
-        entry: The saved ``{"type", "model"}`` entry.
-
-    Returns:
-        MetalogBase: The marginal.
-
-    Raises:
-        ValueError: If the entry's keys, its type tag or its model's keys are
-            wrong, or the model's parameters fail to load.
-        checkify.JaxRuntimeError: If the marginal fails its certificate, with
-            its position in the message.
-    """
-    where = f"marginals[{index}]"
-    entry = _check_json_keys(where, entry, _MARGINAL_ENTRY_KEYS)
-    type_name = entry["type"]
-    if not isinstance(type_name, str) or type_name not in _MARGINAL_TYPES:
-        raise ValueError(
-            f"{where} type must be one of {list(_MARGINAL_TYPES)}, got {type_name!r}"
-        )
-    model = _check_json_keys(f"{where} model", entry["model"], _MARGINAL_MODEL_KEYS)
-    marginal = _MARGINAL_TYPES[type_name].loads(json.dumps(model))
-    try:
-        marginal.assert_fitted()
-    except checkify.JaxRuntimeError as exc:
-        raise checkify.JaxRuntimeError(f"marginal {index}: {exc}") from exc
-    return marginal
-
-
-def _bounds_json(
-    where: str, values: jax.Array, ignored: jax.Array, infinity: float
-) -> list[float | None]:
-    """Return a scenario's bounds as ``dumps`` writes them.
-
-    A finite bound is written as given, never clipped. The bound's own
-    infinity (-inf for ``lower``, +inf for ``upper``) is written as ``null``,
-    and so is any other non-finite entry a mode ignores, NaN included: JSON
-    has no token for it, and the scenario never reads it, so the reloaded
-    scenario, whose entry is that infinity, gives the same outputs.
-
-    Args:
-        where: ``"lower"`` or ``"upper"``, for the message.
-        values: The (d,) bounds.
-        ignored: The (d,) booleans: True where the mode ignores the entry.
-        infinity: The infinity ``null`` stands for: -inf or +inf.
-
-    Returns:
-        list[float | None]: The d entries, ``None`` for ``null``.
-
-    Raises:
-        ValueError: If an entry a mode reads is NaN or the other infinity,
-            which ``condition`` never accepts.
-
-    Example:
-        >>> import jax.numpy as jnp
-        >>> values = jnp.array([1.5, jnp.inf, jnp.nan])
-        >>> _bounds_json("upper", values, jnp.array([False, False, True]), jnp.inf)
-        [1.5, None, None]
-    """
-    saved: list[float | None] = []
-    for index, (value, skip) in enumerate(
-        zip(np.asarray(values).tolist(), np.asarray(ignored).tolist(), strict=True)
-    ):
-        if math.isfinite(value):
-            saved.append(value)
-        elif value == infinity or skip:
-            saved.append(None)
-        else:
-            raise ValueError(
-                f"{where}[{index}] is {value}, which a file can't hold for a "
-                "mode that reads it"
-            )
-    return saved
-
-
-def _load_conditions(
-    payload: dict,
-) -> tuple[list[int], list[float], list[float]]:
-    """Parse a saved scenario's modes and bounds, ``null`` as an infinity.
-
-    Only the JSON types are checked here; the shapes and the values go through
-    the checks ``condition`` runs.
-
-    Args:
-        payload: The parsed scenario, its keys already checked.
-
-    Returns:
-        tuple[list[int], list[float], list[float]]: The modes, and the lower
-        and upper bounds, ``null`` read as -inf in ``lower`` and +inf in
-        ``upper``.
-
-    Raises:
-        ValueError: If ``modes`` isn't a list of integers, or a bound list
-            isn't a list of numbers and nulls.
-
-    Example:
-        >>> saved = {"modes": [2, 0], "lower": [1, None], "upper": [None, None]}
-        >>> _load_conditions(saved)
-        ([2, 0], [1.0, -inf], [inf, inf])
-    """
-    modes = payload["modes"]
-    if not isinstance(modes, list) or not all(_is_json_int(m) for m in modes):
-        raise ValueError(f"modes must be a list of integers, got {modes!r}")
-    lower = _load_bounds("lower", payload["lower"], -math.inf)
-    upper = _load_bounds("upper", payload["upper"], math.inf)
-    return modes, lower, upper
-
-
-def _load_bounds(where: str, saved: object, infinity: float) -> list[float]:
-    """Parse one saved bound list, ``null`` as the given infinity.
-
-    Args:
-        where: ``"lower"`` or ``"upper"``, for the message.
-        saved: The file's list.
-        infinity: The infinity ``null`` stands for: -inf or +inf.
-
-    Returns:
-        list[float]: The bounds.
-
-    Raises:
-        ValueError: If ``saved`` isn't a list of numbers and nulls.
-    """
-    if not isinstance(saved, list) or not all(
-        value is None or _is_json_number(value) for value in saved
-    ):
-        raise ValueError(f"{where} must be a list of numbers and nulls, got {saved!r}")
-    return [infinity if value is None else float(value) for value in saved]
 
 
 @struct.dataclass
@@ -1704,7 +1709,7 @@ class MetalogCopula:
 
     The constructor checks the static invariants: d >= 2, and
     ``len(marginals) == dim == variable_ids.shape[-1]``. The ID values (distinct
-    and non-negative) are checked where they enter, by ``fit_copula`` and
+    and in the stream range) are checked where they enter, by ``fit_copula`` and
     ``loads`` through ``_validate_stream_ids``, so pytree transforms can rebuild
     the model with traced, placeholder or None leaves.
 
@@ -1738,14 +1743,49 @@ class MetalogCopula:
     "Identical" is bit for bit, on one backend, platform and set of library
     versions.
 
+    Derivatives. ``logpdf``, ``pdf`` and ``cdf`` can be differentiated in the
+    values and in each marginal's coefficients ``a``, with ``jax.grad``,
+    ``jax.jacfwd``, ``jax.jacrev`` and ``jax.hessian``:
+
+    - Orders: first and second, the mixed second derivatives included, in the
+      compositions of modes that ``MetalogBase.cdf`` lists. Higher orders
+      aren't promised.
+    - Modes: forward and reverse, with one exception: the Student-t joint
+      ``cdf`` has forward mode only (see ``StudentTMetalogCopula.cdf``).
+    - Where: at every coefficient vector ``MetalogBase.cdf`` allows for each
+      marginal, fitted or not; under ``jax.jit``; for a batch of points; and
+      for a batch of models under ``jax.vmap``. Under ``jax.jit`` a derivative
+      in the coefficients needs ``checkify.checkify``, as every call on a
+      traced model does (see the module docstring).
+    - Where a value is outside its marginal's support, exactly on a bound or
+      infinite, ``cdf`` is constant in it, and its derivatives in that value
+      and in that marginal's coefficients are 0. On a bound this is the
+      derivative from outside the support. The derivative of ``logpdf`` or
+      ``pdf`` at such a point isn't promised, but asking for it doesn't raise.
+    - At a point with a NaN value every derivative is NaN, those in the other
+      values and marginals included, even where another value is outside its
+      support.
+    - Cost: a derivative runs d forward passes of the copula's kernel, one per
+      variable, besides the value. A gradient in every marginal's coefficients
+      runs the same d passes. The Student-t joint ``cdf`` differs here too.
+    - Not promised: a derivative in a marginal's bound, and any derivative of
+      the copula-scale functions (``copula_logpdf``, ``copula_pdf``,
+      ``copula_cdf``).
+    - Not promised either, but never silently wrong: a derivative in the
+      copula's own parameters (the ranks, the correlation or the degrees of
+      freedom). Forward mode gives the right value. Reverse mode raises JAX's
+      ``ValueError`` for reverse-mode differentiation through a loop. A model
+      caches constants computed from its parameters, so a function that moves
+      a parameter must replace those too: each family's class says which.
+
     Attributes:
         marginals: The d fitted metalog marginals, one per variable, in column
             order. A list is stored as a tuple.
         dim: The number of variables d, at least 2. Static.
         family: The copula family. Static.
         estimator: How the dependence was estimated. Static.
-        variable_ids: The (d,) int64 stable stream IDs, distinct and
-            non-negative: variable j's random stream is keyed by
+        variable_ids: The (d,) int64 stable stream IDs, distinct and from 0
+            to ``_StreamIds.MAX``: variable j's random stream is keyed by
             ``variable_ids[j]``, not by its position. A list, a tuple or an
             integer array is stored as an int64 array.
 
@@ -1894,6 +1934,21 @@ class MetalogCopula:
         """
         raise NotImplementedError(f"{type(self).__name__} has no sampling kernel")
 
+    def _check_condition_modes(self, modes: jax.Array) -> None:
+        """Check a condition's modes against the family's own rule on them.
+
+        A family that can't condition on some mode overrides this, and its
+        ``_condition_single`` checks the same rule. ``ConditionalMetalogCopula
+        .loads`` calls it with the other checks of a saved scenario, before
+        the marginals are certified, since the rule reads the modes alone.
+        The base class allows every mode.
+
+        Args:
+            modes: The (d,) integer ``ConditionMode`` values, each already
+                known.
+        """
+        del modes  # The base class allows every mode
+
     def _condition_single(
         self, modes: jax.Array, lower: jax.Array, upper: jax.Array
     ) -> "ConditionalMetalogCopula":
@@ -1972,7 +2027,7 @@ class MetalogCopula:
                 unchecked.
             marginals: The d marginals, rebuilt and re-certified.
             variable_ids: The (d,) int64 IDs, already checked to be distinct
-                and non-negative.
+                and in the stream range.
 
         Returns:
             MetalogCopula: The family's model.
@@ -2067,14 +2122,18 @@ class MetalogCopula:
             x: The (T, d) values.
 
         Returns:
-            jax.Array: The (T,) log densities, -inf outside the support.
+            jax.Array: The (T,) log densities, -inf outside the support;
+            NaN, with NaN derivatives (``_nan_derivative``), where a value is NaN.
         """
         t = self._marginal_logits(x)
         safe = _safe_logits(t)
         log_marginals = sum(
             m._logpdf_logit(safe[:, j]) for j, m in enumerate(self.marginals)
         )
-        return _mask_log_density(self._copula_logpdf_logits(safe) + log_marginals, t)
+        log_copula = _differentiable_kernel(_copula_log_density_kernel, self, safe)
+        reads = jnp.sum(_read_values(self, x), axis=-1)
+        nan = _nan_derivative(jnp.any(jnp.isnan(x), axis=-1), reads)
+        return _mask_log_density(log_copula + log_marginals, t) + nan
 
     def _joint_density_tile(self, x: jax.Array) -> jax.Array:
         """The joint density of one tile of values.
@@ -2094,9 +2153,14 @@ class MetalogCopula:
             x: The (T, d) values.
 
         Returns:
-            jax.Array: The (T,) CDF values, in [0, 1].
+            jax.Array: The (T,) CDF values, in [0, 1]. Where a value is NaN,
+            the derivatives are NaN (``_nan_derivative``).
         """
-        return _cdf_from_logits(self, self._marginal_logits(x))
+        cdf = _cdf_from_logits(
+            self, self._marginal_logits(x), _differentiable_copula_cdf
+        )
+        reads = jnp.sum(_read_values(self, x), axis=-1)
+        return cdf + _nan_derivative(jnp.any(jnp.isnan(x), axis=-1), reads)
 
     def _copula_log_density_tile(self, u: jax.Array) -> jax.Array:
         """The copula log density of one tile of uniforms.
@@ -2130,7 +2194,7 @@ class MetalogCopula:
         Returns:
             jax.Array: The (T,) CDF values, in [0, 1].
         """
-        return _cdf_from_logits(self, _uniform_logits(u))
+        return _cdf_from_logits(self, _uniform_logits(u), _copula_cdf_kernel)
 
     # Public evaluators and samplers
 
@@ -2140,17 +2204,20 @@ class MetalogCopula:
         Each value goes to the copula as its marginal's CDF logit, and the
         marginal log densities are added on the logit scale: log f(x) = log
         c(u) + sum_j log f_j(x_j). A point with any coordinate at or outside
-        its marginal's support gives -inf, without raising. The conversions and
-        the kernel run through query tiles of ``_Blocks.QUERY`` points, so
-        working memory doesn't grow with the number of points. A new shape of x
-        compiles anew.
+        its marginal's support gives -inf, without raising. The result reads
+        every coordinate, so a NaN coordinate makes it NaN, even where another
+        coordinate alone would give -inf. No float query raises. The
+        conversions and the kernel run through query tiles of ``_Blocks.QUERY``
+        points, so working memory doesn't grow with the number of points. A new
+        shape of x compiles anew. The class docstring says how it can be
+        differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
 
         Returns:
             jax.Array: The (...) log densities: finite inside the support, -inf
-            outside it, NaN where a value is NaN.
+            outside it, NaN exactly where a coordinate is NaN.
 
         Raises:
             ValueError: If the last axis of x isn't ``dim``.
@@ -2166,14 +2233,16 @@ class MetalogCopula:
     def pdf(self, x: ArrayLike) -> jax.Array:
         """Return the joint density at values x, ``exp(logpdf(x))``.
 
-        Computed tile by tile, as ``logpdf`` is. A new shape of x compiles
-        anew.
+        Computed tile by tile, as ``logpdf`` is, so a NaN coordinate makes it
+        NaN, even where another coordinate alone would give 0. A new shape of x
+        compiles anew. The class docstring says how it can be differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
 
         Returns:
-            jax.Array: The (...) densities, 0 outside the support.
+            jax.Array: The (...) densities, 0 outside the support, NaN exactly
+            where a coordinate is NaN.
 
         Raises:
             ValueError: If the last axis of x isn't ``dim``.
@@ -2189,14 +2258,18 @@ class MetalogCopula:
 
         Each value goes to the copula as its marginal's CDF logit. Below a
         marginal's support its u is 0, so the CDF is 0; above it, u is 1. The
-        conversions and the kernel run through query tiles of
-        ``_Blocks.CDF_QUERY`` points. A new shape of x compiles anew.
+        CDF reads every coordinate, so a NaN coordinate makes it NaN, for every
+        family, even where another coordinate is below its support and alone
+        would make it 0. No float query raises. The conversions and the kernel
+        run through query tiles of ``_Blocks.CDF_QUERY`` points. A new shape of
+        x compiles anew. The class docstring says how it can be differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
 
         Returns:
-            jax.Array: The (...) CDF values, in [0, 1].
+            jax.Array: The (...) CDF values, in [0, 1]; NaN exactly where a
+            coordinate is NaN.
 
         Raises:
             ValueError: If the last axis of x isn't ``dim``.
@@ -2212,14 +2285,16 @@ class MetalogCopula:
 
         u is converted to logits at the edge, so its tail precision is that of
         the u given. A point with a coordinate at or off the edges of (0, 1)
-        gives -inf. Runs through query tiles of ``_Blocks.QUERY`` points. A new
-        shape of u compiles anew.
+        gives -inf, and one with a NaN coordinate NaN, which comes first. Runs
+        through query tiles of ``_Blocks.QUERY`` points. A new shape of u
+        compiles anew.
 
         Args:
             u: The (..., d) uniforms, in (0, 1).
 
         Returns:
-            jax.Array: The (...) copula log densities.
+            jax.Array: The (...) copula log densities; NaN exactly where a
+            uniform is NaN.
 
         Raises:
             ValueError: If the last axis of u isn't ``dim``.
@@ -2238,7 +2313,8 @@ class MetalogCopula:
             u: The (..., d) uniforms, in (0, 1).
 
         Returns:
-            jax.Array: The (...) copula densities, 0 off the open unit cube.
+            jax.Array: The (...) copula densities, 0 off the open unit cube;
+            NaN exactly where a uniform is NaN.
 
         Raises:
             ValueError: If the last axis of u isn't ``dim``.
@@ -2251,14 +2327,17 @@ class MetalogCopula:
         """Return the copula CDF at uniforms u.
 
         A coordinate at 1 (or above) drops out, and a coordinate at 0 (or below)
-        gives 0, as the CDF's definition says. Runs through query tiles of
-        ``_Blocks.CDF_QUERY`` points. A new shape of u compiles anew.
+        gives 0, as the CDF's definition says. A NaN coordinate makes the CDF
+        NaN, for every family, even with another coordinate at 0 or below. Runs
+        through query tiles of ``_Blocks.CDF_QUERY`` points. A new shape of u
+        compiles anew.
 
         Args:
             u: The (..., d) uniforms, in [0, 1].
 
         Returns:
-            jax.Array: The (...) copula CDF values, in [0, 1].
+            jax.Array: The (...) copula CDF values, in [0, 1]; NaN exactly
+            where a uniform is NaN.
 
         Raises:
             ValueError: If the last axis of u isn't ``dim``.
@@ -2825,19 +2904,45 @@ MetalogPlotOptions, got 2
 
         Call it on ``MetalogCopula``: it reads the saved ``family`` and returns
         that family's model. Called on a family's class, it also checks that the
-        file holds that family. Loading checks, in this order:
+        file holds that family. Loading checks, in this order, though the order
+        isn't part of the contract, nor which error a file with several faults
+        gets:
 
-        1. The top-level keys must be exactly those ``dumps`` writes, the
-           format ``"metalog_jax.copula"``, and the version 1 to 1.
+        1. The text must be JSON in which no object repeats a field, its
+           top-level keys exactly those ``dumps`` writes, the format
+           ``"metalog_jax.copula"``, and the version 1 to 1.
         2. The family and estimator must be enum values, and the estimator the
            family's.
-        3. The variable IDs are checked by ``_validate_stream_ids``, which
-           ``fit_copula`` calls, so a bad ID gives the fit's ``ValueError``.
-        4. Each marginal is rebuilt by ``Metalog.loads`` or ``SPTMetalog.loads``,
-           as its type tag says, and re-certified by its ``assert_fitted``, as
-           ``fit_copula`` certifies a supplied marginal.
-        5. The family checks its ``parameters`` block and builds the model
-           (its row stream ID, if it has one, through ``_validate_stream_ids``).
+        3. The variable IDs, at least two, are checked by
+           ``_validate_stream_ids``, which ``fit_copula`` calls, so a bad ID
+           gives the fit's ``ValueError``: they are distinct integers from 0
+           to 2**31 - 1, the stream range. There is one marginal per ID.
+        4. Each marginal is rebuilt as ``Metalog.loads`` or
+           ``SPTMetalog.loads`` rebuilds one, as its type tag says, with every
+           check of that ``loads`` but the certificate.
+        5. The family checks its ``parameters`` block, with every check its
+           fit makes, and builds the model. An empirical beta model's
+           ``num_rows`` is a positive integer equal to the number of rank
+           rows, compared before the rows are read; each row holds one rank
+           per variable, a multiple of 1/2 from 1 to ``num_rows``; and its
+           ``row_stream_id`` is an integer from 0 to 2**31 - 1, the stream
+           range, equal to no variable ID. A Student-t model's
+           ``correlation`` is a d x d matrix of finite numbers, symmetric,
+           with a unit diagonal and positive definite; its ``df`` is a finite
+           number above 0, its ``df_method`` a known value and its
+           ``projected`` true or false.
+        6. Each marginal is certified with ``assert_certified``, as
+           ``fit_copula`` certifies a supplied marginal. Only a file that
+           passes every other check gets here, so the infeasibility error is
+           never raised for a file that is malformed too.
+
+        A field's kind is read as ``Metalog.loads`` reads it: a number is a
+        finite JSON number; a field that holds an integer holds a JSON integer
+        that a 64-bit integer holds; a true-or-false field holds ``true`` or
+        ``false``; a list has the required length. ``NaN``, ``Infinity`` and
+        ``null`` are refused in every field. Unlike ``Metalog.loads``, a
+        missing field is the invalid-file error at every level, never
+        ``KeyError``, and so is a non-numeric value, never ``TypeError``.
 
         "Identical" outputs after a reload means bit-for-bit, on the same
         backend, platform and library versions. A file loaded by a later
@@ -2845,17 +2950,24 @@ MetalogPlotOptions, got 2
         documented tolerances instead.
 
         Args:
-            json_string: The JSON that ``dumps`` wrote.
+            json_string: The JSON that ``dumps`` wrote, or its UTF-8 bytes.
 
         Returns:
             MetalogCopula: The model, an instance of the saved family's class.
 
         Raises:
-            ValueError: If the JSON is malformed, a key is missing or unknown,
-                the format or version is unsupported, an enum value is
-                unknown, an ID check fails, or the family's block is invalid.
-            NotImplementedError: If the saved family can't be loaded yet.
-            checkify.JaxRuntimeError: If a marginal fails its certificate.
+            ValueError: The invalid-file error, for a malformed file: the text
+                isn't JSON or the bytes aren't UTF-8; a field is missing,
+                unknown or repeated, at any level; a value is of the wrong
+                kind, an unknown enum value, or not finite; a count disagrees
+                with its list; the format or version is unsupported; or a
+                check of step 3 or 5 fails.
+            TypeError: If ``json_string`` is neither text nor bytes.
+            NotImplementedError: If the saved family is one the library names
+                but can't load yet. Both families load in this release.
+            checkify.JaxRuntimeError: The infeasibility error, if a marginal
+                fails its certificate, with ``marginal {i}:`` and its
+                zero-based position in the message.
 
         Example:
             >>> import numpy as np
@@ -2875,33 +2987,38 @@ MetalogPlotOptions, got 2
             >>> bool(np.array_equal(loaded.cdf(data[:5]), model.cdf(data[:5])))
             True
         """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
-        return cls._from_json_object(json.loads(json_string))
+        model = cls._from_json_object(_parse_saved_json(json_string))
+        _certify_marginals(model.marginals)
+        return model
 
     @classmethod
     def _from_json_object(cls, saved: object) -> "MetalogCopula":
-        """Load a model from its parsed JSON, as ``loads`` describes.
+        """Load a model from its parsed JSON, as ``loads`` describes, uncertified.
 
         ``loads`` calls it on the parsed file, and
-        ``ConditionalMetalogCopula.loads`` on a scenario's ``parent``.
+        ``ConditionalMetalogCopula.loads`` on a scenario's ``parent``. It runs
+        steps 1 to 5 of ``loads``; each caller certifies the marginals itself
+        once the rest of its file has passed its checks.
 
         Args:
             saved: The parsed joint model object.
 
         Returns:
-            MetalogCopula: The model, an instance of the saved family's class.
+            MetalogCopula: The model, an instance of the saved family's class,
+            its marginals not yet certified.
 
         Raises:
             ValueError: As ``loads`` does.
             NotImplementedError: As ``loads`` does.
-            checkify.JaxRuntimeError: As ``loads`` does.
         """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
         payload = _check_json_keys("A saved copula model", saved, _SERIALIZED_KEYS)
         _check_format(payload["format"], payload["format_version"])
         model_class = _load_family(payload["family"], payload["estimator"], cls)
         variable_ids = _load_variable_ids(payload["variable_ids"])
-        saved_marginals = payload["marginals"]
-        if not isinstance(saved_marginals, list):
-            raise ValueError(f"marginals must be a list, got {saved_marginals!r}")
+        # One marginal per variable ID, compared before any marginal is read
+        saved_marginals = _saved_list(
+            "marginals", payload["marginals"], len(variable_ids)
+        )
         marginals = tuple(
             _load_marginal(index, entry) for index, entry in enumerate(saved_marginals)
         )
@@ -2915,17 +3032,40 @@ MetalogPlotOptions, got 2
     def save(self, path: Path) -> None:
         """Save the model to a JSON file: exactly the text ``dumps`` returns.
 
+        A save replaces the file instead of writing into it, as
+        ``MetalogBase.save`` does: the text goes to a temporary file with a
+        random name in the file's own folder, which then replaces the file in
+        one step. A save that raises leaves the file at the path
+        byte-for-byte as it was, and no temporary file; if the process is
+        stopped mid-save, the file is the complete earlier one or the
+        complete new one, and a temporary file ``.metalog_jax-*.tmp`` may be
+        left behind. The new file keeps the earlier file's permission bits, a
+        file this process may not write is refused, and a new file gets the
+        bits an ordinary write gives it. A symbolic link stays, and its
+        target is replaced. Ownership, extended attributes and other hard
+        links to the earlier file are not preserved.
+
         Args:
             path: The file to write, UTF-8.
 
         Raises:
-            ValueError: As ``dumps`` does.
-        """  # noqa: DOC502 -- dumps raises it
-        Path(path).write_text(self.dumps(), encoding="utf-8")
+            ValueError: As ``dumps`` does, before the path is touched: for a
+                batched one, for example.
+            FileNotFoundError: If the folder doesn't exist; nothing is created.
+            PermissionError: If this process may not write the folder, or the
+                file already at the path.
+            OSError: If the write fails otherwise, such as on a full disk: the
+                operating system's error, unchanged.
+        """  # noqa: DOC502 -- dumps and _save_text raise them
+        # dumps runs first, so a model it refuses never touches the path
+        _save_text(path, self.dumps())
 
     @classmethod
     def load(cls, path: Path) -> "MetalogCopula":
         """Load a model from a file that ``save`` wrote, as ``loads`` does.
+
+        The file is read as UTF-8, whatever the platform's default encoding.
+        The operating system's errors are raised unchanged.
 
         Args:
             path: The file to read, UTF-8.
@@ -2934,11 +3074,15 @@ MetalogPlotOptions, got 2
             MetalogCopula: The model, an instance of the saved family's class.
 
         Raises:
-            ValueError: As ``loads`` does.
+            ValueError: As ``loads`` does, and for bytes that aren't valid
+                UTF-8 (``UnicodeDecodeError``): the invalid-file error.
             NotImplementedError: As ``loads`` does.
             checkify.JaxRuntimeError: As ``loads`` does.
-        """  # noqa: DOC502 -- loads raises these
-        return cls.loads(Path(path).read_text(encoding="utf-8"))
+            FileNotFoundError: If nothing is at the path.
+            IsADirectoryError: If the path is a folder.
+            PermissionError: If this process may not read the file.
+        """  # noqa: DOC502 -- loads and _load_text raise these
+        return cls.loads(_load_text(path))
 
 
 @struct.dataclass
@@ -2977,12 +3121,40 @@ class ConditionalMetalogCopula:
     Around them the base class converts values to logits and back, masks the
     conditioned support, sets the ``EQUAL`` columns (a step at the value in
     ``cdf``, the value itself in ``ppf`` and ``rvs``, ignored in ``logpdf``),
-    and clamps each logit as ``_conditional_clamp`` says.
+    clamps each logit as ``_conditional_clamp`` says, and gives ``ppf`` its
+    one rule at probabilities outside (0, 1), so the families can't differ
+    there.
 
     ``rvs`` uses the model's streams, with jax.random or HDR parameters: each
     non-``EQUAL`` variable draws the stream of its ID, and no sample depends on
     an ``EQUAL`` variable's stream or ID. Only the uniform streams are
     guaranteed under a reordering of the variables, not the samples.
+
+    Derivatives. ``logpdf``, ``pdf`` and the per-variable ``cdf`` can be
+    differentiated in the values and in the marginals' coefficients, as
+    ``MetalogCopula`` describes for the model: the same orders, places, cost
+    and copula parameters. Every scenario function has both modes, those of a
+    Student-t scenario included. What differs:
+
+    - Where only one variable isn't ``EQUAL``, the derivative of its ``cdf`` in
+      its value, inside its support, is the scenario's density, ``pdf``.
+    - A scenario caches what ``condition`` computed from the coefficients. So
+      a function of the coefficients must call ``condition`` itself, on the
+      model with the coefficients replaced. Replacing them in ``parent``
+      alone leaves out how the conditions move with them.
+    - The support of a variable is the part of its marginal's support that its
+      ``INTERVAL`` allows. Outside it, on one of its ends and at an infinite
+      value, that variable's ``cdf`` is constant, and its derivatives in the
+      value and in every marginal's coefficients are 0.
+    - A variable's ``cdf`` reads its own value only, so its derivative in
+      another variable's value is 0. So is every derivative in the value given
+      for an ``EQUAL`` variable, a NaN there included.
+    - At a NaN value of a variable that isn't ``EQUAL``, the derivatives of
+      what reads it, its own ``cdf`` or the density, are NaN in that value and
+      in the coefficients. JAX multiplies that NaN by 0 elsewhere, so a
+      derivative between that variable and another may be NaN instead of 0.
+    - Not promised: a derivative in a condition (``lower`` or ``upper``), and
+      any derivative of ``ppf``.
 
     Attributes:
         parent: The conditioned model, of the family's ``MetalogCopula``
@@ -3093,14 +3265,16 @@ class ConditionalMetalogCopula:
         """Return each variable's conditional quantile, as a copula-scale logit.
 
         Every family overrides this kernel. ``ppf`` calls it on one query tile
-        of ``_Blocks.CDF_QUERY`` points at a time, then clamps each column as
-        ``_conditional_clamp`` says, maps it through the marginal's
+        of ``_Blocks.CDF_QUERY`` points at a time, with the probabilities
+        clipped into [0, 1], then clamps each column as ``_conditional_clamp``
+        says, gives every column at a probability outside (0, 1) its value
+        from ``_quantile_range_rule``, maps it through the marginal's
         ``_ppf_logit``, and replaces the ``EQUAL`` columns by their values, so
-        the kernel's ``EQUAL`` columns are ignored. It must work point by
-        point.
+        the kernel's results at 0 and 1 and its ``EQUAL`` columns are ignored.
+        It must work point by point.
 
         Args:
-            p: The (T, d) probabilities.
+            p: The (T, d) probabilities, in [0, 1].
 
         Returns:
             jax.Array: The (T, d) logits of the conditional quantiles.
@@ -3210,10 +3384,13 @@ class ConditionalMetalogCopula:
 
         Returns:
             jax.Array: The (T,) log densities, -inf outside the conditioned
-            support.
+            support; NaN, with NaN derivatives (``_nan_derivative``), where a
+            free value is NaN.
         """
         free = self.modes != ConditionMode.EQUAL
-        t = jnp.where(free, self.parent._marginal_logits(x), 0.0)
+        # An EQUAL column's value isn't read, so not even its NaN reaches a
+        # derivative
+        t = jnp.where(free, self.parent._marginal_logits(jnp.where(free, x, 0.0)), 0.0)
         safe = _safe_logits(t)
         log_marginals = sum(
             jnp.where(free[j], m._logpdf_logit(safe[:, j]), 0.0)
@@ -3226,7 +3403,9 @@ class ConditionalMetalogCopula:
             self._conditional_logpdf_logits(safe) + log_marginals,
             -jnp.inf,
         )
-        return _mask_log_density(log_density, t)
+        reads = jnp.sum(jnp.where(free, _read_values(self.parent, x), 0.0), axis=-1)
+        nan = _nan_derivative(jnp.any(jnp.isnan(x) & free, axis=-1), reads)
+        return _mask_log_density(log_density, t) + nan
 
     def _density_tile(self, x: jax.Array) -> jax.Array:
         """The conditional density of one tile of values.
@@ -3246,10 +3425,13 @@ class ConditionalMetalogCopula:
             x: The (T, d) values.
 
         Returns:
-            jax.Array: The (T, d) CDFs, in [0, 1]; NaN where x is NaN.
+            jax.Array: The (T, d) CDFs, in [0, 1]; NaN where x is NaN, and
+            with NaN derivatives (``_nan_derivative``) where a free value is.
         """
         free = self.modes != ConditionMode.EQUAL
-        t = self.parent._marginal_logits(x)
+        # An EQUAL column's value isn't read, so not even its NaN reaches a
+        # derivative
+        t = self.parent._marginal_logits(jnp.where(free, x, 0.0))
         bound = _LogitScale.BOUND.value
         kernel_t = jnp.where(free, _safe_logits(jnp.clip(t, -bound, bound)), 0.0)
         cdf = jnp.clip(self._conditional_cdf_logits(kernel_t), 0.0, 1.0)
@@ -3258,19 +3440,27 @@ class ConditionalMetalogCopula:
         above = (t == jnp.inf) | (interval & (x >= self.upper))
         cdf = jnp.where(below, 0.0, jnp.where(above, 1.0, cdf))
         step = jnp.where(x >= self.lower, 1.0, 0.0)
-        return jnp.where(jnp.isnan(x), jnp.nan, jnp.where(free, cdf, step))
+        cdf = jnp.where(jnp.isnan(x), jnp.nan, jnp.where(free, cdf, step))
+        nan = jnp.isnan(x) & free
+        return cdf + _nan_derivative(nan, _read_values(self.parent, x))
 
     def _ppf_tile(self, p: jax.Array) -> jax.Array:
         """Each variable's conditional quantile at one tile of probabilities.
 
+        The kernel sees p clipped into [0, 1]; ``_quantile_range_rule`` then
+        sets the free columns at probabilities outside (0, 1), so the rule is
+        the same for every family.
+
         Args:
-            p: The (T, d) probabilities.
+            p: The (T, d) probabilities, any float.
 
         Returns:
             jax.Array: The (T, d) values, ``EQUAL`` columns at their values.
         """
         low, high = self._clamp_bounds()
-        t = jnp.clip(self._conditional_ppf_logits(p), low, high)
+        t = jnp.clip(self._conditional_ppf_logits(jnp.clip(p, 0.0, 1.0)), low, high)
+        ends = _quantile_range_ends(self.modes, *self._interval_logits())
+        t = _quantile_range_rule(p, t, ends)
         return self._with_equal_values(self.parent._marginal_values(t))
 
     # Public evaluators and sampler
@@ -3278,19 +3468,23 @@ class ConditionalMetalogCopula:
     def logpdf(self, x: ArrayLike) -> jax.Array:
         """Return the conditional log density of the non-``EQUAL`` variables.
 
-        The ``EQUAL`` columns of x are ignored. The result is finite inside the
-        conditioned support (each non-``EQUAL`` variable inside its marginal's
-        support, and inside its interval when it has one, the upper end
-        included) and -inf outside it, without raising; NaN where a used value
-        is NaN. It is 0 when every variable is ``EQUAL``, and the model's
+        The ``EQUAL`` columns of x are ignored, so a NaN there changes
+        nothing. The result is finite inside the conditioned support (each
+        non-``EQUAL`` variable inside its marginal's support, and inside its
+        interval when it has one, the upper end included) and -inf outside it,
+        without raising for any float query. It is NaN exactly where a
+        non-``EQUAL`` value is NaN, even where another value alone would give
+        -inf. It is 0 when every variable is ``EQUAL``, and the model's
         ``logpdf`` when every one is ``FREE``. Runs through query tiles of
-        ``_Blocks.QUERY`` points. A new shape of x compiles anew.
+        ``_Blocks.QUERY`` points. A new shape of x compiles anew. The class
+        docstring says how it can be differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
 
         Returns:
-            jax.Array: The (...) conditional log densities.
+            jax.Array: The (...) conditional log densities; NaN exactly where
+            a non-``EQUAL`` value is NaN.
 
         Raises:
             ValueError: If the last axis of x isn't ``dim``.
@@ -3306,11 +3500,14 @@ class ConditionalMetalogCopula:
     def pdf(self, x: ArrayLike) -> jax.Array:
         """Return the conditional density, ``exp(logpdf(x))``.
 
+        The class docstring says how it can be differentiated.
+
         Args:
             x: The (..., d) values; the ``EQUAL`` columns are ignored.
 
         Returns:
-            jax.Array: The (...) densities, 0 outside the conditioned support.
+            jax.Array: The (...) densities, 0 outside the conditioned support;
+            NaN exactly where a non-``EQUAL`` value is NaN.
 
         Raises:
             ValueError: If the last axis of x isn't ``dim``.
@@ -3328,14 +3525,18 @@ class ConditionalMetalogCopula:
 
         Column j is variable j's CDF given the conditions: 0 at or below its
         interval or support, 1 at or above it, and a step at the value for an
-        ``EQUAL`` variable (1 from the value up). Runs through query tiles of
-        ``_Blocks.CDF_QUERY`` points. A new shape of x compiles anew.
+        ``EQUAL`` variable (1 from the value up). Column j reads ``x[..., j]``
+        alone, so it is NaN exactly where that value is NaN, and no float query
+        raises. Runs through query tiles of ``_Blocks.CDF_QUERY`` points. A new
+        shape of x compiles anew. The class docstring says how it can be
+        differentiated.
 
         Args:
             x: The (..., d) values, each column on its variable's scale.
 
         Returns:
-            jax.Array: The (..., d) CDFs, in [0, 1]; NaN where x is NaN.
+            jax.Array: The (..., d) CDFs, in [0, 1]; NaN exactly where x is
+            NaN.
 
         Raises:
             ValueError: If the last axis of x isn't ``dim``.
@@ -3352,16 +3553,34 @@ class ConditionalMetalogCopula:
         """Return each variable's conditional quantile, per dimension.
 
         Column j is variable j's quantile at ``p[..., j]`` given the
-        conditions; an ``EQUAL`` variable returns its value. The copula-scale
-        logit is clamped as ``_conditional_clamp`` says before the marginal's
-        quantile, so the result is finite. Runs through query tiles of
-        ``_Blocks.CDF_QUERY`` points. A new shape of p compiles anew.
+        conditions. One rule holds for every family:
+
+        - an ``EQUAL`` variable returns its value, at any probability, NaN
+          included;
+        - a free variable's quantile at p in (0, 1) has its copula-scale logit
+          clamped as ``_conditional_clamp`` says before the marginal's
+          quantile, so it is finite;
+        - at exactly 0 or 1 it is the lower or upper end of the variable's
+          range under the conditions: for a ``FREE`` variable, the marginal at
+          the copula-scale logit -+logit(1 - ``_UniformClamp.EPS``), its
+          quantile at about 2**-53 or 1 - 2**-53; for an ``INTERVAL`` one, the
+          bound of its interval, through its marginal's CDF logit and back, or
+          where that end is infinite or beyond the support the marginal at the
+          logit -+``_LogitScale.BOUND``;
+        - below 0, above 1 or NaN it is NaN, never an ordinary-looking number.
+
+        XLA reads a subnormal number as 0, so a subnormal probability, negative
+        or not, counts as exactly 0. A single metalog's ``ppf`` is stricter, and raises ``ValueError``
+        outside (0, 1). Runs through query tiles of ``_Blocks.CDF_QUERY``
+        points. A new shape of p compiles anew.
 
         Args:
-            p: The (..., d) probabilities, in (0, 1).
+            p: The (..., d) probabilities, any float; the rule above gives the
+                result outside (0, 1).
 
         Returns:
-            jax.Array: The (..., d) quantiles, column j on variable j's scale.
+            jax.Array: The (..., d) quantiles, column j on variable j's scale;
+            NaN in a free column where p is below 0, above 1 or NaN.
 
         Raises:
             ValueError: If the last axis of p isn't ``dim``.
@@ -3636,40 +3855,57 @@ the dependence of its parent model
         Call it on ``ConditionalMetalogCopula``: it reads the parent's
         ``family`` and returns that family's scenario. Called on a family's
         scenario class, it also checks that the file holds that family. Loading
-        checks, in this order:
+        checks, in this order, though the order isn't part of the contract,
+        nor which error a file with several faults gets:
 
-        1. The top-level keys must be exactly those ``dumps`` writes, the
-           format ``"metalog_jax.copula.conditional"``, and the version 1
-           to 1.
+        1. The text must be JSON in which no object repeats a field, its
+           top-level keys exactly those ``dumps`` writes, the format
+           ``"metalog_jax.copula.conditional"``, and the version 1 to 1.
         2. The parent loads as ``MetalogCopula.loads`` loads a model, with
-           every check it makes.
+           every check it makes but the certificate.
         3. The modes must be a list of integers, and each bound list a list
-           of numbers and nulls.
-        4. The conditions go through the checks ``condition`` runs, in its
-           order and with its messages: their shapes, the rules every family
-           shares, then the family's own rules in its ``_condition_single``,
-           which computes every cached leaf again.
+           of finite numbers and nulls, ``null`` being the one value a saved
+           file may hold for a number.
+        4. The conditions go through the checks ``condition`` runs, with its
+           messages: their shapes, the rules every family shares, and the
+           family's own rule on the modes.
+        5. Each of the parent's marginals is certified, so the infeasibility
+           error is raised only for a file that passes every check above.
+        6. The family's ``_condition_single`` computes every cached leaf
+           again, with any check that needs them.
 
         "Identical" outputs after a reload means bit-for-bit, on the same
         backend, platform and library versions. A file loaded by a later
         release, whose tuning constants may differ, gives outputs within the
         documented tolerances instead.
 
+        Fields are read as ``MetalogCopula.loads`` reads them, so a missing
+        field is the invalid-file error at every level, and ``NaN``,
+        ``Infinity`` and ``null`` are refused in every field but ``lower``
+        and ``upper``.
+
         Args:
-            json_string: The JSON that ``dumps`` wrote.
+            json_string: The JSON that ``dumps`` wrote, or its UTF-8 bytes.
 
         Returns:
             ConditionalMetalogCopula: The scenario, an instance of the parent
             family's scenario class.
 
         Raises:
-            ValueError: If the JSON is malformed, a key is missing or unknown,
-                the format or version is unsupported, the parent fails to
-                load, a condition fails a check of ``condition``, or the
-                family's scenario isn't an instance of the class ``loads`` was
-                called on.
-            NotImplementedError: If the parent's family can't be loaded yet.
-            checkify.JaxRuntimeError: If a marginal fails its certificate.
+            ValueError: The invalid-file error, for a malformed file: the text
+                isn't JSON or the bytes aren't UTF-8; a field is missing,
+                unknown or repeated, at any level; a value is of the wrong
+                kind, an unknown enum value, or not finite; a count disagrees
+                with its list; the format or version is unsupported; the
+                parent fails a check of ``MetalogCopula.loads``; a condition
+                fails a check of ``condition``; or the family's scenario isn't
+                an instance of the class ``loads`` was called on.
+            TypeError: If ``json_string`` is neither text nor bytes.
+            NotImplementedError: If the parent's family is one the library
+                names but can't load yet. Both families load in this release.
+            checkify.JaxRuntimeError: The infeasibility error, if a marginal
+                fails its certificate, with ``marginal {i}:`` and its
+                zero-based position in the message.
 
         Example:
             >>> import jax.numpy as jnp
@@ -3699,7 +3935,7 @@ the dependence of its parent model
         """  # noqa: DOC502, DOC503 -- the helpers and the family's hook raise these
         payload = _check_json_keys(
             "A saved copula scenario",
-            json.loads(json_string),
+            _parse_saved_json(json_string),
             _CONDITIONAL_SERIALIZED_KEYS,
         )
         _check_format(
@@ -3711,6 +3947,8 @@ the dependence of its parent model
         parent = MetalogCopula._from_json_object(payload["parent"])
         modes, lower, upper = _condition_arrays(parent.dim, *_load_conditions(payload))
         _validate_condition(parent.marginals, modes, lower, upper)
+        parent._check_condition_modes(modes)
+        _certify_marginals(parent.marginals)
         scenario = parent._condition_single(modes, lower, upper)
         if not isinstance(scenario, cls):
             raise ValueError(
@@ -3723,17 +3961,40 @@ the dependence of its parent model
     def save(self, path: Path) -> None:
         """Save the scenario to a JSON file: exactly the text ``dumps`` returns.
 
+        A save replaces the file instead of writing into it, as
+        ``MetalogBase.save`` does: the text goes to a temporary file with a
+        random name in the file's own folder, which then replaces the file in
+        one step. A save that raises leaves the file at the path
+        byte-for-byte as it was, and no temporary file; if the process is
+        stopped mid-save, the file is the complete earlier one or the
+        complete new one, and a temporary file ``.metalog_jax-*.tmp`` may be
+        left behind. The new file keeps the earlier file's permission bits, a
+        file this process may not write is refused, and a new file gets the
+        bits an ordinary write gives it. A symbolic link stays, and its
+        target is replaced. Ownership, extended attributes and other hard
+        links to the earlier file are not preserved.
+
         Args:
             path: The file to write, UTF-8.
 
         Raises:
-            ValueError: As ``dumps`` does.
-        """  # noqa: DOC502 -- dumps raises it
-        Path(path).write_text(self.dumps(), encoding="utf-8")
+            ValueError: As ``dumps`` does, before the path is touched: for a
+                batched one, for example.
+            FileNotFoundError: If the folder doesn't exist; nothing is created.
+            PermissionError: If this process may not write the folder, or the
+                file already at the path.
+            OSError: If the write fails otherwise, such as on a full disk: the
+                operating system's error, unchanged.
+        """  # noqa: DOC502 -- dumps and _save_text raise them
+        # dumps runs first, so a model it refuses never touches the path
+        _save_text(path, self.dumps())
 
     @classmethod
     def load(cls, path: Path) -> "ConditionalMetalogCopula":
         """Load a scenario from a file that ``save`` wrote, as ``loads`` does.
+
+        The file is read as UTF-8, whatever the platform's default encoding.
+        The operating system's errors are raised unchanged.
 
         Args:
             path: The file to read, UTF-8.
@@ -3743,8 +4004,12 @@ the dependence of its parent model
             family's scenario class.
 
         Raises:
-            ValueError: As ``loads`` does.
+            ValueError: As ``loads`` does, and for bytes that aren't valid
+                UTF-8 (``UnicodeDecodeError``): the invalid-file error.
             NotImplementedError: As ``loads`` does.
             checkify.JaxRuntimeError: As ``loads`` does.
-        """  # noqa: DOC502 -- loads raises these
-        return cls.loads(Path(path).read_text(encoding="utf-8"))
+            FileNotFoundError: If nothing is at the path.
+            IsADirectoryError: If the path is a folder.
+            PermissionError: If this process may not read the file.
+        """  # noqa: DOC502 -- loads and _load_text raise these
+        return cls.loads(_load_text(path))
