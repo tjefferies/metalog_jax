@@ -821,12 +821,19 @@ def solve_batch(
     stop compiling once those sizes have run, whatever their data. Larger chunks
     run fewer, bigger batches, which suits GPUs, and compile more sizes.
 
-    The fits are those of :func:`best_feasible_fit`, with the same iteration counts
-    and certificates. Their coefficients agree to the solver's precision, not bit for
-    bit: the interior-point projection amplifies rounding, so a different batch,
-    compilation or CPU can move them by about 1e-8 of the largest. Under ``jax.jit``
-    the batch can't be compacted, so every fit runs in one round, as with
-    ``jax.vmap(best_feasible_fit)``.
+    The fits are those of :func:`best_feasible_fit`, with the same certificates. The
+    coefficients agree to the solver's precision, not bit for bit: the interior-point
+    projection amplifies rounding, so a different batch, compilation or CPU can move
+    them. On an Apple M3 CPU with JAX 0.12.2, most fits agreed to about 1e-8 to 1e-7
+    of the largest coefficient. About 1 in 500 moved more, up to about 2e-3, and a
+    rare one (3 of 6,144) took one pass more or fewer.
+
+    When ``Y`` or ``X`` is traced, as under ``jax.jit`` or a ``jax.vmap`` over the
+    levels alone, and anywhere inside a compiled function, the batch can't be
+    compacted. Every fit then runs in one round, as with
+    ``jax.vmap(best_feasible_fit)``, and the batch waits for its slowest member. That
+    can take all ``max_iter`` passes (60 by default), for example if a member's data
+    holds a NaN.
 
     Args:
         engine: Engine for the coefficient layout.

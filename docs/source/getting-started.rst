@@ -42,7 +42,8 @@ the ``fit`` function from ``metalog_jax.metalog``:
        precomputed_quantiles=False  # Raw samples, not precomputed quantiles
    )
 
-   # Configure metalog parameters (Feasible always returns a valid distribution)
+   # Configure metalog parameters (with Feasible, fit returns a valid distribution
+   # or raises)
    metalog_params = MetalogParameters(
        boundedness=MetalogBoundedness.UNBOUNDED,
        method=MetalogFitMethod.Feasible,
@@ -282,7 +283,8 @@ Set ``MetalogParameters.method`` to choose how the coefficients are fitted. Star
 with ``MetalogFitMethod.Feasible``:
 
 - **Feasible** (``metalog_jax.feasibility``, recommended): The best least-squares fit
-  among valid metalogs (Baucells et al. 2025). Always returns a valid distribution
+  among valid metalogs (Baucells et al. 2025). ``fit`` returns a valid
+  distribution or raises, and ``fit_grid`` marks a fit the solver can't certify
 - **OLS** (``metalog_jax.regression.ols``): Closed-form least squares with no
   regularization; the fastest method in a large grid, where ``fit_grid`` marks its
   invalid fits
@@ -305,8 +307,8 @@ Plain least squares (OLS) and Lasso can return coefficients whose density goes
 negative somewhere, which makes the fit an invalid distribution, and this is more
 likely as you add terms. ``fit`` refuses such a fit: every result, whatever the
 method, must pass the exact feasibility certificate, ``check_feasibility``, or
-``fit`` raises (see `Certified Fits`_). ``Feasible`` never returns an invalid
-distribution, so it never raises for this reason.
+``fit`` raises (see `Certified Fits`_). With ``Feasible``, ``fit`` returns a valid
+distribution, or raises if the solver can't certify its fit.
 
 .. code-block:: python
 
@@ -510,12 +512,15 @@ Use JAX's ``vmap`` for efficient hyperparameter search:
    extract_metalog(lasso_results, 0).print()
 
 ``fit`` certifies each fit, so under ``vmap`` one infeasible fit raises for the
-whole batch. ``metalog_jax.grid_search.fit_grid`` marks it instead:
-``GridResult.feasible`` says which fits are valid distributions, decided exactly by
-``check_feasibility``, and has the same shape as ``ks_dist``. An infeasible fit's KS
-distance doesn't compare two distributions, so pass the mask to
-``find_best_config``, which then picks only valid fits; ``extract_best_from_grid``
-uses it automatically, and both raise a ``ValueError`` if no fit is valid:
+whole batch. ``metalog_jax.grid_search.fit_grid`` returns every fit instead, whatever
+the method, so one bad dataset doesn't fail the batch: ``GridResult.feasible`` marks
+which fits are valid distributions, decided exactly by ``check_feasibility``, and has
+the same shape as ``ks_dist``. A Feasible fit is marked infeasible when the solver
+can't certify it, for example because its data holds a NaN. An infeasible fit's KS
+distance doesn't compare two distributions, so pass the marks to
+``find_best_config``, which skips infeasible fits only when it is given them;
+``extract_best_from_grid`` uses them automatically, and both raise a ``ValueError`` if
+no fit is valid:
 
 .. code-block:: python
 
@@ -533,9 +538,11 @@ uses it automatically, and both raise a ``ValueError`` if no fit is valid:
    best = extract_metalog(result, int(best_idx))
    best.print()
 
-Pass ``on_infeasible="raise"`` to raise for an infeasible fit instead, with a message
-that shows which. For OLS and Feasible, ``fit_grid`` also raises if a configuration's
-basis matrix is rank deficient, so that its fit isn't unique, as ``fit`` does.
+Pass ``on_infeasible="raise"`` to raise for an infeasible fit instead. For OLS and
+Lasso the message shows which fits; for Feasible it doesn't, but the marks that the
+default returns do. For OLS and Feasible, ``fit_grid`` also raises for the whole grid,
+whatever ``on_infeasible`` says, if a configuration's basis matrix is rank deficient,
+so that its fit isn't unique, as ``fit`` does.
 
 ``fit_grid`` is the one grid function: it searches any combination of datasets, L1
 penalties and term counts, with any fit method, and everything after ``params`` is
@@ -577,7 +584,7 @@ it compiles, so a grid over ``num_terms`` fits each term count in its own call:
 .. code-block:: python
 
    import jax.numpy as jnp
-   from metalog_jax.grid_search import extract_metalog, fit_grid
+   from metalog_jax.grid_search import extract_metalog, find_best_config, fit_grid
 
    # batched_x, batched_y: shape (n_datasets, n_quantiles)
    params = MetalogParameters(
@@ -596,9 +603,12 @@ it compiles, so a grid over ``num_terms`` fits each term count in its own call:
    grid = fit_grid(batched_x, batched_y, params, num_terms=num_terms_list)
    # ks_dist: (n_datasets, 5); a: (n_datasets, 5, 12), zero-padded to 12 terms
 
-   # Best term count per dataset, as ready-to-use Metalog objects (12 coefficients)
-   best = jnp.argmin(grid.ks_dist, axis=1)
-   metalogs = [extract_metalog(grid, i, int(j)) for i, j in enumerate(best)]
+   # Best valid term count per dataset, as ready-to-use Metalog objects (12
+   # coefficients); find_best_config raises if none of a dataset's fits is valid
+   metalogs = []
+   for i in range(len(batched_x)):
+       best, _ = find_best_config(grid.ks_dist[i], grid.feasible[i])
+       metalogs.append(extract_metalog(grid, i, int(best)))
 
 See the :doc:`feasible_fits` tutorial for a full walkthrough.
 
@@ -817,7 +827,8 @@ The library is organized into the following modules:
 
   - ``fit_grid()``: Grid over datasets, L1 penalties and term counts, with any fit
     method
-  - ``find_best_config()``, ``extract_metalog()``: Pick the best valid fit and extract it
+  - ``find_best_config()``, ``extract_metalog()``: Pick the best fit, skipping
+    infeasible ones when given the marks, and extract it
 
 Next Steps
 ----------

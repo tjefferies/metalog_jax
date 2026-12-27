@@ -13,11 +13,15 @@ Key functions:
 
 Every grid result says which fits are valid distributions: ``GridResult.feasible``
 is True where ``M'(y) >= 0`` on all of (0, 1), decided exactly by
-``check_feasibility`` (Baucells et al. 2025, Proposition 5 with Algorithm 1). OLS and
-Lasso fits can be infeasible, and an infeasible fit's KS distance doesn't compare two
-distributions, so find_best_config and extract_best_from_grid skip infeasible fits.
-fit_grid returns every fit, with the infeasible ones marked; pass
+``check_feasibility`` (Baucells et al. 2025, Proposition 5 with Algorithm 1). Any
+method's fits can be infeasible: a Feasible fit is when the solver can't certify it,
+for example because its data holds a NaN. fit_grid returns every fit, with the
+infeasible ones marked, so one bad dataset doesn't fail the batch; pass
 ``on_infeasible="raise"`` to raise for them instead.
+
+An infeasible fit's KS distance doesn't compare two distributions, so
+extract_best_from_grid skips infeasible fits. find_best_config skips them only when
+it is given the marks, as in ``find_best_config(grid.ks_dist, grid.feasible)``.
 
 fit_grid reads x as quantiles at y unless ``precomputed_quantiles=False``, which
 computes each dataset's quantiles from raw samples first, as
@@ -885,18 +889,28 @@ def fit_grid(
     number of terms fixed when it compiles, so it fits each term count in its own
     batch. Its datasets whose OLS fit is already feasible keep that fit, and the
     others run the exchange method in rounds, so a fit costs about its own
-    iterations rather than the slowest fit's. A term-count grid zero-pads each fit's
-    coefficients to the largest count, which doesn't change its quantile function.
+    iterations rather than the slowest fit's. Inside ``jax.jit`` or ``jax.vmap`` the
+    batch can't shrink between rounds, so it runs until its slowest fit is done. A
+    term-count grid zero-pads each fit's coefficients to the largest count, which
+    doesn't change its quantile function.
 
-    Each fit is checked as fit() checks it:
+    The grid checks two things:
 
-    - **Rank:** for OLS and Feasible, the grid raises if any configuration's basis
-      matrix is rank deficient, so that its fit isn't unique. Lasso is regularized
-      and isn't checked.
+    - **Rank:** for OLS and Feasible, the whole grid raises if any configuration's
+      basis matrix is rank deficient, so that its fit isn't unique, whatever
+      ``on_infeasible`` says. Lasso is regularized and isn't checked.
     - **Feasibility:** ``feasible`` says whether each fit is a valid distribution,
-      decided exactly by check_feasibility. Feasible's fits always are. An
-      infeasible fit is returned and marked, or raises with
-      ``on_infeasible="raise"``.
+      decided exactly by check_feasibility. Any method's fits can be infeasible: a
+      Feasible fit is when the solver can't certify it, for example because its data
+      holds a NaN. The grid returns every fit and marks the infeasible ones, so one
+      bad dataset doesn't fail the batch. ``on_infeasible="raise"`` raises instead.
+
+    To compile a grid, wrap it as ``checkify.checkify(jax.jit(f))``, since
+    ``jax.jit`` alone can't raise from these checks. This works for every method,
+    for one dataset, batches and grids, and with ``jax.vmap`` inside. A failed check
+    comes back in the error object instead of raising. Use a result only after
+    ``err.throw()``, because the function still returns values when a check has
+    failed.
 
     Args:
         x: Each dataset's quantiles at y, or raw samples if
@@ -915,14 +929,16 @@ def fit_grid(
         lasso_params: Settings for the Lasso fits; DEFAULT_LASSO_PARAMETERS if None.
             Its ``lam`` is the penalty when there's no ``l1_penalties`` axis, and its
             ``num_iters`` and ``tol`` apply to every Lasso fit.
-        on_infeasible: What to do with infeasible fits. "flag", the default,
-            returns every fit, with ``feasible`` False for the infeasible ones;
-            "raise" raises for the grid, naming them.
+        on_infeasible: What to do with infeasible fits, whatever the method. "flag",
+            the default, returns every fit, with ``feasible`` False for the
+            infeasible ones, including Feasible fits the solver can't certify;
+            "raise" raises for the whole grid.
         chunk_size: For Feasible grids, the most fits the solver runs in one call,
             a power of two (default 4096). Calls come in a few fixed sizes, the
             powers of two from 64 (or ``chunk_size``, if smaller) up to
             ``chunk_size``, so batches of one shape stop compiling once those have
-            run. Larger chunks suit GPUs. Other methods ignore it.
+            run. Larger chunks suit GPUs. Other methods ignore it, and inside
+            ``jax.jit`` or ``jax.vmap`` the solver runs every fit in one call.
 
     Returns:
         GridResult with metalog fits, KS distances and ``feasible``, whether each fit
@@ -938,9 +954,35 @@ def fit_grid(
         TypeError: If ``l1_penalties`` is given with MetalogFitMethod.Feasible, or
             ``lasso_params`` for a grid that doesn't fit with Lasso.
         checkify.JaxRuntimeError: For OLS and Feasible, if a configuration's basis
-            matrix is rank deficient, or if Feasible can't certify a fit; and if
-            ``on_infeasible`` is "raise" and a fit is infeasible. Each message shows
-            which fits, in the grid's shape.
+            matrix is rank deficient. For every method, if ``on_infeasible`` is
+            "raise" and a fit is infeasible; a Feasible fit that can't be certified
+            raises only then. The rank message, and the infeasibility message of OLS
+            and Lasso, show which fits, in the grid's shape. Feasible's message
+            doesn't, but the marks that "flag" returns do.
+
+    Example:
+        Fit a batch in a checked, compiled call. The second dataset holds a NaN, so
+        its fit is marked, and the first dataset's fit is still good:
+
+            >>> import jax
+            >>> import jax.numpy as jnp
+            >>> from jax.experimental import checkify
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.grid_search import fit_grid
+            >>>
+            >>> y = jnp.array([0.1, 0.3, 0.5, 0.7, 0.9])
+            >>> x = jnp.array([[1.0, 2.0, 4.0, 8.0, 12.0], [2.0, 3.0, jnp.nan, 6.0, 9.0]])
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.Feasible,
+            ...     num_terms=3, lower_bound=0.0, upper_bound=0.0
+            ... )
+            >>> fit_batch = checkify.checkify(jax.jit(lambda x: fit_grid(x, y, params)))
+            >>> err, grid = fit_batch(x)
+            >>> err.throw()  # Raises here if a check failed
+            >>> print(grid.feasible)
+            [ True False]
     """  # noqa: DOC502
     method = _grid_method(params, l1_penalties, lasso_params, on_infeasible)
     params = params.replace(method=method)

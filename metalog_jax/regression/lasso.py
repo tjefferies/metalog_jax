@@ -282,7 +282,9 @@ def fit_lasso(
         - Feature scaling (standardization) is recommended before fitting LASSO,
           since the penalty treats every coefficient alike.
         - Works under ``jax.jit`` and ``jax.vmap``, for example over penalties in
-          the grid search; the steps run in a ``while_loop``.
+          the grid search, and in a checked, compiled call,
+          ``checkify.checkify(jax.jit(f))``, also with ``jax.vmap`` inside ``f``.
+          The steps run in a ``while_loop``.
 
     See Also:
         fit_ordinary_least_squares: No regularization (from regression.ols).

@@ -10,8 +10,12 @@ built by hand, which need no fit.
 import dataclasses
 import functools
 import itertools
+import re
+import subprocess
+import sys
 import types
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import jax
@@ -1902,6 +1906,53 @@ class ReverseModeTest(_CheckedCallTestCase):
                 self.assertRaisesRegex(Exception, "(?i)reverse-mode differentiation"),
             ):
                 gradient(data)
+
+
+class ReadmeExampleTest(absltest.TestCase):
+    """The README's checked, compiled grid runs as written and prints what it says."""
+
+    REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+    HEADING = "### JAX Transformations"
+    CALL = "fit_batch = checkify.checkify("
+    # The example takes seconds. This only stops a fit that never ends.
+    TIMEOUT_SECONDS = 300
+
+    def example(self) -> str:
+        """The one Python block of the section that makes the checked call."""
+        readme = (self.REPOSITORY_ROOT / "README.md").read_text(encoding="utf-8")
+        _, heading, rest = readme.partition(f"\n{self.HEADING}\n")
+        self.assertTrue(heading, f"README.md has no section {self.HEADING!r}")
+        section = re.split(r"^#{2,3} ", rest, maxsplit=1, flags=re.MULTILINE)[0]
+        blocks = re.findall(
+            r"^```python\n(.*?)^```$", section, re.MULTILINE | re.DOTALL
+        )
+        examples = [block for block in blocks if self.CALL in block]
+        self.assertLen(
+            examples,
+            1,
+            f"README.md needs one Python block with {self.CALL!r} "
+            f"under {self.HEADING!r}",
+        )
+        return examples[0]
+
+    def test_prints_its_last_comment(self):
+        """A fresh interpreter runs the block and prints the last line's comment."""
+        code = self.example()
+        last_line = code.rstrip().splitlines()[-1]
+        _, comment, expected = last_line.partition("  # ")
+        self.assertTrue(comment, f"No comment with the output on: {last_line}")
+
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=self.REPOSITORY_ROOT,
+            timeout=self.TIMEOUT_SECONDS,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), expected.strip(), result.stderr)
 
 
 class FeasibleMarkTest(_CheckedCallTestCase):

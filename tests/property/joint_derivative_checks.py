@@ -1433,7 +1433,7 @@ def _compiled_joint_derivatives(function, mode, *, batched=False):
     model, condition or set of values compiles nothing. With batched, it runs
     jax.vmap over a batch of models and their values, sharing the condition.
     The batch is taken outside checkify.checkify, which can't functionalize a
-    check inside a batched loop, such as a marginal's cdf solve.
+    jax.vmap of a lax.while_loop, such as the Student-t quantile's.
     """
 
     def derivatives(model, condition, values, free):
