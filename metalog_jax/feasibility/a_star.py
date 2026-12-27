@@ -46,6 +46,7 @@ import numpy as np
 from flax import struct
 from jax.experimental import checkify
 
+from metalog_jax._loops import while_loop
 from metalog_jax.feasibility.analysis import (
     check_feasibility,
     tail_feasibility,
@@ -409,7 +410,7 @@ def _exchange(
         z, _ = project_onto_polyhedron(z0, A, jnp.full(max_cuts, epsilon), M)
         return jnp.where(jnp.any(mn), to_a(z), a), U, M, it + 1, ~jnp.any(mn)
 
-    return jax.lax.while_loop(cond, body, state)
+    return while_loop(cond, body, state)
 
 
 def _unnormalize(
@@ -819,7 +820,9 @@ def solve_batch(
         n_grid=n_grid,
         max_iter=max_iter,
     )
-    if isinstance(X, jax.core.Tracer):  # traced: no compaction, one round for all
+    # Traced: no compaction, one round for all. z0 comes from both X and Y, so it is
+    # traced if either is, and also if both are fixed inside a compiled function.
+    if isinstance(z0, jax.core.Tracer):
         state = _run_round(engine, R, z0, state, max_iter, **options)
         a, _, _, it, done = state
         feasible = _certify_rows(engine, a, tol)

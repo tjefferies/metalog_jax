@@ -293,5 +293,36 @@ class FeasibleSelectionTest(absltest.TestCase):
         self.assertAlmostEqual(float(best.ks_dist), float(self.grid.ks_dist[1, 1]))
 
 
+# One bad value per name, as (the index of its level, the value), that no Feasible fit
+# can be certified for. An infinite value and one at a bound stay in ascending order, so
+# that fit accepts them as quantiles. The bounds are checked_calls.BOUNDS.
+BAD_VALUES = {
+    MetalogBoundedness.UNBOUNDED: {
+        "not a number": (50, np.nan),
+        "infinite": (-1, np.inf),
+    },
+    MetalogBoundedness.STRICTLY_LOWER_BOUND: {
+        "not a number": (50, np.nan),
+        "infinite": (-1, np.inf),
+        "on the bound": (0, 0.0),
+        "outside the bound": (0, -1.0),
+    },
+    MetalogBoundedness.STRICTLY_UPPER_BOUND: {
+        "not a number": (50, np.nan),
+        "infinite": (0, -np.inf),
+        "on the bound": (-1, 0.0),
+        "outside the bound": (-1, 1.0),
+    },
+    MetalogBoundedness.BOUNDED: {
+        "not a number": (50, np.nan),
+        "infinite": (-1, np.inf),
+        "on the lower bound": (0, 0.0),
+        "outside the lower bound": (0, -1.0),
+        "on the upper bound": (-1, 1.0),
+        "outside the upper bound": (-1, 2.0),
+    },
+}
+
+
 if __name__ == "__main__":
     absltest.main()

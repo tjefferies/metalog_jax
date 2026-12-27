@@ -7,13 +7,17 @@ References:
     Paper No. 5279416. https://doi.org/10.2139/ssrn.5279416
 """
 
+import dataclasses
+import itertools
 import subprocess
 import sys
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from absl.testing import absltest, parameterized
 from scipy.integrate import quad
 from scipy.stats import lognorm
 
@@ -29,6 +33,7 @@ from metalog_jax.feasibility import (
     check_feasibility,
     design_matrix,
     feasibility_function,
+    fit_feasible,
     get_engine,
     highest_mode,
     project_onto_polyhedron,
@@ -36,6 +41,7 @@ from metalog_jax.feasibility import (
     summary_stats,
 )
 from metalog_jax.feasibility.a_star import (
+    NOT_CERTIFIED_MESSAGE,
     _certify_rows,
     _chunks,
     _Rounds,
@@ -44,6 +50,16 @@ from metalog_jax.feasibility.a_star import (
 )
 from metalog_jax.metalog import THETA_3, Metalog, fit
 from metalog_jax.utils import DEFAULT_Y, DEFAULT_Y_FULL
+from tests.integration.checked_calls import (
+    assert_equivalent,
+    assert_same_report,
+    checked,
+    checked_inside_jit,
+    checked_per_member,
+    comparison_data,
+    member,
+    message_of,
+)
 
 M2 = TermOrder.METALOG_2
 SYMMETRIC_7_Y = jnp.array([0.01, 0.10, 0.25, 0.50, 0.75, 0.90, 0.99])
@@ -715,6 +731,166 @@ class TestSolveBatch:
         few = solve_batch(self.ENGINE, self.Y, self.X[:3], shared=True)
         self.assert_close(few.a_star, self.BATCH.a_star[:3])
         np.testing.assert_array_equal(few.iterations, self.BATCH.iterations[:3])
+
+
+def _best_feasible_fit(x, y, order):
+    """A 7-term best_feasible_fit of one dataset."""
+    return best_feasible_fit(x, y, num_terms=7, order=order)
+
+
+def _fit_feasible(x, y, order):
+    """A 7-term fit_feasible of one dataset."""
+    return fit_feasible(design_matrix(get_engine(7, order), y), x, order)
+
+
+def _solve_batch_shared(x, y, order):
+    """A 7-term solve_batch whose datasets share their levels."""
+    engine = get_engine(7, order)
+    return solve_batch(engine, design_matrix(engine, y), x, shared=True)
+
+
+def _solve_batch_separate(x, y, order):
+    """A 7-term solve_batch with one row of levels per dataset."""
+    engine = get_engine(7, order)
+    designs = jax.vmap(lambda levels: design_matrix(engine, levels))(y)
+    return solve_batch(engine, designs, x, shared=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Solver:
+    """A solver to call checked.
+
+    Attributes:
+        fit: The call, from quantiles, levels and a term order.
+        takes_batch: Whether one call fits a batch of datasets.
+        separate_levels: Whether each dataset has its own levels.
+    """
+
+    fit: Callable
+    takes_batch: bool = False
+    separate_levels: bool = False
+
+
+_SOLVERS = {
+    "best_feasible_fit": _Solver(_best_feasible_fit),
+    "fit_feasible": _Solver(_fit_feasible),
+    "solve_batch_shared": _Solver(_solve_batch_shared, takes_batch=True),
+    "solve_batch_separate": _Solver(
+        _solve_batch_separate, takes_batch=True, separate_levels=True
+    ),
+}
+_CHECKED_SOLVER_CASES = tuple(
+    (
+        f"{name}_{'vectorized' if vectorized else 'alone'}_{transform.__name__}"
+        f"_{order.name.lower()}",
+        solver,
+        vectorized,
+        transform,
+        order,
+    )
+    for (name, solver), vectorized, transform, order in itertools.product(
+        _SOLVERS.items(),
+        (False, True),
+        (checked, checked_inside_jit, checked_per_member),
+        TermOrder,
+    )
+    # The term order changes the basis, not the solver's loop, so the 2016 order is
+    # compiled in the documented order of the transforms only
+    if order == M2 or transform is checked
+)
+
+
+class CheckedSolverTest(parameterized.TestCase):
+    """The Feasible solvers in a checked, compiled call, against the direct call."""
+
+    # Eight datasets, ordered so that the first two need different numbers of
+    # iterations: 5 and 0 in the paper's term order, 1 and 0 in the 2016 order. Seven
+    # terms are the fewest for which the two orders differ.
+    QUANTILES = comparison_data(MetalogBoundedness.UNBOUNDED, 8)[
+        jnp.array([3, 5, 4, 6, 0, 1, 2, 7])
+    ]
+
+    def _data(self, batch_axes, separate_levels):
+        """Quantiles with this many batch axes of length 2, and their levels."""
+        x, y = self.QUANTILES, DEFAULT_Y
+        if separate_levels:
+            # Neighbors take alternate levels, so that no two in a batch share them
+            starts = jnp.arange(8) % 2
+            index = starts[:, None] + jnp.arange(0, DEFAULT_Y.size - 1, 2)
+            x, y = jnp.take_along_axis(x, index, axis=1), DEFAULT_Y[index]
+        # The three axes hold all eight datasets, and fewer axes the first of them
+        first = (0,) * (3 - batch_axes)
+        x = x.reshape(2, 2, 2, -1)[first]
+        return x, y.reshape(2, 2, 2, -1)[first] if separate_levels else y
+
+    def _assert_matches_direct(self, function, outcome, x, y, order):
+        """Assert that a checked call's outcome is the direct call's for the same data."""
+        direct, result = assert_same_report(function, lambda *_: outcome, x, y)
+        reported = message_of(outcome[0])
+        bad = np.isnan(x).any(axis=-1)
+        if hasattr(result, "feasible"):
+            self.assertIsNone(reported)
+            np.testing.assert_array_equal(result.feasible, ~bad)
+        else:
+            self.assertEqual(reported, NOT_CERTIFIED_MESSAGE if bad.any() else None)
+        # A call that raises has no result to compare
+        if direct is not None:
+            assert_equivalent(direct, result, x, y, term_order=order)
+
+    @parameterized.named_parameters(
+        ("metalog_2", TermOrder.METALOG_2), ("keelin_2016", TermOrder.KEELIN_2016)
+    )
+    def test_neighbors_finish_at_different_times(self, order):
+        """One dataset of the first batch needs no iteration, and the other some."""
+        x, y = self._data(1, separate_levels=False)
+        slow, ready = (_best_feasible_fit(row, y, order).iterations for row in x)
+        self.assertGreater(slow, 0)
+        self.assertEqual(ready, 0)
+
+    @parameterized.named_parameters(*_CHECKED_SOLVER_CASES)
+    def test_matches_direct_call(self, solver, vectorized, transform, order):
+        """Good data gives the direct fits, and a NaN dataset the direct report."""
+
+        def function(x, y):
+            return solver.fit(x, y, order)
+
+        axes = (0, 0 if solver.separate_levels else None)
+        if vectorized:
+            function = jax.vmap(function, in_axes=axes)
+        per_member = transform is checked_per_member
+        compiled = transform(function, **({"in_axes": axes} if per_member else {}))
+        x, y = self._data(
+            solver.takes_batch + vectorized + per_member, solver.separate_levels
+        )
+        last_dataset = (-1,) * (x.ndim - 1)
+        # The same shapes, so the second call reuses the first one's compilation
+        for data in (x, x.at[(*last_dataset, 0)].set(jnp.nan)):
+            outcome = compiled(data, y)
+            if not per_member:
+                self._assert_matches_direct(function, outcome, data, y, order)
+                continue
+            for i in range(2):
+                levels = y[i] if solver.separate_levels else y
+                self._assert_matches_direct(
+                    function, member(outcome, i), data[i], levels, order
+                )
+
+
+class CompiledShapesTest(absltest.TestCase):
+    """How many shapes of the exchange loop direct batches of different sizes compile."""
+
+    def test_batches_of_three_sizes_compile_three_shapes(self):
+        """The rounds of every batch are padded to 64, 128 or 256 fits."""
+        # The count depends on how many fits need the exchange loop. With 6 terms, 6,
+        # 72 and 220 do, so each batch starts with a round of another size. With 3, 4, 5
+        # or 7 terms, fewer do, and the three batches use only two of the sizes.
+        engine = get_engine(6)
+        levels = design_matrix(engine, DEFAULT_Y)
+        x = comparison_data(MetalogBoundedness.UNBOUNDED, 300)
+        _run_round.clear_cache()
+        for count in (8, 100, 300):
+            solve_batch(engine, levels, x[:count], shared=True)
+        self.assertEqual(_run_round._cache_size(), 3)
 
 
 def test_standalone_import_uses_float64():
