@@ -90,32 +90,6 @@ def fit_ordinary_least_squares(
         """
         return jnp.linalg.lstsq(X, y)
 
-    @jax.jit
-    def normal_equation(
-        X: chex.Array,
-        y: chex.Array,
-    ) -> chex.Array:
-        """Solve ordinary least squares using the normal equation.
-
-        Computes the OLS solution using the analytical formula:
-        weights = (X^T X)^(-1) X^T y
-
-        This is the closed-form solution to the linear regression problem
-        that minimizes the sum of squared residuals.
-
-        Args:
-            X: Design matrix of shape (n_samples, n_features).
-            y: Target vector of shape (n_samples,).
-
-        Returns:
-            Weight vector of shape (n_features,) that minimizes ||y - Xw||^2.
-
-        Note:
-            This function requires X^T X to be invertible. For ill-conditioned
-            or rank-deficient matrices.
-        """
-        return jnp.linalg.inv(X.T @ X) @ X.T @ y
-
     if len(X.shape) == 1:
         X = jnp.expand_dims(X, axis=1)
     lstsq_result = least_squares(X, y)

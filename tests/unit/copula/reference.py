@@ -16,12 +16,10 @@ evaluation per data row and query point:
 - ``empirical_beta_pair_grid(ranks, u)``: every pair margin's cumulative and
   survival (joint exceedance) values on the product grid u x u, from each
   row's ``scipy.special.betainc`` and ``betaincc``.
-- ``empirical_beta_logpdf(ranks, u)`` and ``empirical_beta_pdf(ranks, u)``:
-  the copula density, eq. (2.4), and its logarithm.
+- ``empirical_beta_logpdf(ranks, u)``: the logarithm of the copula density,
+  eq. (2.4).
 - ``empirical_beta_rvs(ranks, rng, size)``: samples from the mixture
   representation, eq. (2.3).
-- ``empirical_beta_rvs_from_uniforms(ranks, u_row, u_vars)``: the same mixture
-  sampled by inverse transform from given uniforms.
 
 Each takes the unpadded average ranks of the data, an (n, d) array with values
 in {1, 1.5, ..., n}. Row i and variable j define the beta distribution
@@ -268,22 +266,6 @@ def empirical_beta_logpdf(ranks: np.ndarray, u: np.ndarray) -> np.ndarray:
     )
 
 
-def empirical_beta_pdf(ranks: np.ndarray, u: np.ndarray) -> np.ndarray:
-    """Evaluate the empirical beta copula density, eq. (2.4) of Segers et al. (2017).
-
-    c(u) = (1/n) sum_i prod_j f_{n,R_ij}(u_j), computed as the exponential of
-    ``empirical_beta_logpdf``.
-
-    Args:
-        ranks: Average ranks, shape (n, d).
-        u: Query points, shape (m, d).
-
-    Returns:
-        The copula density at each query point, shape (m,).
-    """
-    return np.exp(empirical_beta_logpdf(ranks, u))
-
-
 def empirical_beta_rvs(
     ranks: np.ndarray, rng: np.random.Generator, size: int
 ) -> np.ndarray:
@@ -304,31 +286,6 @@ def empirical_beta_rvs(
     a, b = _beta_parameters(ranks)
     rows = rng.integers(a.shape[0], size=size)
     return rng.beta(a[rows], b[rows])
-
-
-def empirical_beta_rvs_from_uniforms(
-    ranks: np.ndarray, u_row: np.ndarray, u_vars: np.ndarray
-) -> np.ndarray:
-    """Sample the mixture of eq. (2.3) by inverse transform from given uniforms.
-
-    The row is i = min(floor(u_row * n), n - 1), and variable j's value is the
-    Beta(R_ij, n + 1 - R_ij) quantile at u_vars[:, j] (Segers, Sibuya &
-    Tsukahara 2017).
-
-    Args:
-        ranks: Average ranks, shape (n, d).
-        u_row: One uniform per sample that picks its row, shape (size,).
-        u_vars: One uniform per sample and variable, shape (size, d).
-
-    Returns:
-        The samples, shape (size, d).
-    """
-    a, b = _beta_parameters(ranks)
-    n = a.shape[0]
-    rows = np.minimum(
-        np.floor(np.asarray(u_row, dtype=np.float64) * n).astype(np.int64), n - 1
-    )
-    return stats.beta.ppf(np.asarray(u_vars, dtype=np.float64), a[rows], b[rows])
 
 
 # The conditional reference's own tuning, documented where it's used:

@@ -34,7 +34,6 @@ from metalog_jax.base import (
 from metalog_jax.copula.enums import (
     ConditionMode,
     CopulaFamily,
-    CopulaPlotOptions,
     CopulaPlotScale,
 )
 from metalog_jax.copula.fit import fit_copula
@@ -103,13 +102,6 @@ CONDITION_INTERVAL_LEVELS = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 # A copula plot compiles anew for each plot type, scale, number of plotted
 # variables, resolution, sample size and kind of random source, so each comes
 # from a short fixed list.
-COPULA_PLOT_TYPES = tuple(CopulaPlotOptions)
-# The plot types whose pair panels are drawn on a grid of cells
-COPULA_GRID_PLOT_TYPES = (
-    CopulaPlotOptions.PDF,
-    CopulaPlotOptions.CDF,
-    CopulaPlotOptions.SF,
-)
 COPULA_PLOT_SCALES = tuple(CopulaPlotScale)
 # Plotted variables in a pair grid: the fewest a grid takes, and one more, so a
 # grid has one pair panel or three
@@ -915,19 +907,6 @@ def student_t_copula_datasets(draw, dim=None, dependence=None, df=None):
         size=STUDENT_T_SAMPLE_SIZE, random_state=rng
     )
     return StudentTCopulaDataset(data=data, correlation=correlation, df=df)
-
-
-def copula_plot_types(plot_types=COPULA_PLOT_TYPES):
-    """A copula plot type from the given ones (every type by default).
-
-    Args:
-        plot_types: The CopulaPlotOptions to draw from; COPULA_GRID_PLOT_TYPES
-            gives the views drawn on a grid of cells.
-
-    Returns:
-        A strategy of CopulaPlotOptions members.
-    """
-    return st.sampled_from(plot_types)
 
 
 def copula_plot_scales():
