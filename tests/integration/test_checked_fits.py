@@ -45,7 +45,12 @@ from metalog_jax.metalog import GridResult, Metalog, fit
 from metalog_jax.regression.lasso import LassoModel, LassoParameters, fit_lasso
 from metalog_jax.utils import DEFAULT_Y
 from tests.integration import checked_calls
-from tests.integration.test_grid_feasibility import BAD_VALUES
+from tests.integration.test_grid_feasibility import (
+    BAD_VALUES,
+    NUM_DATASETS,
+    good_datasets,
+    with_bad_value,
+)
 
 NUM_LEVELS = len(DEFAULT_Y)
 # Few terms, because compiling a grid takes about twice as long at 9 terms as at 5
@@ -1200,15 +1205,55 @@ class CheckedReportTest(_CheckedCallTestCase):
                 checked_calls.assert_equivalent(flagged, result, *args)
 
     def test_rank_message_of_a_grid_asked_to_raise(self):
-        """The choice doesn't change it, and it shows which term count fails."""
+        """It comes before the marks' message, and shows which term count fails."""
         calls = raising_grid_calls(MetalogFitMethod.OLS)
         for position in self.POSITIONS:
             # Enough distinct levels for the first term count only
-            args = self.batch(MetalogBoundedness.BOUNDED, position, y=few_levels(4))
+            x, y = self.batch(MetalogBoundedness.BOUNDED, position, y=few_levels(4))
+            # The other dataset can't be fitted, so its marks would raise too
+            args = _changed(x, (1 - position, 3), np.nan), y
             full_rank = np.full((len(GOOD_DATASETS), len(TERM_COUNTS)), True)
             full_rank[position, 1] = False
             with self.subTest(position=position):
                 self.assert_report(calls, args, f"full_rank = {full_rank}")
+
+    def test_fewer_levels_than_terms(self):
+        """A Feasible grid reports rank, and no such fit is certified."""
+        y = np.array([0.25, 0.5, 0.75])
+        x = np.array([[1.0, 2.0, 4.0], [2.0, 3.0, 5.0]])
+        enough, too_many = len(y), len(y) + 1
+        params = parameters(MetalogFitMethod.Feasible, num_terms=too_many)
+        # name: (the datasets, the grid's options, which fits have full rank)
+        grids = {
+            "one dataset": (x[0], {}, False),
+            "batch": (x, {"on_infeasible": "raise"}, [False, False]),
+            "term counts": (x, {"num_terms": (enough, too_many)}, [[True, False]] * 2),
+        }
+        for name, (data, options, full_rank) in grids.items():
+            grid = functools.partial(fit_grid, y=y, params=params, **options)
+            calls = grid, checked_calls.checked(grid)
+            with self.subTest(name):
+                message = f"full_rank = {np.array(full_rank)}"
+                _, result = self.assert_report(calls, (data,), message)
+                np.testing.assert_array_equal(result.feasible, full_rank)
+
+        def fit_one(x: jax.Array) -> Metalog:
+            return fit(MetalogInputData.from_values(x, y, True), params)
+
+        with self.subTest("fit"):
+            # The shapes alone show it, so both calls raise and there is no error object
+            messages = []
+            for call in fit_one, checked_calls.checked(fit_one):
+                with self.assertRaises(AssertionError) as raised:
+                    call(x[0])
+                messages.append(str(raised.exception))
+            self.assertIn(f"greater than or equal to '{too_many}'", messages[0])
+            self.assertEqual(*messages)
+
+        with self.subTest("best_feasible_fit"):
+            result = best_feasible_fit(x[0], y, too_many)
+            self.assertFalse(result.full_rank)
+            self.assertFalse(result.feasible)
 
     def test_lasso_grid_of_ordinary_data(self):
         """An infeasible fit is only marked, and stopping early isn't reported."""
@@ -1857,6 +1902,183 @@ class ReverseModeTest(_CheckedCallTestCase):
                 self.assertRaisesRegex(Exception, "(?i)reverse-mode differentiation"),
             ):
                 gradient(data)
+
+
+class FeasibleMarkTest(_CheckedCallTestCase):
+    """A Feasible grid's marks show the fits it can't certify, next to an error or not.
+
+    CheckedReportTest leaves these marks out, and tests the rank message alone.
+    """
+
+    # A bad value fails at any term count, and a grid of few terms compiles fastest
+    NUM_TERMS = 3
+    BOUNDEDNESS = MetalogBoundedness.STRICTLY_LOWER_BOUND
+    NOT_CERTIFIED = NOT_FINITE[MetalogFitMethod.Feasible]
+
+    def grid_function(
+        self, boundedness=BOUNDEDNESS, method=MetalogFitMethod.Feasible, **options
+    ):
+        """The grid of one term count, as a function of x and y."""
+        params = parameters(method, boundedness, self.NUM_TERMS)
+
+        def grid(x: jax.Array, y: jax.Array) -> GridResult:
+            return fit_grid(x, y, params, **options)
+
+        return grid
+
+    def assert_marked(self, good, result, x, bad):
+        """Check that only the bad datasets are marked, and the others' fits."""
+        others = np.ones(NUM_DATASETS, dtype=bool)
+        others[bad] = False
+        np.testing.assert_array_equal(result.feasible, others)
+        self.assert_same_fits(good, result, x, others)
+
+    def assert_same_fits(self, good, result, x, others):
+        """Check the other datasets' fits against the direct grid without a problem."""
+        checked_calls.assert_equivalent(
+            checked_calls.member(good, others),
+            checked_calls.member(result, others),
+            np.asarray(x)[others],
+            DEFAULT_Y,
+        )
+
+    @parameterized.named_parameters(_BOUNDEDNESS)
+    def test_flagged_grid(self, boundedness):
+        """Only the bad fits are marked, with no error, and none of them is chosen."""
+        grid = self.grid_function(boundedness)
+        good = grid(good_datasets(boundedness), DEFAULT_Y)
+
+        def choose(x: jax.Array) -> tuple[GridResult, jax.Array, list[jax.Array]]:
+            result = grid(x, DEFAULT_Y)
+            best = [extract_best_from_grid(result, i) for i in range(NUM_DATASETS)]
+            _, best_ks = find_best_config(result.ks_dist, result.feasible)
+            return result, best_ks, [fit.ks_dist for fit in best]
+
+        checked_grid = checked_calls.checked(choose)
+        every_dataset = slice(None)
+        for name, bad in (
+            *itertools.product(BAD_VALUES[boundedness], range(NUM_DATASETS)),
+            ("not a number", every_dataset),
+        ):
+            x = with_bad_value(boundedness, name, bad)
+            with self.subTest(name, bad=bad):
+                error, (result, best_ks, own_best_ks) = checked_grid(x)
+                self.assertIsNone(checked_calls.message_of(error))
+                self.assert_marked(good, result, x, bad)
+                # A choice without a feasible fit has an infinite KS distance
+                infeasible = ~np.asarray(result.feasible)
+                np.testing.assert_array_equal(np.isinf(own_best_ks), infeasible)
+                self.assertEqual(np.isinf(best_ks), np.all(infeasible))
+
+    @parameterized.named_parameters(_BOUNDEDNESS)
+    def test_grid_asked_to_raise(self, boundedness):
+        """The certification message is reported, and the marks show which fit failed."""
+        # The option acts on the solver's verdicts, which test_flagged_grid tests for
+        # every position too
+        grid = self.grid_function(boundedness, on_infeasible="raise")
+        good = grid(good_datasets(boundedness), DEFAULT_Y)
+        checked_grid = checked_calls.checked(grid)
+        for i, name in enumerate(BAD_VALUES[boundedness]):
+            bad = i % NUM_DATASETS
+            x = with_bad_value(boundedness, name, bad)
+            with self.subTest(name, bad=bad):
+                error, result = checked_grid(x, DEFAULT_Y)
+                self.assertIn(self.NOT_CERTIFIED, checked_calls.message_of(error))
+                self.assert_marked(good, result, x, bad)
+
+    @parameterized.named_parameters(
+        (method.name, method)
+        for method in (MetalogFitMethod.OLS, MetalogFitMethod.Feasible)
+    )
+    def test_separate_levels(self, method):
+        """The rank message names one dataset, and the marks show the one with a NaN."""
+        grid = self.grid_function(method=method)
+        checked_grid = checked_calls.checked(grid)
+        x = np.asarray(good_datasets(self.BOUNDEDNESS))
+        y = np.stack([DEFAULT_Y] * NUM_DATASETS)
+        good = grid(x, y)
+        for deficient, bad in itertools.permutations(range(NUM_DATASETS), 2):
+            with self.subTest("two problems", deficient=deficient, bad=bad):
+                error, result = checked_grid(
+                    with_bad_value(self.BOUNDEDNESS, "not a number", bad),
+                    _changed(y, deficient, few_levels(2)),
+                )
+                full_rank = np.arange(NUM_DATASETS) != deficient
+                message = checked_calls.message_of(error)
+                self.assertIn(RANK, message)
+                self.assertIn(f"full_rank = {full_rank}", message)
+                self.assertFalse(result.feasible[bad])
+                others = ~np.isin(np.arange(NUM_DATASETS), (deficient, bad))
+                self.assert_same_fits(good, result, x, others)
+        for position in range(NUM_DATASETS):
+            for name, args in (
+                ("quantiles", (_changed(x, position, _out_of_order(x[position])), y)),
+                ("levels", (x, _changed(y, position, _out_of_order(DEFAULT_Y)))),
+            ):
+                with self.subTest("out of order", values=name, position=position):
+                    self.assert_matches(grid(*args), checked_grid(*args), *args)
+            for name in ("a level of 0", "a level above 1"):
+                levels, _ = BAD_LEVELS[name]
+                args = x, _changed(y, position, levels)
+                with self.subTest(name, position=position):
+                    # The basis isn't finite there, so the rank check fails too
+                    outcome = checked_grid(*args)
+                    _, result = checked_calls.assert_same_report(
+                        grid, lambda *_, outcome=outcome: outcome, *args
+                    )
+                    self.assertIn(RANK, checked_calls.message_of(outcome[0]))
+                    self.assert_marked(good, result, x, position)
+
+    def test_vectorized_grid(self):
+        """Every bad member of every batch is marked, with no error."""
+        grid = self.grid_function()
+        good = grid(good_datasets(self.BOUNDEDNESS), DEFAULT_Y)
+        bad_members = [0], [1, 3]
+        batches = np.stack(
+            [
+                with_bad_value(self.BOUNDEDNESS, "not a number", np.array(bad))
+                for bad in bad_members
+            ]
+        )
+        function = jax.vmap(grid, in_axes=(0, None))
+        error, result = checked_calls.checked(function)(batches, DEFAULT_Y)
+        self.assertIsNone(checked_calls.message_of(error))
+        for i, bad in enumerate(bad_members):
+            with self.subTest(batch=i):
+                self.assert_marked(
+                    good, checked_calls.member(result, i), batches[i], bad
+                )
+
+    def test_error_object_per_member(self):
+        """A batch reports its own problem, whatever the other batches report."""
+        grid = self.grid_function(on_infeasible="raise")
+        x = np.asarray(good_datasets(self.BOUNDEDNESS))
+        y = np.stack([DEFAULT_Y] * NUM_DATASETS)
+        bad = 1
+        with_nan = with_bad_value(self.BOUNDEDNESS, "not a number", bad)
+        batches = (
+            ("no problem", x, y, None),
+            ("not a number", with_nan, y, self.NOT_CERTIFIED),
+            ("rank deficient", x, _changed(y, 2, few_levels(2)), RANK),
+        )
+        _, xs, ys, _ = zip(*batches, strict=True)
+        outcomes = checked_calls.checked_per_member(grid, (0, 0))(
+            np.stack(xs), np.stack(ys)
+        )
+        good = grid(x, y)
+        for i, (name, *args, expected) in enumerate(batches):
+            with self.subTest(name):
+                own_outcome = checked_calls.member(outcomes, i)
+                # The direct call's message, or none
+                _, result = checked_calls.assert_same_report(
+                    grid, lambda *_, outcome=own_outcome: outcome, *args
+                )
+                if expected is not None:
+                    message = checked_calls.message_of(own_outcome[0])
+                    self.assertIn(expected, message)
+                if name != "rank deficient":
+                    marked = [] if expected is None else [bad]
+                    self.assert_marked(good, result, args[0], marked)
 
 
 if __name__ == "__main__":

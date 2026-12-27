@@ -42,6 +42,7 @@ from metalog_jax.feasibility import (
 )
 from metalog_jax.feasibility.a_star import (
     NOT_CERTIFIED_MESSAGE,
+    BatchFitResult,
     _certify_rows,
     _chunks,
     _Rounds,
@@ -909,3 +910,28 @@ def test_standalone_import_uses_float64():
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     ).stdout.split()
     assert out == ["True", "float64"]
+
+
+class OverflowTest(absltest.TestCase):
+    """Data so large that a fit's coefficients overflow float64."""
+
+    def test_a_fit_that_overflows_is_not_certified(self):
+        """The solver certifies the scaled fit, which is finite, so it must look twice."""
+        y = np.array([0.4, 0.45, 0.5, 0.55, 0.6])
+        x = np.array([-1.7e308, -0.7e308, 0.0, 0.8e308, 1.7e308])
+        engine = get_engine(3)
+        Y = design_matrix(engine, y)
+
+        def batch(x: jax.Array) -> BatchFitResult:
+            return solve_batch(engine, Y, x[None], shared=True)
+
+        # name: the fit's coefficients and its mark
+        results = {
+            "alone": best_feasible_fit(x, y, 3),
+            "batch": batch(jnp.asarray(x)),
+            "compiled batch": jax.jit(batch)(x),
+        }
+        for name, result in results.items():
+            with self.subTest(name):
+                self.assertTrue(np.any(np.isinf(result.a_star)))
+                self.assertFalse(np.any(result.feasible))

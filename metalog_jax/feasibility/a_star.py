@@ -119,7 +119,8 @@ class FeasibleFitResult:
         iterations: Number of QP solves (0 when OLS is already feasible).
         converged: The exchange loop found no remaining violation.
         feasible: Air-tight certificate for ``a_star``: :func:`check_feasibility`
-            (Algorithm 1 + Proposition 5, exact up to rounding).
+            (Algorithm 1 + Proposition 5, exact up to rounding). False too if a
+            coefficient isn't finite.
         full_rank: The basis matrix has full column rank, so ``a_ols`` and ``a_star``
             are unique (Proposition 2 describes when it does not).
         cut_points: Probabilities where cuts were placed, NaN-padded.
@@ -334,6 +335,28 @@ def _logit_grid(n_grid: int) -> chex.Array:
     )
 
 
+def _factor(Y: chex.Array) -> tuple[chex.Array, chex.Array]:
+    """QR factors of a basis matrix, with a square R also for fewer levels than terms.
+
+    So few levels don't determine a fit. NaN fills the missing directions, so every
+    coefficient is NaN and the fit can't be certified. With zeros, the last coefficient
+    would be 0 / 0, and not every triangular solver has to return NaN for that.
+
+    Args:
+        Y: Basis matrix, shape (n, k).
+
+    Returns:
+        tuple: Q of shape (n, k) and the upper triangular R of shape (k, k).
+    """
+    Q, R = jnp.linalg.qr(Y)
+    num_levels, num_terms = Y.shape
+    missing = num_terms - num_levels
+    if missing > 0:
+        Q = jnp.pad(Q, ((0, 0), (0, missing)), constant_values=jnp.nan)
+        R = jnp.pad(R, ((0, missing), (0, 0)), constant_values=jnp.nan)
+    return Q, R
+
+
 def _initial_state(R: chex.Array, z0: chex.Array, max_cuts: int) -> tuple:
     """The exchange loop's state before its first pass: the OLS fit and no cuts.
 
@@ -421,6 +444,21 @@ def _unnormalize(
     return a * x_scale + shift
 
 
+def _is_finite(a_star: chex.Array) -> chex.Array:
+    """Whether every coefficient of each fit is finite, in the units of x.
+
+    The certificate looks at the coefficients of the normalized fit. Data near the
+    largest float64 can overflow them on the way back, so a fit needs both.
+
+    Args:
+        a_star: Coefficients from _unnormalize, shape (..., k).
+
+    Returns:
+        Boolean array of shape (...).
+    """
+    return jnp.all(jnp.isfinite(a_star), axis=-1)
+
+
 @partial(jax.jit, static_argnames=("engine", "max_cuts", "n_new", "max_iter", "n_grid"))
 def _solve(
     engine: Engine,
@@ -453,7 +491,7 @@ def _solve(
         FeasibleFitResult, with coefficients in the units of ``x``.
     """
     xn, x_mid, x_scale = _normalize(x)
-    Q, R = jnp.linalg.qr(Y)
+    Q, R = _factor(Y)
     z0 = Q.T @ xn
     init = _initial_state(R, z0, max_cuts)
     a, U, M, it, done = _exchange(
@@ -469,7 +507,7 @@ def _solve(
         rss_ols=rss(a_ls),
         iterations=jnp.where(done, it - 1, it),
         converged=done,
-        feasible=check_feasibility(engine, a, tol).feasible,
+        feasible=check_feasibility(engine, a, tol).feasible & _is_finite(a_star),
         full_rank=has_full_column_rank(Y),
         cut_points=jnp.where(M, jax.nn.sigmoid(U), jnp.nan),
     )
@@ -492,7 +530,9 @@ def best_feasible_fit(
     Args:
         x: Quantile values, shape (n,).
         y: Cumulative probabilities in (0, 1), shape (n,).
-        num_terms: Number of metalog terms k (2 <= k <= n).
+        num_terms: Number of metalog terms k, at least 2. With more terms than
+            levels (k > n), no fit is unique: the coefficients are NaN, and
+            ``feasible`` is False.
         order: Basis ordering. The default, ``METALOG_2``, is the paper's and the
             reference code's; ``KEELIN_2016`` is the ordering of Keelin (2016).
         epsilon: Margin in ``G(y) >= epsilon``, relative to ``max|x - median(x)|``.
@@ -588,7 +628,8 @@ class BatchFitResult:
 
     Attributes:
         a_star: Best feasible coefficients, shape (n_datasets, k).
-        feasible: Each fit's certificate from :func:`check_feasibility`.
+        feasible: Each fit's certificate from :func:`check_feasibility`. False too if
+            one of its coefficients isn't finite.
         iterations: Each fit's number of QP solves, 0 when its OLS fit is feasible.
     """
 
@@ -660,11 +701,11 @@ def _start_batch(Y: chex.Array, X: chex.Array, shared: bool, max_cuts: int) -> t
     """
     xn, x_mid, x_scale = jax.vmap(_normalize)(X)
     if shared:
-        Q, R = jnp.linalg.qr(Y)
+        Q, R = _factor(Y)
         z0 = xn @ Q
         state = jax.vmap(lambda z: _initial_state(R, z, max_cuts))(z0)
     else:
-        Q, R = jax.vmap(jnp.linalg.qr)(Y)
+        Q, R = jax.vmap(_factor)(Y)
         z0 = jnp.einsum("nmk,nm->nk", Q, xn)
         state = jax.vmap(lambda r, z: _initial_state(r, z, max_cuts))(R, z0)
     return R, z0, x_mid, x_scale, state
@@ -831,6 +872,7 @@ def solve_batch(
         a, _, _, it, done = state
     iterations = jnp.where(done, it - 1, it)
     a_star = jax.vmap(lambda c, m, s: _unnormalize(engine, c, m, s))(a, x_mid, x_scale)
+    feasible = feasible & _is_finite(a_star)
     return BatchFitResult(a_star=a_star, feasible=feasible, iterations=iterations)
 
 

@@ -230,9 +230,9 @@ def _require_a_feasible_fit(feasible: jnp.ndarray, where: str) -> None:
         return
     if not found:
         raise ValueError(
-            f"No configuration {where} is feasible: every fit has M'(y) < 0 "
-            "somewhere in (0, 1). Try fewer terms, larger L1 penalties, or "
-            "MetalogFitMethod.Feasible."
+            f"No configuration {where} is feasible: no fit is certified as a valid "
+            "distribution. Check the data for NaN, infinite or out-of-bounds values, "
+            "or try fewer terms, larger L1 penalties, or MetalogFitMethod.Feasible."
         )
 
 
@@ -780,6 +780,7 @@ def _fit_feasible(
     has_num_terms: bool,
     shared: bool,
     chunk_size: int,
+    on_infeasible: OnInfeasible,
 ) -> GridResult:
     """Fit a grid with MetalogFitMethod.Feasible, one term count at a time.
 
@@ -789,8 +790,9 @@ def _fit_feasible(
     is already feasible keep it, and the others run the exchange method in rounds.
     The fits are zero-padded to the largest count, which doesn't change their
     quantile functions, and stacked along the last axis, as in the OLS and Lasso
-    grids. The solver certifies every fit with check_feasibility, and the grid
-    raises if it can't, so every fit is marked feasible.
+    grids. The solver decides with check_feasibility whether each fit is certified,
+    and the grid's marks are those verdicts. A fit can miss its certificate, for
+    example because its data holds a NaN.
 
     Args:
         x: Each dataset's quantiles at y, shape (n,) or (n_datasets, n).
@@ -802,13 +804,16 @@ def _fit_feasible(
         shared: Whether every dataset has the same probability levels, so that
             each term count's design matrix is built and factored once.
         chunk_size: The most fits the solver runs in one call.
+        on_infeasible: What to do with fits the solver can't certify: "flag"
+            returns them marked infeasible, and "raise" raises.
 
     Returns:
-        GridResult: The fits, every one marked feasible, with each fit's number of
-        exchange iterations.
+        GridResult: The fits, with ``feasible`` from the solver and each fit's number
+        of exchange iterations.
 
     Raises:
-        checkify.JaxRuntimeError: If the solver can't certify a fit.
+        checkify.JaxRuntimeError: If ``on_infeasible`` is "raise" and the solver
+            can't certify a fit.
     """  # noqa: DOC502
     batched = x.ndim == 2
     xb = x if batched else x[None]
@@ -830,7 +835,8 @@ def _fit_feasible(
         fits = solve_batch(
             get_engine(k, params.term_order), Y, z, shared, chunk_size=chunk_size
         )
-        checkify.check(jnp.all(fits.feasible), NOT_CERTIFIED_MESSAGE)
+        if on_infeasible == "raise":
+            checkify.check(jnp.all(fits.feasible), NOT_CERTIFIED_MESSAGE)
 
         def score(a_i: jnp.ndarray, x_i: jnp.ndarray, y_i: jnp.ndarray) -> GridResult:
             result = _score_fit(Metalog(metalog_params=k_params, a=a_i), x_i, y_i)
@@ -839,12 +845,11 @@ def _fit_feasible(
 
         result = jax.vmap(score, in_axes=(0, 0, _y_axis(y)))(
             fits.a_star, xb, y
-        ).replace(iterations=fits.iterations)
+        ).replace(feasible=fits.feasible, iterations=fits.iterations)
         return result if batched else jax.tree.map(lambda v: v[0], result)
 
     fits = {k: fit_terms(k) for k in dict.fromkeys(terms)}
-    result = _stack_terms(fits, terms, has_num_terms, x.ndim - 1)
-    return result.replace(feasible=jnp.ones(result.ks_dist.shape, dtype=bool))
+    return _stack_terms(fits, terms, has_num_terms, x.ndim - 1)
 
 
 def fit_grid(
@@ -955,7 +960,9 @@ def fit_grid(
             rows, index, x.shape[:-1], terms, params.term_order, has_num_terms
         )
     if method == MetalogFitMethod.Feasible:
-        result = _fit_feasible(x, y, params, terms, has_num_terms, shared, chunk_size)
+        result = _fit_feasible(
+            x, y, params, terms, has_num_terms, shared, chunk_size, on_infeasible
+        )
     elif method == MetalogFitMethod.OLS and shared:
         result = _fit_ols_shared(x, rows[0], params, terms, has_num_terms)
     else:
