@@ -67,6 +67,7 @@ lint = [
     "pydoclint>=0.11.1",
     "ruff>=0.14.3",
     "ty>=0.0.5",
+    "vulture>=2.14",
     "zizmor>=1.30.1",
 ]
 security = [
@@ -120,6 +121,53 @@ known-first-party = ["metalog_jax"]
 fail-under = 95
 ignore-nested-functions = true
 verbose = 1
+
+# Dead code. Tests, examples and benchmarks are scanned too, so that a public function
+# counts as used when one of them calls it. Delete what Vulture finds; list a name here
+# only when something Vulture can't see uses it.
+[tool.vulture]
+paths = ["metalog_jax", "tests", "examples", "benchmarks", "conftest.py"]
+min_confidence = 60
+ignore_decorators = [
+    # Derivative and batching rules, which JAX calls
+    "@*.defjvp",
+    "@*.def_vmap",
+    # Autouse fixtures
+    "@pytest.fixture",
+    # marimo's cells and functions
+    "@app.*",
+]
+ignore_names = [
+    # Found by name: unittest, pytest, Hypothesis, http.server and marimo
+    "*Properties",
+    "pytest_*",
+    "pytestmark",
+    "teardown_example",
+    "do_*",
+    "log_message",
+    "__generated_with",
+    # Public interface that nothing in the repository uses
+    "InvalidPDFError",
+    "pad_metalog_coeffs",
+    "cut_points",
+    # Used through a string: getattr, or a script run in a new process
+    "empirical_beta_rvs",
+    "upper_bounded",
+    "fixed_digests",
+    # Attributes set for their effect on NumPy, on mpmath, or on a frozen dataclass
+    "writeable",
+    "prec",
+    "some_attribute",
+    # Fields of a snapshot that is compared as a whole
+    "descriptors",
+    "threads",
+    "working_directory",
+    "warning_filters",
+    "numpy_random_state",
+    "random_state",
+    # Keelin's published KS distances, kept next to the limits the tests use
+    "table*_reported_results",
+]
 
 # Google-style docstring checks: Args, Returns and Raises sections must match the
 # signature and body. pydoclint can't see exceptions raised indirectly (by chex

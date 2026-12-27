@@ -58,7 +58,7 @@ make test-quick     # tests without coverage, on 2 worker processes (TEST_WORKER
 | Group | Contents |
 |---|---|
 | `dev` | marimo, for the example apps |
-| `lint` | ruff, ty, interrogate, pydoclint, zizmor |
+| `lint` | ruff, ty, interrogate, pydoclint, vulture, zizmor |
 | `test` | pytest, pytest-cov, pytest-xdist, absl-py, hypothesis, coverage, radon, xenon, plus scipy and scikit-learn as reference implementations |
 | `security` | bandit, semgrep |
 | `license` | pip-licenses |
@@ -100,6 +100,7 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
 - **Docstring coverage:** `make interrogate` measures docstring coverage of `metalog_jax/` and fails below 95% (`[tool.interrogate]` in `pyproject.toml`). Private helpers count; functions nested inside another function, such as `jax.lax` loop bodies, don't. Give every new function, class and method a docstring, private ones included (a one-line summary is enough).
 - **Types:** type hints on every signature. Use `chex.Array`, `chex.Numeric` and `chex.Scalar` for array values.
 - **Type checking:** `ty` checks `metalog_jax/` (not `tests/`). A few rules are relaxed in `pyproject.toml` because JAX's type stubs are incomplete. Don't relax more rules or add ignore comments without explaining why in the pull request.
+- **Dead code:** `make vulture` fails on code that nothing uses. Delete what it finds. If something Vulture can't see uses it, such as a framework or a string, add the name to `[tool.vulture]` in `pyproject.toml` under the reason that applies.
 - **Complexity:** CI requires cyclomatic complexity grade B or better for every function, grade A for every module and on average, and maintainability grade A for every file. `make xenon` enforces the complexity grades. `make radon` only prints grades, so check maintainability the way CI does:
 
   ```bash
@@ -291,6 +292,7 @@ The benchmark is a time-boxed plan of batch fits and sampling, each measurement 
    | `ruff` | format check and lint |
    | `radon` | maintainability A, complexity B or better |
    | `xenon` | complexity B or better per function, A per module and on average |
+   | `vulture` | no dead code in the package, tests, examples or benchmarks |
    | `interrogate` | docstring coverage at or above the `pyproject.toml` threshold, and of `metalog_jax/copula` on its own at or above the Makefile's `COPULA_COVERAGE_MIN` |
    | `pydoclint` | Google-style docstring sections match signatures and bodies |
    | `ty` | type check |

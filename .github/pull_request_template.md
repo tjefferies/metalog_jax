@@ -47,7 +47,7 @@ Environment: <!-- OS, Python, jax/jaxlib versions, CPU or GPU -->
 
 - [ ] New or updated tests cover the change (`tests/unit`, `tests/integration`, `tests/feasibility`, or `tests/property`)
 - [ ] A bug fix includes a test that fails without the fix
-- [ ] `make quality-gate` passes locally (ruff format and lint, ty, interrogate, pydoclint, zizmor, xenon, pytest with at least 95% branch coverage, doctests, license check, semgrep, bandit)
+- [ ] `make quality-gate` passes locally (ruff format and lint, ty, interrogate, pydoclint, zizmor, xenon, vulture, pytest with at least 95% branch coverage, doctests, license check, semgrep, bandit)
 - [ ] If the change touches numerics: `make test-property` passes locally (`make quality-gate` and `make ci` leave the property tests out; CI requires them)
 
 ## Numerical correctness (if applicable)
