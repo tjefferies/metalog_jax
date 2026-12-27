@@ -1,6 +1,6 @@
 # The property-based tests in tests/property, checked with Hypothesis.
 #
-# Runs for every pull request, for every push to development, and beside the release in
+# Runs for every pull request, for every push to development, and in the release in
 # publish.yml, which calls it on the commit pushed to main. Start it by hand on any
 # branch with `gh workflow run property-tests.yml --ref <branch>`. Actions are pinned to
 # commit hashes; Dependabot updates them.
@@ -12,7 +12,7 @@
 # filter, which would leave the check waiting too, or an if: to the job, since GitHub
 # counts a skipped required check as passing.
 #
-# In a release no other stage needs it, so a failure there doesn't stop the publish.
+# In a release Build needs it, so a failure there stops the publish.
 name: Property Tests
 
 on:

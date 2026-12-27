@@ -335,7 +335,7 @@ A release is a pull request from `development` into `main`. Before merging it, c
 
 Merging starts the **Release** workflow (`publish.yml`) on `main`. It runs each stage as a job on the merged commit:
 
-1. **Quality Gate** runs its checks again. **Property Tests** runs beside it, and no later stage waits for it: if it fails, the run is marked as failed but still publishes.
+1. **Quality Gate** and **Property Tests** run side by side. If either fails, the release stops and nothing is published.
 2. **Build** packages the wheel and source distribution.
 3. **Publish** uploads the build to PyPI (trusted publishing, in the `pypi` environment), and **Documentation** deploys the docs to GitHub Pages.
 
