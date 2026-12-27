@@ -147,8 +147,6 @@ ignore_names = [
     "log_message",
     "__generated_with",
     # Public interface that nothing in the repository uses
-    "InvalidPDFError",
-    "pad_metalog_coeffs",
     "cut_points",
     # Used through a string: getattr, or a script run in a new process
     "empirical_beta_rvs",

@@ -33,12 +33,6 @@ class NotFittedError(Exception):
     pass
 
 
-class InvalidPDFError(Exception):
-    """A custom exception that raises when metalog returns an invalid PDF."""
-
-    pass
-
-
 @struct.dataclass
 class JaxUniformDistributionParameters:
     """Configuration parameters for a JAX uniform distribution.
