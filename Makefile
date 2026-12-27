@@ -94,7 +94,7 @@ AUDIT_REVIEW_BY :=
 
 .PHONY: help install format format-check lint typecheck interrogate \
         copula-interrogate pydoclint zizmor zizmor-online radon radon-mi radon-cc \
-        xenon test copula-coverage test-quick test-property doctest coverage-html \
+        xenon vulture test copula-coverage test-quick test-property doctest coverage-html \
         lowest-deps semgrep semgrep-registry bandit audit-deps sbom \
         security license-check build docs docs-html docs-serve docs-live docs-clean \
         docs-rebuild notebooks check-fast quality-gate check monitor ci ci-list \
@@ -157,6 +157,9 @@ radon-cc: ## Cyclomatic complexity per block (report only).
 
 xenon: ## Fail when complexity exceeds the budget (block B, module A, average A).
 	$(RUN) xenon $(XENON_FLAGS) $(PACKAGE)/
+
+vulture: ## Dead code (settings and exceptions in pyproject.toml).
+	$(RUN) vulture
 
 ##@ Testing
 
@@ -278,7 +281,7 @@ notebooks: ## Execute the docs notebooks top to bottom in a scratch copy.
 
 check-fast: format-check lint typecheck test ## Inner loop: run after every change.
 
-QUALITY_GATE := check-fast interrogate pydoclint xenon doctest license-check \
+QUALITY_GATE := check-fast interrogate pydoclint xenon vulture doctest license-check \
                 semgrep bandit zizmor
 quality-gate: $(QUALITY_GATE) ## Every check that needs no build: run before pushing.
 	@echo "All quality checks passed."

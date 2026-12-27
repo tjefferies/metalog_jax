@@ -137,6 +137,21 @@ jobs:
       - name: Check complexity thresholds
         run: uv run xenon --max-absolute B --max-modules A --max-average A metalog_jax/
 
+  vulture:
+    # Dead code; config in [tool.vulture] in pyproject.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version-file: uv.lock
+      - run: uv sync --locked --all-groups
+
+      - name: Check for dead code
+        run: uv run vulture
+
   interrogate:
     # Docstring coverage; threshold in [tool.interrogate] in pyproject.toml
     runs-on: ubuntu-latest
@@ -562,7 +577,7 @@ jobs:
     # GitHub counts a skipped required check as passing. always() rather than
     # !cancelled(), so a cancelled run fails the check too instead of skipping it.
     # A skipped job counts as a failure, since none of the jobs above should skip.
-    needs: [python-versions, ruff, radon, xenon, interrogate, pydoclint, zizmor, ty, pytest, doctest, lowest-deps, docs, notebooks, license-check, semgrep, bandit, sbom]
+    needs: [python-versions, ruff, radon, xenon, vulture, interrogate, pydoclint, zizmor, ty, pytest, doctest, lowest-deps, docs, notebooks, license-check, semgrep, bandit, sbom]
     if: always()
     runs-on: ubuntu-latest
     steps:

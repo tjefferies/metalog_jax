@@ -52,7 +52,7 @@ from metalog_jax.feasibility.a_star import (
     solve_batch,
 )
 from metalog_jax.feasibility.engine import DEFAULT_TERM_ORDER, TermOrder, term_basis
-from metalog_jax.metalog import GridResult, Metalog, SPTMetalog
+from metalog_jax.metalog import GridResult, Metalog
 from metalog_jax.regression import LassoParameters
 from metalog_jax.regression.base import RANK_DEFICIENT_MESSAGE
 from metalog_jax.regression.lasso import DEFAULT_LASSO_PARAMETERS, fit_lasso
@@ -1085,30 +1085,6 @@ def unvmap(batched_out: Any) -> list[Any]:
         )
         for i in range(batch_size)
     ]
-
-
-def pad_metalog_coeffs(
-    metalog: Metalog | SPTMetalog, max_terms: int
-) -> Metalog | SPTMetalog:
-    """Pad metalog coefficient array to max_terms length with zeros.
-
-    Since different term counts produce different coefficient array lengths,
-    we pad shorter arrays with zeros to enable stacking into a consistent
-    batched structure.
-
-    Args:
-        metalog: Metalog or SPTMetalog instance to pad.
-        max_terms: Target length for the coefficient array.
-
-    Returns:
-        Metalog instance with coefficients padded to max_terms.
-    """
-    current_terms = metalog.a.shape[-1]
-    if current_terms == max_terms:
-        return metalog
-    pad_width = max_terms - current_terms
-    padded_a = jnp.pad(metalog.a, (0, pad_width), mode="constant")
-    return metalog.replace(a=padded_a)
 
 
 def find_best_config(
