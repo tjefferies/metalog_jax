@@ -35,13 +35,15 @@ def _(mo):
 
     ## Feasibility
 
-    OLS and Lasso fits can be infeasible: their quantile function decreases somewhere, so
-    they aren't valid distributions, and their KS distance doesn't compare two
-    distributions. Every result has a `feasible` mask, the same shape as `ks_dist`, from
-    the exact `check_feasibility` test. Pass it to `find_best_config` so that only valid
-    fits can be chosen.
-    `fit_grid` returns every fit with the infeasible ones marked; pass
-    `on_infeasible="raise"` to raise for them instead.
+    A fit of any method can be infeasible in a grid. An OLS or Lasso fit is infeasible when
+    its quantile function decreases somewhere, so it isn't a valid distribution, and its KS
+    distance doesn't compare two distributions. A Feasible fit counts as infeasible when
+    the solver can't certify it, for example because its data holds a NaN.
+
+    `fit_grid` returns every fit, so one bad dataset doesn't fail the batch. The result's
+    `feasible` mask, the same shape as `ks_dist`, is `False` for the infeasible fits, by the
+    exact `check_feasibility` test. Pass it to `find_best_config` so that infeasible fits
+    are skipped, or pass `on_infeasible="raise"` to `fit_grid` to raise for them instead.
     """
     )
     return
@@ -170,7 +172,9 @@ def _(
         print(f"  {_nt} terms: KS = {float(result_num_terms.ks_dist[_i]):.4f}")
 
     # Find best configuration
-    best_idx_nt, best_ks_nt = find_best_config(result_num_terms.ks_dist)
+    best_idx_nt, best_ks_nt = find_best_config(
+        result_num_terms.ks_dist, result_num_terms.feasible
+    )
     print(
         f"\nBest: {num_terms_grid[int(best_idx_nt)]} terms (KS = {float(best_ks_nt):.4f})"
     )
@@ -227,7 +231,7 @@ def _(
             f"  L1={float(_l1):5.3f}: KS = {float(result_l1.ks_dist[_i]):.4f}, ||a|| = {coeff_norm:.4f}"
         )
 
-    best_l1_idx, best_l1_ks = find_best_config(result_l1.ks_dist)
+    best_l1_idx, best_l1_ks = find_best_config(result_l1.ks_dist, result_l1.feasible)
     print(
         f"\nBest: L1={float(l1_grid[int(best_l1_idx)]):.3f} (KS = {float(best_l1_ks):.4f})"
     )
@@ -294,7 +298,7 @@ def _(
         print()
 
     # Find best in 2D grid
-    best_2d_idx, best_2d_ks = find_best_config(result_2d.ks_dist)
+    best_2d_idx, best_2d_ks = find_best_config(result_2d.ks_dist, result_2d.feasible)
     best_l1_2d = l1_grid_2d[best_2d_idx[0]]
     best_nt_2d = num_terms_2d[best_2d_idx[1]]
     print(
@@ -443,7 +447,9 @@ def _(
     # Find best per dataset
     print("\nBest config per dataset:")
     for _i, _name in enumerate(dist_names):
-        _best_idx, _best_ks = find_best_config(result_batch_nt.ks_dist[_i])
+        _best_idx, _best_ks = find_best_config(
+            result_batch_nt.ks_dist[_i], result_batch_nt.feasible[_i]
+        )
         print(
             f"  {_name}: {num_terms_batch[int(_best_idx)]} terms (KS = {float(_best_ks):.4f})"
         )
@@ -507,7 +513,9 @@ def _(
     # Find best per dataset
     print("\nBest L1 per dataset:")
     for _i, _name in enumerate(dist_names):
-        _best_idx, _best_ks = find_best_config(result_batch_l1.ks_dist[_i])
+        _best_idx, _best_ks = find_best_config(
+            result_batch_l1.ks_dist[_i], result_batch_l1.feasible[_i]
+        )
         print(
             f"  {_name}: L1={float(l1_batch[int(_best_idx)]):.3f} (KS = {float(_best_ks):.4f})"
         )
@@ -562,7 +570,9 @@ def _(
     # Find best configuration for each dataset
     print("Best configuration per dataset:")
     for _i, _name in enumerate(dist_names):
-        _best_idx, _best_ks = find_best_config(result_3d.ks_dist[_i])
+        _best_idx, _best_ks = find_best_config(
+            result_3d.ks_dist[_i], result_3d.feasible[_i]
+        )
         _best_l1 = l1_3d[_best_idx[0]]
         _best_nt = num_terms_3d[_best_idx[1]]
         print(

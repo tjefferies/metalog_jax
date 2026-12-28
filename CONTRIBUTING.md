@@ -58,7 +58,7 @@ make test-quick     # tests without coverage, on 2 worker processes (TEST_WORKER
 | Group | Contents |
 |---|---|
 | `dev` | marimo, for the example apps |
-| `lint` | ruff, ty, interrogate, pydoclint, zizmor |
+| `lint` | ruff, ty, interrogate, pydoclint, vulture, zizmor |
 | `test` | pytest, pytest-cov, pytest-xdist, absl-py, hypothesis, coverage, radon, xenon, plus scipy and scikit-learn as reference implementations |
 | `security` | bandit, semgrep |
 | `license` | pip-licenses |
@@ -100,6 +100,7 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
 - **Docstring coverage:** `make interrogate` measures docstring coverage of `metalog_jax/` and fails below 95% (`[tool.interrogate]` in `pyproject.toml`). Private helpers count; functions nested inside another function, such as `jax.lax` loop bodies, don't. Give every new function, class and method a docstring, private ones included (a one-line summary is enough).
 - **Types:** type hints on every signature. Use `chex.Array`, `chex.Numeric` and `chex.Scalar` for array values.
 - **Type checking:** `ty` checks `metalog_jax/` (not `tests/`). A few rules are relaxed in `pyproject.toml` because JAX's type stubs are incomplete. Don't relax more rules or add ignore comments without explaining why in the pull request.
+- **Dead code:** `make vulture` fails on code that nothing uses. Delete what it finds. If something Vulture can't see uses it, such as a framework or a string, add the name to `[tool.vulture]` in `pyproject.toml` under the reason that applies.
 - **Complexity:** CI requires cyclomatic complexity grade B or better for every function, grade A for every module and on average, and maintainability grade A for every file. `make xenon` enforces the complexity grades. `make radon` only prints grades, so check maintainability the way CI does:
 
   ```bash
@@ -139,7 +140,7 @@ your branch ──PR──▶ development ──release PR──▶ main ──�
 - **Scale:** values stay float64. Uniforms are clamped to [EPS, 1 − EPS] by `_UniformClamp.EPS` before any quantile transform, and copula-scale logits to ±logit(EPS). Joint densities are computed in log space, and correlation matrices are factorized with Cholesky, never inverted.
 - **Padded ranks:** the row count is the one size that comes from the data, so `fit_copula` pads the data, with a row mask, to the next power of two at or above max(n, `_RankPadding.MIN_ROWS`) (`padded_row_count`) before ranking it, and the empirical beta copula keeps its ranks at that size. The padded count is static and the true count n is a traced leaf, so a new n inside the same power-of-two band doesn't compile the copula's kernels again (each fitted marginal's quantile step does, the one exception: the copula fits each column with the existing single-variable fit, which compiles that step once per n). Tile, block and iteration sizes are members of the `@unique` Enums in `metalog_jax/copula/enums.py`, such as `_Blocks`. Docstrings say which caller-chosen arguments (query count, sample size, batch size, dimension) compile anew.
 - **Kernels compiled once:** `lax.map`, `lax.cond` and `lax.scan` compile the function they are given each time it is a new function object, and a lambda or nested function written in an eager caller is a new one on every call. Pass them module-level functions, or build the closure inside a module-level `jax.jit` kernel (as `_block_taus` and `_evaluate` do), so a call with new values compiles nothing.
-- **Checks under transforms:** value checks go through `assert_condition`. To check a batch, put `checkify.checkify` inside `jax.vmap` (`jax.vmap(checkify.checkify(f))`, as `_condition_fits` does), so each item's checks are functionalized where they run. `checkify` can't functionalize a `jax.vmap` of a `lax.while_loop`, such as the Feasible and Lasso marginal fits or the Student-t quantile, so inside a transform those batches run one item at a time under `lax.map`, followed by a single `checkify.check_error`.
+- **Checks under transforms:** value checks go through `assert_condition`. To check a batch, put `checkify.checkify` inside `jax.vmap` (`jax.vmap(checkify.checkify(f))`, as `_condition_fits` does), so each item's checks are functionalized where they run. `checkify` can't functionalize a `jax.vmap` of a `lax.while_loop`, such as the Student-t quantile's, so inside a transform such a batch runs one item at a time under `lax.map`, followed by a single `checkify.check_error`. For a new loop that may run in a batch, use `metalog_jax._loops.while_loop`, which `checkify` accepts under `jax.vmap`. Keep value checks out of its condition and body: a finished member still runs the body while others go on, so a check there could report a false failure.
 - **Bit equality or a tolerance:** some results are promised bit for bit on one backend, platform and set of library versions: repeated fits, a save and reload, a batched fit's copula parameters against single fits, a point alone against the same point in a batch, and sampling batched over seeds. A reduction those promises cover runs through a fixed-size `_Blocks` tile, so its rounding doesn't depend on the batch; test it with `numpy.testing.assert_array_equal`. Everything else, such as a batched fit's marginal coefficients or padded against unpadded evaluation, is held to a tolerance explained in a comment.
 - **Random streams:** each variable's stream is keyed by its variable ID (`jax.random.fold_in` with the ID, or the HDR coordinates), never by its position, so adding or reordering other variables leaves its draws unchanged.
 - **Reference implementation:** `tests/unit/copula/reference.py` holds test-only NumPy and scipy references written from the papers' formulas: the empirical beta copula and its conditionals, Higham's nearest correlation matrix, the Dunnett–Sobel bivariate t CDF and the Student-t conditionals. Compare new copula results against it, scipy or a closed form. Nothing in `metalog_jax/` may import it.
@@ -291,6 +292,7 @@ The benchmark is a time-boxed plan of batch fits and sampling, each measurement 
    | `ruff` | format check and lint |
    | `radon` | maintainability A, complexity B or better |
    | `xenon` | complexity B or better per function, A per module and on average |
+   | `vulture` | no dead code in the package, tests, examples or benchmarks |
    | `interrogate` | docstring coverage at or above the `pyproject.toml` threshold, and of `metalog_jax/copula` on its own at or above the Makefile's `COPULA_COVERAGE_MIN` |
    | `pydoclint` | Google-style docstring sections match signatures and bodies |
    | `ty` | type check |
@@ -333,7 +335,7 @@ A release is a pull request from `development` into `main`. Before merging it, c
 
 Merging starts the **Release** workflow (`publish.yml`) on `main`. It runs each stage as a job on the merged commit:
 
-1. **Quality Gate** runs its checks again. **Property Tests** runs beside it, and no later stage waits for it: if it fails, the run is marked as failed but still publishes.
+1. **Quality Gate** and **Property Tests** run side by side. If either fails, the release stops and nothing is published.
 2. **Build** packages the wheel and source distribution.
 3. **Publish** uploads the build to PyPI (trusted publishing, in the `pypi` environment), and **Documentation** deploys the docs to GitHub Pages.
 

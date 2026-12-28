@@ -1455,9 +1455,12 @@ class GridResult:
             ``metalog_jax.feasibility.check_feasibility`` decides exactly
             (Baucells et al. 2025, Proposition 5 with Algorithm 1). An infeasible
             fit's quantile function isn't increasing, so its ``ks_dist`` isn't a
-            distance between two distributions, and ``find_best_config`` and
-            ``extract_best_from_grid`` skip it. fit_grid fills this in;
-            it's None for a GridResult built without it.
+            distance between two distributions. A Feasible fit is infeasible when
+            the solver can't certify it, for example because its data holds a NaN.
+            ``extract_best_from_grid`` skips it, but ``find_best_config`` does so
+            only when it is given these marks:
+            ``find_best_config(result.ks_dist, result.feasible)``. fit_grid fills
+            this in; it's None for a GridResult built without it.
         iterations: For a MetalogFitMethod.Feasible grid, each fit's number of
             exchange iterations (QP solves), with the same shape as ``ks_dist``: 0
             when the OLS fit was already feasible, and so needed none. It shows

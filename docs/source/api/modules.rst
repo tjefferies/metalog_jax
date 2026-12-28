@@ -267,3 +267,11 @@ Utilities
    :members:
    :no-undoc-members:
    :show-inheritance:
+
+Loop of the Solvers
+~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax._loops
+   :members:
+   :no-undoc-members:
+   :show-inheritance:

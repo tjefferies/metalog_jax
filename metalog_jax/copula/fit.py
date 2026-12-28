@@ -239,9 +239,9 @@ def fit_copula(
     a supplied marginal passed in as an argument. A supplied marginal the
     jitted function closes over is certified when the call is traced, and fails
     with a direct call's error, naming the column. A batch inside a transform
-    is fitted one dataset after another (``lax.map``), because ``checkify``
-    can't functionalize a vmapped Feasible or Lasso fit; its one error says
-    that some dataset failed, with that dataset's message.
+    is fitted one dataset after another (``lax.map``), so it needs the working
+    memory of only one fit; its one error says that some dataset failed, with
+    that dataset's message.
 
     Compilation (the module docstring has the whole statement): the copula's
     kernels compile once per power-of-two band of n, and new data values,
@@ -497,12 +497,11 @@ def _fit_batch_in_turn(
 ) -> EmpiricalBetaMetalogCopula | StudentTMetalogCopula:
     """Fit a (B, n, d) batch inside a transform, one dataset after another.
 
-    ``checkify`` can't functionalize a ``jax.vmap`` of a ``lax.while_loop``,
-    and the Feasible and Lasso marginal fits are such loops, so a traced batch
-    isn't vmapped: ``lax.map`` runs the 2-D fit on each dataset in turn. Each
-    fit's checks are functionalized where they run, and one check after the map
-    fails if any dataset's did, so the caller's ``checkify.checkify`` gets one
-    error for the batch and no model is used without it.
+    ``lax.map`` runs the 2-D fit on each dataset in turn, so the batch needs
+    the working memory of only one fit. Each fit's checks are functionalized
+    where they run, and one check after the map fails if any dataset's did, so
+    the caller's ``checkify.checkify`` gets one error for the batch and no
+    model is used without it.
 
     Args:
         data: The (B, n, d) data.

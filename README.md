@@ -74,7 +74,7 @@ data = jnp.array([2.1, 3.5, 4.2, 5.8, 6.1, 7.3, 8.9, 12.4, 15.2, 18.7])
 # Create validated input data
 input_data = MetalogInputData.from_values(data, DEFAULT_Y, precomputed_quantiles=False)
 
-# Configure metalog parameters (Feasible always returns a valid distribution)
+# Configure metalog parameters (with Feasible, fit returns a valid distribution or raises)
 params = MetalogParameters(
     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
     lower_bound=0.0,
@@ -284,7 +284,7 @@ Start with `MetalogFitMethod.Feasible`. Set `MetalogParameters.method` to one of
 
 | Method | Use when | Hyperparameters |
 |--------|----------|-----------------|
-| `MetalogFitMethod.Feasible` | **Recommended default.** Always returns a valid distribution: the OLS fit when it is valid, otherwise the closest valid metalog | None |
+| `MetalogFitMethod.Feasible` | **Recommended default.** The OLS fit when it is valid, otherwise the closest valid metalog. `fit` returns a valid distribution or raises; `fit_grid` marks a fit it can't certify | None |
 | `MetalogFitMethod.OLS` | You need speed: in a large grid, about 6 times faster than `Feasible` at 10 terms, with the invalid fits marked. Closed-form least squares; `fit` raises if the fit fails the feasibility certificate | None |
 | `MetalogFitMethod.Lasso` | Noisy data or many terms; L1 regularization shrinks unneeded coefficients | `LassoParameters` |
 
@@ -305,8 +305,8 @@ valid.
 Plain least squares (`OLS`) and `Lasso` can return coefficients whose "density" goes
 negative somewhere, which is more likely as you add terms. `fit` refuses such a fit:
 every result, whatever the method, must pass the exact feasibility certificate below,
-or `fit` raises (see [Certified Fits](#certified-fits)). `Feasible` never returns an
-invalid distribution, so it never raises for this reason.
+or `fit` raises (see [Certified Fits](#certified-fits)). `Feasible` looks only for valid
+metalogs, so `fit` raises for this reason only when the solver can't certify what it found.
 
 ```python
 params = MetalogParameters(
@@ -406,7 +406,7 @@ batch and whatever its data. Larger chunks may suit a GPU better.
 
 ```python
 import jax.numpy as jnp
-from metalog_jax.grid_search import extract_metalog, fit_grid
+from metalog_jax.grid_search import extract_metalog, find_best_config, fit_grid
 
 # batched_x: shape (n_datasets, n_quantiles). batched_y: the same shape, or shape
 # (n_quantiles,) when every dataset shares its probability levels, such as DEFAULT_Y
@@ -426,9 +426,12 @@ num_terms_list = [4, 6, 8, 10, 12]
 grid = fit_grid(batched_x, batched_y, params, num_terms=num_terms_list)
 # ks_dist: (n_datasets, 5); a: (n_datasets, 5, 12), zero-padded to 12 terms
 
-# Best term count per dataset, as ready-to-use Metalog objects (with 12 coefficients)
-best = jnp.argmin(grid.ks_dist, axis=1)
-metalogs = [extract_metalog(grid, i, int(j)) for i, j in enumerate(best)]
+# Best valid term count per dataset, as ready-to-use Metalog objects (with 12 coefficients)
+# find_best_config raises a ValueError if none of a dataset's fits is feasible
+metalogs = []
+for i in range(len(batched_x)):
+    best_idx, best_ks = find_best_config(grid.ks_dist[i], grid.feasible[i])
+    metalogs.append(extract_metalog(grid, i, int(best_idx)))
 ```
 
 See [`examples/feasible_fits.py`](examples/feasible_fits.py) for a full walkthrough that
@@ -945,18 +948,23 @@ Everything after `params` is keyword-only. With a batch of datasets, `y` is eith
 one row per dataset, or a single 1-D `y` that every dataset shares, such as `DEFAULT_Y`,
 for every fit method. A shared `y` is never copied per dataset.
 
-`fit_grid` checks every fit as `fit` does:
+`fit_grid` checks two things:
 
-- **Rank:** for OLS and `Feasible`, it raises if a configuration's basis matrix is rank
-  deficient, so that its fit isn't unique, and the message shows which configurations
-  are. LASSO is regularized, so it isn't checked.
-- **Feasibility:** OLS and LASSO fits can be infeasible: their quantile function
-  decreases somewhere, so they aren't valid distributions, and their KS distance doesn't
-  compare two distributions. Every grid result has a `feasible` mask, the same shape as
-  `ks_dist`, from the exact `check_feasibility` test. Pass it to `find_best_config` so
-  that only valid fits can be chosen; `extract_best_from_grid` uses it automatically.
-  `fit_grid` returns every fit with the infeasible ones marked; `on_infeasible="raise"`
-  raises instead, showing which.
+- **Rank:** for OLS and `Feasible`, it raises for the whole grid if a configuration's
+  basis matrix is rank deficient, so that its fit isn't unique, whatever `on_infeasible`
+  says. The message shows which configurations are. LASSO is regularized, so it isn't
+  checked.
+- **Feasibility:** an OLS or LASSO fit can be infeasible: its quantile function decreases
+  somewhere, so it isn't a valid distribution, and its KS distance doesn't compare two
+  distributions. A `Feasible` fit counts as infeasible when the solver can't certify it,
+  for example because its data holds a NaN. Whatever the method, `fit_grid` returns every
+  fit, and `GridResult.feasible`, the same shape as `ks_dist`, marks the infeasible ones
+  by the exact `check_feasibility` test. So one bad dataset doesn't fail the batch.
+- **Choosing a fit:** `find_best_config` skips infeasible fits only when you pass it
+  `feasible`; `extract_best_from_grid` uses it automatically.
+- **Raising instead:** `on_infeasible="raise"` raises if any fit is infeasible. For OLS
+  and LASSO the message shows which. For `Feasible` it doesn't: call `fit_grid` with the
+  default and look at `feasible`.
 
 **Upgrading:** 3.0 removes the six specialized grid functions. Each is a `fit_grid` call,
 with Lasso settings in `lasso_params` (`num_iters` and `tol` go in
@@ -1163,6 +1171,33 @@ err.throw()
 models = jax.tree.map(lambda *leaves: jnp.stack(leaves), metalog, metalog)
 medians = jax.vmap(lambda m: m.ppf(jnp.array([0.5])))(models)
 ```
+
+Fits run in checked, compiled calls too. This one fits a batch of datasets:
+
+```python
+import jax
+import jax.numpy as jnp
+from jax.experimental import checkify
+
+from metalog_jax.base import MetalogBoundedness, MetalogFitMethod, MetalogParameters
+from metalog_jax.grid_search import fit_grid
+
+y = jnp.array([0.1, 0.3, 0.5, 0.7, 0.9])
+x = jnp.array([[1.0, 2.0, 4.0, 8.0, 12.0], [2.0, 3.0, 5.0, 6.0, 9.0]])
+params = MetalogParameters(
+    boundedness=MetalogBoundedness.UNBOUNDED,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    method=MetalogFitMethod.Feasible,
+    num_terms=4,
+)
+fit_batch = checkify.checkify(jax.jit(lambda x: fit_grid(x, y, params)))
+err, grid = fit_batch(x)
+err.throw()  # raises here if a check failed for any dataset
+print(grid.feasible)  # [ True  True]
+```
+
+It works for every fit method, for one dataset, batches and grids, and with `jax.vmap` inside. A failed check comes back in the error object instead of raising. Use a result only after `err.throw()`, because the function still returns values when a check has failed. An infeasible fit in a grid isn't a failed check unless you pass `on_infeasible="raise"`: `grid.feasible` marks it.
 
 `cdf`, `sf`, `logsf` and the density at a value, `d`, can be differentiated in the value and in the coefficients, to first and second order, in forward and reverse mode. Outside the support, on a bound and at an infinite value the derivatives of `cdf` and `sf` are 0, and at a NaN value they are NaN. A derivative in a bound isn't promised. A derivative doesn't differentiate the steps of the bisection that `cdf` runs, so a first derivative costs little more than the value.
 
