@@ -286,10 +286,10 @@ def fit_copula(
             fitted column has fewer rows than its number of terms (naming the
             column); or, on a direct call, if an ID or ``row_stream_id``
             (given or the default) is negative or above 2**31 - 1, an ID
-            repeats or ``row_stream_id`` equals one, ``df`` <= 0, the data
-            aren't finite, or a column is constant or lies outside a supplied
-            marginal's support (naming the column). For a batch, the error of
-            the first dataset that fails alone.
+            repeats or ``row_stream_id`` equals one, ``df`` isn't positive and
+            finite, the data aren't finite, or a column is constant or lies
+            outside a supplied marginal's support (naming the column). For a
+            batch, the error of the first dataset that fails alone.
         TypeError: If ``marginals`` is neither an entry nor a sequence of
             entries, or a marginal entry isn't a ``MetalogParameters``, an
             ``SPTMetalogParameters`` or a fitted metalog (naming the column),
@@ -567,9 +567,9 @@ def _copula_model(
         EmpiricalBetaMetalogCopula | StudentTMetalogCopula: The fitted model.
 
     Raises:
-        ValueError: On a direct call, if ``df`` <= 0.
+        ValueError: On a direct call, if ``df`` isn't positive and finite.
         checkify.JaxRuntimeError: Under a transform, for the same value.
-    """  # noqa: DOC502 -- from_correlation raises these through assert_condition
+    """  # noqa: DOC502 -- the constructor raises these through assert_condition
     num_rows = data.shape[0]
     padded, _ = pad_rows(data, padded_row_count(num_rows))
     if options.family is CopulaFamily.STUDENT_T:
@@ -612,7 +612,7 @@ def _check_family_options(
     """Check that ``df`` and ``row_stream_id`` are given only for their family.
 
     Whether each is given is static, so this runs when the call is traced. The
-    value of ``df`` is checked by ``StudentTMetalogCopula.from_correlation``.
+    value of ``df`` is checked when the model is built.
 
     Args:
         family: The copula family.
@@ -836,15 +836,15 @@ def _student_t_model(
         StudentTMetalogCopula: The fitted model.
 
     Raises:
-        ValueError: On a direct call, if ``df`` <= 0.
+        ValueError: On a direct call, if ``df`` isn't positive and finite.
         checkify.JaxRuntimeError: Under ``jax.vmap``, for the same value.
-    """  # noqa: DOC502 -- from_correlation raises these through assert_condition
+    """  # noqa: DOC502 -- the constructor raises these through assert_condition
     correlation, projected = _estimate_correlation(kendall_tau_b(padded, num_rows))
     df, df_method = options.df, DegreesOfFreedomMethod.FIXED
     if df is None:
         df_method = DegreesOfFreedomMethod.PROFILE_LIKELIHOOD
         df, _ = _profile_df(average_ranks(padded, num_rows), num_rows, correlation)
-    return StudentTMetalogCopula.from_correlation(
+    return StudentTMetalogCopula._from_certified_marginals(
         correlation=correlation,
         df=df,
         df_method=df_method,

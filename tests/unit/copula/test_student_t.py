@@ -1464,6 +1464,55 @@ class ModelInvariantsTest(parameterized.TestCase):
         with self.assertRaisesRegex(ValueError, "df must be a scalar"):
             self._from_correlation(self.model.correlation, [_FIXED_DF, _FIXED_DF])
 
+    @parameterized.named_parameters(
+        ("indefinite", [[1.0, 1.5], [1.5, 1.0]]),
+        ("singular", [[1.0, 1.0], [1.0, 1.0]]),
+        ("not_symmetric", [[1.0, 0.5], [0.4, 1.0]]),
+        ("diagonal_not_one", [[2.0, 0.5], [0.5, 1.0]]),
+        ("asymmetric_beyond_rounding", [[1.0, 0.5], [0.5 + 1e-12, 1.0]]),
+        ("diagonal_beyond_rounding", [[1.0 + 1e-12, 0.5], [0.5, 1.0]]),
+        ("nan", [[1.0, np.nan], [np.nan, 1.0]]),
+    )
+    def test_from_correlation_rejects_an_invalid_correlation(self, matrix):
+        """from_correlation raises ValueError, as loads does, not a NaN model."""
+        with self.assertRaisesRegex(ValueError, "correlation must be exactly symm"):
+            self._from_correlation(matrix, _FIXED_DF)
+
+    def test_from_correlation_makes_a_rounded_correlation_exact(self):
+        """A matrix off by rounding, as np.corrcoef's is, is stored exact."""
+        ulp = np.finfo(np.float64).eps
+        rounded = np.array([[1.0 - ulp, 0.5 + ulp], [0.5 - ulp, 1.0 + ulp]])
+        model = self._from_correlation(rounded, _FIXED_DF)
+        np.testing.assert_array_equal(model.correlation, [[1.0, 0.5], [0.5, 1.0]])
+
+    @parameterized.parameters(0.0, -1.0, np.inf, np.nan)
+    def test_from_correlation_rejects_a_df_outside_its_domain(self, df):
+        """from_correlation raises ValueError unless nu is positive and finite."""
+        with self.assertRaisesRegex(ValueError, "df must be positive and finite"):
+            self._from_correlation(self.model.correlation, df)
+
+    def test_from_correlation_rejects_an_infeasible_marginal(self):
+        """A marginal that isn't a distribution raises, as in fit_copula."""
+        good, other = self.model.marginals
+        with self.assertRaisesRegex(checkify.JaxRuntimeError, "marginal 1: "):
+            StudentTMetalogCopula.from_correlation(
+                correlation=self.model.correlation,
+                df=_FIXED_DF,
+                df_method=DegreesOfFreedomMethod.FIXED,
+                projected=False,
+                marginals=(good, other.replace(a=-other.a)),
+                variable_ids=_IDS[:2],
+            )
+
+    def test_replacing_the_correlation_replaces_its_factor(self):
+        """A new correlation brings its own factor, unless one is given."""
+        correlation = jnp.array([[1.0, -0.9], [-0.9, 1.0]])
+        built = self._from_correlation(correlation, _FIXED_DF)
+        moved = self.model.replace(correlation=correlation)
+        np.testing.assert_array_equal(moved.cholesky, built.cholesky)
+        given = self.model.replace(correlation=correlation, cholesky=jnp.eye(2))
+        np.testing.assert_array_equal(given.cholesky, jnp.eye(2))
+
 
 class SavedScalarTypesTest(parameterized.TestCase):
     """A saved df, df_method or projected of the wrong JSON type fails to load."""
