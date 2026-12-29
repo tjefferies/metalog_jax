@@ -14,14 +14,17 @@ def _(mo):
     Ordinary least squares can return metalog coefficients whose density goes negative
     somewhere, especially with many terms. `MetalogFitMethod.Feasible` returns the best
     least-squares fit *among valid metalogs* (the coefficient vector a* of Baucells,
-    Chrisman, Keelin and Xu, 2025), so every fit is a proper distribution.
+    Chrisman, Keelin and Xu, 2025). `fit` returns a valid distribution or raises. `fit_grid`
+    returns every fit and marks the ones that aren't valid distributions. A `Feasible` fit
+    can be marked too, when the solver can't certify it, for example because its data holds
+    a NaN, so one bad dataset doesn't fail the batch.
 
     This notebook fits a batch of datasets with `Feasible`, using `fit_grid`:
 
     1. **Fixed number of terms**: one call, which vmaps the feasible solver over the
        datasets.
     2. **Different numbers of terms**: one call with `num_terms`, then pick the best
-       term count for each dataset by KS distance.
+       valid term count for each dataset by KS distance.
 
     Datasets whose OLS fit is already valid keep it, and the rest run the feasible solver
     in rounds, so each fit costs about its own iterations. The solver needs the number
@@ -42,7 +45,7 @@ def _():
         MetalogInputData,
         MetalogParameters,
     )
-    from metalog_jax.grid_search import extract_metalog, fit_grid
+    from metalog_jax.grid_search import extract_metalog, find_best_config, fit_grid
     from metalog_jax.metalog import Metalog
     from metalog_jax.utils import DEFAULT_Y
 
@@ -54,6 +57,7 @@ def _():
         MetalogInputData,
         MetalogParameters,
         extract_metalog,
+        find_best_config,
         fit_grid,
         gamma,
         jnp,
@@ -122,7 +126,8 @@ def _(mo):
     First, fit all datasets with OLS. `fit_grid` returns every fit, and its `feasible`
     mask says which are valid distributions. The mask comes from `check_feasibility`,
     which is exact: it finds every local minimum of the density and tests both tails,
-    so it also catches negative density outside the probabilities that `fit` checks.
+    so it also catches negative density beyond the probabilities of `DEFAULT_Y`. `fit`
+    runs the same certificate on every fit and raises where this mask is false.
     """)
     return
 
@@ -249,10 +254,13 @@ def _(
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    Pick the term count with the lowest KS distance for each dataset (ties go to the
-    fewest terms), then use `extract_metalog` to pull out a ready-to-use `Metalog`. The
-    grid stores every fit with its largest term count, zero-padded, so keep each fit's
-    own terms.
+    Pick the valid fit with the lowest KS distance for each dataset (ties go to the fewest
+    terms). `find_best_config` skips infeasible fits only when it is given the marks, so
+    pass it the grid's `feasible` along with the KS distances. It raises a `ValueError` if
+    none of a dataset's fits is feasible.
+
+    Then use `extract_metalog` to pull out a ready-to-use `Metalog`. The grid stores every
+    fit with its largest term count, zero-padded, so keep each fit's own terms.
     """)
     return
 
@@ -262,19 +270,21 @@ def _(
     Metalog,
     dataset_names,
     extract_metalog,
+    find_best_config,
     jnp,
     ks_grid,
     num_terms_list,
     result_by_terms,
 ):
-    best_term_idx = jnp.argmin(ks_grid, axis=1)
     best_metalogs = {}
 
     print(
         f"{'Dataset':<10} {'Terms':>6} {'KS':>8} {'Median':>8} {'P90':>8} {'Valid':>6}"
     )
     for _i, _name in enumerate(dataset_names):
-        _j = int(best_term_idx[_i])
+        # The marks keep an infeasible fit from being chosen
+        _best_idx, _ = find_best_config(ks_grid[_i], result_by_terms.feasible[_i])
+        _j = int(_best_idx)
         _k = num_terms_list[_j]
         _m = extract_metalog(result_by_terms, _i, _j)
         # Drop the zero padding past this fit's own term count
@@ -295,11 +305,14 @@ def _(mo):
     ---
     ## Summary
 
-    - `MetalogFitMethod.Feasible` guarantees every fit is a valid distribution, and
-      returns the OLS coefficients unchanged when OLS is already valid.
+    - `MetalogFitMethod.Feasible` returns the best least-squares fit among valid metalogs,
+      and the OLS coefficients unchanged when OLS is already valid.
+    - `fit` with `Feasible` returns a valid distribution or raises. `fit_grid` returns every
+      fit, and marks a `Feasible` fit as infeasible when the solver can't certify it.
     - `fit_grid` fits a batch of datasets with `Feasible` in one call. Datasets whose OLS
       fit is valid keep it, and the rest are solved in rounds.
-    - To compare term counts, pass `num_terms`: `fit_grid` fits each in its own call.
+    - To compare term counts, pass `num_terms`: `fit_grid` fits each in its own call. Give
+      `find_best_config` the marks as well as the KS distances, so that it picks a valid fit.
     - Every grid result marks its valid fits in `feasible`, from `check_feasibility`,
       an exact validity check that you can also run on any coefficient vector.
     """)

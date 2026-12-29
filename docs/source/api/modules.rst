@@ -45,6 +45,14 @@ Core
    :no-undoc-members:
    :show-inheritance:
 
+Saved Files
+~~~~~~~~~~~
+
+.. automodule:: metalog_jax.base._saved_files
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 Display
 ~~~~~~~
 
@@ -134,10 +142,136 @@ Engine
    :no-undoc-members:
    :show-inheritance:
 
+Copulas
+-------
+
+.. automodule:: metalog_jax.copula
+   :no-members:
+
+Enumerations
+~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula.enums
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Special Functions
+~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._special
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Ranks and Kendall's Tau
+~~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._ranks
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Rank Lattice Beta CDFs
+~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._lattice
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Conditions of a Scenario
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._conditions
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Saved Models and Scenarios
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._saved_files
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Base Copula Model
+~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula.base
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Empirical Beta Copula
+~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula.empirical_beta
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Student-t Copula
+~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula.student_t
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Fitting
+~~~~~~~
+
+.. automodule:: metalog_jax.copula.fit
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Plotting
+~~~~~~~~
+
+.. automodule:: metalog_jax.copula.plot
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Plot Kernels
+~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._plot_kernels
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Student-t Pair Grid
+~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._bivariate_t
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Figure Assembly
+~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax.copula._figures
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 Utilities
 ---------
 
 .. automodule:: metalog_jax.utils
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Loop of the Solvers
+~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: metalog_jax._loops
    :members:
    :no-undoc-members:
    :show-inheritance:

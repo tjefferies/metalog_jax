@@ -13,11 +13,15 @@ Key functions:
 
 Every grid result says which fits are valid distributions: ``GridResult.feasible``
 is True where ``M'(y) >= 0`` on all of (0, 1), decided exactly by
-``check_feasibility`` (Baucells et al. 2025, Proposition 5 with Algorithm 1). OLS and
-Lasso fits can be infeasible, and an infeasible fit's KS distance doesn't compare two
-distributions, so find_best_config and extract_best_from_grid skip infeasible fits.
-fit_grid returns every fit, with the infeasible ones marked; pass
+``check_feasibility`` (Baucells et al. 2025, Proposition 5 with Algorithm 1). Any
+method's fits can be infeasible: a Feasible fit is when the solver can't certify it,
+for example because its data holds a NaN. fit_grid returns every fit, with the
+infeasible ones marked, so one bad dataset doesn't fail the batch; pass
 ``on_infeasible="raise"`` to raise for them instead.
+
+An infeasible fit's KS distance doesn't compare two distributions, so
+extract_best_from_grid skips infeasible fits. find_best_config skips them only when
+it is given the marks, as in ``find_best_config(grid.ks_dist, grid.feasible)``.
 
 fit_grid reads x as quantiles at y unless ``precomputed_quantiles=False``, which
 computes each dataset's quantiles from raw samples first, as
@@ -40,6 +44,7 @@ from metalog_jax.base import (
     MetalogParameters,
 )
 from metalog_jax.base.enums import MetalogFitMethod
+from metalog_jax.base.parameters import _TermCount
 from metalog_jax.feasibility import Engine, check_feasibility, get_engine
 from metalog_jax.feasibility.a_star import (
     DEFAULT_CHUNK_SIZE,
@@ -47,17 +52,18 @@ from metalog_jax.feasibility.a_star import (
     solve_batch,
 )
 from metalog_jax.feasibility.engine import DEFAULT_TERM_ORDER, TermOrder, term_basis
-from metalog_jax.metalog import GridResult, Metalog, SPTMetalog
+from metalog_jax.metalog import GridResult, Metalog
 from metalog_jax.regression import LassoParameters
 from metalog_jax.regression.base import RANK_DEFICIENT_MESSAGE
 from metalog_jax.regression.lasso import DEFAULT_LASSO_PARAMETERS, fit_lasso
 from metalog_jax.regression.ols import fit_ordinary_least_squares
 from metalog_jax.utils import ks_distance
 
-# Maximum number of terms supported for dynamic num_terms in vectorized operations.
-# Pre-allocating to this size allows num_terms to be traced (non-static) for vmap.
-# It limits the OLS and Lasso grids; Feasible fits each term count separately.
-MAX_TERMS = 30
+# The most terms a metalog may have, an alias of the limit MetalogParameters checks,
+# so the grid search and the parameters share one value. Every grid, whatever its
+# fit method, fits at most this many terms. The OLS and Lasso grids pre-allocate this
+# many columns, which lets num_terms be traced (non-static) under vmap.
+MAX_TERMS = _TermCount.MAX.value
 
 # What fit_grid does when a fit is infeasible
 OnInfeasible = Literal["raise", "flag"]
@@ -228,9 +234,9 @@ def _require_a_feasible_fit(feasible: jnp.ndarray, where: str) -> None:
         return
     if not found:
         raise ValueError(
-            f"No configuration {where} is feasible: every fit has M'(y) < 0 "
-            "somewhere in (0, 1). Try fewer terms, larger L1 penalties, or "
-            "MetalogFitMethod.Feasible."
+            f"No configuration {where} is feasible: no fit is certified as a valid "
+            "distribution. Check the data for NaN, infinite or out-of-bounds values, "
+            "or try fewer terms, larger L1 penalties, or MetalogFitMethod.Feasible."
         )
 
 
@@ -532,21 +538,20 @@ def _grid_method(
     return params.method
 
 
-def _check_max_terms(terms: list[int], method: MetalogFitMethod) -> None:
-    """Raise if an OLS or Lasso grid has more terms than its masked design holds.
+def _check_max_terms(terms: list[int]) -> None:
+    """Raise if a grid has more terms than a metalog may have.
 
     Args:
         terms: The term counts.
-        method: The method the fits use.
 
     Raises:
-        ValueError: If ``method`` isn't Feasible and a term count is more than
-            MAX_TERMS.
+        ValueError: If a term count is more than MAX_TERMS, whatever the fit
+            method.
     """
-    if method != MetalogFitMethod.Feasible and max(terms) > MAX_TERMS:
+    if max(terms) > MAX_TERMS:
         raise ValueError(
-            f"OLS and Lasso grids fit at most {MAX_TERMS} terms, not {max(terms)}; "
-            "MetalogFitMethod.Feasible fits any number."
+            f"Grids fit at most {MAX_TERMS} terms, not {max(terms)}: a metalog has "
+            f"from 2 to {MAX_TERMS} terms, whatever its fit method."
         )
 
 
@@ -779,6 +784,7 @@ def _fit_feasible(
     has_num_terms: bool,
     shared: bool,
     chunk_size: int,
+    on_infeasible: OnInfeasible,
 ) -> GridResult:
     """Fit a grid with MetalogFitMethod.Feasible, one term count at a time.
 
@@ -788,8 +794,9 @@ def _fit_feasible(
     is already feasible keep it, and the others run the exchange method in rounds.
     The fits are zero-padded to the largest count, which doesn't change their
     quantile functions, and stacked along the last axis, as in the OLS and Lasso
-    grids. The solver certifies every fit with check_feasibility, and the grid
-    raises if it can't, so every fit is marked feasible.
+    grids. The solver decides with check_feasibility whether each fit is certified,
+    and the grid's marks are those verdicts. A fit can miss its certificate, for
+    example because its data holds a NaN.
 
     Args:
         x: Each dataset's quantiles at y, shape (n,) or (n_datasets, n).
@@ -801,13 +808,16 @@ def _fit_feasible(
         shared: Whether every dataset has the same probability levels, so that
             each term count's design matrix is built and factored once.
         chunk_size: The most fits the solver runs in one call.
+        on_infeasible: What to do with fits the solver can't certify: "flag"
+            returns them marked infeasible, and "raise" raises.
 
     Returns:
-        GridResult: The fits, every one marked feasible, with each fit's number of
-        exchange iterations.
+        GridResult: The fits, with ``feasible`` from the solver and each fit's number
+        of exchange iterations.
 
     Raises:
-        checkify.JaxRuntimeError: If the solver can't certify a fit.
+        checkify.JaxRuntimeError: If ``on_infeasible`` is "raise" and the solver
+            can't certify a fit.
     """  # noqa: DOC502
     batched = x.ndim == 2
     xb = x if batched else x[None]
@@ -829,7 +839,8 @@ def _fit_feasible(
         fits = solve_batch(
             get_engine(k, params.term_order), Y, z, shared, chunk_size=chunk_size
         )
-        checkify.check(jnp.all(fits.feasible), NOT_CERTIFIED_MESSAGE)
+        if on_infeasible == "raise":
+            checkify.check(jnp.all(fits.feasible), NOT_CERTIFIED_MESSAGE)
 
         def score(a_i: jnp.ndarray, x_i: jnp.ndarray, y_i: jnp.ndarray) -> GridResult:
             result = _score_fit(Metalog(metalog_params=k_params, a=a_i), x_i, y_i)
@@ -838,12 +849,11 @@ def _fit_feasible(
 
         result = jax.vmap(score, in_axes=(0, 0, _y_axis(y)))(
             fits.a_star, xb, y
-        ).replace(iterations=fits.iterations)
+        ).replace(feasible=fits.feasible, iterations=fits.iterations)
         return result if batched else jax.tree.map(lambda v: v[0], result)
 
     fits = {k: fit_terms(k) for k in dict.fromkeys(terms)}
-    result = _stack_terms(fits, terms, has_num_terms, x.ndim - 1)
-    return result.replace(feasible=jnp.ones(result.ks_dist.shape, dtype=bool))
+    return _stack_terms(fits, terms, has_num_terms, x.ndim - 1)
 
 
 def fit_grid(
@@ -871,25 +881,36 @@ def fit_grid(
     example, (n_datasets, n_terms) for datasets x num_terms.
 
     Every fit uses ``params.method``, and Lasso when ``l1_penalties`` is given; the
-    fits' ``method`` says which. OLS and Lasso grids fit every configuration in one
-    vmapped call, with up to MAX_TERMS terms. When every dataset has the same
-    probability levels, as usual, an OLS grid factors each term count's design matrix
-    once and solves every dataset with it. MetalogFitMethod.Feasible needs the
+    fits' ``method`` says which. Every grid fits at most MAX_TERMS terms, the most a
+    metalog may have, whatever its method. OLS and Lasso grids fit every
+    configuration in one vmapped call. When every dataset has the same probability
+    levels, as usual, an OLS grid factors each term count's design matrix once and
+    solves every dataset with it. MetalogFitMethod.Feasible needs the
     number of terms fixed when it compiles, so it fits each term count in its own
     batch. Its datasets whose OLS fit is already feasible keep that fit, and the
     others run the exchange method in rounds, so a fit costs about its own
-    iterations rather than the slowest fit's. A term-count grid zero-pads each fit's
-    coefficients to the largest count, which doesn't change its quantile function.
+    iterations rather than the slowest fit's. Inside ``jax.jit`` or ``jax.vmap`` the
+    batch can't shrink between rounds, so it runs until its slowest fit is done. A
+    term-count grid zero-pads each fit's coefficients to the largest count, which
+    doesn't change its quantile function.
 
-    Each fit is checked as fit() checks it:
+    The grid checks two things:
 
-    - **Rank:** for OLS and Feasible, the grid raises if any configuration's basis
-      matrix is rank deficient, so that its fit isn't unique. Lasso is regularized
-      and isn't checked.
+    - **Rank:** for OLS and Feasible, the whole grid raises if any configuration's
+      basis matrix is rank deficient, so that its fit isn't unique, whatever
+      ``on_infeasible`` says. Lasso is regularized and isn't checked.
     - **Feasibility:** ``feasible`` says whether each fit is a valid distribution,
-      decided exactly by check_feasibility. Feasible's fits always are. An
-      infeasible fit is returned and marked, or raises with
-      ``on_infeasible="raise"``.
+      decided exactly by check_feasibility. Any method's fits can be infeasible: a
+      Feasible fit is when the solver can't certify it, for example because its data
+      holds a NaN. The grid returns every fit and marks the infeasible ones, so one
+      bad dataset doesn't fail the batch. ``on_infeasible="raise"`` raises instead.
+
+    To compile a grid, wrap it as ``checkify.checkify(jax.jit(f))``, since
+    ``jax.jit`` alone can't raise from these checks. This works for every method,
+    for one dataset, batches and grids, and with ``jax.vmap`` inside. A failed check
+    comes back in the error object instead of raising. Use a result only after
+    ``err.throw()``, because the function still returns values when a check has
+    failed.
 
     Args:
         x: Each dataset's quantiles at y, or raw samples if
@@ -908,14 +929,16 @@ def fit_grid(
         lasso_params: Settings for the Lasso fits; DEFAULT_LASSO_PARAMETERS if None.
             Its ``lam`` is the penalty when there's no ``l1_penalties`` axis, and its
             ``num_iters`` and ``tol`` apply to every Lasso fit.
-        on_infeasible: What to do with infeasible fits. "flag", the default,
-            returns every fit, with ``feasible`` False for the infeasible ones;
-            "raise" raises for the grid, naming them.
+        on_infeasible: What to do with infeasible fits, whatever the method. "flag",
+            the default, returns every fit, with ``feasible`` False for the
+            infeasible ones, including Feasible fits the solver can't certify;
+            "raise" raises for the whole grid.
         chunk_size: For Feasible grids, the most fits the solver runs in one call,
             a power of two (default 4096). Calls come in a few fixed sizes, the
             powers of two from 64 (or ``chunk_size``, if smaller) up to
             ``chunk_size``, so batches of one shape stop compiling once those have
-            run. Larger chunks suit GPUs. Other methods ignore it.
+            run. Larger chunks suit GPUs. Other methods ignore it, and inside
+            ``jax.jit`` or ``jax.vmap`` the solver runs every fit in one call.
 
     Returns:
         GridResult with metalog fits, KS distances and ``feasible``, whether each fit
@@ -924,22 +947,48 @@ def fit_grid(
         fills in ``iterations``, each fit's number of exchange iterations.
 
     Raises:
-        ValueError: If ``on_infeasible`` isn't "raise" or "flag", an OLS or Lasso
-            grid has more than MAX_TERMS terms, or x and y's shapes don't match: a
-            2-D y needs a 2-D x with as many rows, and quantiles need one per level;
-            or a Feasible grid's ``chunk_size`` isn't a power of two.
+        ValueError: If ``on_infeasible`` isn't "raise" or "flag", a grid of any
+            fit method has more than MAX_TERMS terms, or x and y's shapes don't
+            match: a 2-D y needs a 2-D x with as many rows, and quantiles need one
+            per level; or a Feasible grid's ``chunk_size`` isn't a power of two.
         TypeError: If ``l1_penalties`` is given with MetalogFitMethod.Feasible, or
             ``lasso_params`` for a grid that doesn't fit with Lasso.
         checkify.JaxRuntimeError: For OLS and Feasible, if a configuration's basis
-            matrix is rank deficient, or if Feasible can't certify a fit; and if
-            ``on_infeasible`` is "raise" and a fit is infeasible. Each message shows
-            which fits, in the grid's shape.
+            matrix is rank deficient. For every method, if ``on_infeasible`` is
+            "raise" and a fit is infeasible; a Feasible fit that can't be certified
+            raises only then. The rank message, and the infeasibility message of OLS
+            and Lasso, show which fits, in the grid's shape. Feasible's message
+            doesn't, but the marks that "flag" returns do.
+
+    Example:
+        Fit a batch in a checked, compiled call. The second dataset holds a NaN, so
+        its fit is marked, and the first dataset's fit is still good:
+
+            >>> import jax
+            >>> import jax.numpy as jnp
+            >>> from jax.experimental import checkify
+            >>> from metalog_jax.base import MetalogBoundedness, MetalogFitMethod
+            >>> from metalog_jax.base import MetalogParameters
+            >>> from metalog_jax.grid_search import fit_grid
+            >>>
+            >>> y = jnp.array([0.1, 0.3, 0.5, 0.7, 0.9])
+            >>> x = jnp.array([[1.0, 2.0, 4.0, 8.0, 12.0], [2.0, 3.0, jnp.nan, 6.0, 9.0]])
+            >>> params = MetalogParameters(
+            ...     boundedness=MetalogBoundedness.UNBOUNDED,
+            ...     method=MetalogFitMethod.Feasible,
+            ...     num_terms=3, lower_bound=0.0, upper_bound=0.0
+            ... )
+            >>> fit_batch = checkify.checkify(jax.jit(lambda x: fit_grid(x, y, params)))
+            >>> err, grid = fit_batch(x)
+            >>> err.throw()  # Raises here if a check failed
+            >>> print(grid.feasible)
+            [ True False]
     """  # noqa: DOC502
     method = _grid_method(params, l1_penalties, lasso_params, on_infeasible)
     params = params.replace(method=method)
     has_num_terms = num_terms is not None
     terms = [int(k) for k in num_terms] if has_num_terms else [params.num_terms]
-    _check_max_terms(terms, method)
+    _check_max_terms(terms)
     x, y = jnp.asarray(x), jnp.asarray(y)
     _check_shapes(x, y, precomputed_quantiles)
     x = _as_quantiles(x, y, precomputed_quantiles)
@@ -953,7 +1002,9 @@ def fit_grid(
             rows, index, x.shape[:-1], terms, params.term_order, has_num_terms
         )
     if method == MetalogFitMethod.Feasible:
-        result = _fit_feasible(x, y, params, terms, has_num_terms, shared, chunk_size)
+        result = _fit_feasible(
+            x, y, params, terms, has_num_terms, shared, chunk_size, on_infeasible
+        )
     elif method == MetalogFitMethod.OLS and shared:
         result = _fit_ols_shared(x, rows[0], params, terms, has_num_terms)
     else:
@@ -1034,30 +1085,6 @@ def unvmap(batched_out: Any) -> list[Any]:
         )
         for i in range(batch_size)
     ]
-
-
-def pad_metalog_coeffs(
-    metalog: Metalog | SPTMetalog, max_terms: int
-) -> Metalog | SPTMetalog:
-    """Pad metalog coefficient array to max_terms length with zeros.
-
-    Since different term counts produce different coefficient array lengths,
-    we pad shorter arrays with zeros to enable stacking into a consistent
-    batched structure.
-
-    Args:
-        metalog: Metalog or SPTMetalog instance to pad.
-        max_terms: Target length for the coefficient array.
-
-    Returns:
-        Metalog instance with coefficients padded to max_terms.
-    """
-    current_terms = metalog.a.shape[-1]
-    if current_terms == max_terms:
-        return metalog
-    pad_width = max_terms - current_terms
-    padded_a = jnp.pad(metalog.a, (0, pad_width), mode="constant")
-    return metalog.replace(a=padded_a)
 
 
 def find_best_config(

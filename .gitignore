@@ -25,6 +25,9 @@ htmlcov/
 # hypothesis
 .hypothesis/
 
+# JAX compilations that `make test-property` keeps
+.jax-cache/
+
 # sbom
 grype-vulnerabilities.json
 sbom-cyclonedx.json
@@ -36,3 +39,8 @@ coverage.xml
 
 # local release helper
 publish.sh
+
+# Spec Kit working files (local only)
+specs/
+.specify/
+.claude/skills/speckit-*/

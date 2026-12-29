@@ -45,9 +45,10 @@ reproduction and add a test that fails on `development` and passes with this PR.
 
 Environment: <!-- OS, Python, jax/jaxlib versions, CPU or GPU -->
 
-- [ ] New or updated tests cover the change (`tests/unit`, `tests/integration`, or `tests/feasibility`)
+- [ ] New or updated tests cover the change (`tests/unit`, `tests/integration`, `tests/feasibility`, or `tests/property`)
 - [ ] A bug fix includes a test that fails without the fix
-- [ ] `make quality-gate` passes locally (ruff format and lint, ty, interrogate, pydoclint, zizmor, xenon, pytest with at least 95% branch coverage, doctests, license check, semgrep, bandit)
+- [ ] `make quality-gate` passes locally (ruff format and lint, ty, interrogate, pydoclint, zizmor, xenon, vulture, pytest with at least 95% branch coverage, doctests, license check, semgrep, bandit)
+- [ ] If the change touches numerics: `make test-property` passes locally (`make quality-gate` and `make ci` leave the property tests out; CI requires them)
 
 ## Numerical correctness (if applicable)
 
@@ -68,6 +69,21 @@ Environment: <!-- OS, Python, jax/jaxlib versions, CPU or GPU -->
 - [ ] Changes to `flax.struct.dataclass` classes survive pytree unflattening, which re-runs `__init__` and `__post_init__` with tracers, `None`, or `ShapeDtypeStruct` as field values
 - [ ] Validation that must run inside transforms uses `checkify`, not Python `assert`
 - [ ] Inputs that worked before still work (Python lists and tuples, NumPy arrays, JAX arrays)
+
+## Copula (if applicable)
+
+<!-- For changes to metalog_jax/copula. CONTRIBUTING.md's "Copula numerics" section explains each item. -->
+
+- [ ] Additive: nothing outside `metalog_jax/copula` imports it, marginal changes go in the module that owns them, and no existing public name, default, input type, result or saved JSON format changes
+- [ ] Tests cover each supported family, both term orders, dimension 2 and one above 2, and independence, strong positive and negative dependence where the family admits it
+- [ ] Results are checked against `tests/unit/copula/reference.py`, scipy or a closed form (for example Kendall's tau = (2/pi) arcsin(rho) for the Student-t copula)
+- [ ] A fitted model carries its evidence: every marginal certified, every parameter in its family's domain, and correlation matrices that pass Cholesky against the eigenvalue floor (a projected estimate reports `projected`)
+- [ ] Joint densities stay in log space, and uniforms stay inside (0, 1) through `_UniformClamp.EPS`
+- [ ] A new row count inside the same power-of-two band compiles nothing new in the copula's kernels, functions passed to `lax.map`, `lax.cond` or `lax.scan` are module-level or built inside a jitted kernel, and docstrings say which arguments compile anew
+- [ ] Bit-for-bit promises are tested with `assert_array_equal`; every other comparison has a tolerance explained in a comment
+- [ ] Random streams are keyed by variable ID, not position
+- [ ] Models round-trip through `dumps()`/`loads()` and `save()`/`load()`, with marginals in the existing metalog JSON format
+- [ ] `metalog_jax/copula` meets its own branch and docstring coverage floor (`COPULA_COVERAGE_MIN`, checked by `make test` and `make interrogate`), and the copula notebook and its marimo app match the new behavior
 
 ## Compatibility and release note
 
@@ -116,7 +132,7 @@ checked the numerical results.
 <details>
 <summary>Release PRs only (<code>development</code> → <code>main</code>)</summary>
 
-Merging runs the Release workflow on `main` (Quality Gate → Build → Publish to PyPI and the docs), then resets `development` to `main`.
+Merging runs the Release workflow on `main` (Quality Gate and Property Tests → Build → Publish to PyPI and the docs), then resets `development` to `main`.
 
 - [ ] Version in `pyproject.toml` is bumped (PyPI rejects a version that already exists): patch for fixes, minor for features, major for breaking changes
 - [ ] `uv.lock` is refreshed (`uv lock`)

@@ -31,23 +31,15 @@ from metalog_jax.base import (
     MetalogFitMethod,
     MetalogInputData,
     MetalogParameters,
-    MetalogRandomVariableParameters,
 )
 from metalog_jax.feasibility import TermOrder
 from metalog_jax.metalog import fit
-from metalog_jax.utils import DEFAULT_Y, JaxUniformDistributionParameters
+from metalog_jax.utils import DEFAULT_Y
 
-SEED: int = 0
-SIZE: int = 90_000
 # The acceptable KS distances were calibrated with a cdf that returned the nearest
 # of 9,990 probabilities 0.0001 apart, which moved each distance by up to half a step.
 # cdf is now exact, so a distance can land up to 5e-5 above them.
 KS_ROUNDING_TOL = 5e-5
-
-METALOG_RV_PARAMS = MetalogRandomVariableParameters(
-    JaxUniformDistributionParameters(SEED), size=SIZE
-)
-SIG_ALPHA: float = 0.001
 
 
 def calculate_ks_distance(

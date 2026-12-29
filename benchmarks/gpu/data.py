@@ -3,6 +3,10 @@
 The five families of ``examples/feasible_fits.py``, with the same parameters. Dataset ``j`` is family ``j % 5``, drawn with
 ``fold_in(key(seed), j)``, so a dataset doesn't depend on the chunk it's drawn in, and
 every device draws the same ones (JAX's default PRNG is the same on every backend).
+
+The copula phase's (n, d) samples come from ``correlated``: a Gaussian copula with
+one correlation between every pair of variables, drawn from ``fold_in(key(seed),
+stream)``.
 """
 
 from functools import partial
@@ -79,3 +83,32 @@ def quantiles(
         return jnp.quantile(samples, y)
 
     return jax.vmap(one)(index)
+
+
+@partial(jax.jit, static_argnames=("num_rows", "dim"))
+def correlated(
+    seed: int, stream: int, num_rows: int, dim: int, correlation: float
+) -> jax.Array:
+    """An (n, d) sample with every pair of variables correlated alike.
+
+    Standard normals are joined by a Gaussian copula whose correlation matrix has
+    ``correlation`` off the diagonal. Even columns stay normal and odd columns are
+    exponentiated, so that half the marginals are lognormal and skewed.
+
+    Args:
+        seed: The benchmark's seed.
+        stream: Which sample: 0 for the data a model of one dataset is fitted
+            to, 1 for the points it's evaluated at, and 2 + b for dataset b of a
+            batched fit of B > 1 datasets.
+        num_rows: n, the number of rows (static).
+        dim: d, the number of variables (static).
+        correlation: The correlation between the normals of any two variables, in
+            (-1 / (d - 1), 1).
+
+    Returns:
+        jax.Array: The sample, shape (num_rows, dim).
+    """
+    key = jax.random.fold_in(jax.random.key(seed), stream)
+    matrix = (1.0 - correlation) * jnp.eye(dim) + correlation
+    z = jax.random.normal(key, (num_rows, dim)) @ jnp.linalg.cholesky(matrix).T
+    return jnp.where(jnp.arange(dim) % 2 == 1, jnp.exp(z), z)

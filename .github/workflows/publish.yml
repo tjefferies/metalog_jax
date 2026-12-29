@@ -1,8 +1,11 @@
 # The release. Runs when a push to main changes pyproject.toml or uv.lock (a release
 # bumps the version), or by hand with workflow_dispatch on main:
 #
-#   Quality Gate → Build → Publish (PyPI)
-#                        → Documentation (GitHub Pages)
+#   Quality Gate   → Build → Publish (PyPI)
+#   Property Tests         → Documentation (GitHub Pages)
+#
+# The Quality Gate and the property tests run side by side. Build needs both, so if
+# either fails, nothing is published.
 #
 # Every stage is a job in this one run, so all of them use the commit pushed to main
 # (github.sha). The stages used to be separate workflows chained by workflow_run. A
@@ -34,8 +37,8 @@ concurrency:
 # that's running, so every stage runs the definitions pushed to main.
 jobs:
   quality-gate:
-    # workflow_dispatch can run on any branch; release only from main. Every other
-    # job needs this one, so they're skipped too.
+    # workflow_dispatch can run on any branch; release only from main. The build,
+    # publish and docs jobs need this one, so they're skipped too.
     if: github.ref == 'refs/heads/main'
     uses: $/.github/workflows/quality-gate.yml
     permissions:
@@ -43,8 +46,16 @@ jobs:
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
+  property-tests:
+    # Needs no other job, so it repeats the main-only condition
+    if: github.ref == 'refs/heads/main'
+    uses: $/.github/workflows/property-tests.yml
+    permissions:
+      contents: read
+
   build:
-    needs: quality-gate
+    # Without an if:, this job and those that need it are skipped when either fails
+    needs: [quality-gate, property-tests]
     uses: $/.github/workflows/build.yml
     permissions:
       contents: read

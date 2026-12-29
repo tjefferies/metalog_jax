@@ -286,7 +286,7 @@ class LauncherTest(absltest.TestCase):
         self.client = launch.RunpodClient("key", base=self.api.base)
         self.plan = launch.plan_run(CATALOG, ["h100-sxm"], 5.0, "SECURE")
 
-    def launcher(self, token_from_body=True):
+    def launcher(self):
         """A launcher whose pods all answer at the local results server."""
         launcher = launch.Launcher(
             self.client, self.plan, PodBodyTest.IMAGE, self.out, poll_s=0.01

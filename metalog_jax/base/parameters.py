@@ -15,6 +15,7 @@ See Also:
     metalog_jax.metalog: Fitting functions that accept these parameter configurations.
 """
 
+from enum import Enum, unique
 from typing import ClassVar, Self
 
 import chex
@@ -63,6 +64,24 @@ class MetalogRandomVariableParameters:
             AssertionError: If ``size`` is not a positive scalar.
         """  # noqa: DOC502
         chex.assert_scalar_positive(self.size)
+
+
+@unique
+class _TermCount(Enum):
+    """Limits on the number of terms of a metalog.
+
+    ``@unique`` stops two members with equal values from becoming aliases of each
+    other.
+
+    Attributes:
+        MAX: The most terms a metalog may have, which is also the number of
+            columns of the grid search's masked design matrix. Creating
+            parameters checks it, so fitting, every grid search and loading a
+            saved file all refuse more, and every metalog that can be made can be
+            saved and loaded again.
+    """
+
+    MAX = 30
 
 
 # The boundedness types whose support each bound limits
@@ -195,8 +214,12 @@ class MetalogParameters(MetalogParametersBase):
         method: Regression method used for fitting. Static. One of:
             - MetalogFitMethod.OLS: metalog_jax.regression.ols
             - MetalogFitMethod.Lasso: metalog_jax.regression.lasso
-        num_terms: Number of terms in the metalog series expansion: an integer of
-            at least 2. Static.
+        num_terms: Number of terms in the metalog series expansion: an integer
+            from 2 to 30. Static. Creating parameters, fitting, every grid search
+            and loading a saved file all refuse another count with ValueError, so
+            every metalog that can be made can be saved and loaded again. Near
+            30 terms a least-squares or Feasible fit may be rank deficient; a
+            Lasso fit is regularized and can reach 30.
         term_order: The order of the basis terms, and so of the coefficients a.
             Static. TermOrder.METALOG_2, the default, is 1, L, xL, x, x^2, x^2 L,
             x^3 L, x^3, x^4, ..., with x = y - 0.5 and L = ln(y/(1-y)) (Baucells
@@ -236,18 +259,20 @@ class MetalogParameters(MetalogParametersBase):
         """Check the bounds, as the base class does, and the number of terms.
 
         Raises:
-            ValueError: If ``num_terms`` isn't an integer of at least 2 (a 1-term
-                metalog is a constant, not a distribution), ``term_order`` isn't a
-                TermOrder, or a bound is invalid.
+            ValueError: If ``num_terms`` isn't an integer from 2 (a 1-term metalog
+                is a constant, not a distribution) to ``_TermCount.MAX``,
+                ``term_order`` isn't a TermOrder, or a bound is invalid.
         """
         super().__post_init__()
+        max_terms = _TermCount.MAX.value
         if (
             isinstance(self.num_terms, bool)
             or not isinstance(self.num_terms, (int, np.integer))
-            or self.num_terms < 2
+            or not 2 <= self.num_terms <= max_terms
         ):
             raise ValueError(
-                f"num_terms must be an integer of at least 2, got {self.num_terms!r}"
+                f"num_terms must be an integer from 2 to {max_terms}, got "
+                f"{self.num_terms!r}"
             )
         if not isinstance(self.term_order, TermOrder):
             raise ValueError(f"term_order must be a TermOrder, got {self.term_order!r}")

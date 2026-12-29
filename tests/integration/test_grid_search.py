@@ -1790,10 +1790,12 @@ class TestChunkSize(parameterized.TestCase):
         np.testing.assert_array_equal(chunked.iterations, default.iterations)
         np.testing.assert_array_equal(chunked.feasible, default.feasible)
         # Another batch size rounds differently, and the exchange method amplifies
-        # rounding: the fits agree to the solver's precision (see solve_batch)
+        # rounding: the fits agree to the solver's precision (see solve_batch). A
+        # Feasible fit alone and in a batch is held to 1e-6 of the largest
+        # coefficient; a processor with AVX-512 gave 2.7e-7 here
         a = np.asarray(default.metalog.a)
         np.testing.assert_allclose(
-            chunked.metalog.a, a, rtol=0, atol=1e-7 * np.max(np.abs(a))
+            chunked.metalog.a, a, rtol=0, atol=1e-6 * np.max(np.abs(a))
         )
         np.testing.assert_allclose(chunked.ks_dist, default.ks_dist, rtol=1e-9)
 

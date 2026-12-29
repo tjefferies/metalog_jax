@@ -42,7 +42,8 @@ the ``fit`` function from ``metalog_jax.metalog``:
        precomputed_quantiles=False  # Raw samples, not precomputed quantiles
    )
 
-   # Configure metalog parameters (Feasible always returns a valid distribution)
+   # Configure metalog parameters (with Feasible, fit returns a valid distribution
+   # or raises)
    metalog_params = MetalogParameters(
        boundedness=MetalogBoundedness.UNBOUNDED,
        method=MetalogFitMethod.Feasible,
@@ -271,8 +272,9 @@ Boundedness options, with the quantile function each one prints:
 
 ``MetalogParameters`` raises a ``ValueError`` for a bound the type uses that's
 infinite or NaN, for a ``BOUNDED`` ``lower_bound`` that isn't below
-``upper_bound``, and for ``num_terms`` below 2. A type ignores the bounds it
-doesn't use.
+``upper_bound``, and for ``num_terms`` outside 2 to 30. A metalog has from 2 to
+30 terms wherever one is made, so fitting, every grid search and loading a saved
+file refuse other counts too. A type ignores the bounds it doesn't use.
 
 Fit Methods
 -----------
@@ -281,7 +283,8 @@ Set ``MetalogParameters.method`` to choose how the coefficients are fitted. Star
 with ``MetalogFitMethod.Feasible``:
 
 - **Feasible** (``metalog_jax.feasibility``, recommended): The best least-squares fit
-  among valid metalogs (Baucells et al. 2025). Always returns a valid distribution
+  among valid metalogs (Baucells et al. 2025). ``fit`` returns a valid
+  distribution or raises, and ``fit_grid`` marks a fit the solver can't certify
 - **OLS** (``metalog_jax.regression.ols``): Closed-form least squares with no
   regularization; the fastest method in a large grid, where ``fit_grid`` marks its
   invalid fits
@@ -300,11 +303,12 @@ Keelin's (2016) (see `Metalog 2.0 Term Order`_). For bounded and semi-bounded me
 fit, like OLS, is least squares on the log- or logit-transformed quantiles (the
 paper's Section 4.10); the back-transform keeps it valid.
 
-Plain least squares (OLS) can return coefficients whose density goes negative
-somewhere, which makes the fit an invalid distribution, and this is more likely as
-you add terms. ``fit`` checks OLS results on a grid of probabilities and raises.
-``Feasible`` never returns an invalid distribution: every result is certified by
-``check_feasibility``, and ``fit`` raises if certification fails.
+Plain least squares (OLS) and Lasso can return coefficients whose density goes
+negative somewhere, which makes the fit an invalid distribution, and this is more
+likely as you add terms. ``fit`` refuses such a fit: every result, whatever the
+method, must pass the exact feasibility certificate, ``check_feasibility``, or
+``fit`` raises (see `Certified Fits`_). With ``Feasible``, ``fit`` returns a valid
+distribution, or raises if the solver can't certify its fit.
 
 .. code-block:: python
 
@@ -337,16 +341,81 @@ coefficients, so choosing it costs nothing in fit quality. It takes no
    report = check_feasibility(get_engine(6), res.a_star)  # exact: every mode and both tails
 
 ``check_feasibility`` is exact rather than grid-based, so it cannot miss a region of
-negative density, including one in the far tails beyond the probabilities ``fit``
-checks. Every sign it tests is decided exactly up to floating-point rounding, whatever
-the scale of the coefficients.
+negative density, including one in the far tails beyond the probabilities of
+``DEFAULT_Y``. Every sign it tests is decided exactly up to floating-point rounding,
+whatever the scale of the coefficients.
+
+Certified Fits
+~~~~~~~~~~~~~~
+
+Every metalog that ``fit`` returns is *certified*: it has passed the feasibility
+certificate, the exact check above that its quantile function doesn't decrease
+anywhere in (0, 1), both tails included. This holds for all three fit methods and
+for ``fit_spt_metalog``. A least-squares or Lasso fit that fails the certificate
+isn't returned: ``fit`` raises ``checkify.JaxRuntimeError`` with a message that says
+the model failed the feasibility certificate and names ``MetalogFitMethod.Feasible``
+as the remedy. Fit the same data with ``Feasible``, or with fewer terms:
+
+.. code-block:: python
+
+   import numpy as np
+   from jax.experimental import checkify
+
+   # 200 draws from a Student-t distribution with 2 degrees of freedom
+   heavy = jnp.array(np.random.default_rng(0).standard_t(df=2, size=200))
+   heavy_data = MetalogInputData.from_values(heavy, DEFAULT_Y, precomputed_quantiles=False)
+   ols_params = MetalogParameters(
+       boundedness=MetalogBoundedness.UNBOUNDED,
+       method=MetalogFitMethod.OLS,
+       lower_bound=0.0,
+       upper_bound=0.0,
+       num_terms=12,
+   )
+   try:
+       fit(heavy_data, ols_params)
+   except checkify.JaxRuntimeError as err:
+       print(err)  # The metalog failed the feasibility certificate: ...
+
+   m = fit(heavy_data, ols_params.replace(method=MetalogFitMethod.Feasible))
+
+A metalog is certified at four steps, and only there: a fit, a load (``load`` or
+``loads``), entry into a joint-model fit (``fit_copula``), and an explicit call of
+``assert_certified()``. A metalog made any other way is not certified, even when it
+was made from a certified one: one built from coefficients with ``Metalog(params,
+a)``, one changed with ``replace``, or one rebuilt from its flattened form with
+``jax.tree_util``. Saving doesn't certify either. Evaluating a metalog never runs the
+certificate. ``ppf``, ``pdf``, ``cdf``, ``rvs`` and the other methods run only the
+cheap grid check, which looks at the density at the probabilities of ``DEFAULT_Y``,
+0.001 to 0.999, and can miss a decrease beyond them or between them. ``fit_grid``
+doesn't refuse fits either: it marks each one in ``GridResult.feasible``, by the same
+certificate (see `Grid Search with JAX vmap`_).
+
+``assert_certified()`` certifies any metalog on request. It returns ``None`` when
+the metalog passes, raises ``checkify.JaxRuntimeError`` (with the same message as
+``fit``) when the certificate rejects it, and raises ``NotFittedError`` when it has
+no coefficients. It works under ``jax.jit`` and ``jax.vmap``:
+
+.. code-block:: python
+
+   from metalog_jax.metalog import Metalog
+
+   # Built from the coefficients of the certified fit above, so not certified itself
+   hand_built = Metalog(metalog_params=m.metalog_params, a=m.a)
+   hand_built.assert_certified()  # returns None: it passes
+
+The first certifying step at a number of terms and term order in a process compiles
+the certificate. On an Apple M3 CPU that adds about 0.7 s at 5 terms, 1.6 s at 9
+and 3.4 s at 16 to the first fit or load. Later fits and loads at that number of
+terms and term order reuse the compilation, whatever the data, the number of samples
+or the bounds. To each of those, the certificate adds about 0.1 ms at 5 terms, 0.3 ms
+at 9 and 0.8 ms at 16.
 
 Ordinary Least Squares (OLS)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Closed-form least squares with no regularization. It's the fastest fit method in a
-large grid, where ``fit_grid`` marks the invalid fits; ``fit`` raises if the density
-is negative at any of the probabilities it checks:
+large grid, where ``fit_grid`` marks the invalid fits; ``fit`` raises if the fit
+fails the feasibility certificate (see `Certified Fits`_):
 
 .. code-block:: python
 
@@ -442,13 +511,16 @@ Use JAX's ``vmap`` for efficient hyperparameter search:
 
    extract_metalog(lasso_results, 0).print()
 
-``fit`` checks each fit's density, so under ``vmap`` one infeasible fit raises for
-the whole batch. ``metalog_jax.grid_search.fit_grid`` marks it instead:
-``GridResult.feasible`` says which fits are valid distributions, decided exactly by
-``check_feasibility``, and has the same shape as ``ks_dist``. An infeasible fit's KS
-distance doesn't compare two distributions, so pass the mask to
-``find_best_config``, which then picks only valid fits; ``extract_best_from_grid``
-uses it automatically, and both raise a ``ValueError`` if no fit is valid:
+``fit`` certifies each fit, so under ``vmap`` one infeasible fit raises for the
+whole batch. ``metalog_jax.grid_search.fit_grid`` returns every fit instead, whatever
+the method, so one bad dataset doesn't fail the batch: ``GridResult.feasible`` marks
+which fits are valid distributions, decided exactly by ``check_feasibility``, and has
+the same shape as ``ks_dist``. A Feasible fit is marked infeasible when the solver
+can't certify it, for example because its data holds a NaN. An infeasible fit's KS
+distance doesn't compare two distributions, so pass the marks to
+``find_best_config``, which skips infeasible fits only when it is given them;
+``extract_best_from_grid`` uses them automatically, and both raise a ``ValueError`` if
+no fit is valid:
 
 .. code-block:: python
 
@@ -466,9 +538,11 @@ uses it automatically, and both raise a ``ValueError`` if no fit is valid:
    best = extract_metalog(result, int(best_idx))
    best.print()
 
-Pass ``on_infeasible="raise"`` to raise for an infeasible fit instead, with a message
-that shows which. For OLS and Feasible, ``fit_grid`` also raises if a configuration's
-basis matrix is rank deficient, so that its fit isn't unique, as ``fit`` does.
+Pass ``on_infeasible="raise"`` to raise for an infeasible fit instead. For OLS and
+Lasso the message shows which fits; for Feasible it doesn't, but the marks that the
+default returns do. For OLS and Feasible, ``fit_grid`` also raises for the whole grid,
+whatever ``on_infeasible`` says, if a configuration's basis matrix is rank deficient,
+so that its fit isn't unique, as ``fit`` does.
 
 ``fit_grid`` is the one grid function: it searches any combination of datasets, L1
 penalties and term counts, with any fit method, and everything after ``params`` is
@@ -510,7 +584,7 @@ it compiles, so a grid over ``num_terms`` fits each term count in its own call:
 .. code-block:: python
 
    import jax.numpy as jnp
-   from metalog_jax.grid_search import extract_metalog, fit_grid
+   from metalog_jax.grid_search import extract_metalog, find_best_config, fit_grid
 
    # batched_x, batched_y: shape (n_datasets, n_quantiles)
    params = MetalogParameters(
@@ -529,9 +603,12 @@ it compiles, so a grid over ``num_terms`` fits each term count in its own call:
    grid = fit_grid(batched_x, batched_y, params, num_terms=num_terms_list)
    # ks_dist: (n_datasets, 5); a: (n_datasets, 5, 12), zero-padded to 12 terms
 
-   # Best term count per dataset, as ready-to-use Metalog objects (12 coefficients)
-   best = jnp.argmin(grid.ks_dist, axis=1)
-   metalogs = [extract_metalog(grid, i, int(j)) for i, j in enumerate(best)]
+   # Best valid term count per dataset, as ready-to-use Metalog objects (12
+   # coefficients); find_best_config raises if none of a dataset's fits is valid
+   metalogs = []
+   for i in range(len(batched_x)):
+       best, _ = find_best_config(grid.ks_dist[i], grid.feasible[i])
+       metalogs.append(extract_metalog(grid, i, int(best)))
 
 See the :doc:`feasible_fits` tutorial for a full walkthrough.
 
@@ -574,6 +651,16 @@ Save and load fitted metalog distributions:
    # Or use string serialization
    json_str = m.dumps()
    loaded = Metalog.loads(json_str)
+
+Loading certifies the model, as a fit does (see `Certified Fits`_): a file that
+holds a metalog the feasibility certificate rejects raises
+``checkify.JaxRuntimeError``, whichever release saved it. Saving doesn't certify.
+
+A damaged file raises ``ValueError``: one with a repeated key, a number of terms that
+doesn't match its coefficients, or a value that is of the wrong type or not finite. A
+missing top-level field raises ``KeyError``. ``save`` replaces the file in one step, so
+a save that fails leaves the old file as it was. The file keeps its permissions, and a
+symbolic link still points to it.
 
 Load a model with the class that saved it. An ``SPTMetalog``'s JSON stores
 ``alpha`` and no fit method, so ``Metalog.load`` rejects it with a ``ValueError``:
@@ -655,6 +742,54 @@ draws ``u``.
 - ``p(q)``: Alias for CDF (R metalog compatibility)
 - ``d(q)``: Alias for density function (R metalog compatibility)
 
+Derivatives
+~~~~~~~~~~~
+
+``cdf`` (and its alias ``p``), ``sf``, ``logsf`` and the density at a value, ``d``,
+can be differentiated with ``jax.grad``, ``jax.jacfwd``, ``jax.jacrev`` and
+``jax.hessian``, for a ``Metalog`` and an ``SPTMetalog`` alike. The derivative of
+``cdf`` in the value is the density:
+
+.. code-block:: python
+
+   import jax
+
+   x = m.ppf(0.9)
+   jax.grad(m.cdf)(x)                                   # the density, m.d(x)
+   jax.grad(lambda a: m.replace(a=a).cdf(x))(m.a)       # in the coefficients
+   jax.hessian(lambda a: m.replace(a=a).cdf(x))(m.a)    # second order
+
+- **With respect to:** the value and the coefficients ``a``. A derivative in a
+  bound isn't promised.
+- **Orders:** first and second, the mixed second derivative in a value and a
+  coefficient included. Second derivatives work as forward over forward and as
+  forward over reverse, which ``jax.hessian`` uses. Other compositions of modes and
+  third or higher orders aren't promised.
+- **Modes:** forward and reverse; the two agree to rounding.
+- **Where:** at every coefficient vector whose quantile function increases
+  everywhere, whether or not it came from a fit, so an optimiser can move the
+  coefficients away from a fit. They hold under ``jax.jit``, for a batch of values
+  and for a batch of models under ``jax.vmap``. At an infeasible coefficient vector
+  they aren't promised.
+- **Outside the support:** below or above the support, exactly on a bound and at an
+  infinite value, ``cdf`` and ``sf`` are constant, so their derivatives in the value
+  and in the coefficients are 0, for an unbounded metalog at an infinite value too.
+  On a bound this is the derivative from outside the support, not the one-sided
+  limit from inside. The derivative of ``d`` or ``logsf`` at such a value, where the
+  density may be 0 and ``logsf`` ``-inf``, isn't promised, but asking for it doesn't
+  raise.
+- **NaN:** at a NaN value the derivatives of ``cdf`` and ``sf`` are NaN. In reverse
+  mode a NaN value makes the coefficient derivatives of every value in its batch
+  NaN, as with any JAX function; ``jax.vmap`` of the derivative of one value keeps
+  the values apart.
+- **Cost:** a derivative runs the bisection once, as the value does, and then
+  evaluates the derivatives of the quantile function at the result. It doesn't
+  differentiate the steps of the bisection, so a first derivative costs little more
+  than the value: for 10,000 values of a 10-term metalog under ``jax.jit``, about a
+  tenth more.
+
+A joint model and its scenarios can be differentiated too: see :doc:`copulas`.
+
 Module Structure
 ----------------
 
@@ -692,7 +827,8 @@ The library is organized into the following modules:
 
   - ``fit_grid()``: Grid over datasets, L1 penalties and term counts, with any fit
     method
-  - ``find_best_config()``, ``extract_metalog()``: Pick the best valid fit and extract it
+  - ``find_best_config()``, ``extract_metalog()``: Pick the best fit, skipping
+    infeasible ones when given the marks, and extract it
 
 Next Steps
 ----------

@@ -26,6 +26,7 @@ Environment:
 """
 
 import dataclasses
+import itertools
 import json
 import math
 import os
@@ -58,6 +59,10 @@ MIN_MEASUREMENT_S = 20
 GROWTH_MARGIN = 1.5
 # Errors that mean the device ran out of memory
 _OOM_MARKERS = ("RESOURCE_EXHAUSTED", "out of memory", "Out of memory", "OOM")
+# Keys a record keeps from its spec when the measurement didn't run: every phase's,
+# then those that only some phases' specs have
+_RECORD_KEYS = ("phase", "kind", "method", "N", "K")
+_OPTIONAL_RECORD_KEYS = ("operation", "D", "B")
 _TELEMETRY_FIELDS = (
     "timestamp,utilization.gpu,utilization.memory,memory.used,memory.total,"
     "power.draw,clocks.sm,clocks.mem,temperature.gpu"
@@ -118,7 +123,9 @@ def predicted_wall(
 
     The work grows at most in proportion to the batch. The rest of the record's wall
     time, starting the process, drawing the data and compiling, stays about the same.
-    The steady-state calls are counted as benchmarks.gpu.measure.timed makes them.
+    The steady-state calls are counted as benchmarks.gpu.measure.timed makes them. A
+    record with ``confirm_s``, the seconds of an untimed confirming call, has that
+    call grow with the batch too.
 
     Args:
         record: A successful single-batch record.
@@ -130,15 +137,18 @@ def predicted_wall(
         float: The predicted seconds, without a margin.
     """
     steady = record["steady_s"] * growth
-    overhead = record["wall_s"] - record["steady_s"] * (record["repetitions"] + 1)
+    confirm_s = record.get("confirm_s", 0.0)
+    timed_s = record["steady_s"] * (record["repetitions"] + 1)
+    overhead = record["wall_s"] - timed_s - confirm_s
     calls = 1 + max(1, min(repetitions, math.floor(budget_s / steady)))
-    return max(overhead, 0.0) + calls * steady
+    return max(overhead, 0.0) + calls * steady + confirm_s * growth
 
 
 def describe(record: dict) -> str:
     """A record in a few words, for the launcher's progress lines."""
     words = [record.get("kind"), record.get("method") or record.get("mode")]
-    words += [f"{key}={record[key]}" for key in ("N", "K") if record.get(key)]
+    words += [record.get("operation")]
+    words += [f"{key}={record[key]}" for key in ("N", "D", "K") if record.get(key)]
     wall = f" in {record['wall_s']:.0f} s" if record.get("wall_s") else ""
     return f"{' '.join(w for w in words if w)}: {record['status']}{wall}"
 
@@ -202,7 +212,10 @@ class Runner:
             ``error``, ``failed`` or ``skipped``.
         """
         spec = {"plan": str(self.config.plan), **spec}
-        base = {key: spec.get(key) for key in ("phase", "kind", "method", "N", "K")}
+        base = {key: spec.get(key) for key in _RECORD_KEYS}
+        base |= {key: spec[key] for key in _OPTIONAL_RECORD_KEYS if key in spec}
+        if "sampling" in spec:  # as benchmarks.gpu.measure names a sampling record
+            base["mode"] = spec["sampling"]
         timeout = until - time.time()
         if timeout < MIN_MEASUREMENT_S:
             return self.record({**base, "status": "skipped", "reason": "time budget"})
@@ -239,6 +252,24 @@ class Runner:
         return [
             (method, share / sum(shares.values())) for method, share in shares.items()
         ]
+
+    def _deadlines(self, shares: dict[str, float], end: float):
+        """Yield each name with when its share of the time until ``end`` runs out.
+
+        Each deadline is reckoned when its name is reached, from the time left then,
+        so time one name doesn't use goes to the rest.
+
+        Args:
+            shares: Each name's share, in any units.
+            end: When the last name must have finished.
+
+        Yields:
+            tuple: The name and its deadline.
+        """
+        names = list(shares)
+        for i, name in enumerate(names):
+            left = sum(shares[n] for n in names[i:])
+            yield name, time.time() + (end - time.time()) * shares[name] / left
 
     def run_check(self, phase: dict) -> bool:
         """Check the device and float64. Returns whether the plan can go on."""
@@ -350,6 +381,49 @@ class Runner:
                 if self.measure(spec, end)["status"] != "ok":
                     break
 
+    def run_copula(self, phase: dict) -> None:
+        """Time each family's operations at growing rows and variables.
+
+        Each family gets its share of the phase, and each of the family's operations
+        its share of the family's. An operation in the phase's ``batch_sizes`` works
+        on a batch of that many datasets; every other one on one dataset (B = 1).
+        """
+        for family, family_end in self._deadlines(phase["methods"], self.until(phase)):
+            operations = phase["operations"][family]
+            for operation, until in self._deadlines(operations, family_end):
+                self._run_copula_operation(phase, family, operation, until)
+
+    def _run_copula_operation(
+        self, phase: dict, family: str, operation: str, until: float
+    ) -> None:
+        """Run one family's operation at each size, until time runs out or it fails.
+
+        The operation runs at each rows count, and at each number of variables within
+        it, so that the work, rows times variables, never shrinks. A size is skipped,
+        with the rest, when its predicted wall time doesn't fit before ``until``.
+        """
+        last = None
+        batch = phase["batch_sizes"].get(operation, 1)
+        for n, d in itertools.product(phase["rows"], phase["dims"]):
+            spec = {"phase": phase["name"], "kind": "copula", "method": family}
+            spec |= {"operation": operation, "N": n, "D": d, "B": batch}
+            spec |= {"K": phase["num_terms"], "correlation": phase["correlation"]}
+            if operation in phase["points"]:
+                spec["points"] = phase["points"][operation]
+            if last:
+                need = GROWTH_MARGIN * predicted_wall(
+                    last,
+                    n * d / (last["N"] * last["D"]),
+                    self.plan["repetitions"],
+                    self.plan["repetition_budget_s"],
+                )
+                if need > until - time.time():
+                    self.record({**spec, "status": "skipped", "reason": "time budget"})
+                    return
+            last = self.measure(spec, until)
+            if last["status"] != "ok":
+                return
+
     def run(self) -> str:
         """Run every phase; return the final state, ``done`` or ``failed``."""
         phases = {
@@ -359,6 +433,7 @@ class Runner:
             "chunked": self.run_chunked,
             "terms": self.run_terms,
             "sampling": self.run_sampling,
+            "copula": self.run_copula,
         }
         for phase in self.plan["phases"]:
             self.phase = phase["name"]

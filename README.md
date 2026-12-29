@@ -74,7 +74,7 @@ data = jnp.array([2.1, 3.5, 4.2, 5.8, 6.1, 7.3, 8.9, 12.4, 15.2, 18.7])
 # Create validated input data
 input_data = MetalogInputData.from_values(data, DEFAULT_Y, precomputed_quantiles=False)
 
-# Configure metalog parameters (Feasible always returns a valid distribution)
+# Configure metalog parameters (with Feasible, fit returns a valid distribution or raises)
 params = MetalogParameters(
     boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
     lower_bound=0.0,
@@ -103,6 +103,7 @@ cumulative = metalog.cdf(10.0)           # CDF at x=10
 | Multiple fit methods | Yes (OLS, LASSO, Feasible) | OLS only |
 | Always-feasible fitting (Baucells et al. 2025) | Yes | No |
 | Hyperparameter grid search | Yes (vectorized) | No |
+| Joint distributions with copulas | Yes (empirical beta, Student-t) | No |
 | Serialization (save/load) | Yes | No |
 | Active development | Yes | No |
 
@@ -142,8 +143,8 @@ make install    # Install all dependencies
 
 ### Requirements
 
-- Python >= 3.11
-- JAX >= 0.8.0
+- Python >= 3.12
+- JAX >= 0.12.2
 - Flax >= 0.12.0
 - Chex >= 0.1.91
 - Plotly >= 6.4.0
@@ -283,8 +284,8 @@ Start with `MetalogFitMethod.Feasible`. Set `MetalogParameters.method` to one of
 
 | Method | Use when | Hyperparameters |
 |--------|----------|-----------------|
-| `MetalogFitMethod.Feasible` | **Recommended default.** Always returns a valid distribution: the OLS fit when it is valid, otherwise the closest valid metalog | None |
-| `MetalogFitMethod.OLS` | You need speed: in a large grid, about 6 times faster than `Feasible` at 10 terms, with the invalid fits marked. Closed-form least squares; `fit` raises if the density is negative on its check grid | None |
+| `MetalogFitMethod.Feasible` | **Recommended default.** The OLS fit when it is valid, otherwise the closest valid metalog. `fit` returns a valid distribution or raises; `fit_grid` marks a fit it can't certify | None |
+| `MetalogFitMethod.OLS` | You need speed: in a large grid, about 6 times faster than `Feasible` at 10 terms, with the invalid fits marked. Closed-form least squares; `fit` raises if the fit fails the feasibility certificate | None |
 | `MetalogFitMethod.Lasso` | Noisy data or many terms; L1 regularization shrinks unneeded coefficients | `LassoParameters` |
 
 ### Always-Feasible Fitting
@@ -301,10 +302,11 @@ and semi-bounded metalogs the fit, like OLS, is least squares on the log- or
 logit-transformed quantiles (the paper's Section 4.10); the back-transform keeps it
 valid.
 
-Plain least squares (`OLS`) can return coefficients whose "density" goes negative
-somewhere, which is more likely as you add terms. `fit` checks OLS results on a grid of
-probabilities and raises. `Feasible` never returns an invalid distribution: every result
-is certified by the exact check below, and `fit` raises if certification fails.
+Plain least squares (`OLS`) and `Lasso` can return coefficients whose "density" goes
+negative somewhere, which is more likely as you add terms. `fit` refuses such a fit:
+every result, whatever the method, must pass the exact feasibility certificate below,
+or `fit` raises (see [Certified Fits](#certified-fits)). `Feasible` looks only for valid
+metalogs, so `fit` raises for this reason only when the solver can't certify what it found.
 
 ```python
 params = MetalogParameters(
@@ -336,6 +338,61 @@ When the OLS fit is already valid, `Feasible` returns exactly the OLS coefficien
 choosing it costs nothing in fit quality; it only departs from OLS when OLS is invalid.
 It takes no `regression_hyperparams` (passing them raises a `TypeError`).
 
+#### Certified Fits
+
+Every metalog that `fit` and `fit_spt_metalog` return is *certified*: it has passed
+`check_feasibility`, so its quantile function doesn't decrease anywhere in (0, 1),
+tails included. A least-squares or Lasso fit that fails is not returned: `fit` raises
+`checkify.JaxRuntimeError`, whose message says the model failed the feasibility
+certificate and names `MetalogFitMethod.Feasible` as the remedy.
+
+```python
+import numpy as np
+from jax.experimental import checkify
+
+# 200 draws from a Student-t distribution with 2 degrees of freedom
+heavy = jnp.array(np.random.default_rng(0).standard_t(df=2, size=200))
+heavy_data = MetalogInputData.from_values(heavy, DEFAULT_Y, precomputed_quantiles=False)
+ols_params = MetalogParameters(
+    boundedness=MetalogBoundedness.UNBOUNDED,
+    method=MetalogFitMethod.OLS,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    num_terms=12,
+)
+try:
+    fit(heavy_data, ols_params)
+except checkify.JaxRuntimeError as err:
+    print(err)  # The metalog failed the feasibility certificate: ...
+
+metalog = fit(heavy_data, ols_params.replace(method=MetalogFitMethod.Feasible))
+```
+
+A metalog is certified at four steps, and only there: a fit, a load (`load` or
+`loads`), entry into a joint-model fit (`fit_copula`), and a call of
+`assert_certified()`. One made any other way is not certified, even when it came from
+a certified one: built from coefficients with `Metalog(params, a)`, changed with
+`replace`, or rebuilt from its flattened form. Saving doesn't certify. Evaluation
+(`ppf`, `pdf`, `cdf`, `rvs` and the rest) never runs the certificate; it runs only a
+cheap check of the density at the `DEFAULT_Y` probabilities, 0.001 to 0.999, which can
+miss a decrease in the tails. `fit_grid` marks each fit in `GridResult.feasible` by the
+same certificate instead of raising.
+
+Call `assert_certified()` to certify any metalog: it returns `None` when the metalog
+passes, raises `checkify.JaxRuntimeError` when the certificate rejects it, and works
+under `jax.jit` and `jax.vmap`.
+
+```python
+hand_built = Metalog(metalog_params=metalog.metalog_params, a=metalog.a)
+hand_built.assert_certified()  # returns None: it passes
+```
+
+The first fit or load at a number of terms and term order in a process compiles the
+certificate: about 0.7 s at 5 terms, 1.6 s at 9 and 3.4 s at 16 on an Apple M3 CPU.
+Later fits and loads at that number of terms and term order reuse it, whatever the
+data, the number of samples or the bounds. To each of those, the certificate adds about
+0.1 ms at 5 terms, 0.3 ms at 9 and 0.8 ms at 16.
+
 #### Fitting Many Datasets with `Feasible`
 
 `fit_grid` fits a whole batch with `Feasible` in one call. Datasets whose OLS fit is
@@ -349,7 +406,7 @@ batch and whatever its data. Larger chunks may suit a GPU better.
 
 ```python
 import jax.numpy as jnp
-from metalog_jax.grid_search import extract_metalog, fit_grid
+from metalog_jax.grid_search import extract_metalog, find_best_config, fit_grid
 
 # batched_x: shape (n_datasets, n_quantiles). batched_y: the same shape, or shape
 # (n_quantiles,) when every dataset shares its probability levels, such as DEFAULT_Y
@@ -369,9 +426,12 @@ num_terms_list = [4, 6, 8, 10, 12]
 grid = fit_grid(batched_x, batched_y, params, num_terms=num_terms_list)
 # ks_dist: (n_datasets, 5); a: (n_datasets, 5, 12), zero-padded to 12 terms
 
-# Best term count per dataset, as ready-to-use Metalog objects (with 12 coefficients)
-best = jnp.argmin(grid.ks_dist, axis=1)
-metalogs = [extract_metalog(grid, i, int(j)) for i, j in enumerate(best)]
+# Best valid term count per dataset, as ready-to-use Metalog objects (with 12 coefficients)
+# find_best_config raises a ValueError if none of a dataset's fits is feasible
+metalogs = []
+for i in range(len(batched_x)):
+    best_idx, best_ks = find_best_config(grid.ks_dist[i], grid.feasible[i])
+    metalogs.append(extract_metalog(grid, i, int(best_idx)))
 ```
 
 See [`examples/feasible_fits.py`](examples/feasible_fits.py) for a full walkthrough that
@@ -529,7 +589,7 @@ metalog = fit(data, params, regression_hyperparams=lasso_params)
 
 ### SPT Metalog (3-Term Analytical Fitting)
 
-For rapid approximation with minimal data, use the Symmetric Percentile Triplet method. SPT metalog computes coefficients analytically from just three quantiles and **validates feasibility upfront** - ensuring the resulting distribution has a valid (non-negative) PDF before returning. This fail-fast behavior prevents downstream errors from infeasible fits.
+For rapid approximation with minimal data, use the Symmetric Percentile Triplet method. SPT metalog computes coefficients analytically from just three quantiles and **validates feasibility upfront** - ensuring the resulting distribution has a valid (non-negative) PDF before returning - and certifies the result, as `fit` does (see [Certified Fits](#certified-fits)). This fail-fast behavior prevents downstream errors from infeasible fits.
 
 ```python
 import jax.numpy as jnp
@@ -638,6 +698,99 @@ Metalog: 7 terms, Feasible, lower bound 0
   model you build from coefficients in the 2016 order, such as ones saved as plain
   arrays by an earlier release, needs `term_order=TermOrder.KEELIN_2016`, or
   `convert_term_order(a, TermOrder.KEELIN_2016, TermOrder.METALOG_2)` first.
+
+### Copulas
+
+`metalog_jax.copula` models several variables that move together: it fits a metalog
+to each column of an (n, d) array and a copula to the dependence between the columns,
+so every variable keeps its own shape and bounds. The empirical beta copula, the
+default, follows the data's ranks: pick it when you have enough data to trust its
+dependence as it is, or when you want to condition on ranges of values. The Student-t
+copula is a correlation matrix and degrees of freedom: pick it for less data, a
+compact model, or dependence that extends past the data. It conditions on exact
+values (`ConditionMode.EQUAL`) only; intervals need the empirical beta copula.
+
+`import metalog_jax` doesn't load the subpackage, so import `metalog_jax.copula`
+explicitly:
+
+```python
+from pathlib import Path
+
+import jax.numpy as jnp
+import numpy as np
+from metalog_jax.base import MetalogBoundedness, MetalogFitMethod, MetalogParameters
+from metalog_jax.base import MetalogRandomVariableParameters
+from metalog_jax.copula import ConditionMode, CopulaFamily, MetalogCopula, fit_copula
+from metalog_jax.utils import JaxUniformDistributionParameters
+
+# 1,000 joint observations of two correlated, positive quantities: shape (n, d)
+rng = np.random.default_rng(0)
+normal = rng.multivariate_normal([0.0, 0.0], [[1.0, 0.7], [0.7, 1.0]], size=1000)
+data = np.exp(3.0 + 0.4 * normal)
+
+# One entry for every column. Each variable's ID keys its random stream.
+params = MetalogParameters(
+    boundedness=MetalogBoundedness.STRICTLY_LOWER_BOUND,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    method=MetalogFitMethod.Feasible,
+    num_terms=5,
+)
+model = fit_copula(data, params, variable_ids=[101, 205])  # empirical beta (default)
+t_model = fit_copula(data, params, [101, 205], family=CopulaFamily.STUDENT_T)
+
+draws = MetalogRandomVariableParameters(
+    prng_params=JaxUniformDistributionParameters(seed=0), size=5000
+)
+samples = model.rvs(draws)  # shape (5000, 2)
+points = jnp.array([[15.0, 20.0], [25.0, 30.0]])
+print(model.logpdf(points))  # [-6.37503898 -7.7649324 ]
+print(model.cdf(points))  # [0.20495451 0.64987536]
+
+# Fix the first variable at 30 and leave the second free
+scenario = t_model.condition(
+    modes=[ConditionMode.EQUAL, ConditionMode.FREE],
+    lower=[30.0, -jnp.inf],
+    upper=[jnp.inf, jnp.inf],
+)
+median = scenario.ppf(jnp.array([[0.5, 0.5]]))[0, 1]  # of the second, given the first
+print(median)  # 26.85625512972323
+
+model.save(Path("copula.json"))
+restored = MetalogCopula.load(Path("copula.json"))  # an EmpiricalBetaMetalogCopula
+```
+
+`condition` returns a scenario with its own `rvs`, `ppf`, `cdf` and `logpdf`, and
+`ConditionMode.INTERVAL` conditions the empirical beta copula on a range. Each column
+takes its own `MetalogParameters`, `SPTMetalogParameters` or an already fitted
+metalog. A (B, n, d) array fits B datasets in one call.
+
+`plot` draws a model or a scenario as an interactive Plotly figure, displays it with
+`fig.show()` and returns it:
+
+```python
+import plotly.io as pio
+from metalog_jax.copula import CopulaPlotOptions, CopulaPlotScale
+
+labels = ["first", "second"]
+model.plot(CopulaPlotOptions.SAMPLES, labels=labels, data=data)  # samples and data
+model.plot(CopulaPlotOptions.PDF, scale=CopulaPlotScale.COPULA, resolution=64)
+t_model.plot(CopulaPlotOptions.DEPENDENCE, labels=labels)  # Kendall's tau matrix
+scenario.plot(CopulaPlotOptions.CDF, labels=labels)  # conditional curves
+
+pio.renderers.default = None  # display nothing, as in tests and on servers
+figure = model.plot(CopulaPlotOptions.CDF)
+figure.write_image("copula_cdf.png")  # needs the kaleido package
+```
+
+Each variable is drawn from its 0.001 to its 0.999 quantile. A pair grid shows 2 to 8
+variables (choose them with `variables`), and a figure at most 8 scenarios. The
+samples view draws 2,000 samples by default and every one of them, and every data
+row you pass: a figure drawn with data contains that data.
+
+The
+[copulas tutorial](https://github.com/tjefferies/metalog_jax/blob/main/docs/source/copulas.ipynb)
+walks through all of it, every figure included.
 
 ## Features
 
@@ -761,6 +914,16 @@ loaded2 = Metalog.loads(json_str)
 assert metalog == loaded == loaded2
 ```
 
+Loading certifies the model, as a fit does (see [Certified Fits](#certified-fits)): a file
+holding a metalog the feasibility certificate rejects raises `checkify.JaxRuntimeError`,
+whichever release saved it. Saving doesn't certify.
+
+A damaged file raises `ValueError`: one with a repeated key, a number of terms that
+doesn't match its coefficients, or a value that is of the wrong type or not finite. A
+missing top-level field raises `KeyError`. `save` replaces the file in one step, so a
+save that fails leaves the old file as it was. The file keeps its permissions, and a
+symbolic link still points to it.
+
 Load a model with the class that saved it. An `SPTMetalog`'s JSON stores `alpha` and no fit method, so `Metalog.load` rejects it with a `ValueError`:
 
 ```python
@@ -775,27 +938,33 @@ assert spt_metalog == loaded_spt == SPTMetalog.loads(spt_metalog.dumps())
 
 `fit_grid` is the one grid function. It searches any combination of datasets, L1
 penalties and term counts, detecting the axes from its inputs, and fits with any fit
-method. OLS and LASSO grids fit every configuration in one vmapped call, with up to 30
-terms. When the datasets share their probability levels, an OLS grid factors each term
-count's design matrix once and solves every dataset with it. `Feasible` fits each term
-count in its own call (see
+method. Every grid fits at most 30 terms, the most a metalog may have, whatever its fit
+method. OLS and LASSO grids fit every configuration in one vmapped call. When the
+datasets share their probability levels, an OLS grid factors each term count's design
+matrix once and solves every dataset with it. `Feasible` fits each term count in its
+own call (see
 [Fitting Many Datasets with `Feasible`](#fitting-many-datasets-with-feasible)).
 Everything after `params` is keyword-only. With a batch of datasets, `y` is either
 one row per dataset, or a single 1-D `y` that every dataset shares, such as `DEFAULT_Y`,
 for every fit method. A shared `y` is never copied per dataset.
 
-`fit_grid` checks every fit as `fit` does:
+`fit_grid` checks two things:
 
-- **Rank:** for OLS and `Feasible`, it raises if a configuration's basis matrix is rank
-  deficient, so that its fit isn't unique, and the message shows which configurations
-  are. LASSO is regularized, so it isn't checked.
-- **Feasibility:** OLS and LASSO fits can be infeasible: their quantile function
-  decreases somewhere, so they aren't valid distributions, and their KS distance doesn't
-  compare two distributions. Every grid result has a `feasible` mask, the same shape as
-  `ks_dist`, from the exact `check_feasibility` test. Pass it to `find_best_config` so
-  that only valid fits can be chosen; `extract_best_from_grid` uses it automatically.
-  `fit_grid` returns every fit with the infeasible ones marked; `on_infeasible="raise"`
-  raises instead, showing which.
+- **Rank:** for OLS and `Feasible`, it raises for the whole grid if a configuration's
+  basis matrix is rank deficient, so that its fit isn't unique, whatever `on_infeasible`
+  says. The message shows which configurations are. LASSO is regularized, so it isn't
+  checked.
+- **Feasibility:** an OLS or LASSO fit can be infeasible: its quantile function decreases
+  somewhere, so it isn't a valid distribution, and its KS distance doesn't compare two
+  distributions. A `Feasible` fit counts as infeasible when the solver can't certify it,
+  for example because its data holds a NaN. Whatever the method, `fit_grid` returns every
+  fit, and `GridResult.feasible`, the same shape as `ks_dist`, marks the infeasible ones
+  by the exact `check_feasibility` test. So one bad dataset doesn't fail the batch.
+- **Choosing a fit:** `find_best_config` skips infeasible fits only when you pass it
+  `feasible`; `extract_best_from_grid` uses it automatically.
+- **Raising instead:** `on_infeasible="raise"` raises if any fit is infeasible. For OLS
+  and LASSO the message shows which. For `Feasible` it doesn't: call `fit_grid` with the
+  default and look at `feasible`.
 
 **Upgrading:** 3.0 removes the six specialized grid functions. Each is a `fit_grid` call,
 with Lasso settings in `lasso_params` (`num_iters` and `tol` go in
@@ -990,6 +1159,7 @@ from jax.experimental import checkify
 
 # Automatic differentiation
 gradient = jax.grad(lambda prob: metalog.ppf(prob))(0.5)
+density = jax.grad(metalog.cdf)(10.0)  # d cdf/dx is the density, metalog.d(10.0)
 
 # JIT compilation. Input checks run through checkify inside transforms, so wrap
 # the jitted function and raise any failed check.
@@ -1002,9 +1172,45 @@ models = jax.tree.map(lambda *leaves: jnp.stack(leaves), metalog, metalog)
 medians = jax.vmap(lambda m: m.ppf(jnp.array([0.5])))(models)
 ```
 
+Fits run in checked, compiled calls too. This one fits a batch of datasets:
+
+```python
+import jax
+import jax.numpy as jnp
+from jax.experimental import checkify
+
+from metalog_jax.base import MetalogBoundedness, MetalogFitMethod, MetalogParameters
+from metalog_jax.grid_search import fit_grid
+
+y = jnp.array([0.1, 0.3, 0.5, 0.7, 0.9])
+x = jnp.array([[1.0, 2.0, 4.0, 8.0, 12.0], [2.0, 3.0, 5.0, 6.0, 9.0]])
+params = MetalogParameters(
+    boundedness=MetalogBoundedness.UNBOUNDED,
+    lower_bound=0.0,
+    upper_bound=0.0,
+    method=MetalogFitMethod.Feasible,
+    num_terms=4,
+)
+fit_batch = checkify.checkify(jax.jit(lambda x: fit_grid(x, y, params)))
+err, grid = fit_batch(x)
+err.throw()  # raises here if a check failed for any dataset
+print(grid.feasible)  # [ True  True]
+```
+
+It works for every fit method, for one dataset, batches and grids, and with `jax.vmap` inside. A failed check comes back in the error object instead of raising. Use a result only after `err.throw()`, because the function still returns values when a check has failed. An infeasible fit in a grid isn't a failed check unless you pass `on_infeasible="raise"`: `grid.feasible` marks it.
+
+`cdf`, `sf`, `logsf` and the density at a value, `d`, can be differentiated in the value and in the coefficients, to first and second order, in forward and reverse mode. Outside the support, on a bound and at an infinite value the derivatives of `cdf` and `sf` are 0, and at a NaN value they are NaN. A derivative in a bound isn't promised. A derivative doesn't differentiate the steps of the bisection that `cdf` runs, so a first derivative costs little more than the value.
+
+`logpdf`, `pdf` and `cdf` of a joint model and of a scenario can be differentiated too, in the values and in the marginals' coefficients. The Student-t model's joint `cdf` has forward mode only, so use `jax.jacfwd` there. The [copulas tutorial](https://github.com/tjefferies/metalog_jax/blob/main/docs/source/copulas.ipynb) shows a derivative through a scenario, and the docstring of `MetalogCopula` states what holds.
+
 `boundedness`, `method` and `num_terms` are static fields, so `jax.jit` compiles once for each combination of them, and models stacked for `jax.vmap` must share them. The same goes for `size` and `max_draws` in `MetalogRandomVariableParameters`, so `rvs` also works under both. `MetalogInputData.from_values` works inside transforms too, so you can `vmap` from raw samples through to fitted coefficients.
 
 ## Choosing the Number of Terms
+
+A metalog has from 2 to 30 terms. `MetalogParameters` raises `ValueError` for any other
+count, so fitting, every grid search and loading a saved file refuse it too. Near 30
+terms a least-squares or `Feasible` fit may be rank deficient; a `Lasso` fit is
+regularized and can reach 30.
 
 | Terms | Use Case | Data Requirements |
 |-------|----------|-------------------|
@@ -1012,7 +1218,7 @@ medians = jax.vmap(lambda m: m.ppf(jnp.array([0.5])))(models)
 | 3-4 | Moderate skewness | 9-12+ observations |
 | 5-6 | Heavy tails, asymmetry | 15-18+ observations |
 | 7-10 | Complex multimodal shapes | 21-30+ observations |
-| 10+ | Highly irregular distributions | 30+ observations |
+| 10-30 | Highly irregular distributions | 30+ observations |
 
 **Rule of thumb**: Use at least 3x observations per term.
 
@@ -1045,6 +1251,12 @@ metalog_jax/
 │   ├── analysis.py         # check_feasibility, exact moments
 │   ├── engine.py           # Coefficient layout, modes/anti-modes (Algorithm 1)
 │   └── _exact.py           # Exact rational tables for moments and derivatives
+├── copula/                  # Joint distributions: metalog marginals and a copula
+│   ├── base.py             # MetalogCopula, ConditionalMetalogCopula
+│   ├── empirical_beta.py   # Empirical beta copula and its scenarios
+│   ├── student_t.py        # Student-t copula and its scenarios
+│   ├── enums.py            # CopulaFamily, ConditionMode, estimators
+│   └── fit.py              # fit_copula
 ├── metalog.py              # Metalog, SPTMetalog, fit, fit_spt_metalog
 ├── grid_search.py          # Unified fit_grid for hyperparameter optimization
 └── utils.py                # HDRPRNG, KS distance, DEFAULT_Y, helpers
@@ -1080,11 +1292,13 @@ Interactive notebooks are available in two formats:
 - [Basic Usage](https://github.com/tjefferies/metalog_jax/blob/main/docs/source/basic_usage.ipynb) - Core API and distribution methods
 - [Grid Search](https://github.com/tjefferies/metalog_jax/blob/main/docs/source/fitting_grids.ipynb) - Hyperparameter optimization with `fit_grid`
 - [Feasible Fits](https://github.com/tjefferies/metalog_jax/blob/main/docs/source/feasible_fits.ipynb) - Batch fitting with `MetalogFitMethod.Feasible`
+- [Copulas](https://github.com/tjefferies/metalog_jax/blob/main/docs/source/copulas.ipynb) - Joint distributions with `metalog_jax.copula`
 
 **Marimo Notebooks** (interactive, run locally):
 - `marimo run examples/basic_usage.py`
 - `marimo run examples/fitting_grids.py`
 - `marimo run examples/feasible_fits.py` - Batch fitting with `MetalogFitMethod.Feasible`
+- `marimo run examples/copulas.py` - Joint distributions with `metalog_jax.copula`
 
 ## Contributing
 

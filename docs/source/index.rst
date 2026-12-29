@@ -37,7 +37,8 @@ Quick Example
        precomputed_quantiles=False  # Raw samples, not precomputed quantiles
    )
 
-   # Configure metalog parameters (Feasible always returns a valid distribution)
+   # Configure metalog parameters (with Feasible, fit returns a valid distribution
+   # or raises)
    metalog_params = MetalogParameters(
        boundedness=MetalogBoundedness.UNBOUNDED,
        method=MetalogFitMethod.Feasible,
@@ -66,6 +67,7 @@ Contents
    basic_usage
    fitting_grids
    feasible_fits
+   copulas
 
 .. toctree::
    :maxdepth: 2

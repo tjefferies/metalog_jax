@@ -32,6 +32,7 @@ import jax
 import jax.numpy as jnp
 from flax import struct
 
+from metalog_jax._loops import while_loop
 from metalog_jax.regression.base import RegressionModel, RegularizedParameters
 
 DEFAULT_LASSO_LAMBDA: float = 0.0
@@ -281,7 +282,9 @@ def fit_lasso(
         - Feature scaling (standardization) is recommended before fitting LASSO,
           since the penalty treats every coefficient alike.
         - Works under ``jax.jit`` and ``jax.vmap``, for example over penalties in
-          the grid search; the steps run in a ``while_loop``.
+          the grid search, and in a checked, compiled call,
+          ``checkify.checkify(jax.jit(f))``, also with ``jax.vmap`` inside ``f``.
+          The steps run in a ``while_loop``.
 
     See Also:
         fit_ordinary_least_squares: No regularization (from regression.ols).
@@ -332,5 +335,5 @@ def fit_lasso(
     active0 = lam == 0
     sign0 = jnp.zeros(k, dtype=c.dtype)
     start = (w0, active0, sign0, 0, converged(w0, active0, sign0))
-    w, _, _, steps, done = jax.lax.while_loop(keep_going, step, start)
+    w, _, _, steps, done = while_loop(keep_going, step, start)
     return LassoModel(weights=w, converged=done, iterations=steps)
