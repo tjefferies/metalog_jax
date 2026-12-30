@@ -532,6 +532,20 @@ class _Floors(Enum):
 
 
 @unique
+class _Rounding(Enum):
+    """How far a user's input may miss an exact property through rounding.
+
+    Attributes:
+        CORRELATION: The most any entry of a correlation matrix may move to
+            make the matrix exactly symmetric with a unit diagonal. NumPy's
+            ``corrcoef`` needs up to 2.2e-16 and ``Z.T @ Z / n`` of
+            standardized data about 3e-15; 1e-14 leaves room for both.
+    """
+
+    CORRELATION = 1e-14
+
+
+@unique
 class _StreamIds(Enum):
     """The range of a stream ID, documented behavior and not a tuning constant.
 

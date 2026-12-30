@@ -8,9 +8,9 @@ smaller nu is. The model keeps P, its lower Cholesky factor (cached, so no
 kernel factors P again), nu, how nu was chosen, and whether P had to be repaired
 to be positive definite.
 
-Every model is built through ``StudentTMetalogCopula.from_correlation``, which
-computes the Cholesky factor and checks the stream IDs and nu, so a fit and a
-loaded file go through the same checks.
+``StudentTMetalogCopula.from_correlation``, a fit and a loaded file all build the
+model through one private constructor, which computes the Cholesky factor and
+checks the correlation, nu and the stream IDs. All three certify the marginals.
 
 Conditioning on ``EQUAL`` values gives a multivariate t again (Kotz & Nadarajah
 2004, section 1.11), cached by ``StudentTConditionalMetalogCopula`` as masked
@@ -62,6 +62,7 @@ Functions:
     _check_saved_scalars: Read a saved df, df_method and projected by kind (private).
     _conditional_log_density_kernel: A scenario's conditional copula log density kernel (private).
     _conditional_cdf_kernel: A scenario's per-variable conditional CDF kernel (private).
+    _replace: ``StudentTMetalogCopula.replace``, the Cholesky factor kept in step (private).
 
 See Also:
     metalog_jax.copula.base: MetalogCopula, the evaluators and the samplers.
@@ -85,9 +86,10 @@ References:
     https://doi.org/10.1007/978-3-642-59365-9_8
 """
 
+import dataclasses
 import functools
 from collections.abc import Callable, Sequence
-from typing import Final, NamedTuple
+from typing import Any, Final, NamedTuple
 
 import chex
 import jax
@@ -108,6 +110,7 @@ from metalog_jax.base._saved_files import (
 from metalog_jax.base.core import MetalogBase, _LogitScale
 from metalog_jax.base.parameters import MetalogRandomVariableParameters
 from metalog_jax.copula._conditions import _assert_columns
+from metalog_jax.copula._saved_files import _certify_marginals
 from metalog_jax.copula._special import (
     mvt_cdf,
     mvt_cdf_mapped,
@@ -133,6 +136,7 @@ from metalog_jax.copula.enums import (
     _DfGrid,
     _Floors,
     _Higham,
+    _Rounding,
 )
 from metalog_jax.utils import assert_condition
 
@@ -923,7 +927,7 @@ def _check_saved_scalars(
     """Read a saved ``df``, ``df_method`` and ``projected`` by their kinds.
 
     ``df`` is a real-number field, so a finite number; that it is above 0 is
-    checked by ``from_correlation``. ``df_method`` is a JSON integer and a
+    checked when the model is built. ``df_method`` is a JSON integer and a
     ``DegreesOfFreedomMethod`` value, and ``projected`` is true or false,
     never 0 or 1.
 
@@ -1053,8 +1057,8 @@ class StudentTMetalogCopula(MetalogCopula):
     ..., t_nu^-1(u_d))``. P is estimated from Kendall's tau-b, so ``estimator``
     is always ``KENDALL_TAU_B``. nu is either the value the user gave
     (``df_method`` ``FIXED``) or chosen by profile likelihood
-    (``PROFILE_LIKELIHOOD``). Build a model with ``fit_copula`` or ``loads``,
-    which both call ``from_correlation``.
+    (``PROFILE_LIKELIHOOD``). Build a model with ``fit_copula``, ``loads`` or
+    ``from_correlation``, which all make the same checks.
 
     ``rvs`` and ``copula_rvs`` draw by the sequential exact construction, one
     uniform per variable from its ID's stream and no other randomness. They
@@ -1090,9 +1094,10 @@ class StudentTMetalogCopula(MetalogCopula):
     probability with its integration error estimate.
 
     ``MetalogCopula`` says how the model can be differentiated, and ``cdf``
-    what differs for the joint CDF. To differentiate in ``correlation``,
-    replace ``cholesky`` with it: the densities read the factor and the CDF
-    reads the matrix.
+    what differs for the joint CDF. The densities read ``cholesky`` and the CDF
+    reads ``correlation``, so ``replace`` with a new ``correlation`` computes its
+    factor too, unless ``cholesky`` is given. ``replace`` checks shapes, not
+    values: use ``from_correlation`` for a matrix that may be invalid.
 
     Attributes:
         correlation: The (d, d) float64 correlation matrix P: symmetric, unit
@@ -1208,18 +1213,24 @@ class StudentTMetalogCopula(MetalogCopula):
         marginals: Sequence[MetalogBase],
         variable_ids: chex.Array | Sequence[int],
     ) -> "StudentTMetalogCopula":
-        """Build a model from a correlation matrix and nu, after checking nu.
+        """Build a model from a correlation matrix and nu, after checking both.
 
         The Cholesky factor is computed here and cached. d comes from the
         number of marginals, so the constructor works under ``jax.jit``,
         ``jax.vmap`` and ``jax.eval_shape``. The value checks go through
-        ``assert_condition``: nu must be positive (NaN fails), and the stream
-        IDs must pass ``_validate_stream_ids``. ``correlation`` is taken as
-        given: making it positive definite is the estimate's job.
+        ``assert_condition``: ``correlation`` must pass
+        ``_is_valid_correlation``, nu must be positive and finite, and the
+        stream IDs must pass ``_validate_stream_ids``. A ``correlation`` that
+        misses exact symmetry or the unit diagonal only by rounding, as
+        ``np.corrcoef``'s can, is made exact first. Any other invalid one is
+        rejected, never repaired. Last, each marginal is certified, as
+        ``fit_copula`` certifies a supplied one.
 
         Args:
-            correlation: The (d, d) correlation matrix P.
-            df: The degrees of freedom nu, positive.
+            correlation: The (d, d) correlation matrix P: symmetric with a unit
+                diagonal, to within ``_Rounding.CORRELATION`` (1e-14), and
+                positive definite.
+            df: The degrees of freedom nu, positive and finite.
             df_method: How nu was chosen.
             projected: True if P was repaired by Higham's projection.
             marginals: The d fitted metalog marginals, in column order.
@@ -1231,9 +1242,11 @@ class StudentTMetalogCopula(MetalogCopula):
 
         Raises:
             ValueError: If ``correlation`` isn't (d, d), ``df`` isn't a scalar,
-                or (on a direct call) nu isn't positive or a stream ID check
+                or (on a direct call) ``correlation`` isn't a valid correlation
+                matrix, nu isn't positive and finite, or a stream ID check
                 fails.
-            checkify.JaxRuntimeError: Under ``jax.vmap``, if a value check fails.
+            checkify.JaxRuntimeError: If a marginal fails its certificate (naming
+                its position), or under ``jax.vmap`` if a value check fails.
 
         Example:
             >>> import jax.numpy as jnp
@@ -1256,7 +1269,49 @@ class StudentTMetalogCopula(MetalogCopula):
             ... )
             Traceback (most recent call last):
                 ...
-            ValueError: df must be positive, got 0.0
+            ValueError: df must be positive and finite, got 0.0
+        """  # noqa: DOC502 -- the helpers raise these
+        model = cls._from_certified_marginals(
+            correlation=correlation,
+            df=df,
+            df_method=df_method,
+            projected=projected,
+            marginals=marginals,
+            variable_ids=variable_ids,
+        )
+        _certify_marginals(model.marginals)
+        return model
+
+    @classmethod
+    def _from_certified_marginals(
+        cls,
+        *,
+        correlation: ArrayLike,
+        df: chex.Numeric,
+        df_method: DegreesOfFreedomMethod,
+        projected: chex.Numeric,
+        marginals: Sequence[MetalogBase],
+        variable_ids: chex.Array | Sequence[int],
+    ) -> "StudentTMetalogCopula":
+        """Build a model as ``from_correlation`` does, but don't certify marginals.
+
+        A fit has certified them already, and ``loads`` certifies them after
+        every other check of the file.
+
+        Args:
+            correlation: The (d, d) correlation matrix P.
+            df: The degrees of freedom nu.
+            df_method: How nu was chosen.
+            projected: True if P was repaired by Higham's projection.
+            marginals: The d fitted metalog marginals, in column order.
+            variable_ids: The d stream IDs.
+
+        Returns:
+            StudentTMetalogCopula: The model.
+
+        Raises:
+            ValueError: As ``from_correlation`` does.
+            checkify.JaxRuntimeError: Under ``jax.vmap``, if a value check fails.
         """  # noqa: DOC503 -- assert_condition raises the checkify error
         correlation = jnp.asarray(correlation, dtype=jnp.float64)
         df = jnp.asarray(df, dtype=jnp.float64)
@@ -1268,7 +1323,23 @@ class StudentTMetalogCopula(MetalogCopula):
             )
         if df.ndim != 0:
             raise ValueError(f"df must be a scalar, got shape {df.shape}")
-        assert_condition(df > 0, "df must be positive, got {}", df, error=ValueError)
+        exact = _with_unit_diagonal((correlation + correlation.T) / 2)
+        moved = jnp.max(jnp.abs(exact - correlation))
+        correlation = jnp.where(
+            moved <= _Rounding.CORRELATION.value, exact, correlation
+        )
+        assert_condition(
+            _is_valid_correlation(correlation),
+            _INVALID_CORRELATION,
+            _Floors.EIGENVALUE.value,
+            error=ValueError,
+        )
+        assert_condition(
+            (df > 0) & jnp.isfinite(df),
+            "df must be positive and finite, got {}",
+            df,
+            error=ValueError,
+        )
         _validate_stream_ids(variable_ids)
         return cls(
             marginals=tuple(marginals),
@@ -1314,14 +1385,13 @@ class StudentTMetalogCopula(MetalogCopula):
         """Check a saved ``STUDENT_T`` parameters block and build the model.
 
         The block must hold exactly ``correlation``, ``df``, ``df_method`` and
-        ``projected``, with ``correlation`` d lists of d numbers. The
-        correlation must then pass ``_is_valid_correlation``, the check the fit
-        runs on its estimate: exactly symmetric, a unit diagonal, and its
-        smallest eigenvalue at least ``_Floors.EIGENVALUE`` (1e-10), less the
-        rounding slack. nu must be finite and positive, its domain, and
+        ``projected``, with ``correlation`` d lists of d numbers and
         ``df_method`` a ``DegreesOfFreedomMethod`` value. The model is built
-        through ``from_correlation``, as a fit is, which recomputes the
-        Cholesky factor.
+        by the constructor a fit uses, which checks the correlation
+        and nu and recomputes the Cholesky factor. The correlation must be
+        symmetric with a unit diagonal, to within rounding, and its smallest
+        eigenvalue at least ``_Floors.EIGENVALUE`` (1e-10), less the rounding
+        slack.
 
         The eigenvalue floor is documented behavior that can only go down: a
         matrix that passed when it was saved passes in every later release, so
@@ -1372,20 +1442,13 @@ class StudentTMetalogCopula(MetalogCopula):
             True
         """  # noqa: DOC502 -- the helpers and assert_condition raise these
         parameters = _check_json_keys("parameters", parameters, _PARAMETER_KEYS)
-        correlation = jnp.asarray(
-            _check_saved_correlation(parameters["correlation"], len(marginals)),
-            dtype=jnp.float64,
+        correlation = _check_saved_correlation(
+            parameters["correlation"], len(marginals)
         )
         df, df_method, projected = _check_saved_scalars(
             parameters["df"], parameters["df_method"], parameters["projected"]
         )
-        assert_condition(
-            _is_valid_correlation(correlation),
-            _INVALID_CORRELATION,
-            _Floors.EIGENVALUE.value,
-            error=ValueError,
-        )
-        return cls.from_correlation(
+        return cls._from_certified_marginals(
             correlation=correlation,
             df=df,
             df_method=df_method,
@@ -1772,6 +1835,27 @@ class StudentTMetalogCopula(MetalogCopula):
             https://doi.org/10.1007/978-3-642-01689-9
         """  # noqa: DOC502 -- _points raises it
         return _cdf_with_error(self, self._points(u), _uniforms_to_logits)
+
+
+def _replace(self: StudentTMetalogCopula, **updates: Any) -> StudentTMetalogCopula:
+    """Return the model with fields replaced, its Cholesky factor kept in step.
+
+    Args:
+        self: The model.
+        **updates: The new field values. A ``correlation`` without a
+            ``cholesky`` brings its own factor.
+
+    Returns:
+        StudentTMetalogCopula: The new model. Its shapes are checked, not its
+        values.
+    """
+    if "correlation" in updates and "cholesky" not in updates:
+        updates["cholesky"] = jnp.linalg.cholesky(updates["correlation"])
+    return dataclasses.replace(self, **updates)
+
+
+# Set here because flax's decorator overwrites a replace in the class body
+StudentTMetalogCopula.replace = _replace
 
 
 # repr=False keeps the base class's repr, which names the modes
